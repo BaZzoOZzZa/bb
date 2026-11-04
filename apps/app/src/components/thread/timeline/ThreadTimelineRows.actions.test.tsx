@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { UNAVAILABLE_APP_PANEL_CONTROLLER } from "@/lib/app-fixed-tab-navigation";
 
 import {
   act,
@@ -9,6 +10,8 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { AppNavigationHostProvider } from "@/lib/app-navigation-host";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useState, type ComponentProps, type ReactElement } from "react";
 import { MemoryRouter, useNavigate } from "react-router-dom";
@@ -37,11 +40,20 @@ function messageActionRegistrationSet(
 }
 
 const toMarkup = (ui: ReactElement) =>
-  renderToStaticMarkup(<MemoryRouter>{ui}</MemoryRouter>);
+  renderToStaticMarkup(
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter>{ui}</MemoryRouter>
+    </QueryClientProvider>,
+  );
 const renderWithRouter = (
   ui: ReactElement,
   initialEntries: ComponentProps<typeof MemoryRouter>["initialEntries"] = ["/"],
-) => render(<MemoryRouter initialEntries={initialEntries}>{ui}</MemoryRouter>);
+) =>
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter initialEntries={initialEntries}>{ui}</MemoryRouter>
+    </QueryClientProvider>,
+  );
 
 function selectMessageMenuItem(name: string) {
   fireEvent.pointerDown(
@@ -86,7 +98,6 @@ function SameThreadSearchNavigationHarness() {
           }),
         ]}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />
     </>
   );
@@ -118,7 +129,6 @@ function EditActionAvailabilityHarness({
       timelineRows={rows}
       onEditMessage={onEditMessage}
       threadRuntimeDisplayStatus="active"
-      workspaceRootPath={undefined}
     />
   );
 }
@@ -170,7 +180,6 @@ function SearchOlderRowsHarness({
         setLoadedOlderRows(true);
       }}
       threadRuntimeDisplayStatus="idle"
-      workspaceRootPath={undefined}
     />
   );
 }
@@ -210,7 +219,6 @@ function SearchOlderRowsFailedLoadHarness({
           });
         }}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />
     </>
   );
@@ -285,7 +293,6 @@ describe("ThreadTimelineRows actions", () => {
         onForkMessage={vi.fn()}
         onMessageAddToChat={vi.fn()}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
     );
 
@@ -328,7 +335,6 @@ describe("ThreadTimelineRows actions", () => {
         ]}
         onSelectionAddToChat={vi.fn()}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
     );
 
@@ -384,7 +390,6 @@ describe("ThreadTimelineRows actions", () => {
         ]}
         onEditMessage={vi.fn()}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
     );
 
@@ -407,7 +412,6 @@ describe("ThreadTimelineRows actions", () => {
         ]}
         onEditMessage={vi.fn()}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
     );
 
@@ -426,16 +430,22 @@ describe("ThreadTimelineRows actions", () => {
             attachments: {
               webImages: 0,
               localImages: 1,
-              localFiles: 0,
+              localFiles: 1,
               imageUrls: [],
               localImagePaths: ["uploads/screenshot.png"],
-              localFilePaths: [],
+              localFilePaths: ["uploads/pasted.txt"],
+              localFileDetails: [
+                {
+                  path: "uploads/pasted.txt",
+                  name: "Pasted text.txt",
+                  sizeBytes: 3638577,
+                },
+              ],
             },
           }),
         ]}
         onEditMessage={onEditMessage}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
     );
 
@@ -443,7 +453,15 @@ describe("ThreadTimelineRows actions", () => {
     expect(onEditMessage).toHaveBeenCalledWith({
       messageId: expect.any(String),
       expectedRequestSequence: 11,
-      input: [{ type: "localImage", path: "uploads/screenshot.png" }],
+      input: [
+        { type: "localImage", path: "uploads/screenshot.png" },
+        {
+          type: "localFile",
+          path: "uploads/pasted.txt",
+          name: "Pasted text.txt",
+          sizeBytes: 3638577,
+        },
+      ],
     });
   });
 
@@ -467,12 +485,12 @@ describe("ThreadTimelineRows actions", () => {
               imageUrls: ["https://example.com/remote.png"],
               localImagePaths: [],
               localFilePaths: [],
+              localFileDetails: [],
             },
           }),
         ]}
         onSelectionAddToChat={vi.fn()}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
     );
 
@@ -513,11 +531,11 @@ describe("ThreadTimelineRows actions", () => {
               imageUrls: [],
               localImagePaths: [],
               localFilePaths: ["uploads/spec.md"],
+              localFileDetails: [],
             },
           }),
         ]}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
     );
 
@@ -557,7 +575,6 @@ describe("ThreadTimelineRows actions", () => {
           }),
         ]}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
     );
 
@@ -585,7 +602,6 @@ describe("ThreadTimelineRows actions", () => {
           }),
         ]}
         threadRuntimeDisplayStatus="active"
-        workspaceRootPath={undefined}
       />,
     );
 
@@ -621,7 +637,6 @@ describe("ThreadTimelineRows actions", () => {
           }),
         ]}
         threadRuntimeDisplayStatus="active"
-        workspaceRootPath={undefined}
       />,
     );
 
@@ -643,7 +658,6 @@ describe("ThreadTimelineRows actions", () => {
         ]}
         onMessageAddToChat={onMessageAddToChat}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
     );
 
@@ -668,12 +682,12 @@ describe("ThreadTimelineRows actions", () => {
               imageUrls: ["https://example.com/remote.png"],
               localImagePaths: ["uploads/screenshot.png"],
               localFilePaths: ["uploads/spec.md"],
+              localFileDetails: [],
             },
           }),
         ]}
         onMessageAddToChat={onMessageAddToChat}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
     );
 
@@ -707,7 +721,6 @@ describe("ThreadTimelineRows actions", () => {
         ]}
         threadRuntimeDisplayStatus="idle"
         onSelectionAddToChat={onSelectionAddToChat}
-        workspaceRootPath={undefined}
       />,
     );
 
@@ -732,12 +745,12 @@ describe("ThreadTimelineRows actions", () => {
               imageUrls: ["https://example.com/remote.png"],
               localImagePaths: ["uploads/screenshot.png"],
               localFilePaths: ["uploads/spec.md"],
+              localFileDetails: [],
             },
           }),
         ]}
         threadRuntimeDisplayStatus="idle"
         onSelectionAddToChat={onSelectionAddToChat}
-        workspaceRootPath={undefined}
       />,
     );
 
@@ -774,12 +787,12 @@ describe("ThreadTimelineRows actions", () => {
               imageUrls: [],
               localImagePaths: [],
               localFilePaths: ["uploads/spec.md"],
+              localFileDetails: [],
             },
           }),
         ]}
         threadRuntimeDisplayStatus="idle"
         onSelectionAddToChat={onSelectionAddToChat}
-        workspaceRootPath={undefined}
       />,
     );
 
@@ -803,13 +816,68 @@ describe("ThreadTimelineRows actions", () => {
           }),
         ]}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
     );
 
     expect(markup).toContain('aria-label="Copy message"');
     expect(markup).not.toContain('aria-label="Add to chat"');
   });
+
+  it.each([
+    "mixed",
+    "code",
+    "inline-code",
+    "partial-link",
+    "boundary-spill",
+  ] as const)(
+    "adds a %s selection to chat with its Markdown preserved",
+    async (mode) => {
+      const onSelectionAddToChat = vi.fn();
+      const markdown =
+        "- **First** [docs](https://example.com)\n- Second\n\n```ts\nconst x = 1;\n\nconst y = 2;\n```\n\n`pnpm --version`";
+      const { container } = renderWithRouter(
+        <ThreadTimelineRows
+          timelineRows={[
+            conversationRow({ role: "assistant", text: markdown }),
+          ]}
+          threadRuntimeDisplayStatus="idle"
+          onSelectionAddToChat={onSelectionAddToChat}
+        />,
+      );
+      const prose = container.querySelector("[data-sidebar-swipe-selectable]")!;
+      const range = document.createRange();
+      let expected = markdown;
+      if (mode === "code") {
+        range.selectNodeContents(prose.querySelector("pre code")!);
+        expected = "const x = 1;\n\nconst y = 2;";
+      } else if (mode === "inline-code") {
+        range.selectNodeContents(prose.querySelector("p > code")!);
+        expected = "`pnpm --version`";
+      } else if (mode === "partial-link") {
+        const text = prose.querySelector("a")!.firstChild!;
+        range.setStart(text, 1);
+        range.setEnd(text, 3);
+        expected = "[oc](https://example.com)";
+      } else {
+        range.selectNodeContents(prose);
+        if (mode === "boundary-spill") range.setEndAfter(prose);
+      }
+      const rect = new DOMRect(10, 30, 100, 20);
+      Object.defineProperties(range, {
+        getBoundingClientRect: { value: () => rect },
+        getClientRects: { value: () => ({ length: 1, item: () => rect }) },
+      });
+      const selection = window.getSelection()!;
+      selection.removeAllRanges();
+      selection.addRange(range);
+      fireEvent(document, new Event("selectionchange"));
+      fireEvent.click(
+        await screen.findByRole("button", { name: "Add to chat" }),
+      );
+      expect(onSelectionAddToChat).toHaveBeenCalledWith(expected);
+      expect(selection.rangeCount).toBe(0);
+    },
+  );
 
   it("does not let the previously selected row clear a new row selection", async () => {
     const onSelectionAddToChat = vi.fn();
@@ -845,7 +913,6 @@ describe("ThreadTimelineRows actions", () => {
         ]}
         threadRuntimeDisplayStatus="idle"
         onSelectionAddToChat={onSelectionAddToChat}
-        workspaceRootPath={undefined}
       />,
     );
 
@@ -889,7 +956,6 @@ describe("ThreadTimelineRows actions", () => {
         ]}
         threadRuntimeDisplayStatus="idle"
         onSelectionAddToChat={onSelectionAddToChat}
-        workspaceRootPath={undefined}
       />,
     );
     const textNode = screen.getByText(
@@ -931,7 +997,6 @@ describe("ThreadTimelineRows actions", () => {
         ]}
         threadRuntimeDisplayStatus="idle"
         onSelectionAddToChat={onSelectionAddToChat}
-        workspaceRootPath={undefined}
       />,
     );
     const textNode = screen.getByText(
@@ -956,11 +1021,9 @@ describe("ThreadTimelineRows actions", () => {
       return 1;
     });
     vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
-    const scrollIntoView = vi.fn();
-    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
-      configurable: true,
-      value: scrollIntoView,
-    });
+    const scrollIntoView = vi
+      .spyOn(HTMLElement.prototype, "scrollIntoView")
+      .mockImplementation(() => {});
 
     const { container } = renderWithRouter(
       <ThreadTimelineRows
@@ -976,7 +1039,6 @@ describe("ThreadTimelineRows actions", () => {
           }),
         ]}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
       [
         {
@@ -1000,10 +1062,9 @@ describe("ThreadTimelineRows actions", () => {
       return 1;
     });
     vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
-    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
-      configurable: true,
-      value: vi.fn(),
-    });
+    vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(
+      () => {},
+    );
 
     const { container } = renderWithRouter(
       <ThreadTimelineRows
@@ -1027,7 +1088,6 @@ describe("ThreadTimelineRows actions", () => {
           }),
         ]}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
       [
         {
@@ -1073,10 +1133,9 @@ describe("ThreadTimelineRows actions", () => {
     vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
       frames.delete(id);
     });
-    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
-      configurable: true,
-      value: vi.fn(),
-    });
+    vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(
+      () => {},
+    );
 
     const view = renderWithRouter(
       <ThreadTimelineRows
@@ -1092,7 +1151,6 @@ describe("ThreadTimelineRows actions", () => {
           }),
         ]}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
       [
         {
@@ -1134,10 +1192,9 @@ describe("ThreadTimelineRows actions", () => {
     vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
       frames.delete(id);
     });
-    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
-      configurable: true,
-      value: vi.fn(),
-    });
+    vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(
+      () => {},
+    );
     const onLoadOlderRows = vi.fn(() => page);
     const { container } = renderWithRouter(
       <SearchOlderRowsHarness onLoadOlderRows={onLoadOlderRows} />,
@@ -1191,10 +1248,9 @@ describe("ThreadTimelineRows actions", () => {
       return 1;
     });
     vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
-    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
-      configurable: true,
-      value: vi.fn(),
-    });
+    vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(
+      () => {},
+    );
 
     const { container } = renderWithRouter(
       <SearchOlderRowsHarness onLoadOlderRows={onLoadOlderRows} />,
@@ -1259,30 +1315,35 @@ describe("ThreadTimelineRows actions", () => {
         { id: "summarize", title: "Summarize", icon: "Zap", run },
       ]),
     );
-    const onOpenPluginPanel = vi.fn().mockReturnValue(true);
+    const panel = {
+      ...UNAVAILABLE_APP_PANEL_CONTROLLER,
+      openTab: vi.fn(() => true),
+      toggleTab: vi.fn(() => true),
+      close: vi.fn(() => true),
+    };
     const { container } = renderWithRouter(
-      <ThreadTimelineRows
-        threadId="thr_main"
-        timelineRows={[
-          conversationRow({
-            id: "user_row",
-            role: "user",
-            text: "A user request.",
-            sourceSeqEnd: 7,
-            threadId: "thr_main",
-          }),
-          conversationRow({
-            id: "assistant_row",
-            role: "assistant",
-            text: "An assistant answer.",
-            sourceSeqEnd: 9,
-            threadId: "thr_main",
-          }),
-        ]}
-        onOpenPluginPanel={onOpenPluginPanel}
-        threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
-      />,
+      <AppNavigationHostProvider capabilities={{ panel }}>
+        <ThreadTimelineRows
+          threadId="thr_main"
+          timelineRows={[
+            conversationRow({
+              id: "user_row",
+              role: "user",
+              text: "A user request.",
+              sourceSeqEnd: 7,
+              threadId: "thr_main",
+            }),
+            conversationRow({
+              id: "assistant_row",
+              role: "assistant",
+              text: "An assistant answer.",
+              sourceSeqEnd: 9,
+              threadId: "thr_main",
+            }),
+          ]}
+          threadRuntimeDisplayStatus="idle"
+        />
+      </AppNavigationHostProvider>,
     );
 
     const userRow = container.querySelector(
@@ -1310,14 +1371,24 @@ describe("ThreadTimelineRows actions", () => {
       experimental_messageSeq: 9,
     });
     expect(context.selectedText).toBeUndefined();
+    const panelTab = {
+      id: "panel",
+      context: { kind: "thread" },
+      availability: "action",
+    } as const;
+    expect(
+      context.experimental_panel.toggleTab({ tab: panelTab, params: { a: 1 } }),
+    ).toBe(true);
     expect(context.openPanel({ actionId: "panel", params: { a: 1 } })).toBe(
       true,
     );
-    expect(onOpenPluginPanel).toHaveBeenCalledWith({
-      pluginId: "demo",
-      actionId: "panel",
+    const intent = {
+      tab: { ownerId: "plugin-thread:demo", tabId: "panel" },
+      availability: "action",
       params: { a: 1 },
-    });
+    };
+    expect(panel.toggleTab).toHaveBeenCalledWith(intent);
+    expect(panel.openTab).toHaveBeenCalledWith(intent);
   });
 
   it("omits plugin message actions when the surface has no thread identity", () => {
@@ -1333,7 +1404,6 @@ describe("ThreadTimelineRows actions", () => {
           conversationRow({ role: "assistant", text: "An answer." }),
         ]}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
     );
     expect(markup).not.toContain('aria-label="Summarize"');
@@ -1369,7 +1439,6 @@ describe("ThreadTimelineRows actions", () => {
           }),
         ]}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
     );
 
@@ -1417,7 +1486,6 @@ describe("ThreadTimelineRows actions", () => {
           },
         ]}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
     );
 
@@ -1473,7 +1541,6 @@ describe("ThreadTimelineRows actions", () => {
           },
         ]}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
     );
 
@@ -1533,7 +1600,6 @@ describe("ThreadTimelineRows actions", () => {
             }),
           ]}
           threadRuntimeDisplayStatus="idle"
-          workspaceRootPath={undefined}
         />,
       );
       expect(
@@ -1595,7 +1661,6 @@ describe("ThreadTimelineRows actions", () => {
           },
         ]}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
     );
     fireEvent.click(screen.getByRole("button", { name: "Plugin link" }));
@@ -1637,7 +1702,6 @@ describe("ThreadTimelineRows actions", () => {
           }),
         ]}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
     );
     const textNode = screen.getByText("Select part of this answer.").firstChild;
@@ -1676,10 +1740,9 @@ describe("ThreadTimelineRows actions", () => {
       return 1;
     });
     vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
-    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
-      configurable: true,
-      value: vi.fn(),
-    });
+    vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(
+      () => {},
+    );
 
     const { container } = renderWithRouter(
       <SameThreadSearchNavigationHarness />,
@@ -1754,7 +1817,6 @@ describe("ThreadTimelineRows shared message column width", () => {
         onForkMessage={vi.fn()}
         onMessageAddToChat={vi.fn()}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
     );
 
@@ -1833,7 +1895,6 @@ describe("ThreadTimelineRows shared message column width", () => {
         onForkMessage={vi.fn()}
         onMessageAddToChat={vi.fn()}
         threadRuntimeDisplayStatus="idle"
-        workspaceRootPath={undefined}
       />,
     );
     const reportListWidth = (width: number) => {

@@ -14,6 +14,7 @@ import {
   resolveLocalHostDaemonProbePorts,
   type LocalHostDaemonAccessState,
 } from "./local-host-daemon-access";
+import { setStreamTraceEnabled } from "./stream-trace";
 import { wsManager } from "./ws";
 
 const unavailableSystemConfig: SystemConfigResponse = {
@@ -29,14 +30,27 @@ const unavailableSystemConfig: SystemConfigResponse = {
   keybindingOverrides: [],
   performanceDiagnosticsAvailable: false,
   experiments: {
-    changelogPreview: false,
+    compactExpiredCache: false,
+    dismissReadNotifications: false,
+    narrowPluginCss: false,
     serverMove: false,
     performanceDiagnostics: false,
+    pluginUpdates: false,
+    resumeThreadsAfterRestart: false,
+    skipFocusedThreadNotifications: false,
+    threadContextCard: false,
+    threadRowMetadata: false,
+    timelinePush: false,
+    updateWhenIdle: false,
   },
   appearance: defaultAppTheme,
   customThemes: [],
   pluginThemes: [],
-  featureFlags: { placeholder: false, timelineWindowEventBudget: 1_500 },
+  featureFlags: {
+    placeholder: false,
+    initiatorTelemetry: true,
+    timelineWindowEventBudget: 1_500,
+  },
   hostDaemonPort: null,
   localHelperPorts: [],
   serverUrl: "",
@@ -82,6 +96,10 @@ async function loadSystemConfig(): Promise<SystemConfigResponse> {
   try {
     const config = await appQueryClient.fetchQuery(systemConfigQueryOptions());
     markSystemConfigLoadSucceeded();
+    setStreamTraceEnabled(
+      config.performanceDiagnosticsAvailable &&
+        config.experiments.performanceDiagnostics,
+    );
     return config;
   } catch {
     markSystemConfigLoadFailed();

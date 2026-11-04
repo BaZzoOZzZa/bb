@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import { getTimelineGroupingContext } from "../../../src/services/threads/timeline-context-order.js";
 import { prependOlderTimelineRows } from "@bb/client-core";
 import {
-  applyTimelineDelta,
+  applyThreadTimelineDelta,
+  isThreadTimelineDelta,
+  threadTimelineReadResponseSchema,
   threadTimelineResponseSchema,
   type TimelineRow,
 } from "@bb/server-contract";
@@ -23,16 +25,19 @@ import {
   createProject,
   createThread,
   insertEvents,
-  migrate,
   noopNotifier,
   upsertHost,
 } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import type { DbConnection } from "@bb/db";
 import type {
   ThreadTimelineResponse,
   TimelinePaginationCursor,
 } from "@bb/server-contract";
-import { buildThreadTimelineWithProfile } from "../../../src/services/threads/timeline.js";
+import {
+  buildThreadTimelineWithProfile,
+  type ThreadTimelineWindow,
+} from "../../../src/services/threads/timeline.js";
 
 const LARGE_BUDGET = 1_000_000;
 
@@ -117,8 +122,7 @@ function setup(connection?: DbConnection): {
   db: DbConnection;
   thread: Thread;
 } {
-  const db = connection ?? createConnection(":memory:");
-  if (connection === undefined) migrate(db);
+  const db = connection ?? createMigratedConnection();
   const host = upsertHost(db, noopNotifier, {
     name: "test-host",
   });
@@ -332,7 +336,7 @@ function walkAllFileChangeDiffs(
   const diffsByPage: string[][] = [];
   let cursor: TimelinePaginationCursor | null = null;
   for (let page = 0; page < 200; page += 1) {
-    const response: ThreadTimelineResponse = buildThreadTimelineWithProfile(
+    const response: ThreadTimelineWindow = buildThreadTimelineWithProfile(
       db,
       thread,
       {
@@ -340,6 +344,8 @@ function walkAllFileChangeDiffs(
         eventBudget,
         includeClearedContextHistory: false,
         includeDiagnosticOperations: false,
+        compactionOfferEnabled: false,
+        summarizeShellCommands: true,
         includeNestedRows: true,
         maxInlineOutputChars: null,
         maxSeq: 0,
@@ -357,7 +363,7 @@ function walkAllFileChangeDiffs(
             : "",
         ),
     );
-    if (!response.timelinePage.hasOlderRows) {
+    if (response.timelinePage.olderCursor === null) {
       break;
     }
     cursor = response.timelinePage.olderCursor;
@@ -382,7 +388,7 @@ function walkAllPages(
   let pages = 0;
 
   for (;;) {
-    const response: ThreadTimelineResponse = buildThreadTimelineWithProfile(
+    const response: ThreadTimelineWindow = buildThreadTimelineWithProfile(
       db,
       thread,
       {
@@ -390,6 +396,8 @@ function walkAllPages(
         eventBudget,
         includeClearedContextHistory: false,
         includeDiagnosticOperations: false,
+        compactionOfferEnabled: false,
+        summarizeShellCommands: true,
         includeNestedRows: true,
         maxInlineOutputChars: null,
         maxSeq: 0,
@@ -404,7 +412,7 @@ function walkAllPages(
         .filter((row) => row.kind === "conversation" && row.role === "user")
         .map((row) => row.id),
     );
-    if (!response.timelinePage.hasOlderRows) {
+    if (response.timelinePage.olderCursor === null) {
       break;
     }
     const next = response.timelinePage.olderCursor;
@@ -448,6 +456,8 @@ describe("timeline event budget", () => {
         completedTurnDisplay: "collapse",
         includeClearedContextHistory: false,
         includeDiagnosticOperations: false,
+        compactionOfferEnabled: false,
+        summarizeShellCommands: true,
         includeNestedRows: true,
         maxInlineOutputChars: null,
         maxSeq: 0,
@@ -461,7 +471,7 @@ describe("timeline event budget", () => {
       let cursor: TimelinePaginationCursor | null = null;
       const seen = new Set<string>();
       do {
-        const page: ThreadTimelineResponse = buildThreadTimelineWithProfile(
+        const page: ThreadTimelineWindow = buildThreadTimelineWithProfile(
           db,
           thread,
           {
@@ -479,7 +489,6 @@ describe("timeline event budget", () => {
           olderRows: page.rows,
         });
         cursor = page.timelinePage.olderCursor;
-        expect(page.timelinePage.hasOlderRows).toBe(cursor !== null);
         if (cursor !== null) {
           expect(seen.has(cursor.anchorId)).toBe(false);
           seen.add(cursor.anchorId);
@@ -525,6 +534,8 @@ describe("timeline event budget", () => {
         completedTurnDisplay: "collapse",
         includeClearedContextHistory: false,
         includeDiagnosticOperations: false,
+        compactionOfferEnabled: false,
+        summarizeShellCommands: true,
         includeNestedRows: true,
         maxInlineOutputChars: null,
         maxSeq: 0,
@@ -541,8 +552,6 @@ describe("timeline event budget", () => {
       }).response;
       expect(latest.rows).toEqual(full.rows);
       expect(latest.rows.length).toBeGreaterThan(0);
-      expect(latest.timelinePage.kind).toBe("latest");
-      expect(latest.timelinePage.hasOlderRows).toBe(false);
       expect(latest.timelinePage.olderCursor).toBeNull();
     } finally {
       db.$client.close();
@@ -555,6 +564,8 @@ describe("timeline event budget", () => {
     const options = {
       includeClearedContextHistory: false,
       includeDiagnosticOperations: false,
+      compactionOfferEnabled: false,
+      summarizeShellCommands: true,
       includeNestedRows: true,
       maxInlineOutputChars: null,
       maxSeq: 0,
@@ -568,7 +579,7 @@ describe("timeline event budget", () => {
     let rows: TimelineRow[] = [];
     let cursor: TimelinePaginationCursor | null = null;
     for (let index = 0; index < 200; index += 1) {
-      const response: ThreadTimelineResponse = buildThreadTimelineWithProfile(
+      const response: ThreadTimelineWindow = buildThreadTimelineWithProfile(
         db,
         thread,
         {
@@ -610,6 +621,8 @@ describe("timeline event budget", () => {
         completedTurnDisplay: "collapse",
         includeClearedContextHistory: false,
         includeDiagnosticOperations: false,
+        compactionOfferEnabled: false,
+        summarizeShellCommands: true,
         includeNestedRows: true,
         maxInlineOutputChars: 32_000,
         maxSeq: 0,
@@ -679,6 +692,8 @@ describe("timeline event budget", () => {
           completedTurnDisplay: "collapse",
           includeClearedContextHistory: false,
           includeDiagnosticOperations: false,
+          compactionOfferEnabled: false,
+          summarizeShellCommands: true,
           includeNestedRows: true,
           maxInlineOutputChars: 32_000,
           maxSeq: 0,
@@ -792,6 +807,8 @@ describe("timeline event budget", () => {
           completedTurnDisplay: "collapse",
           includeClearedContextHistory: false,
           includeDiagnosticOperations: false,
+          compactionOfferEnabled: false,
+          summarizeShellCommands: true,
           includeNestedRows: true,
           maxInlineOutputChars: 32_000,
           maxSeq: 0,
@@ -977,6 +994,8 @@ describe("timeline event budget", () => {
             completedTurnDisplay: "collapse",
             includeClearedContextHistory: false,
             includeDiagnosticOperations: false,
+            compactionOfferEnabled: false,
+            summarizeShellCommands: true,
             includeNestedRows: false,
             maxInlineOutputChars: 32_000,
             maxSeq: 0,
@@ -1027,6 +1046,7 @@ describe("timeline event budget", () => {
               status: "pending",
               taskStatus: "running",
               skipTranscript: false,
+              foreground: false,
               usage: {
                 totalTokens: progress,
                 toolUses: progress,
@@ -1128,6 +1148,13 @@ describe("timeline event budget", () => {
           expect(response.status).toBe(200);
           return threadTimelineResponseSchema.parse(await response.json());
         };
+        const readDelta = async (afterTag: string) => {
+          const response = await harness.app.request(
+            `/api/v1/threads/${thread.id}/timeline?segmentLimit=1&afterTag=${afterTag}`,
+          );
+          expect(response.status).toBe(200);
+          return threadTimelineReadResponseSchema.parse(await response.json());
+        };
         const walk = async (latest: ThreadTimelineResponse) => {
           let rows = latest.rows;
           let cursor = latest.timelinePage.olderCursor;
@@ -1164,16 +1191,14 @@ describe("timeline event budget", () => {
               data: backgroundTask(progress),
             }),
           ]);
-          const response = await read(`afterSequence=${previous.maxSeq}`);
-          expect(response.delta).toBeDefined();
-          const live =
-            response.delta === undefined
-              ? response
-              : {
-                  ...response,
-                  rows: applyTimelineDelta(previous.rows, response.delta) ?? [],
-                  delta: undefined,
-                };
+          const response = await readDelta(previous.tag);
+          if (!isThreadTimelineDelta(response)) {
+            throw new Error("expected a timeline delta");
+          }
+          const live = applyThreadTimelineDelta(previous, response);
+          if (live === null) {
+            throw new Error("expected the delta to apply");
+          }
           previous = live;
           expect(live.timelinePage.olderRowUpdates?.length).toBeGreaterThan(0);
           const summary = await read("summaryOnly=true");
@@ -1200,6 +1225,8 @@ describe("timeline event budget", () => {
       const options = {
         includeClearedContextHistory: false,
         includeDiagnosticOperations: false,
+        compactionOfferEnabled: false,
+        summarizeShellCommands: true,
         includeNestedRows: true,
         maxInlineOutputChars: null,
         maxSeq: 0,
@@ -1214,7 +1241,7 @@ describe("timeline event budget", () => {
       let cursor: TimelinePaginationCursor | null = null;
       let pages = 0;
       do {
-        const response: ThreadTimelineResponse = buildThreadTimelineWithProfile(
+        const response: ThreadTimelineWindow = buildThreadTimelineWithProfile(
           db,
           thread,
           {
@@ -1247,6 +1274,8 @@ describe("timeline event budget", () => {
       const options = {
         includeClearedContextHistory: false,
         includeDiagnosticOperations: false,
+        compactionOfferEnabled: false,
+        summarizeShellCommands: true,
         includeNestedRows: true,
         maxInlineOutputChars: null,
         maxSeq: 0,
@@ -1338,18 +1367,22 @@ describe("timeline event budget", () => {
       eventBudget: LARGE_BUDGET,
       includeClearedContextHistory: false,
       includeDiagnosticOperations: false,
+      compactionOfferEnabled: false,
+      summarizeShellCommands: true,
       includeNestedRows: true,
       maxInlineOutputChars: null,
       maxSeq: 0,
       page: { kind: "latest", segmentLimit: 20 },
     }).response;
-    expect(unbudgeted.timelinePage.hasOlderRows).toBe(false);
+    expect(unbudgeted.timelinePage.olderCursor).toBeNull();
 
     const budgeted = buildThreadTimelineWithProfile(db, thread, {
       completedTurnDisplay: "collapse",
       eventBudget: 100,
       includeClearedContextHistory: false,
       includeDiagnosticOperations: false,
+      compactionOfferEnabled: false,
+      summarizeShellCommands: true,
       includeNestedRows: true,
       maxInlineOutputChars: null,
       maxSeq: 0,
@@ -1358,7 +1391,6 @@ describe("timeline event budget", () => {
     expect(budgeted.timelinePage.returnedSegmentCount).toBeLessThan(
       unbudgeted.timelinePage.returnedSegmentCount,
     );
-    expect(budgeted.timelinePage.hasOlderRows).toBe(true);
     expect(budgeted.timelinePage.olderCursor).not.toBeNull();
   });
 
@@ -1436,6 +1468,8 @@ describe("timeline event budget", () => {
         eventBudget: 2,
         includeClearedContextHistory: false,
         includeDiagnosticOperations: false,
+        compactionOfferEnabled: false,
+        summarizeShellCommands: true,
         includeNestedRows: true,
         maxInlineOutputChars: null,
         maxSeq: 0,
@@ -1451,11 +1485,13 @@ describe("timeline event budget", () => {
             row.text === "Visible response",
         ),
       ).toBe(true);
-      expect(response.timelinePage.hasOlderRows).toBe(true);
+      expect(response.timelinePage.olderCursor).not.toBeNull();
       const options = {
         completedTurnDisplay: "collapse",
         includeClearedContextHistory: false,
         includeDiagnosticOperations: false,
+        compactionOfferEnabled: false,
+        summarizeShellCommands: true,
         includeNestedRows: true,
         maxInlineOutputChars: null,
         maxSeq: 0,
@@ -1495,6 +1531,8 @@ describe("timeline event budget", () => {
       eventBudget: 50,
       includeClearedContextHistory: false,
       includeDiagnosticOperations: false,
+      compactionOfferEnabled: false,
+      summarizeShellCommands: true,
       includeNestedRows: true,
       maxInlineOutputChars: null,
       maxSeq: 0,
@@ -1531,6 +1569,8 @@ describe("timeline event budget", () => {
     const options = {
       includeClearedContextHistory: false,
       includeDiagnosticOperations: false,
+      compactionOfferEnabled: false,
+      summarizeShellCommands: true,
       includeNestedRows: true,
       maxInlineOutputChars: null,
       maxSeq: 0,
@@ -1560,6 +1600,8 @@ it("does not decode unrelated turn history for a one-group page", () => {
     eventBudget: 1500,
     includeClearedContextHistory: false,
     includeDiagnosticOperations: false,
+    compactionOfferEnabled: false,
+    summarizeShellCommands: true,
     maxInlineOutputChars: 32000,
     maxSeq: 0,
     page: { kind: "latest", segmentLimit: 1 },
@@ -1589,6 +1631,8 @@ it("resolves acceptance after the next conversation boundary", () => {
     eventBudget: LARGE_BUDGET,
     includeClearedContextHistory: false,
     includeDiagnosticOperations: false,
+    compactionOfferEnabled: false,
+    summarizeShellCommands: true,
     maxInlineOutputChars: 32000,
     maxSeq: 0,
     page: { kind: "latest", segmentLimit: 100 },
@@ -1598,6 +1642,8 @@ it("resolves acceptance after the next conversation boundary", () => {
     eventBudget: 5,
     includeClearedContextHistory: false,
     includeDiagnosticOperations: false,
+    compactionOfferEnabled: false,
+    summarizeShellCommands: true,
     maxInlineOutputChars: 32000,
     maxSeq: 0,
     page: { kind: "latest", segmentLimit: 1 },
@@ -1610,6 +1656,8 @@ it("resolves acceptance after the next conversation boundary", () => {
       eventBudget: 5,
       includeClearedContextHistory: false,
       includeDiagnosticOperations: false,
+      compactionOfferEnabled: false,
+      summarizeShellCommands: true,
       maxInlineOutputChars: 32000,
       maxSeq: 0,
       page: {

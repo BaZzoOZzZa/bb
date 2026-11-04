@@ -211,6 +211,16 @@ const scriptedTurns = script?.turns ?? null;
 const requestLogPath = script?.requestLogPath ?? null;
 const responseLogPath = script?.responseLogPath ?? null;
 const modelListFailOnceMarkerPath = script?.modelListFailOnceMarkerPath ?? null;
+if (script?.launchLogPath) {
+  appendFileSync(
+    script.launchLogPath,
+    `${JSON.stringify({
+      args: process.argv.slice(2),
+      poolToken: process.env.CODEX_POOL_AUTH_TOKEN ?? null,
+      codexHome: process.env.CODEX_HOME ?? null,
+    })}\n`,
+  );
+}
 
 const archiveStatePath = script?.archiveStatePath ?? null;
 
@@ -365,6 +375,23 @@ function requestFromClient(method, params) {
 }
 
 const turnCursorPath = script?.turnCursorPath ?? null;
+const goalsByThreadId = new Map();
+
+function setFakeGoalStatus(threadId, status) {
+  const goal = {
+    threadId,
+    objective: "Fake goal",
+    tokenBudget: null,
+    tokensUsed: 0,
+    timeUsedSeconds: 0,
+    createdAt: 0,
+    updatedAt: 0,
+    ...goalsByThreadId.get(threadId),
+    status,
+  };
+  goalsByThreadId.set(threadId, goal);
+  return goal;
+}
 
 function takeScriptedTurnIndex() {
   if (turnCursorPath === null) {
@@ -433,7 +460,10 @@ async function handleRequest(message) {
         return;
       }
       if (script?.modelList) {
-        respond(id, script.modelList);
+        setTimeout(
+          () => respond(id, script.modelList),
+          script.modelListDelayMs ?? 0,
+        );
         return;
       }
       respond(id, {
@@ -459,6 +489,9 @@ async function handleRequest(message) {
         respond(id, script?.configRead ?? { config: { model: null } });
       }
       return;
+    case "skills/list":
+      respond(id, script?.skillsList ?? { data: [] });
+      return;
     case "skills/extraRoots/set":
       respond(id, {});
       return;
@@ -471,6 +504,12 @@ async function handleRequest(message) {
       const threadId = `codex-fx-${processInstanceId}-${threadCounter}`;
       notify("thread/started", { thread: { id: threadId } });
       respond(id, { thread: { id: threadId } });
+      if (script?.initialGoalStatus) {
+        notify("thread/goal/updated", {
+          threadId,
+          goal: setFakeGoalStatus(threadId, script.initialGoalStatus),
+        });
+      }
       return;
     }
     case "thread/resume": {
@@ -500,9 +539,23 @@ async function handleRequest(message) {
       if (String(params.threadId).startsWith("usage-replay-")) {
         replayLastTurnUsage(params.threadId);
       }
-      respond(id, { thread: { id: params.threadId } });
+      respond(id, {
+        thread: {
+          id: params.threadId,
+          ...(script?.resumedDaybreakEnabled === undefined
+            ? {}
+            : { daybreakEnabled: script.resumedDaybreakEnabled }),
+        },
+      });
       return;
     }
+    case "thread/metadata/update":
+      if (script?.metadataUpdateError) {
+        respondError(id, -32603, "Thread metadata is unavailable");
+      } else {
+        respond(id, { thread: { id: params.threadId } });
+      }
+      return;
     case "thread/fork": {
       servesThread = true;
 
@@ -753,8 +806,29 @@ async function handleRequest(message) {
       respond(id, {});
       runCompaction(params.threadId);
       return;
+    case "thread/goal/set": {
+      if (!goalsByThreadId.has(params.threadId)) {
+        respondError(id, -32600, "thread has no goal");
+        return;
+      }
+      const goal = setFakeGoalStatus(params.threadId, params.status);
+      respond(id, { goal });
+      notify("thread/goal/updated", { threadId: params.threadId, goal });
+      if (params.status === "active" && !script?.goalResumeStartsNoTurn) {
+        setTimeout(() => runScriptedTurn(params.threadId), 0);
+      }
+      return;
+    }
+    case "thread/goal/get":
+      respond(id, { goal: goalsByThreadId.get(params.threadId) ?? null });
+      return;
     case "thread/goal/clear":
-      respond(id, {});
+      goalsByThreadId.delete(params.threadId);
+      if (script?.goalClearError) {
+        respondError(id, -32600, script.goalClearError);
+      } else {
+        respond(id, script?.goalClearResult ?? { cleared: true });
+      }
       return;
     default:
       respondError(id, -32601, `Unknown method "${method}"`);

@@ -1,6 +1,9 @@
+import { parseApplicationUrl } from "@bb/domain/application-url";
+import { openApplicationUrl } from "@/lib/application-url";
 import {
   Children,
   cloneElement,
+  createContext,
   isValidElement,
   memo,
   useLayoutEffect,
@@ -37,9 +40,12 @@ import { LazyMarkdownHtml } from "./lazy-markdown-html";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
-import { ImageLightbox, getWrappedImageIndex } from "./image-lightbox.js";
+import { ImageLightbox } from "./image-lightbox.js";
+import { getWrappedImageIndex } from "@bb/shared-ui/lib/image-preview";
 import { InlineImageGalleryContext } from "./inline-image-gallery-context.js";
+import { remarkInlineDollarMath } from "./markdown-inline-dollar-math.js";
 import { normalizeMathFences } from "./markdown-math-fences.js";
+import { MARKDOWN_TABLE_START_OFFSET_VARIABLE } from "./markdown-table-breakout.js";
 import {
   markdownMayContainMath,
   useRehypeKatex,
@@ -47,6 +53,13 @@ import {
 } from "./markdown-katex-loader.js";
 import { CopyButton } from "./copy-button.js";
 import { Icon } from "@bb/shared-ui/icon";
+import { LINE_WRAP_LABEL } from "@/lib/code-overflow-mode";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@bb/shared-ui/tooltip";
 import { WorkspaceOpenTargetIcon } from "@/components/workspace-open-target/WorkspaceOpenTargetIcon";
 import { RouteAnchor } from "./app-route-anchor.js";
 import {
@@ -58,12 +71,16 @@ import "./markdown-code-highlight.css";
 import { normalizeLocalFileMarkdownLinks } from "./markdown-local-file-link-normalize.js";
 import {
   buildLocalFileAnchorHref,
-  parseLocalFileHref,
-  resolveRelativeLocalFileHref,
   type MarkdownAbsoluteLocalFileLinkRouting,
-  type MarkdownPreviewLocalFileLink,
   type MarkdownRelativeLocalFileLinkRouting,
 } from "./markdown-local-file-link.js";
+import {
+  openMarkdownLinkTarget,
+  remarkHeadingIds,
+  resolveMarkdownLinkTarget,
+  resolveMarkdownLocalFileTarget,
+  type ResolvedMarkdownLocalFileTarget,
+} from "./markdown-link-target.js";
 import {
   MarkdownLocalFileContextMenuContext,
   MarkdownLocalFileOpenTargetsContext,
@@ -73,16 +90,20 @@ import {
   type MarkdownLocalImageRouting,
 } from "./markdown-link-routing.js";
 import {
-  buildThreadMentionComponent,
+  EMPTY_THREAD_MENTIONS,
+  ThreadMentionElement,
+  ThreadMentionsContext,
   remarkThreadMentions,
   splitRawThreadIdsInText,
 } from "./markdown-thread-mentions.js";
 import {
-  buildPromptMentionComponent,
+  EMPTY_PROMPT_MENTIONS,
+  PromptMentionElement,
+  PromptMentionsContext,
   remarkPromptMentions,
   substitutePromptMentions,
-  type IndexedPromptMention,
   type MarkdownPromptMentions,
+  type PromptMentionsContextValue,
 } from "./markdown-prompt-mentions.js";
 import {
   MessageDirectiveElement,
@@ -94,6 +115,12 @@ import {
   type MountedMessageDirective,
 } from "./markdown-message-directives.js";
 import {
+  CodeFencePlaceholder,
+  remarkCodeFenceRenderers,
+  useCodeFenceLanguages,
+  type CodeFenceElementProps,
+} from "./markdown-code-fence-renderers.js";
+import {
   createMarkdownPieceCache,
   resolveMarkdownPieces,
   type MarkdownPieceRenderConfig,
@@ -101,13 +128,13 @@ import {
 import { normalizePromptBlockquoteBoundaries } from "./markdown-prompt-blockquote-boundaries.js";
 import { MarkdownMermaidDiagram } from "./markdown-mermaid-diagram.js";
 import type { PromptTextMention } from "@bb/domain";
-import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import { usePreferredTheme, type Theme } from "@/hooks/useTheme";
 import {
   rewriteLocalhostLinkHref,
   useRewriteLocalhostLinksPreference,
 } from "@/lib/localhost-link-rewrite-preference";
-import { resolveRouteHref } from "@/lib/route-paths";
+import { useAppNavigationHost } from "@/lib/app-navigation-host";
+import { useHostPathExists } from "@/hooks/queries/host-path-queries";
 import { cn } from "@bb/shared-ui/lib/utils";
 import remarkDirective from "remark-directive";
 import { PromptMentionPill } from "@/components/thread/timeline/ConversationMessageMentions.js";
@@ -123,6 +150,7 @@ interface MarkdownPreviewProps {
   sourcePrefix?: string;
   imagePolicy?: MarkdownImagePolicy;
   incrementalBlocks?: boolean;
+  tableLayout?: "breakout" | "contained";
   linkRouting?: MarkdownLinkRouting;
   threadMentions?: MarkdownThreadMentions;
   promptMentions?: MarkdownPromptMentions;
@@ -143,37 +171,27 @@ interface MarkdownAnchorProps
   rewriteLocalhostLinks?: boolean;
 }
 
-interface IsMarkdownAppRouteHrefArgs {
-  href: string | undefined;
-}
-
 interface BuildMarkdownComponentsArgs {
-  imagePolicy: MarkdownImagePolicy;
-  imageSourceOffset: number;
-  linkRouting?: MarkdownLinkRouting;
-  preferredTheme: Theme;
-  rewriteLocalhostLinks: boolean;
-  setExpandedImage: ExpandedMarkdownImageSetter;
-  threadMentions?: MarkdownThreadMentions;
-  promptMentions?: ResolvedPromptMentions;
+  tableLayout: "breakout" | "contained";
+  hasThreadMentions: boolean;
+  hasPromptMentions: boolean;
   hasMessageDirectives: boolean;
 }
 
-interface ResolvedPromptMentions {
-  mentions: readonly IndexedPromptMention[];
-  resolveMentionLink?: PromptMentionLinkResolver;
+interface MarkdownRenderOptions {
+  imagePolicy: MarkdownImagePolicy;
+  imageSourceOffset: number;
+  linkRouting: MarkdownLinkRouting | undefined;
+  preferredTheme: Theme;
+  rewriteLocalhostLinks: boolean;
+  setExpandedImage: ExpandedMarkdownImageSetter;
+  threadMentions: MarkdownThreadMentions | undefined;
 }
 
 interface BuildLocalAwareUrlTransformArgs {
   fallbackUrlTransform: UrlTransform | undefined;
   localFileRouting: MarkdownLocalFileLinkRouting | undefined;
   localImageRouting: MarkdownLocalImageRouting | undefined;
-}
-
-interface ResolvedMarkdownLocalFileTarget {
-  href: string;
-  link: MarkdownPreviewLocalFileLink;
-  sourceKind: "absolute" | "relative";
 }
 
 interface MarkdownImageRendererArgs {
@@ -251,8 +269,20 @@ type MarkdownPreviewPropsEqual = (
 type MarkdownAnchorEvent = ReactMouseEvent<HTMLAnchorElement>;
 type MarkdownBlockquoteProps = ComponentPropsWithoutRef<"blockquote"> &
   ExtraProps;
-type MarkdownCodeProps = ComponentPropsWithoutRef<"code"> & ExtraProps;
+type MarkdownCodeProps = ComponentPropsWithoutRef<"code"> &
+  ExtraProps &
+  CodeFenceElementProps;
+interface MarkdownInlineCodeFileLinkProps {
+  code: ReactNode;
+  codeText: string;
+  hostId: string;
+  linkRouting: MarkdownLinkRouting | undefined;
+  rewriteLocalhostLinks: boolean;
+  target: ResolvedMarkdownLocalFileTarget;
+}
+
 interface MarkdownCodeRendererProps extends MarkdownCodeProps {
+  codeFenceSourceOffset: number;
   imagePolicy: MarkdownImagePolicy;
   linkRouting?: MarkdownLinkRouting;
   preferredTheme: Theme;
@@ -284,6 +314,7 @@ type MarkdownRemarkPlugins = NonNullable<ReactMarkdownOptions["remarkPlugins"]>;
 
 const MARKDOWN_TABLE_BREAKOUT_LIMIT_VARIABLE = "--md-table-breakout-max";
 const MARKDOWN_TABLE_BREAKOUT_WIDTH = `max(100%, min(1100px, 100cqw - 2rem, var(${MARKDOWN_TABLE_BREAKOUT_LIMIT_VARIABLE}, 100cqw)))`;
+const MARKDOWN_TABLE_BREAKOUT_START_MARGIN = `var(${MARKDOWN_TABLE_START_OFFSET_VARIABLE}, calc((100% - ${MARKDOWN_TABLE_BREAKOUT_WIDTH}) / 2))`;
 const MARKDOWN_CONTENT_WIDTH_VARIABLE = "--md-content-w";
 const MARKDOWN_SOURCE_COLOR_SCHEME_MEDIA_PATTERN =
   /^\(\s*prefers-color-scheme\s*:\s*(dark|light)\s*\)$/iu;
@@ -330,6 +361,7 @@ function areMarkdownLocalFileLinkRoutingsEqual({
   if (previous === next) return true;
   if (previous === undefined || next === undefined) return false;
   return (
+    previous.hostId === next.hostId &&
     previous.onOpenLink === next.onOpenLink &&
     areMarkdownAbsoluteLocalFileLinkRoutingsEqual({
       next: next.absoluteLinks,
@@ -413,7 +445,6 @@ function areMarkdownMessageDirectivesEqual({
   return (
     previous.registry === next.registry &&
     previous.openWorkspaceFile === next.openWorkspaceFile &&
-    previous.openThreadPanel === next.openThreadPanel &&
     previous.message.id === next.message.id &&
     previous.message.threadId === next.message.threadId &&
     previous.message.turnId === next.message.turnId &&
@@ -432,6 +463,7 @@ const areMarkdownPreviewPropsEqual: MarkdownPreviewPropsEqual = (
   (previous.imagePolicy ?? "render") === (next.imagePolicy ?? "render") &&
   (previous.incrementalBlocks ?? false) === (next.incrementalBlocks ?? false) &&
   previous.urlTransform === next.urlTransform &&
+  (previous.tableLayout ?? "breakout") === (next.tableLayout ?? "breakout") &&
   areMarkdownThreadMentionsEqual({
     next: next.threadMentions,
     previous: previous.threadMentions,
@@ -448,59 +480,6 @@ const areMarkdownPreviewPropsEqual: MarkdownPreviewPropsEqual = (
     next: next.linkRouting,
     previous: previous.linkRouting,
   });
-
-function isMarkdownAppRouteHref({ href }: IsMarkdownAppRouteHrefArgs): boolean {
-  if (!href || typeof window === "undefined") {
-    return false;
-  }
-
-  return (
-    resolveRouteHref({
-      currentOrigin: window.location.origin,
-      href,
-    }) !== null
-  );
-}
-
-function resolveMarkdownLocalFileTarget(
-  value: string,
-  absolute: MarkdownAbsoluteLocalFileLinkRouting,
-  relative: MarkdownRelativeLocalFileLinkRouting | undefined,
-): ResolvedMarkdownLocalFileTarget | null {
-  const absoluteLink = parseLocalFileHref({
-    absoluteLinks: absolute,
-    href: value,
-  });
-  if (absoluteLink !== null) {
-    return {
-      href: value,
-      link: absoluteLink,
-      sourceKind: "absolute",
-    };
-  }
-  if (relative === undefined) {
-    return null;
-  }
-
-  const resolvedHref = resolveRelativeLocalFileHref({
-    href: value,
-    ...relative,
-  });
-  if (resolvedHref === null) {
-    return null;
-  }
-  const relativeLink = parseLocalFileHref({
-    absoluteLinks: absolute,
-    href: resolvedHref,
-  });
-  return relativeLink === null
-    ? null
-    : {
-        href: resolvedHref,
-        link: relativeLink,
-        sourceKind: "relative",
-      };
-}
 
 function buildLocalAwareUrlTransform({
   fallbackUrlTransform,
@@ -536,26 +515,24 @@ function buildLocalAwareUrlTransform({
       }
     }
 
+    if (
+      key === "href" &&
+      node.tagName === "a" &&
+      parseApplicationUrl(value) !== null
+    )
+      return value;
     return (fallbackUrlTransform ?? defaultUrlTransform)(value, key, node);
   };
 }
 
-function hasMarkdownFileExtension(path: string): boolean {
-  return /\.(?:md|markdown)$/iu.test(path);
-}
-
-function resolveInlineCodeMarkdownFileHref({
+function resolveInlineCodeFileTarget({
   codeText,
   localFileRouting,
 }: {
   codeText: string;
-  localFileRouting: MarkdownLocalFileLinkRouting | undefined;
-}): string | null {
-  if (
-    localFileRouting === undefined ||
-    codeText.length === 0 ||
-    /\s/u.test(codeText)
-  ) {
+  localFileRouting: MarkdownLocalFileLinkRouting;
+}): ResolvedMarkdownLocalFileTarget | null {
+  if (codeText.length === 0 || /\s/u.test(codeText)) {
     return null;
   }
 
@@ -564,8 +541,14 @@ function resolveInlineCodeMarkdownFileHref({
     localFileRouting.absoluteLinks,
     localFileRouting.relativeLinks,
   );
-  return target !== null && hasMarkdownFileExtension(target.link.path)
-    ? target.href
+  if (target === null) {
+    return null;
+  }
+
+  return /^(?:[/\\]|\.{1,2}[/\\]|[a-zA-Z]:[/\\]|file:\/\/)/u.test(codeText) ||
+    /\.[\p{L}\p{N}_-]+$/u.test(target.link.path) ||
+    target.link.lineRange !== null
+    ? target
     : null;
 }
 
@@ -632,27 +615,32 @@ function MarkdownAnchor({
   rewriteLocalhostLinks,
   ...anchorProps
 }: MarkdownAnchorProps) {
-  const localFileRouting = linkRouting?.localFile;
-  const onOpenLocalFileLink = localFileRouting?.onOpenLink;
+  const navigation = useAppNavigationHost();
   const rewrittenHref = rewriteLocalhostLinkHref({
     currentHostname:
       typeof window === "undefined" ? undefined : window.location.hostname,
     enabled: rewriteLocalhostLinks ?? false,
     href,
   });
-  const isAppRouteHref = isMarkdownAppRouteHref({ href: rewrittenHref });
+  const linkTarget = rewrittenHref
+    ? resolveMarkdownLinkTarget({
+        currentOrigin:
+          typeof window === "undefined" ? null : window.location.origin,
+        href: rewrittenHref,
+        localFileRouting: linkRouting?.localFile,
+      })
+    : null;
   const localFileLink =
-    !isAppRouteHref && localFileRouting
-      ? parseLocalFileHref({
-          absoluteLinks: localFileRouting.absoluteLinks,
-          href: rewrittenHref,
-        })
-      : null;
+    linkTarget?.kind === "local-file" ? linkTarget.link : null;
   const anchorHref = buildLocalFileAnchorHref(localFileLink, rewrittenHref);
   const getContextMenuItems = useContext(MarkdownLocalFileContextMenuContext);
   const openTargets = useContext(MarkdownLocalFileOpenTargetsContext);
-  if (!anchorHref) {
-    return <span>{children}</span>;
+  if (
+    !anchorHref ||
+    linkTarget === null ||
+    (linkTarget.kind === "fragment" && linkRouting?.headingAnchors !== true)
+  ) {
+    return <span id={anchorProps.id}>{children}</span>;
   }
   const contextMenuItems =
     localFileLink !== null && getContextMenuItems !== null
@@ -663,25 +651,13 @@ function MarkdownAnchor({
       ? undefined
       : openTargets.find((target) => target.id === localFileLink.openTargetId);
   const handleAnchorClick = (event: MarkdownAnchorEvent) => {
-    if (localFileLink && onOpenLocalFileLink) {
-      if (onOpenLocalFileLink(localFileLink)) {
-        event.preventDefault();
-      }
-      return;
-    }
-
-    if (isAppRouteHref) {
-      return;
-    }
-
-    if (
-      linkRouting?.onOpenLink &&
-      rewrittenHref &&
-      linkRouting.onOpenLink({ href: rewrittenHref })
-    ) {
-      event.preventDefault();
-      return;
-    }
+    openMarkdownLinkTarget({
+      event,
+      linkRouting,
+      openApplicationUrl,
+      openUrl: ({ href: url }) => navigation.openUrl({ url }),
+      target: linkTarget,
+    });
   };
 
   const anchor = (
@@ -695,9 +671,13 @@ function MarkdownAnchor({
       className={cn(
         "break-words [overflow-wrap:anywhere] underline underline-offset-2",
       )}
-      target="_blank"
+      target={linkTarget.kind === "fragment" ? undefined : "_blank"}
       rel="noopener noreferrer"
       onClick={handleAnchorClick}
+      onAuxClick={(event) => {
+        if (event.button === 1 && linkTarget.kind === "application-url")
+          handleAnchorClick(event);
+      }}
     >
       {localFileLink
         ? appendMarkdownLinkIcon(
@@ -750,107 +730,139 @@ function renderMarkdownLocalFileContextMenuItem(
   );
 }
 
+function MarkdownCodeBlock({
+  codeProps,
+  codeText,
+  imagePolicy,
+  language,
+  preferredTheme,
+}: {
+  codeProps: ComponentPropsWithoutRef<"code">;
+  codeText: string;
+  imagePolicy: MarkdownImagePolicy;
+  language: string | null;
+  preferredTheme: Theme;
+}) {
+  const [softWrap, setSoftWrap] = useState(false);
+  const highlightedHtml = useMemo(
+    () =>
+      language !== "mermaid"
+        ? highlightMarkdownCode({ code: codeText, language })
+        : null,
+    [language, codeText],
+  );
+  const highlightedMarkup = useMemo(
+    () => (highlightedHtml === null ? null : { __html: highlightedHtml }),
+    [highlightedHtml],
+  );
+  if (language === "mermaid" && imagePolicy === "render") {
+    return (
+      <MarkdownMermaidDiagram
+        preferredTheme={preferredTheme}
+        source={codeText}
+      />
+    );
+  }
+
+  return (
+    <div className="my-2 overflow-hidden rounded-md border border-border bg-surface-recessed">
+      <div
+        data-clipboard-ignore
+        className="flex items-center justify-between pl-3 pr-1.5 pt-1.5"
+      >
+        <span className="font-mono text-xs uppercase text-muted-foreground">
+          {language ?? ""}
+        </span>
+        <div className="flex items-center gap-0.5">
+          <TooltipProvider delayDuration={300}>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  aria-pressed={softWrap}
+                  aria-label={LINE_WRAP_LABEL}
+                  onClick={() => {
+                    setSoftWrap((value) => !value);
+                  }}
+                  className="inline-flex size-5 cursor-pointer items-center justify-center text-muted-foreground transition-colors hover:text-foreground aria-pressed:text-foreground"
+                >
+                  <Icon name="TextWrap" className="size-3" />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">{LINE_WRAP_LABEL}</TooltipContent>
+            </Tooltip>
+          </TooltipProvider>
+          <CopyButton text={codeText} label="Copy code" />
+        </div>
+      </div>
+      <pre
+        className={cn(
+          "bb-code-highlight px-3 pb-3 pt-1",
+          softWrap
+            ? "whitespace-pre-wrap [overflow-wrap:anywhere]"
+            : "overflow-x-auto",
+        )}
+      >
+        {highlightedMarkup === null ? (
+          <code className="font-mono text-xs" {...codeProps}>
+            {codeText}
+          </code>
+        ) : (
+          <code
+            className={cn(
+              "font-mono text-xs",
+              language ? `language-${language}` : "",
+            )}
+            dangerouslySetInnerHTML={highlightedMarkup}
+            {...codeProps}
+          />
+        )}
+      </pre>
+    </div>
+  );
+}
+
 function MarkdownCode({
   className: codeClassName,
   children,
+  codeFenceSourceOffset,
   imagePolicy,
   linkRouting,
   node: _node,
   preferredTheme,
   rewriteLocalhostLinks,
+  "data-code-fence-offset": codeFenceOffset,
+  "data-code-fence-closed": codeFenceClosed,
   ...props
 }: MarkdownCodeRendererProps) {
   const codeText =
     typeof children === "string" ? children.replace(/\n$/, "") : "";
   const language = getMarkdownCodeLanguage({ className: codeClassName });
   const isBlock = isMarkdownCodeBlock({ codeText, language });
-  const [softWrap, setSoftWrap] = useState(false);
-  const highlightedHtml = useMemo(
-    () =>
-      isBlock && language !== "mermaid"
-        ? highlightMarkdownCode({ code: codeText, language })
-        : null,
-    [isBlock, language, codeText],
-  );
-  const highlightedMarkup = useMemo(
-    () => (highlightedHtml === null ? null : { __html: highlightedHtml }),
-    [highlightedHtml],
-  );
   if (isBlock) {
-    if (language === "mermaid" && imagePolicy === "render") {
-      return (
-        <MarkdownMermaidDiagram
-          preferredTheme={preferredTheme}
-          source={codeText}
-        />
-      );
-    }
-
-    return (
-      <div className="my-2 overflow-hidden rounded-md border border-border bg-surface-recessed">
-        <div className="flex items-center justify-between pl-3 pr-1.5 pt-1.5">
-          <span className="font-mono text-xs uppercase text-muted-foreground">
-            {language ?? ""}
-          </span>
-          <div className="flex items-center gap-0.5">
-            <button
-              type="button"
-              aria-pressed={softWrap}
-              aria-label={softWrap ? "Disable line wrap" : "Wrap long lines"}
-              onClick={() => {
-                setSoftWrap((value) => !value);
-              }}
-              className="inline-flex size-5 cursor-pointer items-center justify-center text-muted-foreground transition-colors hover:text-foreground aria-pressed:text-foreground"
-            >
-              <Icon name="TextWrap" className="size-3" />
-            </button>
-            <CopyButton text={codeText} label="Copy code" />
-          </div>
-        </div>
-        <pre
-          className={cn(
-            "bb-code-highlight px-3 pb-3 pt-1",
-            softWrap
-              ? "whitespace-pre-wrap [overflow-wrap:anywhere]"
-              : "overflow-x-auto",
-          )}
-        >
-          {highlightedMarkup === null ? (
-            <code className="font-mono text-xs" {...props}>
-              {codeText}
-            </code>
-          ) : (
-            <code
-              className={cn(
-                "font-mono text-xs",
-                language ? `language-${language}` : "",
-              )}
-              dangerouslySetInnerHTML={highlightedMarkup}
-              {...props}
-            />
-          )}
-        </pre>
-      </div>
+    const original = (
+      <MarkdownCodeBlock
+        codeProps={props}
+        codeText={codeText}
+        imagePolicy={imagePolicy}
+        language={language}
+        preferredTheme={preferredTheme}
+      />
+    );
+    return codeFenceOffset === undefined || language === null ? (
+      original
+    ) : (
+      <CodeFencePlaceholder
+        closed={codeFenceClosed === "true"}
+        code={codeText}
+        language={language}
+        offset={codeFenceSourceOffset + Number(codeFenceOffset)}
+        original={original}
+      />
     );
   }
 
-  const markdownFileHref = resolveInlineCodeMarkdownFileHref({
-    codeText,
-    localFileRouting: linkRouting?.localFile,
-  });
-  if (markdownFileHref !== null) {
-    return (
-      <MarkdownAnchor
-        href={markdownFileHref}
-        linkRouting={linkRouting}
-        rewriteLocalhostLinks={rewriteLocalhostLinks}
-      >
-        {codeText}
-      </MarkdownAnchor>
-    );
-  }
-
-  return (
+  const code = (
     <code
       className="rounded bg-muted/70 px-1.5 py-0.5 font-mono text-xs"
       {...props}
@@ -858,55 +870,119 @@ function MarkdownCode({
       {children}
     </code>
   );
+  const localFileRouting = linkRouting?.localFile;
+  if (localFileRouting === undefined || localFileRouting.hostId === null) {
+    return code;
+  }
+  const localFileTarget = resolveInlineCodeFileTarget({
+    codeText,
+    localFileRouting,
+  });
+  if (localFileTarget !== null) {
+    return (
+      <MarkdownInlineCodeFileLink
+        code={code}
+        codeText={codeText}
+        hostId={localFileRouting.hostId}
+        linkRouting={linkRouting}
+        rewriteLocalhostLinks={rewriteLocalhostLinks}
+        target={localFileTarget}
+      />
+    );
+  }
+
+  return code;
+}
+
+function MarkdownInlineCodeFileLink({
+  code,
+  codeText,
+  hostId,
+  linkRouting,
+  rewriteLocalhostLinks,
+  target,
+}: MarkdownInlineCodeFileLinkProps) {
+  const exists = useHostPathExists(hostId, target.link.path);
+  if (!exists) {
+    return code;
+  }
+  return (
+    <MarkdownAnchor
+      data-clipboard-inline-code=""
+      href={target.href}
+      linkRouting={linkRouting}
+      rewriteLocalhostLinks={rewriteLocalhostLinks}
+    >
+      {codeText}
+    </MarkdownAnchor>
+  );
 }
 
 function MarkdownPre({ children }: MarkdownPreProps) {
   return <>{children}</>;
 }
 
-function MarkdownH1({ children }: MarkdownHeadingProps) {
+function MarkdownH1({ children, id }: MarkdownHeadingProps) {
   return (
-    <h1 className="mb-2 mt-4 text-lg font-semibold text-foreground first:mt-0">
+    <h1
+      id={id}
+      className="mb-2 mt-4 text-lg font-semibold text-foreground first:mt-0"
+    >
       {children}
     </h1>
   );
 }
 
-function MarkdownH2({ children }: MarkdownHeadingProps) {
+function MarkdownH2({ children, id }: MarkdownHeadingProps) {
   return (
-    <h2 className="mb-2 mt-4 text-base font-semibold text-foreground first:mt-0">
+    <h2
+      id={id}
+      className="mb-2 mt-4 text-base font-semibold text-foreground first:mt-0"
+    >
       {children}
     </h2>
   );
 }
 
-function MarkdownH3({ children }: MarkdownHeadingProps) {
+function MarkdownH3({ children, id }: MarkdownHeadingProps) {
   return (
-    <h3 className="mb-2 mt-3 text-sm font-semibold text-foreground first:mt-0">
+    <h3
+      id={id}
+      className="mb-2 mt-3 text-sm font-semibold text-foreground first:mt-0"
+    >
       {children}
     </h3>
   );
 }
 
-function MarkdownH4({ children }: MarkdownHeadingProps) {
+function MarkdownH4({ children, id }: MarkdownHeadingProps) {
   return (
-    <h4 className="mb-1 mt-3 text-sm font-medium text-foreground first:mt-0">
+    <h4
+      id={id}
+      className="mb-1 mt-3 text-sm font-medium text-foreground first:mt-0"
+    >
       {children}
     </h4>
   );
 }
 
-function MarkdownH5({ children }: MarkdownHeadingProps) {
+function MarkdownH5({ children, id }: MarkdownHeadingProps) {
   return (
-    <h5 className="mb-1 mt-2 text-sm font-semibold uppercase text-muted-foreground first:mt-0">
+    <h5
+      id={id}
+      className="mb-1 mt-2 text-sm font-semibold uppercase text-muted-foreground first:mt-0"
+    >
       {children}
     </h5>
   );
 }
 
-function MarkdownH6({ children }: MarkdownHeadingProps) {
+function MarkdownH6({ children, id }: MarkdownHeadingProps) {
   return (
-    <h6 className="mb-1 mt-2 text-xs font-semibold uppercase text-muted-foreground first:mt-0">
+    <h6
+      id={id}
+      className="mb-1 mt-2 text-xs font-semibold uppercase text-muted-foreground first:mt-0"
+    >
       {children}
     </h6>
   );
@@ -972,23 +1048,33 @@ function MarkdownBlockquote({ children }: MarkdownBlockquoteProps) {
   );
 }
 
+function ContainedMarkdownTable({ children }: MarkdownTableProps) {
+  return (
+    <div className="my-2 max-w-full overflow-x-auto">
+      <table className="border border-border">{children}</table>
+    </div>
+  );
+}
+
 function MarkdownTable({ children }: MarkdownTableProps) {
   const breakoutRef = useMarkdownTableContentWidthVariable();
 
   return (
     <div
       ref={breakoutRef}
-      className="my-2 flex justify-center"
+      className="my-2"
       style={{
         width: MARKDOWN_TABLE_BREAKOUT_WIDTH,
-        marginInline: `calc((100% - ${MARKDOWN_TABLE_BREAKOUT_WIDTH}) / 2)`,
+        marginInlineStart: MARKDOWN_TABLE_BREAKOUT_START_MARGIN,
+        marginInlineEnd: `calc(100% - ${MARKDOWN_TABLE_BREAKOUT_WIDTH} - ${MARKDOWN_TABLE_BREAKOUT_START_MARGIN})`,
       }}
     >
-      {}
       <div
         className="w-max max-w-full overflow-x-auto"
         style={{
           minWidth: `min(var(${MARKDOWN_CONTENT_WIDTH_VARIABLE}, 100%), 100%)`,
+          marginInlineStart: `var(${MARKDOWN_TABLE_START_OFFSET_VARIABLE}, auto)`,
+          marginInlineEnd: "auto",
         }}
       >
         <table className="border border-border">{children}</table>
@@ -1001,16 +1087,23 @@ function MarkdownTableHead({ children }: MarkdownTableHeadProps) {
   return <thead className="bg-surface-recessed">{children}</thead>;
 }
 
-function MarkdownTableHeader({ children }: MarkdownTableHeaderProps) {
+function MarkdownTableHeader({ children, style }: MarkdownTableHeaderProps) {
   return (
-    <th className="border border-border px-2 py-1 text-left font-medium">
+    <th
+      className="border border-border px-2 py-1 text-left font-medium"
+      style={style}
+    >
       {children}
     </th>
   );
 }
 
-function MarkdownTableCell({ children }: MarkdownTableCellProps) {
-  return <td className="border border-border px-2 py-1">{children}</td>;
+function MarkdownTableCell({ children, style }: MarkdownTableCellProps) {
+  return (
+    <td className="border border-border px-2 py-1" style={style}>
+      {children}
+    </td>
+  );
 }
 
 function MarkdownRenderedImage({
@@ -1084,172 +1177,129 @@ function resolveMarkdownSourceMedia({
 
 const EMPTY_THREAD_IDS: readonly string[] = [];
 
-function buildMarkdownComponents({
-  imagePolicy,
-  imageSourceOffset,
-  linkRouting,
-  preferredTheme,
-  rewriteLocalhostLinks,
-  setExpandedImage,
-  threadMentions,
-  promptMentions,
-  hasMessageDirectives,
-}: BuildMarkdownComponentsArgs): Components {
-  interface RawThreadIdLabelCandidate {
-    end: number;
-    start: number;
-    threadId: string;
-  }
+const MarkdownRenderOptionsContext =
+  createContext<MarkdownRenderOptions | null>(null);
 
-  function flattenMarkdownLinkLabel(node: ReactNode): {
-    codeRanges: ReadonlyArray<{ end: number; start: number }>;
-    text: string;
-  } {
-    const codeRanges: Array<{ end: number; start: number }> = [];
-    let text = "";
-    const append = (child: ReactNode): void => {
-      if (typeof child === "string" || typeof child === "number") {
-        text += String(child);
-        return;
-      }
-      if (!isValidElement(child)) {
-        Children.forEach(child, append);
-        return;
-      }
-      const element = child as ReactElement<{ children?: ReactNode }>;
-      const isCode =
-        element.type === "code" || element.type === MarkdownCodeRenderer;
-      const start = text.length;
-      append(element.props.children);
-      if (isCode && text.length > start) {
-        codeRanges.push({ start, end: text.length });
-      }
-    };
-    append(node);
-    return { codeRanges, text };
+function useMarkdownRenderOptions(): MarkdownRenderOptions {
+  const options = useContext(MarkdownRenderOptionsContext);
+  if (options === null) {
+    throw new Error("Markdown components must render inside MarkdownPreview");
   }
+  return options;
+}
 
-  function rawThreadIdLabelCandidates(
-    node: ReactNode,
-  ): RawThreadIdLabelCandidate[] {
-    const flattened = flattenMarkdownLinkLabel(node);
-    const candidates: RawThreadIdLabelCandidate[] = [];
-    let offset = 0;
-    for (const segment of splitRawThreadIdsInText(flattened.text)) {
-      const start = offset;
-      const end = start + segment.text.length;
-      offset = end;
-      if (
-        segment.rawThreadId === null ||
-        flattened.codeRanges.some(
-          (range) => start < range.end && end > range.start,
-        )
-      ) {
-        continue;
-      }
-      candidates.push({ start, end, threadId: segment.rawThreadId });
+interface RawThreadIdLabelCandidate {
+  end: number;
+  start: number;
+  threadId: string;
+}
+
+function flattenMarkdownLinkLabel(node: ReactNode): {
+  codeRanges: ReadonlyArray<{ end: number; start: number }>;
+  text: string;
+} {
+  const codeRanges: Array<{ end: number; start: number }> = [];
+  let text = "";
+  const append = (child: ReactNode): void => {
+    if (typeof child === "string" || typeof child === "number") {
+      text += String(child);
+      return;
     }
-    return candidates;
-  }
+    if (!isValidElement(child)) {
+      Children.forEach(child, append);
+      return;
+    }
+    const element = child as ReactElement<{ children?: ReactNode }>;
+    const isCode =
+      element.type === "code" || element.type === MarkdownCodeRenderer;
+    const start = text.length;
+    append(element.props.children);
+    if (isCode && text.length > start) {
+      codeRanges.push({ start, end: text.length });
+    }
+  };
+  append(node);
+  return { codeRanges, text };
+}
 
-  function renderLiftedMarkdownLinkLabel(
-    node: ReactNode,
-    anchorProps: Omit<MarkdownAnchorProps, "children">,
-    candidates: readonly RawThreadIdLabelCandidate[],
-    resourceById: ReadonlyMap<string, PromptTextMention["resource"]>,
-    cursor: { value: number },
-  ): ReactNode {
-    if (typeof node === "string" || typeof node === "number") {
-      const text = String(node);
-      const start = cursor.value;
-      const end = start + text.length;
-      cursor.value = end;
-      const containedCandidates = candidates.filter(
-        (candidate) => candidate.start >= start && candidate.end <= end,
-      );
-      if (containedCandidates.length === 0) {
-        return (
-          <MarkdownAnchor
-            {...anchorProps}
-            linkRouting={linkRouting}
-            rewriteLocalhostLinks={rewriteLocalhostLinks}
-          >
-            {text}
-          </MarkdownAnchor>
-        );
-      }
-      const rendered: ReactNode[] = [];
-      let localCursor = 0;
-      for (const candidate of containedCandidates) {
-        const candidateStart = candidate.start - start;
-        const candidateEnd = candidate.end - start;
-        if (candidateStart > localCursor) {
-          rendered.push(
-            <MarkdownAnchor
-              key={`text:${localCursor}`}
-              {...anchorProps}
-              linkRouting={linkRouting}
-              rewriteLocalhostLinks={rewriteLocalhostLinks}
-            >
-              {text.slice(localCursor, candidateStart)}
-            </MarkdownAnchor>,
-          );
-        }
-        const resource = resourceById.get(candidate.threadId);
-        if (resource !== undefined) {
-          rendered.push(
-            <PromptMentionPill
-              key={`${candidate.threadId}:${candidateStart}`}
-              resource={resource}
-              serializedText={candidate.threadId}
-            />,
-          );
-        }
-        localCursor = candidateEnd;
-      }
-      if (localCursor < text.length) {
+function rawThreadIdLabelCandidates(
+  node: ReactNode,
+): RawThreadIdLabelCandidate[] {
+  const flattened = flattenMarkdownLinkLabel(node);
+  const candidates: RawThreadIdLabelCandidate[] = [];
+  let offset = 0;
+  for (const segment of splitRawThreadIdsInText(flattened.text)) {
+    const start = offset;
+    const end = start + segment.text.length;
+    offset = end;
+    if (
+      segment.rawThreadId === null ||
+      flattened.codeRanges.some(
+        (range) => start < range.end && end > range.start,
+      )
+    ) {
+      continue;
+    }
+    candidates.push({ start, end, threadId: segment.rawThreadId });
+  }
+  return candidates;
+}
+
+function renderLiftedMarkdownLinkLabel(
+  node: ReactNode,
+  anchorProps: Omit<MarkdownAnchorProps, "children">,
+  candidates: readonly RawThreadIdLabelCandidate[],
+  resourceById: ReadonlyMap<string, PromptTextMention["resource"]>,
+  cursor: { value: number },
+): ReactNode {
+  if (typeof node === "string" || typeof node === "number") {
+    const text = String(node);
+    const start = cursor.value;
+    const end = start + text.length;
+    cursor.value = end;
+    const containedCandidates = candidates.filter(
+      (candidate) => candidate.start >= start && candidate.end <= end,
+    );
+    if (containedCandidates.length === 0) {
+      return <MarkdownAnchor {...anchorProps}>{text}</MarkdownAnchor>;
+    }
+    const rendered: ReactNode[] = [];
+    let localCursor = 0;
+    for (const candidate of containedCandidates) {
+      const candidateStart = candidate.start - start;
+      const candidateEnd = candidate.end - start;
+      if (candidateStart > localCursor) {
         rendered.push(
-          <MarkdownAnchor
-            key={`text:${localCursor}`}
-            {...anchorProps}
-            linkRouting={linkRouting}
-            rewriteLocalhostLinks={rewriteLocalhostLinks}
-          >
-            {text.slice(localCursor)}
+          <MarkdownAnchor key={`text:${localCursor}`} {...anchorProps}>
+            {text.slice(localCursor, candidateStart)}
           </MarkdownAnchor>,
         );
       }
-      return rendered;
+      const resource = resourceById.get(candidate.threadId);
+      if (resource !== undefined) {
+        rendered.push(
+          <PromptMentionPill
+            key={`${candidate.threadId}:${candidateStart}`}
+            resource={resource}
+            serializedText={candidate.threadId}
+          />,
+        );
+      }
+      localCursor = candidateEnd;
     }
-    if (!isValidElement(node)) {
-      return Children.map(node, (child) =>
-        renderLiftedMarkdownLinkLabel(
-          child,
-          anchorProps,
-          candidates,
-          resourceById,
-          cursor,
-        ),
+    if (localCursor < text.length) {
+      rendered.push(
+        <MarkdownAnchor key={`text:${localCursor}`} {...anchorProps}>
+          {text.slice(localCursor)}
+        </MarkdownAnchor>,
       );
     }
-    if (node.type === "code" || node.type === MarkdownCodeRenderer) {
-      cursor.value += flattenMarkdownLinkLabel(node).text.length;
-      return (
-        <MarkdownAnchor
-          {...anchorProps}
-          linkRouting={linkRouting}
-          rewriteLocalhostLinks={rewriteLocalhostLinks}
-        >
-          {node}
-        </MarkdownAnchor>
-      );
-    }
-    const element = node as ReactElement<{ children?: ReactNode }>;
-    return cloneElement(
-      element,
-      undefined,
+    return rendered;
+  }
+  if (!isValidElement(node)) {
+    return Children.map(node, (child) =>
       renderLiftedMarkdownLinkLabel(
-        element.props.children,
+        child,
         anchorProps,
         candidates,
         resourceById,
@@ -1257,143 +1307,175 @@ function buildMarkdownComponents({
       ),
     );
   }
+  if (node.type === "code" || node.type === MarkdownCodeRenderer) {
+    cursor.value += flattenMarkdownLinkLabel(node).text.length;
+    return <MarkdownAnchor {...anchorProps}>{node}</MarkdownAnchor>;
+  }
+  const element = node as ReactElement<{ children?: ReactNode }>;
+  return cloneElement(
+    element,
+    undefined,
+    renderLiftedMarkdownLinkLabel(
+      element.props.children,
+      anchorProps,
+      candidates,
+      resourceById,
+      cursor,
+    ),
+  );
+}
 
-  function MarkdownLink(props: MarkdownAnchorProps) {
-    const { children, ...anchorProps } = props;
-    const candidates = useMemo(
-      () =>
-        threadMentions === undefined
-          ? []
-          : rawThreadIdLabelCandidates(children),
-      [children],
-    );
-    const candidateThreadIds = useMemo(
-      () =>
-        candidates.length === 0
-          ? EMPTY_THREAD_IDS
-          : [...new Set(candidates.map((candidate) => candidate.threadId))],
-      [candidates],
-    );
-    const resourceById = useRawThreadMentionResources(candidateThreadIds);
-    const resolvedCandidates = candidates.filter((candidate) =>
-      resourceById.has(candidate.threadId),
-    );
-    if (resolvedCandidates.length > 0) {
-      return (
-        <>
-          {renderLiftedMarkdownLinkLabel(
-            children,
-            anchorProps,
-            resolvedCandidates,
-            resourceById,
-            { value: 0 },
-          )}
-        </>
-      );
-    }
+function MarkdownLink(props: MarkdownAnchorProps) {
+  const { linkRouting, rewriteLocalhostLinks, threadMentions } =
+    useMarkdownRenderOptions();
+  const { children, ...elementProps } = props;
+  const anchorProps = {
+    ...elementProps,
+    linkRouting,
+    rewriteLocalhostLinks,
+  };
+  const candidates = useMemo(
+    () =>
+      threadMentions === undefined ? [] : rawThreadIdLabelCandidates(children),
+    [children, threadMentions],
+  );
+  const candidateThreadIds = useMemo(
+    () =>
+      candidates.length === 0
+        ? EMPTY_THREAD_IDS
+        : [...new Set(candidates.map((candidate) => candidate.threadId))],
+    [candidates],
+  );
+  const resourceById = useRawThreadMentionResources(candidateThreadIds);
+  const resolvedCandidates = candidates.filter((candidate) =>
+    resourceById.has(candidate.threadId),
+  );
+  if (resolvedCandidates.length > 0) {
     return (
-      <MarkdownAnchor
-        {...anchorProps}
-        linkRouting={linkRouting}
-        rewriteLocalhostLinks={rewriteLocalhostLinks}
-      >
-        {children}
-      </MarkdownAnchor>
+      <>
+        {renderLiftedMarkdownLinkLabel(
+          children,
+          anchorProps,
+          resolvedCandidates,
+          resourceById,
+          { value: 0 },
+        )}
+      </>
     );
   }
+  return <MarkdownAnchor {...anchorProps}>{children}</MarkdownAnchor>;
+}
 
-  function MarkdownCodeRenderer(props: MarkdownCodeProps) {
+function MarkdownCodeRenderer(props: MarkdownCodeProps) {
+  const {
+    imagePolicy,
+    imageSourceOffset,
+    linkRouting,
+    preferredTheme,
+    rewriteLocalhostLinks,
+  } = useMarkdownRenderOptions();
+  return (
+    <MarkdownCode
+      {...props}
+      codeFenceSourceOffset={imageSourceOffset}
+      imagePolicy={imagePolicy}
+      linkRouting={linkRouting}
+      preferredTheme={preferredTheme}
+      rewriteLocalhostLinks={rewriteLocalhostLinks}
+    />
+  );
+}
+
+function MarkdownImage({
+  src,
+  alt,
+  className: _className,
+  node,
+  "data-markdown-image-offset": pieceOffset,
+  ...imageAttributes
+}: MarkdownImageProps) {
+  const { imagePolicy, imageSourceOffset, setExpandedImage } =
+    useMarkdownRenderOptions();
+  if (imagePolicy === "alt-text") {
     return (
-      <MarkdownCode
-        {...props}
-        imagePolicy={imagePolicy}
-        linkRouting={linkRouting}
-        preferredTheme={preferredTheme}
-        rewriteLocalhostLinks={rewriteLocalhostLinks}
-      />
+      <span data-markdown-image-fallback="">
+        [Image: {typeof alt === "string" && alt.length > 0 ? alt : "image"}]
+      </span>
     );
   }
+  const sourceOffset = pieceOffset ?? node?.position?.start.offset;
+  return (
+    <MarkdownRenderedImage
+      alt={alt}
+      sourceOffset={
+        sourceOffset === undefined
+          ? undefined
+          : imageSourceOffset + sourceOffset
+      }
+      imageAttributes={imageAttributes}
+      setExpandedImage={setExpandedImage}
+      src={src}
+    />
+  );
+}
 
-  function MarkdownImage({
-    src,
-    alt,
-    className: _className,
-    node,
-    "data-markdown-image-offset": pieceOffset,
-    ...imageAttributes
-  }: MarkdownImageProps) {
-    if (imagePolicy === "alt-text") {
-      return (
-        <span data-markdown-image-fallback="">
-          [Image: {typeof alt === "string" && alt.length > 0 ? alt : "image"}]
-        </span>
-      );
-    }
-    const sourceOffset = pieceOffset ?? node?.position?.start.offset;
-    return (
-      <MarkdownRenderedImage
-        alt={alt}
-        sourceOffset={
-          sourceOffset === undefined
-            ? undefined
-            : imageSourceOffset + sourceOffset
-        }
-        imageAttributes={imageAttributes}
-        setExpandedImage={setExpandedImage}
-        src={src}
-      />
-    );
+function MarkdownVideo({
+  node: _node,
+  children,
+  src,
+  poster,
+  controls = true,
+  playsInline = true,
+  preload = "metadata",
+  width,
+  height,
+  title,
+  "aria-label": label,
+}: ComponentPropsWithoutRef<"video"> & ExtraProps) {
+  const { imagePolicy } = useMarkdownRenderOptions();
+  if (imagePolicy === "alt-text") {
+    return <span>[Video: {label || title || "video"}]</span>;
   }
+  return (
+    <video
+      src={src}
+      poster={poster}
+      aria-label={label || title || "Video"}
+      controls={controls}
+      playsInline={playsInline}
+      preload={preload}
+      width={width}
+      height={height}
+      className="my-2 max-h-[max(384px,50vh)] max-w-full"
+    >
+      {children}
+    </video>
+  );
+}
 
-  function MarkdownVideo({
-    node: _node,
-    children,
-    src,
-    poster,
-    controls = true,
-    playsInline = true,
-    preload = "metadata",
-    width,
-    height,
-    title,
-    "aria-label": label,
-  }: ComponentPropsWithoutRef<"video"> & ExtraProps) {
-    if (imagePolicy === "alt-text") {
-      return <span>[Video: {label || title || "video"}]</span>;
-    }
-    return (
-      <video
-        src={src}
-        poster={poster}
-        aria-label={label || title || "Video"}
-        controls={controls}
-        playsInline={playsInline}
-        preload={preload}
-        width={width}
-        height={height}
-        className="my-2 max-h-[max(384px,50vh)] max-w-full"
-      >
-        {children}
-      </video>
-    );
+function MarkdownSource({
+  media,
+  node: _node,
+  ...sourceProps
+}: MarkdownSourceProps) {
+  const { imagePolicy, preferredTheme } = useMarkdownRenderOptions();
+  if (imagePolicy === "alt-text") {
+    return null;
   }
+  return (
+    <source
+      {...sourceProps}
+      media={resolveMarkdownSourceMedia({ media, preferredTheme })}
+    />
+  );
+}
 
-  function MarkdownSource({
-    media,
-    node: _node,
-    ...sourceProps
-  }: MarkdownSourceProps) {
-    if (imagePolicy === "alt-text") {
-      return null;
-    }
-    return (
-      <source
-        {...sourceProps}
-        media={resolveMarkdownSourceMedia({ media, preferredTheme })}
-      />
-    );
-  }
-
+function buildMarkdownComponents({
+  tableLayout,
+  hasThreadMentions,
+  hasPromptMentions,
+  hasMessageDirectives,
+}: BuildMarkdownComponentsArgs): Components {
   const components: Components = {
     a: MarkdownLink,
     blockquote: MarkdownBlockquote,
@@ -1412,24 +1494,19 @@ function buildMarkdownComponents({
     pre: MarkdownPre,
     source: MarkdownSource,
     video: MarkdownVideo,
-    table: MarkdownTable,
+    table: tableLayout === "contained" ? ContainedMarkdownTable : MarkdownTable,
     td: MarkdownTableCell,
     th: MarkdownTableHeader,
     thead: MarkdownTableHead,
     ul: MarkdownUnorderedList,
   };
 
-  if (threadMentions !== undefined) {
-    components["bb-thread-mention"] = buildThreadMentionComponent({
-      mentions: threadMentions.mentions,
-    });
+  if (hasThreadMentions) {
+    components["bb-thread-mention"] = ThreadMentionElement;
   }
 
-  if (promptMentions !== undefined) {
-    components["bb-prompt-mention"] = buildPromptMentionComponent({
-      mentions: promptMentions.mentions,
-      resolveMentionLink: promptMentions.resolveMentionLink,
-    });
+  if (hasPromptMentions) {
+    components["bb-prompt-mention"] = PromptMentionElement;
   }
 
   if (hasMessageDirectives) {
@@ -1630,10 +1707,15 @@ function readMarkdownTableBreakoutLimit({
   }
   const clipLeft = clip.getBoundingClientRect().left + clip.clientLeft;
   const clipRight = clipLeft + clip.clientWidth;
-  const room = Math.max(
-    0,
-    Math.min(parentLeft - clipLeft, clipRight - parentRight),
-  );
+  const endRoom = Math.max(0, clipRight - parentRight);
+  if (
+    parentStyle
+      .getPropertyValue(MARKDOWN_TABLE_START_OFFSET_VARIABLE)
+      .trim() !== ""
+  ) {
+    return { kind: "set", value: `calc(${parentWidth + endRoom}px - 1rem)` };
+  }
+  const room = Math.min(Math.max(0, parentLeft - clipLeft), endRoom);
   return { kind: "set", value: `${parentWidth + 2 * room}px` };
 }
 
@@ -1714,6 +1796,7 @@ function MarkdownPreviewComponent({
   sourcePrefix = "",
   imagePolicy = "render",
   incrementalBlocks = false,
+  tableLayout = "breakout",
   linkRouting,
   threadMentions,
   promptMentions,
@@ -1745,7 +1828,9 @@ function MarkdownPreviewComponent({
         : null,
     [content, promptMentions],
   );
-  const resolvedPromptMentions = useMemo<ResolvedPromptMentions | undefined>(
+  const resolvedPromptMentions = useMemo<
+    PromptMentionsContextValue | undefined
+  >(
     () =>
       promptMentions && promptMentionSubstitution
         ? {
@@ -1786,40 +1871,51 @@ function MarkdownPreviewComponent({
       mounts,
       message: messageDirectives.message,
       openWorkspaceFile: messageDirectives.openWorkspaceFile,
-      openThreadPanel: messageDirectives.openThreadPanel,
       registry: messageDirectives.registry,
     };
   }, [messageDirectives]);
+  const hasMessageDirectives = messageDirectiveMounts !== null;
+  const headingAnchors = linkRouting?.headingAnchors === true;
+  const hasThreadMentions = threadMentions !== undefined;
+  const hasPromptMentions = resolvedPromptMentions !== undefined;
   const markdownComponents = useMemo(
     () =>
       buildMarkdownComponents({
-        imagePolicy,
-        imageSourceOffset,
-        linkRouting,
-        preferredTheme,
-        rewriteLocalhostLinks,
-        setExpandedImage,
-        threadMentions,
-        promptMentions: resolvedPromptMentions,
-        hasMessageDirectives: messageDirectiveMounts !== null,
+        tableLayout,
+        hasThreadMentions,
+        hasPromptMentions,
+        hasMessageDirectives,
       }),
-    [
-      linkRouting,
+    [tableLayout, hasThreadMentions, hasPromptMentions, hasMessageDirectives],
+  );
+  const markdownRenderOptions = useMemo<MarkdownRenderOptions>(
+    () => ({
       imagePolicy,
       imageSourceOffset,
+      linkRouting,
+      preferredTheme,
+      rewriteLocalhostLinks,
+      setExpandedImage,
+      threadMentions,
+    }),
+    [
+      imagePolicy,
+      imageSourceOffset,
+      linkRouting,
       preferredTheme,
       rewriteLocalhostLinks,
       threadMentions,
-      resolvedPromptMentions,
-      messageDirectiveMounts,
     ],
   );
-  const hasMessageDirectives = messageDirectiveMounts !== null;
   const baseRemarkPlugins = useMemo((): MarkdownRemarkPlugins => {
     const plugins: MarkdownRemarkPlugins = [
       remarkGfm,
       [remarkMath, { singleDollarTextMath: false }],
+      remarkInlineDollarMath,
     ];
+    if (headingAnchors) {
+      plugins.push(remarkHeadingIds);
+    }
     if (
       threadMentions?.preserveSoftBreaks === true ||
       promptMentions !== undefined
@@ -1836,34 +1932,36 @@ function MarkdownPreviewComponent({
       plugins.push(remarkDirective);
     }
     return plugins;
-  }, [threadMentions, promptMentions, hasMessageDirectives]);
-  const remarkPlugins = useMemo(
-    (): MarkdownRemarkPlugins =>
-      messageDirectiveMounts === null
-        ? baseRemarkPlugins
-        : [
-            ...baseRemarkPlugins,
-            [
-              remarkMessageDirectives,
-              {
-                indexBase: 0,
-                limit: MESSAGE_DIRECTIVE_MOUNT_LIMIT,
-                mounts: messageDirectiveMounts.mounts,
-                registry: messageDirectiveMounts.registry,
-              },
-            ],
-          ],
-    [baseRemarkPlugins, messageDirectiveMounts],
-  );
+  }, [headingAnchors, threadMentions, promptMentions, hasMessageDirectives]);
+  const codeFenceRegistry = useCodeFenceLanguages();
+  const remarkPlugins = useMemo((): MarkdownRemarkPlugins => {
+    const plugins: MarkdownRemarkPlugins = [...baseRemarkPlugins];
+    if (messageDirectiveMounts !== null) {
+      plugins.push([
+        remarkMessageDirectives,
+        {
+          indexBase: 0,
+          limit: MESSAGE_DIRECTIVE_MOUNT_LIMIT,
+          mounts: messageDirectiveMounts.mounts,
+          registry: messageDirectiveMounts.registry,
+        },
+      ]);
+    }
+    if (codeFenceRegistry !== null) {
+      plugins.push([
+        remarkCodeFenceRenderers,
+        { registry: codeFenceRegistry, sourceOffset: 0 },
+      ]);
+    }
+    return plugins;
+  }, [baseRemarkPlugins, messageDirectiveMounts, codeFenceRegistry]);
   const resolvedUrlTransform = useMemo(
     () =>
-      localFileRouting || localImageRouting
-        ? buildLocalAwareUrlTransform({
-            fallbackUrlTransform: urlTransform,
-            localFileRouting,
-            localImageRouting,
-          })
-        : urlTransform,
+      buildLocalAwareUrlTransform({
+        fallbackUrlTransform: urlTransform,
+        localFileRouting,
+        localImageRouting,
+      }),
     [localFileRouting, localImageRouting, urlTransform],
   );
 
@@ -1875,6 +1973,7 @@ function MarkdownPreviewComponent({
 
   const markdownPieceRenderConfig = useMemo(
     (): MarkdownPieceRenderConfig => ({
+      codeFenceRendererRegistry: codeFenceRegistry,
       components: markdownComponents,
       messageDirectiveRegistry: messageDirectiveMounts?.registry ?? null,
       rehypePlugins,
@@ -1882,6 +1981,7 @@ function MarkdownPreviewComponent({
       urlTransform: resolvedUrlTransform,
     }),
     [
+      codeFenceRegistry,
       markdownComponents,
       messageDirectiveMounts,
       rehypePlugins,
@@ -1932,7 +2032,7 @@ function MarkdownPreviewComponent({
       <div
         data-markdown-preview=""
         className={cn(
-          "max-w-none break-words text-sm leading-relaxed text-foreground",
+          "max-w-none break-words text-sm leading-relaxed text-foreground [&_[id]]:scroll-mt-12",
           className,
         )}
       >
@@ -1948,13 +2048,23 @@ function MarkdownPreviewComponent({
             render: messageDirectiveMounts,
           }}
         >
-          {threadMentions === undefined ? (
-            renderedMarkdown
-          ) : (
-            <RawThreadMentionBatchProvider>
-              {renderedMarkdown}
-            </RawThreadMentionBatchProvider>
-          )}
+          <MarkdownRenderOptionsContext.Provider value={markdownRenderOptions}>
+            <ThreadMentionsContext.Provider
+              value={threadMentions?.mentions ?? EMPTY_THREAD_MENTIONS}
+            >
+              <PromptMentionsContext.Provider
+                value={resolvedPromptMentions ?? EMPTY_PROMPT_MENTIONS}
+              >
+                {threadMentions === undefined ? (
+                  renderedMarkdown
+                ) : (
+                  <RawThreadMentionBatchProvider>
+                    {renderedMarkdown}
+                  </RawThreadMentionBatchProvider>
+                )}
+              </PromptMentionsContext.Provider>
+            </ThreadMentionsContext.Provider>
+          </MarkdownRenderOptionsContext.Provider>
         </MessageDirectiveMountsContext.Provider>
       </div>
 

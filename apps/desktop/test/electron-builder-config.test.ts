@@ -324,7 +324,7 @@ describe("electron-builder signing config", () => {
   it("passes the standalone platform through to better-sqlite3 prebuild-install", () => {
     const { options } = nativeModulesScript.parseStandaloneArguments([
       "/tmp/linux-unpacked",
-      "--electron-version=44.3.0",
+      "--electron-version=44.9.3",
       "--arch=x64",
       "--platform=linux",
     ]);
@@ -341,7 +341,7 @@ describe("electron-builder signing config", () => {
       }),
     ).toEqual([
       "--runtime=electron",
-      "--target=44.3.0",
+      "--target=44.9.3",
       "--arch=x64",
       "--platform=linux",
     ]);
@@ -351,12 +351,12 @@ describe("electron-builder signing config", () => {
     expect(
       nativeModulesScript.resolveBetterSqlite3PrebuildArguments({
         arch: "arm64",
-        electronVersion: "44.3.0",
+        electronVersion: "44.9.3",
         platform: "darwin",
       }),
     ).toEqual([
       "--runtime=electron",
-      "--target=44.3.0",
+      "--target=44.9.3",
       "--arch=arm64",
       "--platform=darwin",
     ]);
@@ -477,7 +477,7 @@ describe("electron-builder signing config", () => {
       );
       await mkdir(resolve(nodeModules, "@parcel/watcher"), { recursive: true });
       const result = await runNativePrepScript(appOutDir, [
-        "--electron-version=44.3.0",
+        "--electron-version=44.9.3",
       ]);
       expect(result.stderr).toBe("");
       expect(result.exitCode).toBe(0);
@@ -488,7 +488,7 @@ describe("electron-builder signing config", () => {
       );
       await writeFile(binaryPath, "invalid native binary");
       const invalidResult = await runNativePrepScript(appOutDir, [
-        "--electron-version=44.3.0",
+        "--electron-version=44.9.3",
       ]);
       expect(invalidResult.exitCode).not.toBe(0);
       expect(invalidResult.stderr).toContain(binaryPath);
@@ -552,6 +552,26 @@ describe("electron-builder signing config", () => {
 
       expect(entitlements).toMatch(audioInputEntitlementPattern);
     }
+  });
+
+  it("permits computer-use cleanup Apple Events from the signed app", async () => {
+    const config = await readStaticConfig();
+    const entitlements = await readFile(
+      resolve(desktopPackageRoot, config.mac.entitlements),
+      "utf8",
+    );
+
+    expect(entitlements).toMatch(
+      /<key>com\.apple\.security\.automation\.apple-events<\/key>\s*<true\s*\/>/u,
+    );
+  });
+
+  it("includes the usage description required for macOS Automation permission", async () => {
+    const config = await readStaticConfig();
+
+    z.object({ NSAppleEventsUsageDescription: z.string().trim().min(1) }).parse(
+      config.mac.extendInfo,
+    );
   });
 
   it("keeps the updater provider pointed at desktop-latest release assets", async () => {

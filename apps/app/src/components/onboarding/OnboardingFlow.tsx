@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { nanoid } from "nanoid";
 import { useLocation } from "react-router-dom";
 import {
   findLocalPathProjectSourceForHost,
@@ -17,11 +18,13 @@ import {
   hasProviderCliAction,
   useProviderCliInstallRunner,
 } from "@/components/provider-cli/provider-cli-install";
-import { providerCliJobKey } from "@/components/provider-cli/provider-cli-install-store";
+import {
+  openProviderCliInstallLog,
+  providerCliJobKey,
+} from "@/components/provider-cli/provider-cli-install-store";
 import { ThreadTerminalView } from "@/components/thread/terminal/ThreadTerminalView";
 import { appToast } from "@/components/ui/app-toast";
 import { applyPluginInstallJob } from "@/hooks/cache-owners/plugin-cache-owner";
-import { useCreateProject } from "@/hooks/mutations/project-mutations";
 import {
   useHostDiscoveredRepos,
   useHosts,
@@ -85,6 +88,11 @@ import {
   shortRemoteName,
   type OnboardingStepId,
 } from "./onboarding-model";
+import {
+  recordTelemetryEvent,
+  type OnboardingEntry,
+} from "./onboarding-telemetry";
+import { useOnboardingProjectImport } from "./useOnboardingProjectImport";
 
 const SIGN_IN_POLL_INTERVAL_MS = 3_000;
 const SIGN_IN_TERMINAL_COLS = 200;
@@ -92,7 +100,7 @@ const SIGN_IN_TERMINAL_ROWS = 14;
 const SIGN_IN_OUTPUT_POLL_INTERVAL_MS = 1_000;
 const SIGN_IN_OUTPUT_TAIL_BYTES = 64 * 1024;
 const SIGN_IN_TERMINAL_FALLBACK_DELAY_MS = 6_000;
-const INSTALL_FAILED_MESSAGE = "Install failed. Check the log, then retry.";
+const INSTALL_FAILED_MESSAGE = "Install failed";
 const PLUGIN_TOGGLE_SETTLE_TIMEOUT_MS = 10_000;
 
 function decodeTerminalChunks(chunks: readonly TerminalOutputChunk[]): string {
@@ -248,11 +256,13 @@ interface SignInSession {
 
 function AgentStepContainer({
   chrome,
+  entry,
   hostId,
   hostName,
   onContinue,
 }: {
   chrome: StepChrome;
+  entry: OnboardingEntry;
   hostId: string | null;
   hostName: string | null;
   onContinue: () => void;
@@ -278,14 +288,21 @@ function AgentStepContainer({
   const { mutate: closeTerminalMutate } = closeTerminal;
   const { mutateAsync: createTerminalAsync } = createTerminal;
 
-  const endSignIn = useCallback(() => {
-    const current = signInRef.current;
-    if (current === null) return;
-    signInRef.current = null;
-    setSignIn(null);
-    closeTerminalMutate({ mode: "force", terminalId: current.session.id });
-    void refetchStates();
-  }, [closeTerminalMutate, refetchStates]);
+  const endSignIn = useCallback(
+    (outcome: "ready" | "exited" | "failed" | "cancelled" = "cancelled") => {
+      const current = signInRef.current;
+      if (current === null) return;
+      signInRef.current = null;
+      recordTelemetryEvent({
+        name: "onboarding_sign_in",
+        properties: { entry, outcome },
+      });
+      setSignIn(null);
+      closeTerminalMutate({ mode: "force", terminalId: current.session.id });
+      void refetchStates();
+    },
+    [closeTerminalMutate, entry, refetchStates],
+  );
 
   const signInRequestRef = useRef(0);
   useEffect(
@@ -302,7 +319,7 @@ function AgentStepContainer({
       if (current !== null && exitCode !== 0) {
         setSignInFailedProviderId(current.providerId);
       }
-      endSignIn();
+      endSignIn(exitCode === 0 ? "exited" : "failed");
     },
     [endSignIn],
   );
@@ -322,7 +339,7 @@ function AgentStepContainer({
     states?.find((state) => state.providerId === signingInProviderId)
       ?.status === "ready";
   useEffect(() => {
-    if (signingInProviderReady) endSignIn();
+    if (signingInProviderReady) endSignIn("ready");
   }, [endSignIn, signingInProviderReady]);
 
   const { runningJobKey } = installRunner;
@@ -344,6 +361,10 @@ function AgentStepContainer({
     setSignInFailedProviderId(null);
     signInRequestRef.current += 1;
     const request = signInRequestRef.current;
+    recordTelemetryEvent({
+      name: "onboarding_sign_in",
+      properties: { entry, outcome: "started" },
+    });
     const title = `Sign in to ${state.displayName}`;
     await closeAbandonedSignInTerminals({ hostId, title });
     let session: TerminalSession;
@@ -356,9 +377,17 @@ function AgentStepContainer({
         target: { kind: "host_path", hostId, cwd: null },
       });
     } catch {
+      recordTelemetryEvent({
+        name: "onboarding_sign_in",
+        properties: { entry, outcome: "failed" },
+      });
       return;
     }
     if (signInRequestRef.current !== request) {
+      recordTelemetryEvent({
+        name: "onboarding_sign_in",
+        properties: { entry, outcome: "cancelled" },
+      });
       void sdk.terminals
         .close({ mode: "force", terminalId: session.id })
         .catch(() => null);
@@ -382,7 +411,16 @@ function AgentStepContainer({
     if (hostId === null || status === undefined) return;
     const issue = buildProviderCliIssue({ provider: providerId, status });
     if (issue === null || !hasProviderCliAction(issue)) return;
-    installRunner.startInstall({ hostId, issue });
+    installRunner.startInstall({ hostId, issue, onboardingEntry: entry });
+  };
+
+  const viewInstallLog = (providerId: string) => {
+    if (hostId === null) return;
+    const failure = installRunner.failuresByJobKey.get(
+      providerCliJobKey(hostId, providerId),
+    );
+    if (failure === undefined) return;
+    openProviderCliInstallLog(failure.logDialogState);
   };
 
   const agents: OnboardingAgent[] | null =
@@ -440,6 +478,7 @@ function AgentStepContainer({
         });
 
   const agentReady = hasReadyAgent(states);
+  const agentBlocked = agents === null ? statesQuery.isError : !agentReady;
   return (
     <OnboardingLayout
       {...chrome}
@@ -447,11 +486,11 @@ function AgentStepContainer({
       title="Connect a coding agent"
       description="bb runs the agents you already use. You need one that is installed and signed in on this computer."
       footerNote={
-        agentReady ? null : "Threads can't start until one agent is ready."
+        agentBlocked ? "Threads can't start until one agent is ready." : null
       }
       primaryLabel="Continue"
       primaryDisabled={!agentReady}
-      secondaryLabel={agentReady ? undefined : "Skip for now"}
+      secondaryLabel={agentBlocked ? "Skip for now" : undefined}
       onPrimary={onContinue}
       onSecondary={onContinue}
     >
@@ -460,7 +499,8 @@ function AgentStepContainer({
         agents={agents}
         onSignIn={(providerId) => void startSignIn(providerId)}
         onInstall={startInstall}
-        onCancelSignIn={endSignIn}
+        onViewInstallLog={viewInstallLog}
+        onCancelSignIn={() => endSignIn()}
         onRecheck={() => {
           void refetchStates();
           void cliStatusQuery.refetch();
@@ -472,27 +512,34 @@ function AgentStepContainer({
 
 function ProjectsStepContainer({
   chrome,
+  entry,
   hostId,
   projectIdsAtOpen,
   onBack,
   onContinue,
+  onSkip,
 }: {
   chrome: StepChrome;
+  entry: OnboardingEntry;
   hostId: string | null;
   projectIdsAtOpen: ReadonlySet<string> | null;
   onBack: () => void;
   onContinue: () => void;
+  onSkip: () => void;
 }) {
   const reposQuery = useHostDiscoveredRepos(hostId);
-  const createProject = useCreateProject();
   const quickCreateProject = useQuickCreateProjectController();
   const navigationQuery = useSidebarNavigation();
   const [selection, setSelection] = useState<ReadonlySet<string> | null>(null);
-  const [importing, setImporting] = useState(false);
   const [rescanning, setRescanning] = useState(false);
   const [now] = useState(() => Date.now());
 
   const { refetch: refetchRepos } = reposQuery;
+  const { importing, importProjects } = useOnboardingProjectImport({
+    entry,
+    onContinue,
+    onSettled: () => void refetchRepos(),
+  });
   const navigationProjects = navigationQuery.data?.projects;
   const hostProjects = useMemo(
     () =>
@@ -567,26 +614,12 @@ function ProjectsStepContainer({
     ];
   }, [discovered, hostProjects, now, projectIdsAtOpen]);
 
-  const importSelected = async () => {
+  const importSelected = () => {
     if (hostId === null || discovered === undefined) return;
     const chosen = discovered.filter(
       (repo) => repo.projectId === null && selectedPaths.has(repo.path),
     );
-    setImporting(true);
-    try {
-      for (const repo of chosen) {
-        await createProject.mutateAsync({
-          name: repo.name,
-          source: { type: "local_path", hostId, path: repo.path },
-        });
-      }
-    } catch {
-      return;
-    } finally {
-      setImporting(false);
-      void refetchRepos();
-    }
-    onContinue();
+    void importProjects(hostId, chosen);
   };
 
   const scanning = hostId === null || reposQuery.isPending || rescanning;
@@ -608,7 +641,7 @@ function ProjectsStepContainer({
         if (selectedPaths.size === 0) onContinue();
         else void importSelected();
       }}
-      onSecondary={onContinue}
+      onSecondary={onSkip}
       onBack={onBack}
     >
       <ProjectsStep
@@ -664,10 +697,12 @@ function PluginCardContainer({
   entry,
   enabled,
   onChanged,
+  onSelected,
 }: {
   entry: PluginCatalogSearchEntry;
   enabled: boolean;
   onChanged: () => Promise<void>;
+  onSelected: () => void;
 }) {
   const queryClient = useQueryClient();
   const setPluginEnabled = useSetPluginEnabled();
@@ -689,6 +724,7 @@ function PluginCardContainer({
   }, [busy, settling]);
 
   const toggle = async (next: boolean) => {
+    if (next) onSelected();
     setTarget(next);
     setWorking(true);
     try {
@@ -737,12 +773,16 @@ function PluginCardContainer({
 
 function PluginsStepContainer({
   chrome,
+  entry: onboardingEntry,
   onBack,
   onContinue,
+  onSkip,
 }: {
   chrome: StepChrome;
+  entry: OnboardingEntry;
   onBack: () => void;
   onContinue: () => void;
+  onSkip: () => void;
 }) {
   const catalogQuery = usePluginCatalogSearch("", { enabled: true });
   const listQuery = usePluginList({ enabled: true });
@@ -771,6 +811,36 @@ function PluginsStepContainer({
     });
   }, [catalogQuery.data?.entries]);
 
+  const [recommendationIds] = useState(() => new Map<string, string>());
+  const recordRecommendation = useCallback(
+    (pluginId: string, action: "shown" | "selected") => {
+      let recommendationId = recommendationIds.get(pluginId);
+      if (recommendationId === undefined) {
+        recommendationId = nanoid();
+        recommendationIds.set(pluginId, recommendationId);
+      }
+      recordTelemetryEvent({
+        name: "recommendation",
+        properties: {
+          resource_type: "plugin",
+          resource_id: pluginId,
+          recommendation_id: recommendationId,
+          action,
+          surface: "onboarding",
+          entry: onboardingEntry,
+        },
+      });
+    },
+    [onboardingEntry, recommendationIds],
+  );
+  useEffect(() => {
+    for (const entry of entries ?? []) {
+      if (!recommendationIds.has(entry.pluginId)) {
+        recordRecommendation(entry.pluginId, "shown");
+      }
+    }
+  }, [entries, recommendationIds, recordRecommendation]);
+
   return (
     <OnboardingLayout
       {...chrome}
@@ -780,7 +850,7 @@ function PluginsStepContainer({
       primaryLabel="Continue"
       secondaryLabel="Skip"
       onPrimary={onContinue}
-      onSecondary={onContinue}
+      onSecondary={onSkip}
       onBack={onBack}
     >
       <OnboardingPluginGrid compact={chrome.compact}>
@@ -799,6 +869,9 @@ function PluginsStepContainer({
                   false)
               }
               onChanged={refresh}
+              onSelected={() =>
+                recordRecommendation(entry.pluginId, "selected")
+              }
             />
           ))
         )}
@@ -809,14 +882,18 @@ function PluginsStepContainer({
 
 function DevicesStepContainer({
   chrome,
+  entry,
   hostId,
   onBack,
   onFinish,
+  onLeave,
 }: {
   chrome: StepChrome;
+  entry: OnboardingEntry;
   hostId: string | null;
   onBack: () => void;
   onFinish: () => void;
+  onLeave: () => void;
 }) {
   const configQuery = useSystemConfig();
   const hostsQuery = useHosts();
@@ -826,11 +903,47 @@ function DevicesStepContainer({
   const [initialPathname] = useState(location.pathname);
   const navigatedAway = location.pathname !== initialPathname;
   useEffect(() => {
-    if (navigatedAway) onFinish();
-  }, [navigatedAway, onFinish]);
+    if (navigatedAway) onLeave();
+  }, [navigatedAway, onLeave]);
   const otherMachineCount = (hostsQuery.data ?? []).filter(
     (host) => host.id !== hostId,
   ).length;
+  const connect = connectAccessUrl(configQuery.data?.serverAccess);
+  const connectedMachineCount = hostsQuery.data?.filter(
+    (host) => host.id !== hostId && host.status === "connected",
+  ).length;
+  const pendingSetup = useRef<{
+    remoteAccess: boolean;
+    machinesBefore: number | null;
+  }>({ remoteAccess: false, machinesBefore: null });
+  const recordDeviceSetup = useCallback(
+    (
+      operation: "remote_access" | "add_machine",
+      outcome: "started" | "succeeded",
+    ) =>
+      recordTelemetryEvent({
+        name: "onboarding_operation",
+        properties: { entry, step: "devices", operation, outcome },
+      }),
+    [entry],
+  );
+  useEffect(() => {
+    if (connect.status !== "on" || !pendingSetup.current.remoteAccess) return;
+    pendingSetup.current.remoteAccess = false;
+    recordDeviceSetup("remote_access", "succeeded");
+  }, [connect.status, recordDeviceSetup]);
+  useEffect(() => {
+    const before = pendingSetup.current.machinesBefore;
+    if (
+      before === null ||
+      connectedMachineCount === undefined ||
+      connectedMachineCount <= before
+    ) {
+      return;
+    }
+    pendingSetup.current.machinesBefore = null;
+    recordDeviceSetup("add_machine", "succeeded");
+  }, [connectedMachineCount, recordDeviceSetup]);
 
   return (
     <OnboardingLayout
@@ -843,14 +956,33 @@ function DevicesStepContainer({
       onBack={onBack}
     >
       <DevicesStep
-        connect={connectAccessUrl(configQuery.data?.serverAccess)}
+        connect={connect}
         connectSetup={<PluginSettingsSections pluginId={CONNECT_PLUGIN_ID} />}
         connectSetupOpen={connectSetupOpen}
         otherMachineCount={otherMachineCount}
         mobileLinks={mobileAppDownloads}
-        onToggleConnectSetup={() => setConnectSetupOpen((open) => !open)}
+        onToggleConnectSetup={() => {
+          if (
+            !connectSetupOpen &&
+            connect.status === "off" &&
+            !pendingSetup.current.remoteAccess
+          ) {
+            pendingSetup.current.remoteAccess = true;
+            recordDeviceSetup("remote_access", "started");
+          }
+          setConnectSetupOpen((open) => !open);
+        }}
         onCopyConnectUrl={(url) => void copyToClipboardWithToast(url)}
-        onAddMachine={() => setAddMachineOpen(true)}
+        onAddMachine={() => {
+          if (
+            connectedMachineCount !== undefined &&
+            pendingSetup.current.machinesBefore === null
+          ) {
+            pendingSetup.current.machinesBefore = connectedMachineCount;
+            recordDeviceSetup("add_machine", "started");
+          }
+          setAddMachineOpen(true);
+        }}
       />
       <AddMachineDialog
         open={addMachineOpen}
@@ -869,9 +1001,11 @@ const STEP_ORDER: readonly OnboardingStepId[] = [
 
 export function OnboardingFlow({
   initialStep,
+  entry,
   onClose,
 }: {
   initialStep: OnboardingStepId;
+  entry: OnboardingEntry;
   onClose: () => void;
 }) {
   const [step, setStep] = useState(initialStep);
@@ -885,7 +1019,110 @@ export function OnboardingFlow({
   }
   const primaryHost = usePrimaryHost();
   const hostId = primaryHost?.id ?? null;
-  useHostDiscoveredRepos(hostId);
+  const reposQuery = useHostDiscoveredRepos(hostId);
+  const { dataUpdatedAt, errorUpdatedAt } = reposQuery;
+  const foundCount = reposQuery.data?.repos.length;
+  useEffect(() => {
+    if (dataUpdatedAt === 0) return;
+    recordTelemetryEvent({
+      name: "onboarding_operation",
+      properties: {
+        entry,
+        step: "projects",
+        operation: "scan",
+        outcome: "succeeded",
+        item_count: foundCount,
+      },
+    });
+  }, [dataUpdatedAt, entry, foundCount]);
+  useEffect(() => {
+    if (errorUpdatedAt === 0) return;
+    recordTelemetryEvent({
+      name: "onboarding_operation",
+      properties: {
+        entry,
+        step: "projects",
+        operation: "scan",
+        outcome: "failed",
+      },
+    });
+  }, [entry, errorUpdatedAt]);
+  const agentStatesQuery = useSystemProviderStates({
+    enabled: hostId !== null,
+    poll: false,
+    ...(hostId === null ? {} : { hostId }),
+  });
+  const agentStates = agentStatesQuery.data?.providers;
+  const agentStateRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (agentStates === undefined && !agentStatesQuery.isError) return;
+    const knownStates = agentStatesQuery.isError ? undefined : agentStates;
+    const hasUnknown =
+      knownStates?.some((state) => state.status === "unknown") ?? true;
+    const installed =
+      knownStates?.some(
+        (state) =>
+          state.status !== "not_installed" && state.status !== "unknown",
+      ) ?? false;
+    const properties = {
+      entry,
+      agent_installed: installed ? true : hasUnknown ? null : false,
+      agent_ready: hasReadyAgent(knownStates)
+        ? true
+        : hasUnknown
+          ? null
+          : false,
+    };
+    const key = JSON.stringify(properties);
+    if (agentStateRef.current === key) return;
+    agentStateRef.current = key;
+    recordTelemetryEvent({ name: "onboarding_agent_state", properties });
+  }, [agentStates, agentStatesQuery.isError, entry]);
+  const startReportedRef = useRef(entry !== "first_run");
+  useEffect(() => {
+    if (startReportedRef.current || agentStates === undefined) return;
+    startReportedRef.current = true;
+    recordTelemetryEvent({
+      name: "onboarding_started",
+      properties: {
+        agent_installed: agentStates.some(
+          (state) =>
+            state.status !== "not_installed" && state.status !== "unknown",
+        ),
+        agent_ready: hasReadyAgent(agentStates),
+      },
+    });
+  }, [agentStates]);
+  const reachedStepsRef = useRef(new Set<OnboardingStepId>());
+  useEffect(() => {
+    if (reachedStepsRef.current.has(step)) return;
+    reachedStepsRef.current.add(step);
+    recordTelemetryEvent({
+      name: "onboarding_step_reached",
+      properties: { step, entry },
+    });
+  }, [entry, step]);
+  const finishedRef = useRef(false);
+  const close = (outcome: "completed" | "skipped") => {
+    if (finishedRef.current) return;
+    finishedRef.current = true;
+    if (outcome === "skipped") {
+      recordTelemetryEvent({
+        name: "onboarding_step_skipped",
+        properties: { step, entry },
+      });
+    } else {
+      recordTelemetryEvent({
+        name: "onboarding_step_completed",
+        properties: { step, entry },
+      });
+    }
+    recordTelemetryEvent({
+      name: "onboarding_finished",
+      properties: { outcome, entry, last_step: step },
+    });
+    onClose();
+  };
   const compact = useMediaQuery("(max-width: 640px)");
   const [desktopInfo] = useState(getBbDesktopInfo);
   const windowState = useDesktopWindowState();
@@ -896,11 +1133,21 @@ export function OnboardingFlow({
       windowState,
     }),
     onSelectStep: setStep,
-    onSkipAll: onClose,
+    onSkipAll: () => close("skipped"),
   };
   const goTo = (offset: number) => () => {
     const next = STEP_ORDER[STEP_ORDER.indexOf(step) + offset];
     if (next !== undefined) setStep(next);
+  };
+  const advance = (outcome: "completed" | "skipped") => () => {
+    recordTelemetryEvent({
+      name:
+        outcome === "completed"
+          ? "onboarding_step_completed"
+          : "onboarding_step_skipped",
+      properties: { step, entry },
+    });
+    goTo(1)();
   };
 
   switch (step) {
@@ -908,36 +1155,45 @@ export function OnboardingFlow({
       return (
         <AgentStepContainer
           chrome={chrome}
+          entry={entry}
           hostId={hostId}
           hostName={primaryHost?.name ?? null}
-          onContinue={goTo(1)}
+          onContinue={advance(
+            hasReadyAgent(agentStates) ? "completed" : "skipped",
+          )}
         />
       );
     case "projects":
       return (
         <ProjectsStepContainer
           chrome={chrome}
+          entry={entry}
           hostId={hostId}
           projectIdsAtOpen={projectIdsAtOpen}
           onBack={goTo(-1)}
-          onContinue={goTo(1)}
+          onContinue={advance("completed")}
+          onSkip={advance("skipped")}
         />
       );
     case "plugins":
       return (
         <PluginsStepContainer
           chrome={chrome}
+          entry={entry}
           onBack={goTo(-1)}
-          onContinue={goTo(1)}
+          onContinue={advance("completed")}
+          onSkip={advance("skipped")}
         />
       );
     case "devices":
       return (
         <DevicesStepContainer
           chrome={chrome}
+          entry={entry}
           hostId={hostId}
           onBack={goTo(-1)}
-          onFinish={onClose}
+          onFinish={() => close("completed")}
+          onLeave={() => close("skipped")}
         />
       );
   }

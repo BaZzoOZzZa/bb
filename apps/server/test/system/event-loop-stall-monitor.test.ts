@@ -2,45 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { console as inspectorConsole } from "node:inspector";
-import { createConnection, migrate, setExperiments } from "@bb/db";
+import { setExperiments } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import { startGatedPerformanceDiagnostics } from "../../src/services/system/performance-diagnostics.js";
 import { NotificationHub } from "../../src/ws/hub.js";
-
-interface MockEventLoopDelayHistogram {
-  disable: () => void;
-  enable: () => void;
-  max: number;
-  mean: number;
-  percentile: (percentile: number) => number;
-  reset: () => void;
-}
-
-const perfHooksMock = vi.hoisted(() => {
-  const state: { histogram: MockEventLoopDelayHistogram | null } = {
-    histogram: null,
-  };
-
-  return {
-    monitorEventLoopDelay: vi.fn(() => {
-      if (state.histogram === null) {
-        throw new Error("Expected test histogram to be installed");
-      }
-      return state.histogram;
-    }),
-    state,
-  };
-});
-
-vi.mock("node:perf_hooks", async () => {
-  const actual =
-    await vi.importActual<typeof import("node:perf_hooks")>("node:perf_hooks");
-  return {
-    ...actual,
-    monitorEventLoopDelay: perfHooksMock.monitorEventLoopDelay,
-  };
-});
-
 import { performance as nodePerformance } from "node:perf_hooks";
 import { startEventLoopStallMonitor } from "../../src/services/system/event-loop-stall-monitor.js";
 import {
@@ -50,31 +15,20 @@ import {
 } from "../../src/services/system/event-loop-work.js";
 
 const EVENT_LOOP_STALL_MONITOR_INTERVAL_MS = 5_000;
-const NANOSECONDS_PER_MILLISECOND = 1_000_000;
+const EVENT_LOOP_GAP_INTERVAL_MS = 50;
 
-interface InstallHistogramArgs {
-  maxDelayMs: number;
-  meanDelayMs: number;
-  p99DelayMs: number;
-}
+let blockedMs = 0;
 
-function millisecondsToNanoseconds(durationMs: number): number {
-  return durationMs * NANOSECONDS_PER_MILLISECOND;
-}
-
-function installHistogram(
-  args: InstallHistogramArgs,
-): MockEventLoopDelayHistogram {
-  const histogram = {
-    disable: vi.fn(),
-    enable: vi.fn(),
-    max: millisecondsToNanoseconds(args.maxDelayMs),
-    mean: millisecondsToNanoseconds(args.meanDelayMs),
-    percentile: vi.fn(() => millisecondsToNanoseconds(args.p99DelayMs)),
-    reset: vi.fn(),
-  };
-  perfHooksMock.state.histogram = histogram;
-  return histogram;
+function advanceSampleWindow(maxDelayMs?: number): void {
+  if (maxDelayMs === undefined) {
+    vi.advanceTimersByTime(EVENT_LOOP_STALL_MONITOR_INTERVAL_MS);
+    return;
+  }
+  vi.advanceTimersByTime(EVENT_LOOP_GAP_INTERVAL_MS / 2);
+  blockedMs += maxDelayMs - EVENT_LOOP_GAP_INTERVAL_MS;
+  vi.advanceTimersByTime(
+    EVENT_LOOP_STALL_MONITOR_INTERVAL_MS - EVENT_LOOP_GAP_INTERVAL_MS / 2,
+  );
 }
 
 const EMPTY_WORK_SNAPSHOT = {
@@ -88,44 +42,38 @@ const EMPTY_WORK_SNAPSHOT = {
 
 describe("event loop stall monitor", () => {
   beforeEach(() => {
-    vi.useFakeTimers();
-    perfHooksMock.monitorEventLoopDelay.mockClear();
-    perfHooksMock.state.histogram = null;
+    vi.useFakeTimers({ now: 0 });
+    blockedMs = 0;
+    vi.spyOn(process.hrtime, "bigint").mockImplementation(() =>
+      BigInt(Math.round((Date.now() + blockedMs) * 1_000_000)),
+    );
     resetEventLoopWorkForTests();
   });
 
   afterEach(() => {
     vi.clearAllTimers();
     vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
   it.each([undefined, 100])(
     "logs and resets at the configured threshold %s",
     (thresholdMs) => {
       const expectedThreshold = thresholdMs ?? 500;
-      const histogram = installHistogram({
-        maxDelayMs: expectedThreshold,
-        meanDelayMs: 25,
-        p99DelayMs: 450,
-      });
       const logger = { info: vi.fn() };
 
       const monitor = startEventLoopStallMonitor({ logger, thresholdMs });
-      vi.advanceTimersByTime(EVENT_LOOP_STALL_MONITOR_INTERVAL_MS);
+      advanceSampleWindow(expectedThreshold);
+      advanceSampleWindow();
 
-      expect(perfHooksMock.monitorEventLoopDelay).toHaveBeenCalledWith({
-        resolution: 20,
-      });
-      expect(histogram.enable).toHaveBeenCalledTimes(1);
-      expect(histogram.percentile).toHaveBeenCalledWith(99);
-      expect(histogram.reset).toHaveBeenCalledTimes(1);
+      expect(logger.info).toHaveBeenCalledOnce();
       expect(logger.info).toHaveBeenCalledWith(
         {
           intervalMs: 5_000,
           maxDelayMs: expectedThreshold,
-          meanDelayMs: 25,
-          p99DelayMs: 450,
-          resolutionMs: 20,
+          meanDelayMs: (expectedThreshold + 99 * 50) / 100,
+          p99DelayMs: expect.closeTo(50, 0),
+          resolutionMs: 50,
           thresholdMs: expectedThreshold,
           stallAttribution: "unattributed",
           stallCauseCandidate: null,
@@ -139,61 +87,43 @@ describe("event loop stall monitor", () => {
   );
 
   it("restores the normal threshold without restarting the sampler", () => {
-    installHistogram({ maxDelayMs: 150, meanDelayMs: 25, p99DelayMs: 100 });
     const logger = { info: vi.fn() };
     let enabled = true;
     const monitor = startEventLoopStallMonitor({
       logger,
       thresholdMs: () => (enabled ? 100 : 500),
     });
-    vi.advanceTimersByTime(EVENT_LOOP_STALL_MONITOR_INTERVAL_MS);
+    advanceSampleWindow(150);
     expect(logger.info).toHaveBeenCalledTimes(1);
     enabled = false;
-    vi.advanceTimersByTime(EVENT_LOOP_STALL_MONITOR_INTERVAL_MS);
+    advanceSampleWindow(150);
     expect(logger.info).toHaveBeenCalledTimes(1);
     monitor.stop();
   });
 
   it("does not log below the threshold", () => {
-    const histogram = installHistogram({
-      maxDelayMs: 499,
-      meanDelayMs: 25,
-      p99DelayMs: 450,
-    });
     const logger = { info: vi.fn() };
 
     const monitor = startEventLoopStallMonitor({ logger });
-    vi.advanceTimersByTime(EVENT_LOOP_STALL_MONITOR_INTERVAL_MS);
+    advanceSampleWindow(499);
 
     expect(logger.info).not.toHaveBeenCalled();
-    expect(histogram.reset).toHaveBeenCalledTimes(1);
 
     monitor.stop();
   });
 
   it("stops sampling after stop", () => {
-    const histogram = installHistogram({
-      maxDelayMs: 500,
-      meanDelayMs: 25,
-      p99DelayMs: 450,
-    });
     const logger = { info: vi.fn() };
 
     const monitor = startEventLoopStallMonitor({ logger });
     monitor.stop();
-    vi.advanceTimersByTime(EVENT_LOOP_STALL_MONITOR_INTERVAL_MS);
+    expect(vi.getTimerCount()).toBe(0);
+    advanceSampleWindow(500);
 
-    expect(histogram.disable).toHaveBeenCalledTimes(1);
-    expect(histogram.reset).not.toHaveBeenCalled();
     expect(logger.info).not.toHaveBeenCalled();
   });
 
   it("does not attribute an in-flight async wait as the event loop block", async () => {
-    installHistogram({
-      maxDelayMs: 500,
-      meanDelayMs: 25,
-      p99DelayMs: 450,
-    });
     const logger = { info: vi.fn() };
     const monitor = startEventLoopStallMonitor({ logger });
     let release!: () => void;
@@ -205,7 +135,7 @@ describe("event loop stall monitor", () => {
         }),
     );
 
-    vi.advanceTimersByTime(EVENT_LOOP_STALL_MONITOR_INTERVAL_MS);
+    advanceSampleWindow(500);
 
     expect(logger.info).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -226,16 +156,11 @@ describe("event loop stall monitor", () => {
   });
 
   it("includes the last finished unit of work on the stall report", () => {
-    installHistogram({
-      maxDelayMs: 500,
-      meanDelayMs: 25,
-      p99DelayMs: 450,
-    });
     const logger = { info: vi.fn() };
     const monitor = startEventLoopStallMonitor({ logger });
 
     runEventLoopWorkSync("sweep:database-maintenance", () => undefined);
-    vi.advanceTimersByTime(EVENT_LOOP_STALL_MONITOR_INTERVAL_MS);
+    advanceSampleWindow(500);
 
     expect(logger.info).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -253,11 +178,6 @@ describe("event loop stall monitor", () => {
   });
 
   it("nests the current work label when units overlap", async () => {
-    installHistogram({
-      maxDelayMs: 500,
-      meanDelayMs: 25,
-      p99DelayMs: 450,
-    });
     const logger = { info: vi.fn() };
     const monitor = startEventLoopStallMonitor({ logger });
     let release!: () => void;
@@ -273,7 +193,7 @@ describe("event loop stall monitor", () => {
         ),
     );
 
-    vi.advanceTimersByTime(EVENT_LOOP_STALL_MONITOR_INTERVAL_MS);
+    advanceSampleWindow(500);
 
     expect(logger.info).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -289,11 +209,6 @@ describe("event loop stall monitor", () => {
   });
 
   it("keeps sibling frames when one request finishes first", async () => {
-    installHistogram({
-      maxDelayMs: 500,
-      meanDelayMs: 25,
-      p99DelayMs: 450,
-    });
     const logger = { info: vi.fn() };
     const monitor = startEventLoopStallMonitor({ logger });
     let releaseFirst!: () => void;
@@ -315,7 +230,7 @@ describe("event loop stall monitor", () => {
 
     releaseFirst();
     await first;
-    vi.advanceTimersByTime(EVENT_LOOP_STALL_MONITOR_INTERVAL_MS);
+    advanceSampleWindow(500);
 
     expect(logger.info).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -331,11 +246,6 @@ describe("event loop stall monitor", () => {
   });
 
   it("reports synchronous wall and CPU separately after later short work", () => {
-    installHistogram({
-      maxDelayMs: 500,
-      meanDelayMs: 25,
-      p99DelayMs: 450,
-    });
     const logger = { info: vi.fn() };
     const nowSpy = vi.spyOn(nodePerformance, "now");
     const cpuSpy = vi.spyOn(process, "threadCpuUsage");
@@ -353,7 +263,7 @@ describe("event loop stall monitor", () => {
     cpuSpy.mockRestore();
 
     const monitor = startEventLoopStallMonitor({ logger });
-    vi.advanceTimersByTime(EVENT_LOOP_STALL_MONITOR_INTERVAL_MS);
+    advanceSampleWindow(500);
 
     expect(logger.info).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -372,7 +282,6 @@ describe("event loop stall monitor", () => {
   });
 
   it("leaves a two-second stall unattributed when measured work took one millisecond", () => {
-    installHistogram({ maxDelayMs: 2_000, meanDelayMs: 25, p99DelayMs: 450 });
     const logger = { info: vi.fn() };
     const nowSpy = vi.spyOn(nodePerformance, "now");
     try {
@@ -383,7 +292,7 @@ describe("event loop stall monitor", () => {
     }
     const monitor = startEventLoopStallMonitor({ logger });
     try {
-      vi.advanceTimersByTime(EVENT_LOOP_STALL_MONITOR_INTERVAL_MS);
+      advanceSampleWindow(2_000);
       expect(logger.info).toHaveBeenCalledWith(
         expect.objectContaining({
           maxDelayMs: 2_000,
@@ -399,77 +308,44 @@ describe("event loop stall monitor", () => {
     }
   });
 
-  it.each(["start", "finish", "serialize"] as const)(
-    "identifies a slow CPU profile %s as a candidate in stall logs",
-    async (phase) => {
-      installHistogram({ maxDelayMs: 2_000, meanDelayMs: 25, p99DelayMs: 450 });
-      const db = createConnection(":memory:");
-      migrate(db);
-      setExperiments(db, { performanceDiagnostics: true });
-      const dataDir = await mkdtemp(join(tmpdir(), "bb-profile-attribution-"));
-      const logger = { info: vi.fn(), warn: vi.fn() };
-      const monitor = startEventLoopStallMonitor({ logger });
-      let clock = 0;
-      const nowSpy = vi
-        .spyOn(nodePerformance, "now")
-        .mockImplementation(() => clock);
-      const start = inspectorConsole.profile;
-      const finish = inspectorConsole.profileEnd;
-      const stringify = JSON.stringify;
-      const startSpy = vi
-        .spyOn(inspectorConsole, "profile")
-        .mockImplementation((title) => {
-          start(title);
-          if (phase === "start") clock += 2_000;
-        });
-      const finishSpy = vi
-        .spyOn(inspectorConsole, "profileEnd")
-        .mockImplementation((title) => {
-          finish(title);
-          if (phase === "finish") clock += 2_000;
-        });
-      const stringifySpy = vi
-        .spyOn(JSON, "stringify")
-        .mockImplementation((value, replacer, space) => {
-          const result = stringify(value, replacer, space);
-          if (phase === "serialize" && value && Array.isArray(value.nodes))
-            clock += 2_000;
-          return result;
-        });
-      let recorder:
-        | Awaited<ReturnType<typeof startGatedPerformanceDiagnostics>>
-        | undefined;
-      try {
-        recorder = await startGatedPerformanceDiagnostics({
-          allowed: true,
-          dataDir,
-          db,
-          hub: new NotificationHub(),
-          logger,
-        });
-        await recorder.stop();
-        vi.advanceTimersByTime(EVENT_LOOP_STALL_MONITOR_INTERVAL_MS);
-        expect(logger.warn).not.toHaveBeenCalled();
-        expect(logger.info).toHaveBeenCalledWith(
-          expect.objectContaining({
-            maxDelayMs: 2_000,
-            longestSynchronousWork: `cpu-profile:${phase}`,
-            longestSynchronousWorkWallMs: 2_000,
-            stallAttribution: "candidate",
-            stallCauseCandidate: `cpu-profile:${phase}`,
-          }),
-          "Event loop stalled",
-        );
-      } finally {
-        await recorder?.stop();
-        monitor.stop();
-        nowSpy.mockRestore();
-        startSpy.mockRestore();
-        finishSpy.mockRestore();
-        stringifySpy.mockRestore();
-        db.$client.close();
-        await rm(dataDir, { recursive: true, force: true });
-      }
-    },
-  );
+  it("serializes CPU profiles outside the server thread", async () => {
+    const db = createMigratedConnection();
+    setExperiments(db, { performanceDiagnostics: true });
+    const dataDir = await mkdtemp(join(tmpdir(), "bb-profile-attribution-"));
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const stringify = JSON.stringify;
+    const serializedProfiles: unknown[] = [];
+    const stringifySpy = vi
+      .spyOn(JSON, "stringify")
+      .mockImplementation((value, replacer, space) => {
+        if (value && Array.isArray(value.nodes)) serializedProfiles.push(value);
+        return stringify(value, replacer, space);
+      });
+    let recorder:
+      | Awaited<ReturnType<typeof startGatedPerformanceDiagnostics>>
+      | undefined;
+    try {
+      recorder = await startGatedPerformanceDiagnostics({
+        allowed: true,
+        dataDir,
+        db,
+        hub: new NotificationHub(),
+        logger,
+      });
+      await recorder.stop();
+      expect(logger.warn).not.toHaveBeenCalled();
+      expect(logger.info).toHaveBeenCalledWith(
+        expect.objectContaining({
+          path: expect.stringMatching(/\.cpuprofile$/),
+        }),
+        "Server CPU profile saved",
+      );
+      expect(serializedProfiles).toEqual([]);
+    } finally {
+      await recorder?.stop();
+      stringifySpy.mockRestore();
+      db.$client.close();
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
 });

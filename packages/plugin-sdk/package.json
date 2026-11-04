@@ -1,6 +1,6 @@
 {
   "name": "@get-bb/plugin-sdk",
-  "version": "0.6.33",
+  "version": "0.6.123",
   "homepage": "https://github.com/get-bb/bb#readme",
   "bugs": {
     "url": "https://github.com/get-bb/bb/issues"
@@ -44,6 +44,12 @@
       "import": "./dist/provider-bridge-acp.js",
       "default": "./dist/provider-bridge-acp.js"
     },
+    "./provider-bridge/acp-next": {
+      "source": "./src/provider-bridge-acp-next.ts",
+      "types": "./bundled-types/bb-plugin-sdk-provider-bridge-acp-next.d.ts",
+      "import": "./dist/provider-bridge-acp-next.js",
+      "default": "./dist/provider-bridge-acp-next.js"
+    },
     "./environment-provider": {
       "source": "./src/environment-provider.ts",
       "types": "./bundled-types/bb-plugin-sdk-environment-provider.d.ts",
@@ -86,6 +92,12 @@
       "import": "./dist/internal/composer-view.js",
       "default": "./dist/internal/composer-view.js"
     },
+    "./internal/thread-status": {
+      "source": "./src/internal/thread-status.ts",
+      "types": "./bundled-types/bb-plugin-sdk-internal-thread-status.d.ts",
+      "import": "./dist/internal/thread-status.js",
+      "default": "./dist/internal/thread-status.js"
+    },
     "./internal/file-navigation-validation": {
       "source": "./src/internal/file-navigation-validation.ts",
       "types": "./bundled-types/bb-plugin-sdk-internal-file-navigation-validation.d.ts",
@@ -121,19 +133,38 @@
       "types": "./bundled-types/bb-plugin-sdk-testing-host.d.ts",
       "import": "./dist/testing/host.js",
       "default": "./dist/testing/host.js"
+    },
+    "./internal/rpc-tags": {
+      "source": "./src/internal/rpc-tags.ts",
+      "types": "./bundled-types/bb-plugin-sdk-internal-rpc-tags.d.ts",
+      "import": "./dist/internal/rpc-tags.js",
+      "default": "./dist/internal/rpc-tags.js"
+    },
+    "./internal/rpc-query-host": {
+      "source": "./src/internal/rpc-query-host.ts",
+      "types": "./bundled-types/bb-plugin-sdk-internal-rpc-query-host.d.ts",
+      "import": "./dist/internal/rpc-query-host.js",
+      "default": "./dist/internal/rpc-query-host.js"
+    },
+    "./process": {
+      "source": "./src/process.ts",
+      "types": "./bundled-types/bb-plugin-sdk-process.d.ts",
+      "import": "./dist/process.js",
+      "default": "./dist/process.js"
     }
   },
   "types": "./bundled-types/bb-plugin-sdk.d.ts",
   "scripts": {
     "build": "node scripts/build-runtime.mjs",
     "build:runtime": "node scripts/build-runtime.mjs",
-    "build:types": "node scripts/build-bundled-dts.mjs",
+    "build:types": "node --max-semi-space-size=128 --max-old-space-size=4096 scripts/build-bundled-dts.mjs",
     "clean": "rimraf bundled-types dist tsconfig.tsbuildinfo",
-    "prepack": "node scripts/build-bundled-dts.mjs && node scripts/build-runtime.mjs",
+    "prepack": "node --max-semi-space-size=128 --max-old-space-size=4096 scripts/build-bundled-dts.mjs && node scripts/build-runtime.mjs",
     "test": "vitest run --config vitest.config.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsrs --noEmit"
   },
   "dependencies": {
+    "@tanstack/react-query": "^5.62.0",
     "cross-spawn": "^7.0.6",
     "zod": "^4.6.5"
   },
@@ -144,6 +175,7 @@
     "@bb/provider-bridge-protocol": "workspace:*",
     "@bb/sdk": "workspace:*",
     "@bb/server-contract": "workspace:*",
+    "@bb/skill-index": "workspace:*",
     "@bb/tsconfig": "workspace:*",
     "@testing-library/react": "^16.3.2",
     "@types/better-sqlite3": "^7.6.12",
@@ -158,9 +190,10 @@
     "react-dom": "^19.0.0",
     "rollup": "^4.62.2",
     "rollup-plugin-dts": "^6.4.1",
+    "tsrs": "0.18.0-ts7.1.0-dev.20260929",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "typescript-7": "npm:typescript@^7.0.2",
-    "vitest": "^4.1.1"
+    "vitest": "^4.1.1",
+    "@bb/query-tags": "workspace:*"
   },
   "peerDependencies": {
     "@testing-library/react": "^16.3.2",

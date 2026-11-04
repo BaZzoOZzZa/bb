@@ -31,6 +31,7 @@ export const hostDirectoryListingSchema = z.object({
   directory: z.string(),
   parent: z.string().nullable(),
   entries: z.array(hostDirectoryEntrySchema),
+  roots: z.array(z.string()),
 });
 export type HostDirectoryListing = z.infer<typeof hostDirectoryListingSchema>;
 
@@ -149,6 +150,13 @@ export type HostPickFolderRequest = z.infer<typeof hostPickFolderRequestSchema>;
 
 export type HostPickFolderResponse = PickFolderResponse;
 
+export const hostProviderCliStatusQuerySchema = z.object({
+  refresh: z.enum(["true", "false"]).optional(),
+});
+export type HostProviderCliStatusQuery = z.input<
+  typeof hostProviderCliStatusQuerySchema
+>;
+
 export type HostProviderCliStatusResponse = ProviderCliStatusResponse;
 
 export const hostProviderCliInstallRequestSchema =
@@ -163,3 +171,8 @@ export const hostListQuerySchema = z.object({
   type: hostTypeSchema.optional(),
 });
 export type HostListQuery = z.input<typeof hostListQuerySchema>;
+
+export const hostDeleteQuerySchema = z.object({
+  force: z.enum(["true", "false"]).optional(),
+});
+export type HostDeleteQuery = z.input<typeof hostDeleteQuerySchema>;

@@ -110,7 +110,7 @@ describe("provider gating", () => {
       properties: {
         questions: {
           minItems: 1,
-          maxItems: 4,
+          maxItems: 10,
           items: {
             additionalProperties: false,
             required: ["question", "header", "options"],
@@ -258,6 +258,27 @@ describe("asking a question", () => {
     });
   });
 
+  it("asks seven questions in one card (#3264)", async () => {
+    const host = createHost();
+    const seven = Array.from({ length: 7 }, (_, index) => ({
+      ...questions[0]!,
+      question: `Decision ${index + 1}?`,
+      header: `D${index + 1}`,
+    }));
+    void host.harness.callAgentTool(TOOL_NAME, { questions: seven });
+
+    await vi.waitFor(() =>
+      expect(host.harness.pendingInteractions).toHaveLength(1),
+    );
+    const pending = host.harness.pendingInteractions[0]!;
+    expect(pending.title).toBe("7 questions");
+    expect(
+      (pending.payload as InteractionPayload).questions.map(
+        (question) => question.shortLabel,
+      ),
+    ).toEqual(["D1", "D2", "D3", "D4", "D5", "D6", "D7"]);
+  });
+
   it("keeps a question open for the configured timeout", async () => {
     const host = createHost();
     const first = host.harness.callAgentTool(TOOL_NAME, { questions });
@@ -308,20 +329,18 @@ describe("asking a question", () => {
     expect(await resultText(result)).toContain("no answers");
   });
 
-  it("explains the collision when a second question races the first", async () => {
+  it("returns the reason when the question cannot be shown", async () => {
     const host = createFakePluginHost({ pluginId: "ask-user-question" });
     host.bb.ui.requestInput = () =>
-      Promise.reject(
-        new Error("Thread thr-test is already awaiting user interaction"),
-      );
+      Promise.reject(new Error("Thread does not exist"));
     plugin(host.bb as unknown as Parameters<typeof plugin>[0]);
 
     const result = await host.harness.callAgentTool(TOOL_NAME, { questions });
 
     expect(result).toMatchObject({ isError: true });
     const text = await resultText(result);
-    expect(text).toContain("already awaiting user interaction");
-    expect(text).toContain("Only one prompt can await the user at a time");
+    expect(text).toContain("Thread does not exist");
+    expect(text).toContain("Continue with your best judgement");
   });
 
   it("rejects oversized previews before opening an interaction", async () => {

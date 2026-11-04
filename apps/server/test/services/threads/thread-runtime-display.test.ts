@@ -4,7 +4,6 @@ import { describe, expect, it } from "vitest";
 import {
   appendStoredThreadEvent,
   closeSession,
-  createConnection,
   createEnvironment,
   createProject,
   createQueuedThreadMessage,
@@ -12,7 +11,6 @@ import {
   hostDaemonSessions,
   listQueuedThreadMessages,
   listThreadsWithPendingInteractionState,
-  migrate,
   noopNotifier,
   openSession,
   setQueuedThreadMessageFailureReason,
@@ -20,6 +18,7 @@ import {
   type DbConnection,
   type ThreadWithPendingInteractionState,
 } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import {
   formatClientTurnRequestIdSuffix,
   threadScope,
@@ -126,8 +125,7 @@ function turnRequestData({
 }
 
 function setup(): SetupResult {
-  const db = createConnection(":memory:");
-  migrate(db);
+  const db = createMigratedConnection();
   const hub = new NotificationHub();
   const host = upsertHost(db, noopNotifier, {
     id: "host-runtime-display",
@@ -231,6 +229,7 @@ function createThreadListEntry(
     modelOverride: null,
     reasoningLevelOverride: null,
     storageDeletedAt: null,
+    statusChangedAt: args.thread.updatedAt,
     environmentBranchName: null,
     environmentPath: null,
     environmentProviderId: null,
@@ -238,8 +237,6 @@ function createThreadListEntry(
     environmentHostId: args.environmentHostId,
     environmentName: null,
     hasPendingInteraction: false,
-    // Only a `pending` thread whose first message queued carries one, and
-    // these fixtures are all threads that already started.
     startupContext: null,
   };
 }
@@ -520,9 +517,6 @@ describe("thread runtime display", () => {
     const waiting = createThreadWithEnvironment({ db, hostId, status: "idle" });
     const failed = createThreadWithEnvironment({ db, hostId, status: "idle" });
 
-    // The failed thread holds BOTH a healthy row and a failed one, which is the
-    // case the precedence rule exists for: a thread that queued two messages
-    // and only the first one blew up must not read as merely waiting.
     for (const { thread, count } of [
       { thread: waiting.thread, count: 1 },
       { thread: failed.thread, count: 2 },

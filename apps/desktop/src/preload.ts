@@ -1,3 +1,9 @@
+import {
+  bbDesktopServerChoicesSchema,
+  MACOS_TRAFFIC_LIGHT_INSET_PX,
+  MACOS_TRAFFIC_LIGHT_TOP_INSET_PX,
+  type BbDesktopServerChoice,
+} from "@bb/desktop-contract";
 import { contextBridge, ipcRenderer, webFrame } from "electron";
 import { appCommandIdSchema, type AppCommandId } from "@bb/domain";
 import {
@@ -33,6 +39,7 @@ import {
   type BbDesktopBrowserFocusHandler,
   type BbDesktopBrowserSnapshotHandler,
   type BbDesktopBrowserStateHandler,
+  type BbDesktopBrowserState,
   type BbDesktopBrowserUnsubscribe,
   type BbDesktopBrowserViewBounds,
   type BbDesktopCloseWindowRequestHandler,
@@ -51,7 +58,9 @@ import {
   BB_DESKTOP_INFO_CHANGED_CHANNEL,
   BB_DESKTOP_INSTALL_UPDATE_CHANNEL,
   BB_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL,
+  BB_DESKTOP_OPEN_APPLICATION_URL_CHANNEL,
   BB_DESKTOP_SET_THEME_CHANNEL,
+  BB_DESKTOP_ZOOM_CHANGED_CHANNEL,
   BB_DESKTOP_ZOOM_COMMAND_CHANNEL,
 } from "./desktop-update-ipc.js";
 import {
@@ -62,6 +71,8 @@ import {
   BB_DESKTOP_BROWSER_RELEASE_CONTROL_CHANNEL,
   BB_DESKTOP_BROWSER_REVEAL_CHANNEL,
   BB_DESKTOP_BROWSER_DETACH_CHANNEL,
+  BB_DESKTOP_BROWSER_LIST_THREADS_WITH_TABS_CHANNEL,
+  BB_DESKTOP_BROWSER_SET_THREAD_DISCARDED_CHANNEL,
   BB_DESKTOP_BROWSER_FOCUS_CHANNEL,
   BB_DESKTOP_BROWSER_FOCUSED_CHANNEL,
   BB_DESKTOP_BROWSER_FIND_IN_PAGE_CHANNEL,
@@ -86,6 +97,9 @@ import {
   BB_DESKTOP_BROWSER_PAGE_MESSAGE_CHANNEL,
 } from "./desktop-browser-ipc.js";
 import {
+  BB_DESKTOP_GET_SERVER_CHOICES_CHANNEL,
+  BB_DESKTOP_SERVER_CHOICES_CHANGED_CHANNEL,
+  BB_DESKTOP_SELECT_SERVER_CHANNEL,
   BB_DESKTOP_APP_COMMAND_CHANNEL,
   BB_DESKTOP_OPEN_WINDOW_FIND_CHANNEL,
   BB_DESKTOP_RELOAD_WINDOW_CHANNEL,
@@ -93,6 +107,7 @@ import {
   BB_DESKTOP_CLOSE_WINDOW_REQUEST_CHANNEL,
   BB_DESKTOP_CLOSE_WINDOW_RESPONSE_CHANNEL,
   BB_DESKTOP_FOCUS_WINDOW_CHANNEL,
+  BB_DESKTOP_SET_ATTENTION_THREADS_CHANNEL,
   BB_DESKTOP_GET_WINDOW_STATE_CHANNEL,
   BB_DESKTOP_OPEN_NEW_TAB_CHANNEL,
   BB_DESKTOP_OPEN_DATA_DIRECTORY_CHANNEL,
@@ -125,6 +140,9 @@ function createInitialDesktopWindowState(): BbDesktopWindowState {
   };
 }
 
+const serverChoiceListeners = new Set<
+  (choices: BbDesktopServerChoice[]) => void
+>();
 const listeners = new Set<BbDesktopInfoChangeHandler>();
 const appCommandListeners = new Set<BbDesktopAppCommandHandler>();
 const windowStateListeners = new Set<BbDesktopWindowStateChangeHandler>();
@@ -194,6 +212,15 @@ async function invokeInstallUpdate(): Promise<void> {
 }
 
 const browserStateListeners = new Set<BbDesktopBrowserStateHandler>();
+const browserStates = new Map<string, BbDesktopBrowserState>();
+browserStateListeners.add((state) => {
+  browserStates.delete(state.tabId);
+  browserStates.set(state.tabId, state);
+  if (browserStates.size > 100) {
+    const oldest = browserStates.keys().next().value;
+    if (oldest !== undefined) browserStates.delete(oldest);
+  }
+});
 const browserControlListeners = new Set<
   (state: BbDesktopBrowserControlState) => void
 >();
@@ -214,12 +241,18 @@ const openNewTabListeners = new Set<BbDesktopOpenNewTabHandler>();
 const zoomListeners = new Set<BbDesktopZoomChangeHandler>();
 let lastZoomFactor = webFrame.getZoomFactor();
 
+function publishZoomFactor(factor: number): void {
+  document.documentElement.style.setProperty("--bb-zoom", String(factor));
+  ipcRenderer.send(BB_DESKTOP_ZOOM_CHANGED_CHANNEL);
+}
+
 function notifyZoomChangeIfChanged(): void {
   const zoomFactor = webFrame.getZoomFactor();
   if (zoomFactor === lastZoomFactor) {
     return;
   }
   lastZoomFactor = zoomFactor;
+  publishZoomFactor(zoomFactor);
   for (const listener of zoomListeners) {
     listener(zoomFactor);
   }
@@ -230,6 +263,12 @@ function addListener<T>(listeners: Set<T>, listener: T): () => void {
   return () => {
     listeners.delete(listener);
   };
+}
+
+async function listServerChoices(): Promise<BbDesktopServerChoice[]> {
+  return bbDesktopServerChoicesSchema.parse(
+    await ipcRenderer.invoke(BB_DESKTOP_GET_SERVER_CHOICES_CHANNEL),
+  );
 }
 
 function forwardParsed<T>(
@@ -307,6 +346,18 @@ const bbBrowserApi: BbDesktopBrowserApi = {
   detach(tabId): void {
     ipcRenderer.send(BB_DESKTOP_BROWSER_DETACH_CHANNEL, { tabId });
   },
+  setThreadDiscarded(request): void {
+    ipcRenderer.send(BB_DESKTOP_BROWSER_SET_THREAD_DISCARDED_CHANNEL, request);
+  },
+  async listThreadIdsWithTabs() {
+    return z
+      .array(z.string().min(1))
+      .parse(
+        await ipcRenderer.invoke(
+          BB_DESKTOP_BROWSER_LIST_THREADS_WITH_TABS_CHANNEL,
+        ),
+      );
+  },
   navigate(request): void {
     ipcRenderer.send(BB_DESKTOP_BROWSER_NAVIGATE_CHANNEL, request);
   },
@@ -341,7 +392,9 @@ const bbBrowserApi: BbDesktopBrowserApi = {
     );
   },
   onState(listener): BbDesktopBrowserUnsubscribe {
-    return addListener(browserStateListeners, listener);
+    const unsubscribe = addListener(browserStateListeners, listener);
+    for (const state of browserStates.values()) listener(state);
+    return unsubscribe;
   },
   onOpenTab(listener): BbDesktopBrowserUnsubscribe {
     return addListener(browserOpenTabListeners, listener);
@@ -386,6 +439,14 @@ const bbBrowserApi: BbDesktopBrowserApi = {
 
 const bbDesktopApi: BbDesktopApi = {
   browser: bbBrowserApi,
+  getServerChoices: listServerChoices,
+  listServerChoices,
+  onServerChoicesChange(listener) {
+    return addListener(serverChoiceListeners, listener);
+  },
+  selectServer(id) {
+    ipcRenderer.send(BB_DESKTOP_SELECT_SERVER_CHANNEL, id);
+  },
   get lastCheckedAt() {
     return currentInfo.lastCheckedAt;
   },
@@ -395,6 +456,8 @@ const bbDesktopApi: BbDesktopApi = {
   get pendingVersion() {
     return currentInfo.pendingVersion;
   },
+  macosTrafficLightInset: MACOS_TRAFFIC_LIGHT_INSET_PX,
+  macosTrafficLightTopInset: MACOS_TRAFFIC_LIGHT_TOP_INSET_PX,
   platform: resolveBbDesktopPlatform(process.platform),
   get serverDaemonLogsAvailable() {
     return currentInfo.serverDaemonLogsAvailable;
@@ -411,6 +474,9 @@ const bbDesktopApi: BbDesktopApi = {
   },
   getInfo() {
     return invokeDesktopInfo(BB_DESKTOP_GET_INFO_CHANNEL);
+  },
+  setAttentionThreads(threads) {
+    ipcRenderer.send(BB_DESKTOP_SET_ATTENTION_THREADS_CHANNEL, threads);
   },
   focusWindow() {
     ipcRenderer.send(BB_DESKTOP_FOCUS_WINDOW_CHANNEL);
@@ -452,6 +518,9 @@ const bbDesktopApi: BbDesktopApi = {
   async openDataDirectory(): Promise<void> {
     await ipcRenderer.invoke(BB_DESKTOP_OPEN_DATA_DIRECTORY_CHANNEL);
   },
+  async openApplicationUrl(url: string): Promise<void> {
+    await ipcRenderer.invoke(BB_DESKTOP_OPEN_APPLICATION_URL_CHANNEL, url);
+  },
   openExternalUrl(url: string): void {
     ipcRenderer.send(BB_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL, url);
   },
@@ -478,6 +547,12 @@ const bbDesktopApi: BbDesktopApi = {
     await ipcRenderer.invoke(BB_DESKTOP_WRITE_CLIPBOARD_CHANNEL, content);
   },
 };
+
+forwardParsed(
+  BB_DESKTOP_SERVER_CHOICES_CHANGED_CHANNEL,
+  bbDesktopServerChoicesSchema,
+  serverChoiceListeners,
+);
 
 ipcRenderer.on(BB_DESKTOP_INFO_CHANGED_CHANNEL, (_event, payload: unknown) => {
   applyDesktopInfoPayload(payload);
@@ -574,6 +649,7 @@ forwardParsed(
 if (typeof window !== "undefined" && typeof document !== "undefined") {
   window.addEventListener("resize", notifyZoomChangeIfChanged);
   window.addEventListener("DOMContentLoaded", () => {
+    publishZoomFactor(webFrame.getZoomFactor());
     for (const button of document.querySelectorAll<HTMLElement>(
       "[data-startup-action]",
     )) {

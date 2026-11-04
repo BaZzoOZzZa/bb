@@ -15,60 +15,106 @@ Read the installed SDK declarations for the exact current signatures.
 - `experimental_FileLink`
 - `UrlLink`
 - `experimental_NewThreadComposer`
-- `experimental_VoiceInputTextarea` — a controlled textarea with bb's voice
-  input
+- `experimental_VoiceInputTextarea`
 - `experimental_ProviderModelPicker`
 - `experimental_PermissionModePicker`
-- `experimental_BranchPicker` — the host's branch picker with its options
-  loading, for an environment provider's inputs control
-- `experimental_useBranches` — searchable local and remote branch lists with
-  host-backed refresh for a project source
-- `experimental_useCheckoutState` — checkout facts for composing a plugin's
-  own checkout branch control with `experimental_useBranches`
+- `experimental_BranchPicker`
+- `experimental_useBranches`
+- `experimental_useCheckoutState`
 - `experimental_SourceCode`
+- `experimental_FilePreview`
 - `experimental_Diff`
+- `experimental_InfoSection`
+- `experimental_DetailRow`
+- `experimental_InfoList`
+- `experimental_InfoListRow`
+- `experimental_ThreadContextCardRow`
 - `useRpc`
+- `experimental_useRpcQuery`
+- `experimental_useRpcKeyedQuery`
+- `experimental_useRpcMutation`
+- `experimental_useRpcRefresh`
 - `useRealtime`
 - `useRealtimeConnectionState`
 - `useSettings`
+- `experimental_useExperiment`
+- `experimental_useThreadContextKind`
 - `useBbContext`
-- `experimental_usePluginId` — this plugin's id, for keying browser-side
-  state such as localStorage entries
-- `experimental_useQuestionFormHost` — bb's answer shortcuts inside a
-  `pendingInteraction` form
+- `experimental_usePluginId`
+- `experimental_useQuestionFormHost`
 - `useBbNavigate`
+- `experimental_useCanOpenFileExternally`
+- `experimental_useTabVisible`
 - `experimental_useAppPanel`
+- `experimental_usePanelTabs`
+- `experimental_PanelTabIcon`
 - `experimental_useFixedTabTarget`
 - `useComposer`
 - `useComposers`
-- `useComposerView` — deprecated, runtime-only for older plugins; use `useComposer`
+- `experimental_useComposerRenderer`
+- `experimental_useThreadTitleDisplayText`
+- `experimental_useComposerContributions`
+- `experimental_useComposerMentionSearch`
+- `experimental_useComposerCommandSearch`
+- `experimental_ComposerRoot`
+- `experimental_VoiceInputButton`
+- `experimental_VoiceRecordingBar`
+- `experimental_FailedVoiceRecordings`
+- `experimental_ShortcutHint`
+- `experimental_ImageLightbox`
+- `experimental_PromptMentionIcon`
+- `experimental_describePromptMention`
+- `experimental_promptMentionClipboardAttributes`
+- `experimental_readPromptMentionClipboard`
+- `experimental_PluginIcon`
+- `experimental_ThreadTitleText`
+- `useComposerView`
 - `experimental_useSidebarThreads`
 - `experimental_useSidebarThreadActions`
-- `experimental_useSidebarThreadPullRequest`
+- `experimental_useArchiveEnvironmentThreads`
+- `experimental_useThreadActions`
+- `experimental_useThreadActionRegistrations`
+- `experimental_ThreadActionsMenu`
+- `experimental_ThreadActionsContextMenu`
+- `experimental_THREAD_ACTION_GROUPS`
+- `experimental_THREAD_CONTEXT_SEGMENT_GROUPS`
+- `experimental_THREAD_INFO_ROW_GROUPS`
+- `experimental_THREAD_INFO_SECTION_GROUPS`
 - `experimental_useSidebarThreadSplit`
-- `useSidebarThreadDraft` — whether the composer holds an unsent draft for
-  one thread, for the pencil glyph bb's row paints
-- `useSidebarThreadDraftIds` — every thread id with an unsent draft, for
-  collapsed-group rollups
-- `useSidebarThreadRowStatus` — the row status another plugin's app-wide
-  script set on a thread, or null
-- `useSidebarThreadRowStatuses` — every row status by thread id, for
-  collapsed-group rollups
-- `useSidebarSplitLayout` — the whole split layout with the thread each pane
-  shows, or null when nothing is split
-- `useSidebarThreadShortcut` — the jump shortcut assigned to a row while the
-  app command modifier is held, or null
-- `ThreadTitle` — a thread's display title with its `@project:`, `@section:`,
-  and `@thread:` mentions rendered as bb's chips
-- `useEnvironmentProviders` — bb's environment provider catalog, for naming
-  and drawing the environment a thread runs in
-- `useSdk` — bb's public API client bound to this plugin, the same areas the
-  `bb` CLI and the backend `bb.sdk` expose
+- `experimental_useSidebarNavigation` — the sidebar navigation items in the
+  user's saved order, the active item, Home state, and host actions to
+  activate, hide, reorder, and customize them
+- `experimental_useSidebarNavigationSplit` — drag-to-split support for one
+  navigation item
+- `experimental_SidebarNavigationIcon` — bb's artwork for a navigation item's
+  icon, including plugin branding
+- `useSidebarThreadDraft`
+- `useSidebarThreadDraftIds`
+- `useSidebarThreadRowStatus`
+- `useSidebarThreadRowStatuses`
+- `useSidebarSplitLayout`
+- `useSidebarThreadShortcut`
+- `ThreadTitle`
+- `experimental_ThreadStatusGlyph`
+- `experimental_resolveThreadStatus`
+- `experimental_ThreadRowMetadata`
+- `useEnvironmentProviders`
+- `useSdk`
 - `experimental_useProviders`
 - `experimental_useCodeTheme`
+- `experimental_getApplicationLinkApprovals`
+- `experimental_revokeApplicationLinkApproval`
+- `experimental_useServers`
 - `experimental_copyToClipboard`
+- `experimental_saveFile`
 
 ## Type exports
+
+- `ExperimentalRpcQueryState`
+- `ExperimentalRpcKeyedQueryState`
+- `ExperimentalRpcQueryOptions`
+- `ExperimentalRpcMutationOptions`, `ExperimentalRpcOptimisticCache`
+- `ExperimentalRpcMutationState`
 
 - `ExperimentalAppIcons`
 - `ExperimentalIconRegistration`
@@ -79,10 +125,10 @@ Read the installed SDK declarations for the exact current signatures.
 - `PluginSettingsSectionProps`
 - `ExperimentalAppOverlayProps`
 - `PluginNavPanelProps`
-- `PluginThreadPanelProps`
 - `PluginNewThreadPanelProps`
 - `PluginPendingInteractionView`
 - `PluginPendingInteractionProps`
+- `ExperimentalQuestionFormAction`
 - `ExperimentalQuestionFormHost`
 - `ExperimentalQuestionShortcut`
 - `BranchPickerProps`
@@ -92,16 +138,24 @@ Read the installed SDK declarations for the exact current signatures.
 - `CheckoutState`
 - `PluginEnvironmentProviderInputsChange`
 - `PluginEnvironmentProviderInputsProps`
-- `PluginEnvironmentProviderInputsRegistration` — the registration accepted by
-  `app.slots.experimental_environmentProviderInputs`
+- `PluginEnvironmentProviderInputsRegistration`
 - `PluginMachineProviderInputsChange`
 - `PluginMachineProviderInputsProps`
-- `PluginMachineProviderInputsRegistration` — the registration accepted by
-  `app.slots.experimental_machineProviderInputs`
+- `PluginMachineProviderInputsRegistration`
 - `PluginSidebarFooterActionProps`
 - `ExperimentalSidebarFooterDisclosureProps`
 - `PluginThreadListProps`
-- `PluginThreadHeaderActionProps`
+- `ExperimentalThreadInfoProps`
+- `ExperimentalThreadEnvironment`
+- `ExperimentalThreadContextSegmentInput`
+- `ExperimentalThreadContextSegmentProps`
+- `ExperimentalThreadContextSegmentReference`
+- `ExperimentalThreadRowMetadataProps`
+- `ExperimentalThreadRowMetadataLineProps`
+- `ExperimentalInfoSectionProps`
+- `ExperimentalDetailRowProps`
+- `ExperimentalInfoListProps`
+- `ExperimentalInfoListRowProps`
 - `ExperimentalPluginBrowserToolbarActionProps`
 - `ExperimentalPluginBrowserPage`
 - `ExperimentalPluginBrowserPageEvaluateOptions`
@@ -120,17 +174,17 @@ Read the installed SDK declarations for the exact current signatures.
 - `PluginMessageDirectiveMessage`
 - `PluginMessageDirectiveOpenWorkspaceFile`
 - `PluginMessageDirectiveProps`
+- `ExperimentalCodeFenceRendererProps`
 - `PluginHomepageSectionRegistration`
 - `PluginSettingsSectionRegistration`
 - `ExperimentalAppOverlayRegistration`
 - `ExperimentalFixedTabTargetContract`
 - `ExperimentalPluginFixedTabReference`
-- `PluginFixedTabRegistration`
-- `PluginFixedTabDeclaration`
 - `PluginNavPanelRegistration`
-- `PluginPanelActionOpenOptions`
-- `PluginThreadPanelActionContext`
-- `PluginThreadPanelActionRegistration`
+- `ExperimentalPageTitle`
+- `ExperimentalPageBreadcrumb`
+- `ExperimentalBadge`
+- `ExperimentalBadgeTone`
 - `PluginNewThreadPanelActionContext`
 - `PluginNewThreadPanelActionRegistration`
 - `PluginPendingInteractionRegistration`
@@ -146,8 +200,6 @@ Read the installed SDK declarations for the exact current signatures.
 - `PluginSidebarThreadIndicator`
 - `PluginSidebarThreadActivity`
 - `PluginSidebarThread`
-- `PluginSidebarPullRequest`
-- `PluginSidebarThreadPullRequestState`
 - `PluginSidebarProject`
 - `PluginSidebarSection`
 - `PluginSidebarThreadsState`
@@ -155,30 +207,84 @@ Read the installed SDK declarations for the exact current signatures.
 - `PluginCodeThemeTokenRule`
 - `PluginCodeThemeData`
 - `PluginCodeThemeState`
+- `ExperimentalServer`
+- `ExperimentalServers`
 - `ExperimentalClipboardContent`
-- `PluginSidebarThreadActions`
+- `ExperimentalSaveFileRequest`
+- `ExperimentalSaveFileOutcome`
 - `PluginSidebarThreadDraftState`
 - `PluginSidebarThreadRowStatus`
 - `PluginSidebarThreadShortcut`
 - `PluginThreadTitleProps`
+- `PluginThreadStatusGlyphProps`
+- `PluginThreadStatusInput`
+- `PluginThreadStatusThread`
+- `PluginThreadStatus`
 - `PluginEnvironmentProvider`
 - `PluginEnvironmentProvidersState`
 - `PluginBoundThreadsArea`
 - `PluginBrowserBbSdk`
-- `PluginThreadHeaderActionRegistration`
+- `ExperimentalThreadContextSegmentRegistration`
+- `ExperimentalThreadInfoRowRegistration`
+- `ExperimentalThreadRowMetadataRegistration`
+- `ExperimentalThreadInfoSectionRegistration`
+- `ExperimentalThreadContextCardRowRegistration`
+- `ExperimentalThreadContextCardSectionRegistration`
+- `ExperimentalThreadContextKind`
+- `ExperimentalThreadContextCardProps`
+- `ExperimentalThreadContextCardRowProps`
+- `PluginThreadActionTarget`
+- `PluginThreadActionChoice`
+- `PluginThreadActionChoices`
+- `PluginThreadActionRunInput`
+- `PluginThreadAction`
+- `PluginThreadActionDataInput`
+- `PluginThreadActionItemInput`
+- `PluginThreadActionBulkItemInput`
+- `PluginThreadActionRegistration`
+- `PluginThreadActionPlacement`
+- `PluginBoundThreadAction`
+- `PluginThreadActionEntry`
+- `PluginThreadActionRegistrationInfo`
+- `PluginThreadActionsOptions`
+- `PluginThreadActionsInlineItem`
+- `PluginThreadActionsTriggerProps`
+- `PluginThreadActionsMenuProps`
+- `PluginThreadActionsContextMenuProps`
 - `ExperimentalPluginBrowserToolbarActionRegistration`
 - `PluginSidebarSplitPane`
 - `PluginSidebarSplitLayout`
 - `PluginSidebarThreadSplit`
+- `PluginSidebarThreadSplitOptions`
 - `PluginThreadListRegistration`
+- `ExperimentalSidebarNavigationShortcut`
+- `ExperimentalSidebarNavigationAction`
+- `ExperimentalSidebarNavigationIcon`
+- `ExperimentalSidebarNavigationItem`
+- `ExperimentalSidebarNavigationActivationOptions`
+- `ExperimentalSidebarNavigationTarget`
+- `ExperimentalSidebarNavigationActions`
+- `ExperimentalSidebarNavigationState`
+- `ExperimentalSidebarNavigationSplit`
+- `ExperimentalSidebarNavigationSplitOptions`
+- `ExperimentalSidebarNavigationIconProps`
+- `ExperimentalSidebarNavigationPlacement`
+- `ExperimentalSidebarNavigationProps`
+- `ExperimentalSidebarNavigationRegistration`
+- `ExperimentalSidebarHeaderProps`
 - `PluginFileOpenerRegistration`
 - `PluginSourceCodeRendererRegistration`
 - `PluginDiffRendererRegistration`
 - `PluginMessageDirectiveRegistration`
+- `ExperimentalCodeFenceRendererRegistration`
+- `ExperimentalCodeFenceStatus`
 - `ThreadChatMessageReference`
-- `PluginTargetedPanelActionOpenOptions`
 - `PluginMessageActionContext`
 - `PluginMessageActionRegistration`
+- `ExperimentalMessageMetadataContext`
+- `ExperimentalMessageMetadataPlacement`
+- `ExperimentalMessageMetadataProps`
+- `ExperimentalMessageMetadataRegistration`
 - `PluginAppCommands`
 - `PluginCommandContext`
 - `PluginCommandShortcut`
@@ -209,12 +315,67 @@ Read the installed SDK declarations for the exact current signatures.
 - `ComposerSendMenuItem`
 - `ComposerSubmitOptions`
 - `ComposerSelection`
+- `ExperimentalComposerProps`
+- `ExperimentalComposerRegistration`
+- `ExperimentalComposerSubmission`
+- `ExperimentalComposerAction`
+- `ExperimentalComposerSubmitOptions`
+- `ExperimentalComposerSelection`
+- `ExperimentalComposerCommandTrigger`
+- `ExperimentalComposerSearchQuery`
+- `ExperimentalComposerThreadRelation`
+- `ExperimentalComposerMentionSuggestion`
+- `ExperimentalComposerMentionSuggestionGroup`
+- `ExperimentalComposerMentionSearch`
+- `ExperimentalComposerCommandSuggestion`
+- `ExperimentalComposerCommandSuggestionGroup`
+- `ExperimentalComposerCommandSearch`
+- `ExperimentalComposerPendingUpload`
+- `ExperimentalComposerAttachments`
+- `ExperimentalComposerHistory`
+- `ExperimentalVoiceDelivery`
+- `ExperimentalFailedVoiceRecording`
+- `ExperimentalComposerVoice`
+- `ExperimentalComposerPromptAction`
+- `ExperimentalComposerInput`
+- `ExperimentalComposerThreadLinks`
+- `ExperimentalComposerClipboard`
+- `ExperimentalComposerContribution`
+- `ExperimentalComposerPlusMenuContribution`
+- `ExperimentalComposerSendMenuContribution`
+- `ExperimentalComposerPopupContribution`
+- `ExperimentalComposerDecorationSource`
+- `ExperimentalComposerEditorState`
+- `ExperimentalComposerEditor`
+- `ExperimentalComposerEditorVoice`
+- `ExperimentalComposerRootProps`
+- `ExperimentalComposerThreadLinkTarget`
+- `ExperimentalComposerThreadLink`
+- `ExperimentalDroppedThreadMention`
+- `ExperimentalShortcutPresentation`
+- `ExperimentalMessageClipboardPayload`
+- `ExperimentalComposerRendererApi`
+- `ExperimentalComposerContributions`
+- `ExperimentalComposerPopupProps`
+- `ExperimentalComposerMenuSelection`
+- `ExperimentalComposerMenuEntryProps`
+- `ExperimentalVoiceInputButtonProps`
+- `ExperimentalVoiceRecordingBarProps`
+- `ExperimentalFailedVoiceRecordingsProps`
+- `ExperimentalShortcutHintProps`
+- `ExperimentalImageLightboxProps`
+- `ExperimentalPromptMentionIconProps`
+- `ExperimentalPromptMentionPresentation`
+- `ExperimentalPromptMentionClipboardPill`
+- `ExperimentalPluginIconProps`
+- `ExperimentalThreadTitleTextProps`
 - `ComposerRichTextSpec`
 - `ComposerDraft`
 - `ComposerDraftSnapshot`
 - `ComposerDraftReplacement`
 - `ComposerAttachment`
 - `ComposerMention`
+- `ExperimentalComposerMentionTarget`
 - `ComposerInsertPart`
 - `ComposerInsertOptions`
 - `PluginComposerTextEffect`
@@ -236,10 +397,20 @@ Read the installed SDK declarations for the exact current signatures.
 - `ExperimentalFileLocation`
 - `ExperimentalFileOpenOptions`
 - `ExperimentalFileLinkProps`
-- `ExperimentalAppPanelSurface`
 - `ExperimentalFixedTabTargetState`
-- `ExperimentalOpenFixedTabOptions`
-- `ExperimentalAppPanel`
+- `ExperimentalTabRegistration`
+- `ExperimentalTabContext`
+- `ExperimentalTabReference`
+- `ExperimentalOpenTabOptions`
+- `ExperimentalTabTargetReference`
+- `ExperimentalThreadActionTabProps`
+- `ExperimentalThreadTabProps`
+- `ExperimentalThreadTabActionContext`
+- `ExperimentalPanelController`
+- `ExperimentalPanelTab`
+- `ExperimentalPanelTabDetail`
+- `ExperimentalPanelTabs`
+- `ExperimentalPanelTabIconProps`
 - `BbContext`
 - `BbNavigate`
 - `PluginSdkApp`
@@ -259,3 +430,19 @@ Read the installed SDK declarations for the exact current signatures.
 - `StandardSchemaV1InferOutput`
 - `StandardSchemaV1Issue`
 - `StandardSchemaV1Result`
+
+## Live RPC client types
+
+- `ExperimentalRpcKeyedMethod`, `ExperimentalRpcKeyedValue`
+- `experimental_PluginRpcCallError`
+
+The keyed method and row types are inferred from the `contract` option.
+Read-state and error behavior is documented in [Frontend hooks and UI](frontend-hooks-and-ui.md).
+
+## Context-scoped tabs
+
+For `app.slots.experimental_tab`, `ExperimentalTabRegistration`,
+`ExperimentalTabReference`, `ExperimentalTabContext`, and
+`experimental_useAppPanel().openTab`, see
+[Thread side-panel tabs in the Plugin Guide](https://getbb.app/plugin-guide#surface-thread-panel).
+Source upgrades are in [Tab API migration](frontend-registration.md#tab-api-migration).

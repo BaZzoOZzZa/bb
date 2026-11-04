@@ -10,10 +10,15 @@ import {
 } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
 import type { AnySQLiteColumn } from "drizzle-orm/sqlite-core";
+import {
+  queuedMessageDeliveryModeValues,
+  queuedMessageStateValues,
+} from "@bb/domain/queued-message-lifecycle";
 import { threadStatusValues } from "@bb/domain/thread-status";
 import { startedOnBehalfOfInitiatorValues } from "@bb/domain/started-on-behalf-of";
 import { threadCreateOriginValues } from "@bb/domain/thread-create-origin";
 import { threadOriginKindValues } from "@bb/domain/thread-origin-kind";
+import { threadParentNotificationsValues } from "@bb/domain/thread-parent-notifications";
 import { threadVisibilityValues } from "@bb/domain/thread-visibility";
 import type {
   EnvironmentProviderSelection,
@@ -368,6 +373,7 @@ export const pluginMarketplaces = sqliteTable("plugin_marketplaces", {
     .default("https"),
   manifestUrl: text("manifest_url").notNull(),
   sourceGitRef: text("source_git_ref"),
+  sourceGitSubdirectory: text("source_git_subdirectory"),
   sourceGitCommit: text("source_git_commit"),
   manifestJson: text("manifest_json").notNull(),
   statsJson: text("stats_json"),
@@ -612,6 +618,7 @@ export const threads = sqliteTable(
     status: text("status", { enum: threadStatusValues })
       .notNull()
       .default("starting"),
+    statusChangedAt: integer("status_changed_at").notNull().default(0),
     startupContext: text("startup_context"),
     parentThreadId: text("parent_thread_id").references(
       (): AnySQLiteColumn => threads.id,
@@ -632,6 +639,11 @@ export const threads = sqliteTable(
     visibility: text("visibility", { enum: threadVisibilityValues })
       .notNull()
       .default("visible"),
+    parentNotifications: text("parent_notifications", {
+      enum: threadParentNotificationsValues,
+    })
+      .notNull()
+      .default("auto"),
     archivedAt: integer("archived_at"),
     pinnedAt: integer("pinned_at"),
     pinSortKey: text("pin_sort_key"),
@@ -987,27 +999,14 @@ export const queuedThreadMessages = sqliteTable(
   "queued_thread_messages",
   {
     id: text("id").primaryKey(),
-    // JSON `{ kind, subject }` when this row is one of core's own system
-    // notices rather than somebody's message; NULL for every ordinary row.
-    // Owned by the server, which is the only thing that writes or reads it.
     systemNotice: text("system_notice"),
     threadId: text("thread_id")
       .notNull()
       .references(() => threads.id, { onDelete: "cascade" }),
     content: text("content").notNull(),
     senderThreadId: text("sender_thread_id"),
-    // How the dispatch this row was queued from was requested, and the plugin
-    // that requested it. On the row rather than read from the request, so a
-    // drained re-attempt decides on the same provenance its first attempt saw.
-    // Both NULL for a send, a retry, a system notice and every row written
-    // before these columns existed: only a thread's first dispatch has one.
     origin: text("origin", { enum: threadCreateOriginValues }),
     originPluginId: text("origin_plugin_id"),
-    // Set together: the thread that asked for the dispatch this row was queued
-    // from, and what it counts as. Distinct from `sender_thread_id`, which is
-    // the sender of a message to an existing thread and drives the agent
-    // message prefix — a thread-start has a requester and no message sender,
-    // so without these a drained first message reads as one the user typed.
     requestedByInitiator: text("requested_by_initiator", {
       enum: startedOnBehalfOfInitiatorValues,
     }),
@@ -1019,59 +1018,27 @@ export const queuedThreadMessages = sqliteTable(
     groupWithNext: integer("group_with_next", { mode: "boolean" })
       .notNull()
       .default(false),
-    // Epoch ms this row is scheduled to attempt dispatch. NULL means "as soon
-    // as the other waits clear", which is what an ordinary queued row is.
+    state: text("state", { enum: queuedMessageStateValues }).notNull(),
     sendAt: integer("send_at"),
-    // JSON `QueuedMessageWaitingOn`: the typed reason this row is queued.
-    // NULL for a plain queued row that is simply next in line behind the
-    // running turn — including every row written before waits were typed, for
-    // which inventing a reason would be a lie.
-    //
-    // A plugin wait's authored reason lives HERE and nowhere else. There is
-    // deliberately no `wait_reason` column: nothing queries on the reason, and
-    // every read that renders it already has the whole row in hand.
     waitingOn: text("waiting_on"),
-    // Denormalized `plugin:<id>` owner of a plugin wait, NULL otherwise.
-    // Unlike the reason, this IS queried — the orphan sweep and the
-    // per-plugin release both need "every row this plugin holds" as an
-    // indexed equality lookup, which JSON cannot serve. Written only by the
-    // same statement that writes `waiting_on`, derived from it, so the two
-    // cannot drift.
     waitHolder: text("wait_holder").$type<QueuedMessageWaitHolder>(),
-    // Why this row's last DRAIN attempt failed outright, NULL when it has not
-    // failed one. Its own column rather than a shape inside `waiting_on`
-    // because writing a wait rewrites that column wholesale on every attempt, which
-    // would erase a failure recorded there before anybody could read it. The
-    // row stays waiting on whatever it was waiting on; this only says what went
-    // wrong the last time the drain tried to send it.
     failureReason: text("failure_reason"),
-    // How many drain attempts in a row have failed, and when the next
-    // automatic one may run. Together they make a failure a bounded retry
-    // instead of a terminal state: the condition that failed a dispatch is
-    // usually the one a restart just created, so the row goes again on a
-    // widening delay and only stops when the budget is spent. `next_attempt_at`
-    // NULL beside a non-NULL `failure_reason` IS that spent budget — the row
-    // now waits for a person. A fresh, successful statement of the row's wait
-    // resets both, because the attempt that wrote it learned something newer
-    // than the failure did.
     failureCount: integer("failure_count").notNull().default(0),
     nextAttemptAt: integer("next_attempt_at"),
     payloadKind: text("payload_kind")
       .$type<QueuedMessagePayloadKind>()
       .notNull()
       .default("inline"),
-    // Set together, and only on a `retry` row: the ORIGINAL request this row
-    // re-submits, which attempt it is (2 is the first retry), and why it is
-    // being retried in the retrier's words ("Rate limited").
-    //
-    // The reason is a column of the retry rather than part of `waiting_on`
-    // because a retry can wait on the clock, on a plugin, or on nothing, and
-    // the reason outlives all three: it is a fact about the retry, not about
-    // what is currently holding it, so a re-queue that rewrites the wait must
-    // not erase it.
     retryOfTurnRequestId: text("retry_of_turn_request_id"),
     retryAttempt: integer("retry_attempt"),
     retryReason: text("retry_reason"),
+    deliveryMode: text("delivery_mode", {
+      enum: queuedMessageDeliveryModeValues,
+    })
+      .notNull()
+      .default("steer"),
+    coalesceKey: text("coalesce_key"),
+    coalesceState: text("coalesce_state"),
     claimedAt: integer("claimed_at"),
     claimToken: text("claim_token"),
     editHeldUntil: integer("edit_held_until"),
@@ -1090,18 +1057,51 @@ export const queuedThreadMessages = sqliteTable(
       table.sortKey,
       table.id,
     ),
-    // The due-scheduled sweep: "every unclaimed row whose send_at has
-    // arrived", ordered by when it came due. Partial on the two liveness
-    // predicates so the index holds only rows the sweep can actually act on.
-    index("queued_thread_messages_due_idx")
-      .on(table.sendAt, table.id)
-      .where(
-        sql`${table.sendAt} IS NOT NULL AND ${table.claimedAt} IS NULL AND ${table.claimToken} IS NULL`,
-      ),
-    // Plugin-holder lookup for the orphan sweep and per-plugin release.
+    index("queued_thread_messages_due_idx").on(
+      table.state,
+      table.sendAt,
+      table.id,
+    ),
+    index("queued_thread_messages_retry_idx").on(
+      table.state,
+      table.nextAttemptAt,
+      table.id,
+    ),
+    index("queued_thread_messages_coalesce_idx")
+      .on(table.threadId, table.coalesceKey)
+      .where(sql`${table.coalesceKey} IS NOT NULL`),
     index("queued_thread_messages_wait_holder_idx")
       .on(table.waitHolder, table.id)
       .where(sql`${table.waitHolder} IS NOT NULL`),
+    check(
+      "queued_thread_messages_state_check",
+      sql`CASE ${table.state}
+        WHEN 'claimed' THEN ${table.claimedAt} IS NOT NULL
+        WHEN 'failed_retrying' THEN ${table.claimedAt} IS NULL AND ${table.failureReason} IS NOT NULL AND ${table.nextAttemptAt} IS NOT NULL
+        WHEN 'failed_exhausted' THEN ${table.claimedAt} IS NULL AND ${table.failureReason} IS NOT NULL AND ${table.nextAttemptAt} IS NULL
+        WHEN 'scheduled' THEN ${table.claimedAt} IS NULL AND ${table.failureReason} IS NULL AND ${table.sendAt} IS NOT NULL
+        WHEN 'waiting' THEN ${table.claimedAt} IS NULL AND ${table.failureReason} IS NULL AND ${table.sendAt} IS NULL AND ${table.waitingOn} IS NOT NULL
+        WHEN 'queued' THEN ${table.claimedAt} IS NULL AND ${table.failureReason} IS NULL AND ${table.sendAt} IS NULL AND ${table.waitingOn} IS NULL
+        ELSE 0
+      END`,
+    ),
+    check(
+      "queued_thread_messages_claim_check",
+      sql`(${table.claimedAt} IS NULL) = (${table.claimToken} IS NULL)`,
+    ),
+    check(
+      "queued_thread_messages_failure_check",
+      sql`(${table.failureReason} IS NULL AND ${table.failureCount} = 0 AND ${table.nextAttemptAt} IS NULL)
+        OR (${table.failureReason} IS NOT NULL AND ${table.failureCount} > 0)`,
+    ),
+    check(
+      "queued_thread_messages_schedule_check",
+      sql`${table.sendAt} IS NULL OR ${table.waitingOn} IS NOT NULL`,
+    ),
+    check(
+      "queued_thread_messages_wait_holder_check",
+      sql`${table.waitHolder} IS (CASE WHEN json_extract(${table.waitingOn}, '$.kind') = 'plugin' THEN 'plugin:' || json_extract(${table.waitingOn}, '$.pluginId') END)`,
+    ),
   ],
 );
 export const hostDaemonSessions = sqliteTable(
@@ -1200,6 +1200,10 @@ export const terminalSessions = sqliteTable(
     index("terminal_sessions_environment_status_idx").on(
       table.environmentId,
       table.status,
+    ),
+    index("terminal_sessions_status_thread_idx").on(
+      table.status,
+      table.threadId,
     ),
     index("terminal_sessions_host_status_idx").on(table.hostId, table.status),
     index("terminal_sessions_daemon_session_idx").on(table.daemonSessionId),

@@ -8,7 +8,6 @@ import { describe, expect, it } from "vitest";
 import {
   connectAccessUrl,
   defaultSelectedRepoPaths,
-  hasNoUsableAgent,
   hasReadyAgent,
   parseSignInOutput,
   resolveAgentSetupState,
@@ -73,7 +72,7 @@ describe("resolveAgentSetupState", () => {
   it("shows the account and plan for a ready agent, even while a stale install job lingers", () => {
     expect(
       resolveAgentSetupState({
-        health: health({ accountEmail: "a@b.dev", planLabel: "Max (20x)" }),
+        health: health({ accountEmail: "a@b.dev", planLabel: "Ultra" }),
         cliStatus: cliStatus(),
         installing: true,
         installFailure: "old failure",
@@ -81,7 +80,7 @@ describe("resolveAgentSetupState", () => {
         signInFailed: true,
         installInfoPending: true,
       }),
-    ).toEqual({ status: "ready", detail: "a@b.dev · Max (20x)" });
+    ).toEqual({ status: "ready", detail: "a@b.dev · Ultra" });
     expect(
       resolveAgentSetupState({
         health: health(),
@@ -261,16 +260,10 @@ describe("resolveSignInCommand", () => {
 });
 
 describe("agent readiness summaries", () => {
-  it("only reports no usable agent when every agent is definitely unusable", () => {
+  it("reports readiness only when an agent is ready", () => {
     const signedOut = health({ status: "unauthenticated" });
-    const missing = health({ providerId: "codex", status: "not_installed" });
     const unknown = health({ providerId: "pi", status: "unknown" });
 
-    expect(hasNoUsableAgent([signedOut, missing])).toBe(true);
-    expect(hasNoUsableAgent([signedOut, unknown])).toBe(false);
-    expect(hasNoUsableAgent([signedOut, health()])).toBe(false);
-    expect(hasNoUsableAgent([])).toBe(false);
-    expect(hasNoUsableAgent(undefined)).toBe(false);
     expect(hasReadyAgent([signedOut, health()])).toBe(true);
     expect(hasReadyAgent([signedOut, unknown])).toBe(false);
     expect(hasReadyAgent(undefined)).toBe(false);

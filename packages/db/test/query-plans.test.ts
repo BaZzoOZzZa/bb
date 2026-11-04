@@ -5,14 +5,18 @@ import {
   releaseFinishedEnvironmentPreparationOwners,
 } from "../src/data/environments.js";
 import { describe, expect, it } from "vitest";
-import { threadScope, turnScope } from "@bb/domain";
 import {
-  createConnection,
+  encodeClientTurnRequestIdNumber,
+  threadScope,
+  turnScope,
+  type ClientTurnRequestId,
+} from "@bb/domain";
+import {
   type DbConnection,
   type SlowDbQueryLogger,
   type SlowDbQueryLogFields,
 } from "../src/connection.js";
-import { migrate } from "../src/migrate.js";
+import { createMigratedConnection } from "../src/testing.js";
 import { noopNotifier } from "../src/notifier.js";
 import {
   createPendingInteraction,
@@ -23,15 +27,21 @@ import {
   getFirstParentedTimelineBoundarySequence,
   getTimelineGroupingContextChangesInRange,
   hasStoredSpawnAgentToolCall,
+  hasStoredTerminalClientTurnRequestEvent,
   listStoredEventRowsInSequenceRange,
   getLastStoredProviderThreadId,
   insertEvents,
+  isStoredTurnProviderCompactionRunning,
   listActiveBackgroundTaskCountsByThreadIds,
   listItemEventSpansByItems,
+  listLatestBackgroundTaskStateRowsByItemIds,
   listOpenTurnInputAcceptedRowsByThreadIds,
   listLatestThreadStateEventRowsByThreadIds,
   listLatestOpenBackgroundTaskStateRowsForThread,
+  listOpenBackgroundTaskItemRowsForHost,
+  listOpenBackgroundTaskItemRowsForThread,
   listStoredConversationOutlineEventRows,
+  listStoredDelegatingItemRowsByItemIds,
   listStoredEventRows,
   listStoredEventRowsByParentToolCallIds,
   listStoredTurnCompletedKeys,
@@ -53,6 +63,7 @@ import { replaceStoredProviderModelCatalog } from "../src/data/provider-model-ca
 import { openSession } from "../src/data/sessions.js";
 import {
   listDueScheduledQueuedThreadMessages,
+  listRetryableFailedQueuedThreadMessages,
   listQueuedThreadMessagesByWaitHolder,
 } from "../src/data/queued-thread-messages.js";
 import { listEnvironments } from "../src/data/environments.js";
@@ -64,6 +75,10 @@ import {
   listArchivedThreadsPendingTeardown,
   listThreadsWithPendingInteractionState,
 } from "../src/data/threads.js";
+import {
+  countTerminalSessions,
+  listTerminalSessions,
+} from "../src/data/terminal-sessions.js";
 
 type SqliteParameter = string | number | bigint | Buffer | null;
 type LoggedSqlPredicate = (fields: SlowDbQueryLogFields) => boolean;
@@ -135,11 +150,10 @@ class CapturingSlowQueryLogger implements SlowDbQueryLogger {
 
 function setup(): TestDb {
   const logger = new CapturingSlowQueryLogger();
-  const db = createConnection(":memory:", {
+  const db = createMigratedConnection({
     slowQueryLogger: logger,
     slowQueryThresholdMs: 0,
   });
-  migrate(db);
   const host = upsertHost(db, noopNotifier, {
     name: "query-plan-host",
   });
@@ -241,6 +255,12 @@ function assertEmittedQueryPlanUsesIndex(
     details.includes(`USING INDEX ${args.indexName}`) ||
       details.includes(`USING COVERING INDEX ${args.indexName}`),
   ).toBe(true);
+}
+
+function expectNoThreadOnlyEventSeek(details: string): void {
+  expect(details).not.toMatch(
+    /USING (?:COVERING )?INDEX events_\w+ \(thread_id=\?\)$/mu,
+  );
 }
 
 describe("slow query index plans", () => {
@@ -371,11 +391,7 @@ describe("slow query index plans", () => {
     },
   );
 
-  // Both queue indexes are PARTIAL. A partial index is only usable when the
-  // query repeats its WHERE clause, so a refactor that drops one liveness
-  // predicate from the query — or adds one to the index — silently degrades
-  // the sweep to a full table scan. Nothing else would notice.
-  it("finds due scheduled queued messages through the partial due index", () => {
+  it("finds due scheduled queued messages through the state due index", () => {
     const { db } = setup();
 
     const captured = captureStatements(db, () => {
@@ -388,6 +404,24 @@ describe("slow query index plans", () => {
       sql: captured[0]!.sql,
     });
     expect(details).toMatch(/USING INDEX queued_thread_messages_due_idx/u);
+    expect(details).not.toMatch(/SCAN queued_thread_messages/u);
+
+    db.$client.close();
+  });
+
+  it("finds retryable failed queued messages through the state retry index", () => {
+    const { db } = setup();
+
+    const captured = captureStatements(db, () => {
+      expect(listRetryableFailedQueuedThreadMessages(db, 1_000)).toEqual([]);
+    });
+    expect(captured).toHaveLength(1);
+    const details = queryPlanDetails({
+      db,
+      params: captured[0]!.params,
+      sql: captured[0]!.sql,
+    });
+    expect(details).toMatch(/USING INDEX queued_thread_messages_retry_idx/u);
     expect(details).not.toMatch(/SCAN queued_thread_messages/u);
 
     db.$client.close();
@@ -742,6 +776,297 @@ describe("slow query index plans", () => {
     db.$client.close();
   });
 
+  it("seeks each missing delegating parent through the thread-and-item index", () => {
+    const { db, thread } = setup();
+    const lifecycle = [
+      ["tool-a", "toolCall", "item/started"],
+      ["delegation-b", "delegation", "item/started"],
+      ["command-c", "commandExecution", "item/started"],
+      ["tool-a", "toolCall", "item/completed"],
+      ["command-c", "commandExecution", "item/completed"],
+      ["delegation-b", "delegation", "item/completed"],
+    ] as const;
+    insertEvents(
+      db,
+      noopNotifier,
+      lifecycle.map(([itemId, itemKind, type], index) => ({
+        threadId: thread.id,
+        sequence: index + 1,
+        type,
+        scope: threadScope(),
+        itemId,
+        itemKind,
+        parentToolCallId: null,
+        data: JSON.stringify({ item: { id: itemId, type: itemKind } }),
+      })),
+    );
+    const delegatingRows = listStoredEventRowsInSequenceRange(db, {
+      afterSequence: 0,
+      limit: lifecycle.length,
+      maxInlineOutputChars: 32_000,
+      threadId: thread.id,
+      throughSequence: lifecycle.length,
+    }).filter((row) => row.itemKind !== "commandExecution");
+
+    const [query] = captureStatements(db, () => {
+      expect(
+        listStoredDelegatingItemRowsByItemIds(db, {
+          itemIds: ["delegation-b", "command-c", "tool-a"],
+          maxInlineOutputChars: 32_000,
+          threadId: thread.id,
+        }),
+      ).toEqual(delegatingRows);
+    });
+    if (!query) {
+      throw new Error("Expected the delegating item lookup SQL");
+    }
+    expect(queryPlanDetails({ db, ...query })).toContain(
+      "SEARCH events USING INDEX events_delegating_item_lookup_idx (thread_id=? AND item_id=?)",
+    );
+
+    db.$client.close();
+  });
+
+  it("seeks latest background-task and delegation state by item", () => {
+    const { db, thread } = setup();
+    const lifecycle = [
+      ["bg-a", "backgroundTask", "item/started"],
+      ["delegation-b", "delegation", "item/started"],
+      ["bg-a", "backgroundTask", "item/backgroundTask/progress"],
+      ["delegation-b", "delegation", "item/delegation/progress"],
+      ["command-c", "commandExecution", "item/started"],
+      ["bg-a", "backgroundTask", "item/backgroundTask/completed"],
+      ["delegation-b", "delegation", "item/delegation/completed"],
+    ] as const;
+    insertEvents(
+      db,
+      noopNotifier,
+      lifecycle.map(([itemId, itemKind, type], index) => ({
+        threadId: thread.id,
+        sequence: index + 1,
+        type,
+        scope: threadScope(),
+        itemId,
+        itemKind,
+        parentToolCallId: null,
+        data: JSON.stringify({ item: { id: itemId, type: itemKind } }),
+      })),
+    );
+
+    const lookup = (beforeSequence?: number) =>
+      listLatestBackgroundTaskStateRowsByItemIds(db, {
+        beforeSequence,
+        itemIds: ["delegation-b", "command-c", "bg-a"],
+        threadId: thread.id,
+      }).map((row) => [row.itemId, row.type]);
+    const [query] = captureStatements(db, () => {
+      expect(lookup()).toEqual([
+        ["bg-a", "item/backgroundTask/completed"],
+        ["delegation-b", "item/delegation/completed"],
+      ]);
+    });
+    expect(lookup(6)).toEqual([
+      ["bg-a", "item/backgroundTask/progress"],
+      ["delegation-b", "item/delegation/progress"],
+    ]);
+    if (!query) {
+      throw new Error("Expected the background-task state lookup SQL");
+    }
+    const details = queryPlanDetails({ db, ...query });
+    expect(details).toContain(
+      "SEARCH events USING COVERING INDEX events_background_task_thread_type_item_sequence_idx (thread_id=? AND type=? AND item_id=?)",
+    );
+    expect(details).toContain(
+      "SEARCH events USING INDEX events_delegating_item_lookup_idx (thread_id=? AND item_id=?)",
+    );
+    expectNoThreadOnlyEventSeek(details);
+
+    db.$client.close();
+  });
+
+  it("probes settled background tasks by item when listing open tasks", () => {
+    const { db, host, thread } = setup();
+    const lifecycle = [
+      ["bg-open", "item/started"],
+      ["bg-done", "item/started"],
+      ["bg-open", "item/backgroundTask/progress"],
+      ["bg-done", "item/backgroundTask/completed"],
+    ] as const;
+    insertEvents(
+      db,
+      noopNotifier,
+      lifecycle.map(([itemId, type], index) => ({
+        threadId: thread.id,
+        sequence: index + 1,
+        type,
+        scope: threadScope(),
+        itemId,
+        itemKind: "backgroundTask",
+        parentToolCallId: null,
+        data: JSON.stringify({ item: { id: itemId, type: "backgroundTask" } }),
+      })),
+    );
+
+    const captured = captureStatements(db, () => {
+      expect(
+        listOpenBackgroundTaskItemRowsForThread(db, {
+          threadId: thread.id,
+        }).map((row) => row.itemId),
+      ).toEqual(["bg-open"]);
+      listOpenBackgroundTaskItemRowsForHost(db, { hostId: host.id });
+    });
+    expect(captured).toHaveLength(2);
+    for (const query of captured) {
+      const details = queryPlanDetails({ db, ...query });
+      expect(details).toMatch(
+        /SEARCH \w+ USING COVERING INDEX events_background_task_thread_type_item_sequence_idx \(thread_id=\? AND type=\? AND item_id=\?\)/u,
+      );
+      expectNoThreadOnlyEventSeek(details);
+    }
+
+    db.$client.close();
+  });
+
+  it("finds a terminal client turn request event through the type index", () => {
+    const { db, thread } = setup();
+    const acceptedRequestId = encodeClientTurnRequestIdNumber({ value: 1 });
+    const rejectedRequestId = encodeClientTurnRequestIdNumber({ value: 2 });
+    const pendingRequestId = encodeClientTurnRequestIdNumber({ value: 3 });
+    insertEvents(db, noopNotifier, [
+      {
+        threadId: thread.id,
+        sequence: 1,
+        type: "turn/input/accepted",
+        scope: turnScope("turn-1"),
+        itemId: null,
+        itemKind: null,
+        parentToolCallId: null,
+        data: JSON.stringify({ clientRequestId: acceptedRequestId }),
+      },
+      {
+        threadId: thread.id,
+        sequence: 2,
+        type: "client/turn/rejected",
+        scope: threadScope(),
+        itemId: null,
+        itemKind: null,
+        parentToolCallId: null,
+        data: JSON.stringify({ requestId: rejectedRequestId }),
+      },
+    ]);
+
+    const has = (requestId: ClientTurnRequestId) =>
+      hasStoredTerminalClientTurnRequestEvent(db, {
+        requestId,
+        threadId: thread.id,
+      });
+    const [query] = captureStatements(db, () => {
+      expect(has(pendingRequestId)).toBe(false);
+    });
+    expect(has(acceptedRequestId)).toBe(true);
+    expect(has(rejectedRequestId)).toBe(true);
+    if (!query) {
+      throw new Error("Expected the terminal client turn request SQL");
+    }
+    const details = queryPlanDetails({ db, ...query });
+    expect(details).toContain(
+      "SEARCH events USING INDEX events_thread_type_sequence_idx (thread_id=? AND type=?)",
+    );
+    expectNoThreadOnlyEventSeek(details);
+
+    db.$client.close();
+  });
+
+  it("finds a turn's running provider compaction through the turn index", () => {
+    const { db, thread } = setup();
+    const compactionEvent = (args: {
+      sequence: number;
+      turnId: string;
+      type: "item/started" | "item/completed";
+      itemId: string;
+      parentToolCallId?: string;
+    }) => ({
+      threadId: thread.id,
+      sequence: args.sequence,
+      type: args.type,
+      scope: turnScope(args.turnId),
+      itemId: args.itemId,
+      itemKind: "contextCompaction" as const,
+      parentToolCallId: args.parentToolCallId ?? null,
+      data: JSON.stringify({
+        providerThreadId: "provider-plan",
+        item: { type: "contextCompaction", id: args.itemId },
+      }),
+    });
+    insertEvents(db, noopNotifier, [
+      compactionEvent({
+        sequence: 1,
+        turnId: "turn-running",
+        type: "item/started",
+        itemId: "compaction-running",
+      }),
+      compactionEvent({
+        sequence: 2,
+        turnId: "turn-completed",
+        type: "item/started",
+        itemId: "compaction-completed",
+      }),
+      compactionEvent({
+        sequence: 3,
+        turnId: "turn-completed",
+        type: "item/completed",
+        itemId: "compaction-completed",
+      }),
+      compactionEvent({
+        sequence: 4,
+        turnId: "turn-nested",
+        type: "item/started",
+        itemId: "compaction-nested",
+        parentToolCallId: "call-child-agent",
+      }),
+      {
+        threadId: thread.id,
+        sequence: 5,
+        type: "turn/input/accepted",
+        scope: turnScope("turn-accepted"),
+        itemId: null,
+        itemKind: null,
+        parentToolCallId: null,
+        data: JSON.stringify({ providerThreadId: "provider-plan" }),
+      },
+      compactionEvent({
+        sequence: 6,
+        turnId: "turn-accepted",
+        type: "item/started",
+        itemId: "compaction-accepted",
+      }),
+    ]);
+
+    const isRunning = (turnId: string) =>
+      isStoredTurnProviderCompactionRunning(db, {
+        threadId: thread.id,
+        turnId,
+      });
+    const captured = captureStatements(db, () => {
+      expect(isRunning("turn-running")).toBe(true);
+    });
+    expect(isRunning("turn-completed")).toBe(false);
+    expect(isRunning("turn-nested")).toBe(false);
+    expect(isRunning("turn-accepted")).toBe(false);
+    expect(isRunning("turn-without-compaction")).toBe(false);
+
+    expect(captured).toHaveLength(2);
+    const [compactionQuery] = captured;
+    expect(queryPlanDetails({ db, ...compactionQuery! })).toContain(
+      "events_thread_turn_type_item_sequence_idx (thread_id=? AND turn_id=? AND type=?)",
+    );
+    for (const query of captured) {
+      expectNoThreadOnlyEventSeek(queryPlanDetails({ db, ...query }));
+    }
+
+    db.$client.close();
+  });
+
   it("scans background-task history once without a completed-set join", () => {
     const { db, thread } = setup();
 
@@ -885,9 +1210,9 @@ describe("slow query index plans", () => {
       params,
     });
 
-    expect(
-      queryPlanDetails({ db, params, sql: debugLog.fields.sql }),
-    ).not.toMatch(/CORRELATED/);
+    const details = queryPlanDetails({ db, params, sql: debugLog.fields.sql });
+    expect(details).not.toMatch(/CORRELATED/);
+    expectNoThreadOnlyEventSeek(details);
 
     db.$client.close();
   });
@@ -1075,6 +1400,42 @@ describe("slow query index plans", () => {
       );
       expect(details).not.toContain("CORRELATED SCALAR SUBQUERY");
       expect(details).not.toContain("SCAN threads");
+      expect(details).not.toContain("SCAN terminal_sessions");
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it("lists live terminals without walking exited session history", () => {
+    const { db } = setup();
+    try {
+      const statements = captureStatements(db, () => {
+        listTerminalSessions(db, { scope: { kind: "all" }, visible: true });
+      });
+      const details = queryPlanDetails({ db, ...statements[0]! });
+      expect(details).not.toContain("SCAN terminal_sessions");
+      expect(details).toMatch(
+        /SEARCH terminal_sessions USING INDEX \S+ \(status=\?\)/,
+      );
+    } finally {
+      db.$client.close();
+    }
+  });
+
+  it("counts standalone terminals by host and live status", () => {
+    const { db, host } = setup();
+    try {
+      const statements = captureStatements(db, () => {
+        countTerminalSessions(db, {
+          scope: { kind: "host-path", hostId: host.id, cwd: null },
+          visible: true,
+        });
+      });
+      const details = queryPlanDetails({ db, ...statements[0]! });
+      expect(details).not.toContain("SCAN terminal_sessions");
+      expect(details).toMatch(
+        /SEARCH terminal_sessions USING INDEX \S+ \(host_id=\? AND status=\?\)/,
+      );
     } finally {
       db.$client.close();
     }
@@ -1602,19 +1963,17 @@ describe("slow query index plans", () => {
     }
   });
 
-  it("pins multi-thread latest state lookups to one candidate seek per requested thread", () => {
+  it("rescans only state rows newer than the cached scan watermark", () => {
     const { db, project, thread } = setup();
     const otherThread = createThread(db, noopNotifier, {
       projectId: project.id,
       providerId: "codex",
     });
-    insertEvents(
-      db,
-      noopNotifier,
+    const stateEvents = (sequenceStart: number) =>
       [thread, otherThread].flatMap((stateThread, threadIndex) =>
         Array.from({ length: 64 }, (_, index) => ({
           data: JSON.stringify(
-            index === 63
+            index === 0 && sequenceStart === 1
               ? { goal: `goal-${threadIndex}` }
               : { kind: "other-plugin/state", payload: { index } },
           ),
@@ -1622,40 +1981,56 @@ describe("slow query index plans", () => {
           itemKind: null,
           parentToolCallId: null,
           scope: threadScope(),
-          sequence: index + 1,
+          sequence: sequenceStart + index,
           threadId: stateThread.id,
           type:
-            index === 63
+            index === 0 && sequenceStart === 1
               ? ("thread/goal/updated" as const)
               : ("thread/extensionState/updated" as const),
         })),
-      ),
-    );
+      );
+    insertEvents(db, noopNotifier, stateEvents(1));
+    const lookup = () =>
+      captureStatements(db, () => {
+        expect(
+          listLatestThreadStateEventRowsByThreadIds(db, {
+            threadIds: [thread.id, otherThread.id],
+            kind: "provider-codex/goal",
+          }).map((row) => row.sequence),
+        ).toEqual([1, 1]);
+      }).find((entry) =>
+        entry.sql.includes("events_thread_state_thread_sequence_idx"),
+      );
 
-    const captured = captureStatements(db, () => {
-      expect(
-        listLatestThreadStateEventRowsByThreadIds(db, {
-          threadIds: [thread.id, otherThread.id],
-          kind: "provider-codex/goal",
-        }),
-      ).toHaveLength(2);
-    });
-    const statement = captured.find((entry) =>
-      entry.sql.includes("events_thread_state_thread_sequence_idx"),
-    );
-    if (!statement) {
-      throw new Error("Expected the latest-thread-state lookup SQL");
+    const cold = lookup();
+    insertEvents(db, noopNotifier, stateEvents(65));
+    const warm = lookup();
+    if (!cold || !warm) {
+      throw new Error("Expected the latest-thread-state scan SQL");
     }
 
-    expect(statement.sql).toContain("VALUES");
+    expect(cold.params).toEqual([
+      "provider-codex/goal",
+      thread.id,
+      -1,
+      otherThread.id,
+      -1,
+    ]);
+    expect(warm.params).toEqual([
+      "provider-codex/goal",
+      thread.id,
+      64,
+      otherThread.id,
+      64,
+    ]);
     const details = queryPlanDetails({
       db,
-      params: statement.params,
-      sql: statement.sql,
+      params: warm.params,
+      sql: warm.sql,
     });
     expect(
       details.match(
-        /USING (?:COVERING )?INDEX events_thread_state_thread_sequence_idx/gu,
+        /USING (?:COVERING )?INDEX events_thread_state_thread_sequence_idx \(thread_id=\? AND sequence>\?\)/gu,
       ),
     ).toHaveLength(1);
     expect(details).not.toMatch(

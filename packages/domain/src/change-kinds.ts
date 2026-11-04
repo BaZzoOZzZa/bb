@@ -1,9 +1,10 @@
 import { z } from "zod";
+import { jsonValueSchema, type JsonValue } from "./json-value.js";
 import {
   threadEventTypeSchema,
   threadEventTypeValues,
-  type ThreadEventType,
-} from "./provider-event.js";
+} from "./thread-event-types.js";
+import type { ThreadEventType } from "./provider-event.js";
 import {
   threadActivityStateSchema,
   threadRuntimeStateSchema,
@@ -55,6 +56,8 @@ export const HOST_CHANGE_KINDS = [
   "host-connected",
   "host-disconnected",
   "provider-model-catalog-changed",
+  "provider-commands-changed",
+  "provider-cli-status-changed",
 ] as const;
 export type HostChangeKind = (typeof HOST_CHANGE_KINDS)[number];
 
@@ -77,13 +80,63 @@ export const environmentChangeKindSchema = z.enum(ENVIRONMENT_CHANGE_KINDS);
 export const hostChangeKindSchema = z.enum(HOST_CHANGE_KINDS);
 export const systemChangeKindSchema = z.enum(SYSTEM_CHANGE_KINDS);
 
+export const threadTimelineSubscriptionTargetSchema = z
+  .object({
+    kind: z.literal("thread-timeline"),
+    threadId: z.string().min(1),
+    segmentLimit: z.number().int().positive().nullable(),
+    deferContent: z.boolean(),
+  })
+  .strict();
+export type ThreadTimelineSubscriptionTarget = z.infer<
+  typeof threadTimelineSubscriptionTargetSchema
+>;
+
+export function canonicalPluginReadInput(value: JsonValue): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value))
+    return `[${value.map(canonicalPluginReadInput).join(",")}]`;
+  return `{${Object.keys(value)
+    .sort()
+    .map(
+      (key) =>
+        `${JSON.stringify(key)}:${canonicalPluginReadInput(value[key]!)}`,
+    )
+    .join(",")}}`;
+}
+
+export const pluginReadSubscriptionTargetSchema = z
+  .object({
+    kind: z.literal("plugin-read"),
+    pluginId: z.string().min(1),
+    method: z.string().min(1),
+    read: z
+      .union([
+        z.object({ input: jsonValueSchema }).strict(),
+        z.object({ key: z.string() }).strict(),
+      ])
+      .refine(
+        (read) =>
+          new TextEncoder().encode(canonicalPluginReadInput(read)).byteLength <=
+          16_384,
+        "Plugin read input exceeds 16 KiB",
+      ),
+  })
+  .strict();
+export type PluginReadSubscriptionTarget = z.infer<
+  typeof pluginReadSubscriptionTargetSchema
+>;
+
 export const realtimeSubscriptionTargetSchema = z.discriminatedUnion("kind", [
+  pluginReadSubscriptionTargetSchema,
+  z.object({ kind: z.literal("plugin"), pluginId: z.string().min(1) }).strict(),
   z
     .object({
       kind: z.literal("thread-detail"),
       threadId: z.string().min(1),
     })
     .strict(),
+  threadTimelineSubscriptionTargetSchema,
   z
     .object({
       kind: z.literal("thread-list"),
@@ -132,24 +185,52 @@ export type RealtimeSubscriptionTarget = z.infer<
   typeof realtimeSubscriptionTargetSchema
 >;
 
-const subscribeMessageSchema = z.object({
-  type: z.literal("subscribe"),
-  target: realtimeSubscriptionTargetSchema,
-});
-
-const unsubscribeMessageSchema = z.object({
-  type: z.literal("unsubscribe"),
-  target: realtimeSubscriptionTargetSchema,
-});
+function isValidSubscriptionTarget(value: unknown): boolean {
+  return realtimeSubscriptionTargetSchema.safeParse(value).success;
+}
+const validSubscriptionTargetsSchema = z.preprocess(
+  (value) =>
+    Array.isArray(value) ? value.filter(isValidSubscriptionTarget) : value,
+  z.array(realtimeSubscriptionTargetSchema),
+);
+const validSubscriptionTargetSchema = z.preprocess(
+  (value) =>
+    value === undefined || isValidSubscriptionTarget(value) ? value : null,
+  realtimeSubscriptionTargetSchema.nullable().optional(),
+);
+const subscriptionFields = {
+  target: validSubscriptionTargetSchema,
+  targets: validSubscriptionTargetsSchema.optional(),
+};
+const hasSubscriptionTargets = (value: {
+  target?: RealtimeSubscriptionTarget | null;
+  targets?: RealtimeSubscriptionTarget[];
+}) => (value.target !== undefined) !== (value.targets !== undefined);
+const subscribeMessageSchema = z
+  .object({
+    type: z.literal("subscribe"),
+    ...subscriptionFields,
+    timelineTags: z.record(z.string(), z.string().min(1).nullable()).optional(),
+  })
+  .refine(hasSubscriptionTargets);
+const unsubscribeMessageSchema = z
+  .object({ type: z.literal("unsubscribe"), ...subscriptionFields })
+  .refine(hasSubscriptionTargets);
 
 export const pingMessageSchema = z.object({
   type: z.literal("ping"),
+});
+
+const visibilityMessageSchema = z.object({
+  type: z.literal("visibility"),
+  visible: z.boolean(),
 });
 
 export const clientMessageSchema = z.discriminatedUnion("type", [
   subscribeMessageSchema,
   unsubscribeMessageSchema,
   pingMessageSchema,
+  visibilityMessageSchema,
 ]);
 export type ClientMessage = z.infer<typeof clientMessageSchema>;
 
@@ -174,6 +255,8 @@ export function realtimeSubscriptionTargetKey(
   switch (target.kind) {
     case "thread-detail":
       return `thread-detail:${target.threadId}`;
+    case "thread-timeline":
+      return `thread-timeline:${target.threadId}:${target.segmentLimit ?? "default"}:${target.deferContent ? "deferred" : "inline"}`;
     case "thread-list":
       return "thread-list";
     case "project-detail":
@@ -188,6 +271,10 @@ export function realtimeSubscriptionTargetKey(
       return `host-detail:${target.hostId}`;
     case "host-list":
       return "host-list";
+    case "plugin":
+      return `plugin:${target.pluginId}`;
+    case "plugin-read":
+      return `plugin-read:${canonicalPluginReadInput({ pluginId: target.pluginId, method: target.method, read: target.read })}`;
     case "system":
       return "system";
     default:
@@ -270,12 +357,22 @@ export const systemChangedMessageSchema = z
   })
   .strict();
 
+export const pluginChangedMessageSchema = z
+  .object({
+    type: z.literal("changed"),
+    entity: z.literal("plugin"),
+    pluginId: z.string().min(1),
+    tags: z.array(z.string().min(1)).min(1).nullable(),
+  })
+  .strict();
+
 export const changedMessageSchema = z.discriminatedUnion("entity", [
   threadChangedMessageSchema,
   projectChangedMessageSchema,
   environmentChangedMessageSchema,
   hostChangedMessageSchema,
   systemChangedMessageSchema,
+  pluginChangedMessageSchema,
 ]);
 export type ChangedMessage = z.infer<typeof changedMessageSchema>;
 
@@ -349,4 +446,5 @@ export const changedMessageLenientSchema = z.discriminatedUnion("entity", [
   environmentChangedMessageLenientSchema,
   hostChangedMessageLenientSchema,
   systemChangedMessageLenientSchema,
+  pluginChangedMessageSchema.strip(),
 ]);

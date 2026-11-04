@@ -1,8 +1,7 @@
-import { execFile } from "node:child_process";
+import { experimental_execHostFile } from "@get-bb/plugin-sdk/process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 import {
   type ProviderHealthResult,
   type ProviderInstallationRunResult,
@@ -25,7 +24,7 @@ import {
 } from "@get-bb/plugin-sdk/provider-bridge";
 import { z } from "zod";
 
-const execFileAsync = promisify(execFile);
+const execFileAsync = experimental_execHostFile;
 const USAGE_FETCH_TIMEOUT_MS = 15_000;
 const CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 const CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials";
@@ -57,19 +56,7 @@ const claudeAccountSchema = z.object({
 async function claudeExecutable(): Promise<string> {
   const explicit = process.env.BB_CLAUDE_CODE_EXECUTABLE?.trim();
   if (explicit) return explicit;
-  if (
-    process.platform !== "win32" ||
-    (await resolveExecutablePath("claude")) !== null
-  ) {
-    return "claude";
-  }
-  const nativePath = path.join(os.homedir(), ".local", "bin", "claude.exe");
-  try {
-    await fs.access(nativePath);
-    return nativePath;
-  } catch {
-    return "claude";
-  }
+  return (await resolveExecutablePath("claude")) ?? "claude";
 }
 
 function claudeInstallerCommand() {
@@ -341,13 +328,23 @@ async function readAccountEmail(): Promise<string | null> {
   return (await readAccount())?.emailAddress ?? null;
 }
 
-function planLabel(credentials: ClaudeCredentials): string | null {
-  const maxMatch = (credentials.rateLimitTier ?? "").match(/max_(\d+)x/u);
-  if (maxMatch) return `Max (${maxMatch[1]}x)`;
+function claudePlan(
+  credentials: ClaudeCredentials,
+): { id: string; label: string } | null {
+  const tier = credentials.rateLimitTier ?? "";
+  if (/max_20x/u.test(tier)) return { id: "ultra", label: "Ultra" };
+  if (/max_\d+x/u.test(tier)) return { id: "max", label: "Max" };
   const subscription = credentials.subscriptionType;
   return subscription
-    ? subscription.charAt(0).toUpperCase() + subscription.slice(1)
+    ? {
+        id: subscription.toLowerCase(),
+        label: subscription.charAt(0).toUpperCase() + subscription.slice(1),
+      }
     : null;
+}
+
+function planLabel(credentials: ClaudeCredentials): string | null {
+  return claudePlan(credentials)?.label ?? null;
 }
 
 function healthResult(
@@ -507,18 +504,12 @@ function normalizeUsage(
     usageWindow(parsed.data.seven_day, "Weekly limit", "weekly"),
     ...scopedWindows(parsed.data.limits),
   ].filter((window): window is ProviderUsageWindow => window !== null);
+  const plan = claudePlan(credentials);
   return {
     status: "ok",
     accountEmail: email,
-    planLabel: planLabel(credentials),
-    plan: credentials.subscriptionType
-      ? {
-          id: credentials.subscriptionType.toLowerCase(),
-          multiplier:
-            Number(credentials.rateLimitTier?.match(/max_(\d+)x/u)?.[1]) ||
-            null,
-        }
-      : null,
+    planLabel: plan?.label ?? null,
+    plan: plan ? { id: plan.id, multiplier: null } : null,
     windows,
   };
 }

@@ -22,11 +22,13 @@ import type {
   ThreadTimelineActivePromptMode,
 } from "@bb/domain";
 import type { ComposerView, PluginComposerScope } from "@get-bb/plugin-sdk";
+import type { ComposerSubmitExtras } from "@get-bb/plugin-sdk/internal/composer-handle";
 import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";
 import { modifierSubmitShortcutLabel } from "./modifier-submit-shortcut";
 import { isKeyboardFocusTarget } from "@/components/layout/useMobileVisualViewportHeight";
 import { ComposerBannersSlot } from "@/components/plugin/PluginComposerBanners";
 import {
+  composerScopeIdentity,
   PluginComposerHostProvider,
   PluginComposerViewProvider,
   type PluginComposerHost,
@@ -38,14 +40,14 @@ import {
   useComposerExtensionController,
 } from "@/components/plugin/ComposerExtensionHost";
 import {
+  ComposerBox,
   DEFAULT_COMPOSER_SCOPE,
-  PromptBoxInternal,
   type AttachmentsConfig,
   type HistoryConfig,
   type PromptBoxAction,
   type PromptBoxHandle,
   type TypeaheadConfig,
-} from "@/components/promptbox/PromptBoxInternal";
+} from "@/components/promptbox/ComposerBox";
 import { usePromptModePermissionDisplay } from "@/components/promptbox/usePromptModePermissionDisplay";
 import { usePromptVoice } from "@/components/promptbox/usePromptVoice";
 import { PermissionModePicker } from "@/components/pickers/PermissionModePicker";
@@ -59,14 +61,17 @@ import { useIsCompactViewport } from "@bb/shared-ui/hooks/use-compact-viewport";
 import { usePointerCoarse } from "@bb/shared-ui/hooks/use-pointer-coarse";
 import { ThreadTimelineScrollToBottomButton } from "@/views/thread-detail/ThreadTimelineScrollToBottomButton";
 import { ThreadContextWindowIndicator } from "@/components/thread/timeline";
+import { formatCompactTokenCount } from "@/components/thread/timeline/thread-context-window-usage";
+import {
+  CompactBeforeSendChip,
+  type CompactBeforeSendOffer,
+} from "@/components/promptbox/CompactBeforeSendChip";
 import {
   PROMPT_CONTEXT_BANNER_COLLAPSED_HEIGHT,
   PROMPT_STACK_TRACK_CLASS,
 } from "@/components/promptbox/banner/PromptStackCard";
 
-type PromptBoxWithScrollAnchorProps = ComponentProps<
-  typeof PromptBoxInternal
-> & {
+type PromptBoxWithScrollAnchorProps = ComponentProps<typeof ComposerBox> & {
   scrollToBottomOnSubmit?: boolean;
 };
 
@@ -77,18 +82,20 @@ function PromptBoxWithScrollAnchor({
   ...promptBoxProps
 }: PromptBoxWithScrollAnchorProps) {
   const bottomAnchor = useBottomAnchoredScroll();
-  const handleSubmit = () => {
-    onSubmit();
+  const handleSubmit = (extras?: ComposerSubmitExtras) => {
+    const submitted = onSubmit(extras);
     if (scrollToBottomOnSubmit) {
       bottomAnchor?.scrollToBottom();
     }
+    return submitted;
   };
   const handleModifierSubmit =
     submission?.onModifierSubmit === undefined
       ? undefined
-      : () => {
-          submission.onModifierSubmit?.();
+      : (extras?: ComposerSubmitExtras) => {
+          const submitted = submission.onModifierSubmit?.(extras);
           bottomAnchor?.scrollToBottom();
+          return submitted;
         };
   const anchoredSubmission =
     submission === undefined
@@ -100,7 +107,7 @@ function PromptBoxWithScrollAnchor({
             : {}),
         };
   return (
-    <PromptBoxInternal
+    <ComposerBox
       {...promptBoxProps}
       onSubmit={handleSubmit}
       submission={anchoredSubmission}
@@ -127,8 +134,8 @@ export interface FollowUpComposerProps {
   message: string;
   mentionRanges: readonly PromptTextMention[];
   onChangeMessage: (value: string, mentionRanges: PromptTextMention[]) => void;
-  onModifierSubmit: () => void;
-  onSubmit: () => void;
+  onModifierSubmit: (extras?: ComposerSubmitExtras) => void | Promise<void>;
+  onSubmit: (extras?: ComposerSubmitExtras) => void | Promise<void>;
   onEscape?: () => void;
   submitLabel?: string;
   submitIcon?: IconName;
@@ -154,8 +161,10 @@ export interface FollowUpPromptBoxProps {
   environmentSummary: ReactNode | null;
   compactEnvironmentSummary?: ReactNode;
   contextWindowUsage: ContextWindowUsage | null;
+  compactBeforeSend?: CompactBeforeSendOffer | null;
   execution: ExecutionControlsProps;
   permission: ExecutionPermissionConfig;
+  sessionOptionsControl?: ReactNode;
   executionReadOnly?: boolean;
   permissionReadOnly?: boolean;
   typeahead: TypeaheadConfig;
@@ -231,8 +240,10 @@ function FollowUpPromptBoxWithComposer({
   environmentSummary,
   compactEnvironmentSummary = null,
   contextWindowUsage,
+  compactBeforeSend = null,
   execution,
   permission,
+  sessionOptionsControl = null,
   executionReadOnly,
   permissionReadOnly,
   typeahead,
@@ -281,22 +292,36 @@ function FollowUpPromptBoxWithComposer({
     promptBoxRef.current?.focusEnd();
     return promptBoxRef.current !== null;
   }, []);
+  const steerOnPrimarySubmit =
+    submitMode.kind === "queue" && composer.steerActiveThreadOnEnter;
+  const onModifierSubmit = composer.canModifierSubmit
+    ? composer.onModifierSubmit
+    : undefined;
   const voice = usePromptVoice(
     promptBoxRef,
     voiceDraft
-      ? { ...voiceDraft, submit: pluginComposerHost?.submit }
+      ? {
+          ...voiceDraft,
+          submit:
+            steerOnPrimarySubmit && onModifierSubmit
+              ? onModifierSubmit
+              : composer.onSubmit,
+        }
       : (pluginComposerHost ?? undefined),
+    composerScope ? composerScopeIdentity(composerScope) : null,
   );
   const isCompactViewport = useIsCompactViewport();
   const isPointerCoarse = usePointerCoarse();
   const composerInteractionRef = useRef<HTMLDivElement>(null);
-  const interactionExpandedRef = useRef(false);
+  const focusesEditorOnMount = !isPointerCoarse;
+  const interactionExpandedRef = useRef(focusesEditorOnMount);
   const pendingFocusExpansionCleanupRef = useRef<(() => void) | null>(null);
   const pendingFocusLossCleanupRef = useRef<(() => void) | null>(null);
   const deferredControlFocusLossRef = useRef<(() => void) | null>(null);
   const pressedComposerControlRef = useRef(false);
   const pressedComposerControlCleanupRef = useRef<(() => void) | null>(null);
-  const [isInteractionExpanded, setIsInteractionExpanded] = useState(false);
+  const [isInteractionExpanded, setIsInteractionExpanded] =
+    useState(focusesEditorOnMount);
   const [widePromptBoxCollapsedFor, setWidePromptBoxCollapsedFor] = useState<
     string | number | null
   >(null);
@@ -306,25 +331,21 @@ function FollowUpPromptBoxWithComposer({
     isInteractionExpanded || (preferExpanded && !isWidePromptBoxCollapsed);
   const isPromptBoxCompact =
     isWidePromptBoxCollapsed || (isCompactViewport && !isEditorExpanded);
+  const compactWhen: "always" | "narrow" | null = isPromptBoxCompact
+    ? "always"
+    : isEditorExpanded
+      ? null
+      : "narrow";
   const compactConfig = useMemo(
     () =>
-      isCompactViewport || isWidePromptBoxCollapsed
-        ? {
-            isCompact: isPromptBoxCompact,
-            placeholder: composer.compactPromptPlaceholder,
-          }
-        : undefined,
-    [
-      composer.compactPromptPlaceholder,
-      isCompactViewport,
-      isPromptBoxCompact,
-      isWidePromptBoxCollapsed,
-    ],
+      compactWhen === null
+        ? undefined
+        : { when: compactWhen, placeholder: composer.compactPromptPlaceholder },
+    [compactWhen, composer.compactPromptPlaceholder],
   );
   const setInteractionExpanded = useCallback((nextExpanded: boolean) => {
     if (interactionExpandedRef.current === nextExpanded) return;
     interactionExpandedRef.current = nextExpanded;
-    promptBoxRef.current?.captureHeightForLayoutChange();
     setIsInteractionExpanded(nextExpanded);
   }, []);
   const cancelPendingFocusExpansion = useCallback(() => {
@@ -572,7 +593,6 @@ function FollowUpPromptBoxWithComposer({
     ) {
       return false;
     }
-    promptBoxRef.current?.captureHeightForLayoutChange();
     activeElement.blur();
     collapseWidePromptBox();
     return true;
@@ -595,20 +615,15 @@ function FollowUpPromptBoxWithComposer({
       cancelPressedComposerControl,
     ],
   );
-  const steerOnPrimarySubmit =
-    submitMode.kind === "queue" && composer.steerActiveThreadOnEnter;
   const isSteeringWhenReady =
     steerOnPrimarySubmit &&
     (composer.threadRuntimeDisplayStatus === "provisioning" ||
       composer.threadRuntimeDisplayStatus === "starting");
-  const onModifierSubmit = composer.canModifierSubmit
-    ? composer.onModifierSubmit
-    : undefined;
   const modifierSubmitHint = (action: "queue" | "steer"): string =>
     onModifierSubmit ? `, ${modifierSubmitShortcutLabel()} to ${action}` : "";
   const executionControlsDisabled =
     (executionReadOnly ?? false) || hasPendingInteraction;
-  const footerStart = useMemo(
+  const executionControls = useMemo(
     () => (
       <ExecutionControls {...execution} disabled={executionControlsDisabled} />
     ),
@@ -648,6 +663,7 @@ function FollowUpPromptBoxWithComposer({
       permissionPickerDisabled,
     ],
   );
+  const positionKeeper = useBottomAnchoredScroll()?.positionKeeper ?? null;
   const stackRef = useRef<HTMLDivElement>(null);
   const lastStackHeightRef = useRef(0);
   const [stackHeight, setStackHeight] = useState(0);
@@ -676,10 +692,11 @@ function FollowUpPromptBoxWithComposer({
       const measured = borderBoxSize?.blockSize ?? entry.contentRect.height;
       if (lastStackHeightRef.current === measured) return;
       flushSync(() => applyStackHeight(measured));
+      positionKeeper?.remeasure();
     });
     observer.observe(element);
     return () => observer.disconnect();
-  }, [applyStackHeight]);
+  }, [applyStackHeight, positionKeeper]);
   const elasticTextareaMinHeight =
     stack === null
       ? FOLLOW_UP_PROMPT_BOX_DEFAULT_MIN_HEIGHT
@@ -713,15 +730,12 @@ function FollowUpPromptBoxWithComposer({
         onChange={composer.onChangeMessage}
         onSubmit={composer.onSubmit}
         onEscape={composer.onEscape}
-        blurOnPointerSubmit={isCompactViewport && isPointerCoarse}
         textEffects={textEffects}
         onComposerLayoutChange={setComposerLayout}
         scrollToBottomOnSubmit={submitMode.kind !== "queue"}
         history={composer.history}
         focusEndKey={focusEndKey}
         placeholder={composer.promptPlaceholder}
-        containerCompactPlaceholder={composer.compactPromptPlaceholder}
-        heightAnimationKey={isEditorExpanded ? "expanded" : "compact"}
         mentionMenuPlacement="top"
         submission={{
           label: composer.submitLabel,
@@ -740,37 +754,45 @@ function FollowUpPromptBoxWithComposer({
                 ? "Unavailable"
                 : undefined,
           onModifierSubmit,
+          queuesDraft: submitMode.kind === "queue",
           swapSubmitActions: steerOnPrimarySubmit,
           showModifierSubmitAction: submitMode.kind === "queue",
           title: composer.isFollowUpSubmitting
             ? "Submitting..."
-            : canSubmit && composer.submitTitle !== undefined
-              ? composer.submitTitle
-              : isStopping
-                ? "Queue for after the stop (Enter)"
-                : canQueueFollowUp
-                  ? steerOnPrimarySubmit
-                    ? isSteeringWhenReady
-                      ? `Steer when ready (Enter)${modifierSubmitHint("queue")}`
-                      : `Steer current run (Enter)${modifierSubmitHint("queue")}`
-                    : `Queue follow-up (Enter)${modifierSubmitHint("steer")}`
-                  : isLoadingExecutionOptions
-                    ? "Loading models..."
-                    : isUnavailable
-                      ? "Unavailable"
-                      : "Submit (Enter)",
+            : canSubmit && compactBeforeSend?.compactFirst
+              ? `Compact ${formatCompactTokenCount(compactBeforeSend.tokens)} tokens, then send (Enter)`
+              : canSubmit && composer.submitTitle !== undefined
+                ? composer.submitTitle
+                : isStopping
+                  ? "Queue for after the stop (Enter)"
+                  : canQueueFollowUp
+                    ? steerOnPrimarySubmit
+                      ? isSteeringWhenReady
+                        ? `Steer when ready (Enter)${modifierSubmitHint("queue")}`
+                        : `Steer current run (Enter)${modifierSubmitHint("queue")}`
+                      : `Queue follow-up (Enter)${modifierSubmitHint("steer")}`
+                    : isLoadingExecutionOptions
+                      ? "Loading models..."
+                      : isUnavailable
+                        ? "Unavailable"
+                        : "Submit (Enter)",
           isRunning: canStopRuntime,
         }}
         typeahead={typeahead}
         attachments={attachments}
         promptActions={promptActions}
+        compactBeforeSend={
+          compactBeforeSend ? (
+            <CompactBeforeSendChip {...compactBeforeSend} />
+          ) : null
+        }
         suppressPluginComposerCustomizations={
           suppressPluginComposerCustomizations
         }
         compact={compactConfig}
-        editorLayout="thread"
+        surface="thread"
         onCollapse={isCompactViewport ? undefined : collapseWidePromptBox}
-        modeHeader={
+        handoff={
           execution.handoff?.active ? (
             <div className="flex min-h-7 items-center gap-1.5 text-xs text-subtle-foreground">
               <Icon
@@ -793,7 +815,7 @@ function FollowUpPromptBoxWithComposer({
             </div>
           ) : null
         }
-        footerStart={footerStart}
+        executionControls={executionControls}
       />
       {!isPromptBoxCompact ? (
         <div
@@ -804,6 +826,7 @@ function FollowUpPromptBoxWithComposer({
             {isCompactViewport ? compactEnvironmentSummary : environmentSummary}
           </div>
           <div className="flex shrink-0 items-center gap-2 max-md:gap-0">
+            {sessionOptionsControl}
             {permissionControl}
             {contextWindowUsage ? (
               <ThreadContextWindowIndicator usage={contextWindowUsage} />

@@ -18,10 +18,9 @@ import { type IconName } from "@bb/shared-ui/icon";
 import { MarkdownPreview } from "@/components/ui/markdown-preview.js";
 import { RouteAnchor } from "@/components/ui/app-route-anchor.js";
 import { AUTOMATION_DETAIL_ROUTE_PATH } from "@/lib/route-paths";
-import type { MarkdownLinkRouting } from "@/components/ui/markdown-link-routing.js";
-import { buildMarkdownMessageLinkRouting } from "@/components/ui/markdown-message-link-routing";
+import { useMessageLinkRouting } from "./ThreadTimelineNavigationContext";
 import { cn } from "@bb/shared-ui/lib/utils";
-import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
+import type { PromptMentionLinkResolver } from "@bb/client-core";
 import {
   ConversationAttachments,
   type ConversationAttachmentItems,
@@ -34,13 +33,10 @@ import {
 import { ExpandableTimelineRow } from "./ExpandableTimelineRow.js";
 import { NESTED_TIMELINE_GROUP_LINE_CLASS_NAME } from "./timeline-nested-group-line.js";
 import type { TimelineTitleActionResolver } from "./TimelineTitleView.js";
-import type {
-  ThreadTimelineLinkHandler,
-  ThreadTimelineLocalFileLinkHandler,
-} from "./types.js";
+import type {} from "./types.js";
 import { turnRequestLabel } from "@bb/client-core";
 import { TurnRequestLabel } from "./TurnRequestLabel.js";
-import { formatShortMessageTime } from "./MessageActionBar.js";
+import { formatShortMessageTime, MessageTime } from "./message-time.js";
 import { useOverflowMeasurement } from "./conversation-message-overflow.js";
 import { PromptMentionPill } from "./ConversationMessageMentions.js";
 import { useThreadTitleDisplayText } from "@/components/thread/ThreadTitleMentions.js";
@@ -60,8 +56,6 @@ interface GeneratedConversationMessageProps {
   attachmentItems: ConversationAttachmentItems;
   automationLink: AutomationLink | null;
   mentions: readonly PromptTextMention[];
-  onOpenLink?: ThreadTimelineLinkHandler;
-  onOpenLocalFileLink?: ThreadTimelineLocalFileLinkHandler;
   projectId?: string;
   resolveMentionLink?: PromptMentionLinkResolver;
   onTitleAction?: TimelineTitleActionResolver;
@@ -76,7 +70,6 @@ interface GeneratedConversationMessageProps {
   threadId?: string;
   timestamp: number;
   turnRequest: TimelineUserConversationRow["turnRequest"];
-  workspaceRootPath?: string;
 }
 
 type GeneratedConversationSourceKind =
@@ -259,6 +252,10 @@ function systemMessageTitleSegments(
             verbSegment("result"),
           ]
         : SYSTEM_MESSAGE_FALLBACK_SEGMENTS;
+    case "environment-directory-updated":
+      return subject !== null && subject.kind === "directory"
+        ? [verbSegment("Continued in"), subjectSegment(subject.path, null)]
+        : SYSTEM_MESSAGE_FALLBACK_SEGMENTS;
     case "unlabeled":
       return SYSTEM_MESSAGE_FALLBACK_SEGMENTS;
   }
@@ -332,7 +329,7 @@ function generatedConversationEmptyText(
 function systemMessageIconName(systemMessageKind: SystemMessageKind): IconName {
   switch (systemMessageKind) {
     case "ownership-assigned":
-      return "UserRoundPlus";
+      return "ChildThread";
     case "ownership-removed":
       return "UserRound";
     case "child-needs-attention":
@@ -347,6 +344,8 @@ function systemMessageIconName(systemMessageKind: SystemMessageKind): IconName {
       return "ListTodo";
     case "tool-result-delivered":
       return "Toolbox";
+    case "environment-directory-updated":
+      return "FolderOpen";
     case "unlabeled":
       return "Info";
   }
@@ -440,7 +439,6 @@ function GeneratedAutomationTitle({
   requestLabel,
   timestamp,
 }: GeneratedAutomationTitleProps) {
-  const sentAt = new Date(timestamp);
   return (
     <span className="inline-flex min-w-0 max-w-full items-center gap-1 whitespace-nowrap text-sm leading-5">
       {automationLink === null ? (
@@ -458,16 +456,11 @@ function GeneratedAutomationTitle({
       <span aria-hidden="true" className="shrink-0 text-subtle-foreground">
         ·
       </span>
-      <time
+      <MessageTime
+        timestamp={timestamp}
+        label={formatShortMessageTime(timestamp, new Date())}
         className="shrink-0 text-subtle-foreground"
-        dateTime={sentAt.toISOString()}
-        title={sentAt.toLocaleString(undefined, {
-          dateStyle: "full",
-          timeStyle: "long",
-        })}
-      >
-        {formatShortMessageTime(timestamp, new Date())}
-      </time>
+      />
       {requestLabel === null ? null : (
         <span className="shrink-0">{requestLabel}</span>
       )}
@@ -484,7 +477,8 @@ function systemMessageIsTitleOnly(
   }
   return (
     systemMessageKind === "ownership-assigned" ||
-    systemMessageKind === "ownership-removed"
+    systemMessageKind === "ownership-removed" ||
+    systemMessageKind === "environment-directory-updated"
   );
 }
 
@@ -503,8 +497,6 @@ export const GeneratedConversationMessage = memo(
     attachmentItems,
     automationLink,
     mentions,
-    onOpenLink,
-    onOpenLocalFileLink,
     projectId,
     resolveMentionLink,
     onTitleAction,
@@ -519,7 +511,6 @@ export const GeneratedConversationMessage = memo(
     threadId,
     timestamp,
     turnRequest,
-    workspaceRootPath,
   }: GeneratedConversationMessageProps) {
     const trimStartLength = text.length - text.trimStart().length;
     const messageText = text.trim();
@@ -538,16 +529,7 @@ export const GeneratedConversationMessage = memo(
         ? requestLabel
         : null;
     const bodyRequestLabel = titleRequestLabel === null ? requestLabel : null;
-    const linkRouting = useMemo<MarkdownLinkRouting | undefined>(
-      () =>
-        buildMarkdownMessageLinkRouting({
-          onOpenLink,
-          onOpenLocalFileLink,
-          threadId,
-          workspaceRootPath,
-        }),
-      [onOpenLink, onOpenLocalFileLink, threadId, workspaceRootPath],
-    );
+    const linkRouting = useMessageLinkRouting(threadId);
     const title = useMemo(
       () =>
         generatedConversationTitle({
@@ -603,6 +585,7 @@ export const GeneratedConversationMessage = memo(
       [],
     );
     const collapsedPreviewOverflowMeasurement = useOverflowMeasurement({
+      axis: "horizontal",
       elementRef: collapsedPreviewTextRef,
       enabled: !titleOnly && messageText.length > 0,
       measurementKey: messageText,
@@ -699,8 +682,8 @@ export const GeneratedConversationMessage = memo(
             <ConversationAttachments
               align="start"
               filePaths={attachmentItems.filePaths}
+              fileDetails={attachmentItems.fileDetails}
               imageItems={attachmentItems.imageItems}
-              onOpenLocalFileLink={onOpenLocalFileLink}
               projectId={projectId}
             />
             {bodyRequestLabel ? (
@@ -713,11 +696,11 @@ export const GeneratedConversationMessage = memo(
       ),
       [
         attachmentItems.filePaths,
+        attachmentItems.fileDetails,
         attachmentItems.imageItems,
         linkRouting,
         messageText,
         messageMentions,
-        onOpenLocalFileLink,
         projectId,
         resolveMentionLink,
         sourceKind,
