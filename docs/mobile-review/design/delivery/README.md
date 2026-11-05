@@ -9,9 +9,9 @@
 |---|---|---|
 | R1: corpus и граница parser | Rust/backend specialist; новые review-core fixtures/crate, согласованный extract из bb-view | Точный pin revdiff, лицензия, strict parser, parity; первая независимая часть |
 | R2: Rust worker | Rust/build specialist; worker crate, Turbo/package/artifact wiring | Bounded protocol и binaries; зависит от R1 |
-| R3: snapshots и API | Server/data specialist; review service, Drizzle, raw Git contract | Immutable base/head, storage, versions; владелец Git/daemon-файлов один |
+| R3: общий Git primitive, snapshots и API | Server/data specialist; host-workspace extraction из bb--git, plugin/core consumers, Drizzle | Immutable base/head, storage, versions; выключенный plugin не ломает core; владелец Git/daemon-файлов один |
 | R4: мобильный пилот | BB React/mobile specialist; review UI и общий renderer contract | Файлы/строки/drawer/drafts; может стартовать на fixtures R1 без fake approval |
-| R5: feedback и decision | Server/API specialist; outbox, общие integration checks, CLI/SDK | Idempotency, authority scope, decisions; зависит от R3 и общей модели actor |
+| R5: feedback и decision | Server/API specialist; transactional enqueue, interactive-session action proof, integration checks, CLI/SDK | Idempotency, verified decisions; зависит от R3 и проверенной Connect session identity |
 | R6: независимая QA/review | Отдельный reviewer и mobile QA | Реальные текущие BB-1/BB-2, browser/dev app, сбои, release docs |
 
 Перед реализацией создать карточки BB с реальными keys, зависимостями,
@@ -47,7 +47,8 @@ Existing bb-view parser оценивается до нового parser; extract
 
 Не ждать полной миграции сервера. Первая проверяемая поставка:
 
-1. TS создаёт snapshot для base..head BB-2 через существующий host Git path.
+1. После extraction общего Git primitive из bb--git TS создаёт snapshot для
+   base..head BB-2 через единый host-workspace path. Плагин использует тот же код.
 2. Stateless Rust worker разбирает patch/anchors, BB UI открывает его одной ссылкой.
 3. Пользователь с телефона оставляет две notes, в том числе на removed line.
 4. Сервер сохраняет batch и передаёт его нужному agent thread ровно один раз.
@@ -69,9 +70,9 @@ Existing bb-view parser оценивается до нового parser; extract
 | Renderer | Модель Rust и показ Pierre совпадают по old/new line numbers и paths |
 | Storage | Реальные migrated SQLite, restart и server-move/export не теряют references |
 | Concurrent drafts | Два устройства не перетирают правки, reload сохраняет version/anchor |
-| Delivery | Double tap и crash после enqueue дают одно сообщение/receipt |
+| Delivery | Double tap и crash до/после общей enqueue+delivery транзакции дают одно сообщение/receipt; afterCommit wake восстанавливается |
 | Decision | Stale version/digest отвергается, Viewed/resolve/import не принимают review |
-| Authority | Поддельный reviewer/app-surface header не даёт более сильной гарантии, чем реальная auth-модель |
+| Authority | Без проверенного interactive-session proof loopback/direct/machine auth не принимают версию; spoofed headers/replay/stale proof отклоняются |
 | Worktree lifecycle | Снимок читается после удаления source worktree; missing blob даёт ошибку |
 | Phone | 360/390/430px, iOS Safari и Android Chrome, keyboard, zoom, safe area, resume |
 | Large/binary | Partial виден; нет молчаливого пропуска файла/пустого diff вместо ошибки |
@@ -109,9 +110,12 @@ Feature flag выключен по умолчанию до mobile QA и user acc
 
 ## Условия выбора после пилота
 
-Go: все correctness-сценарии таблицы проходят; пользователь с телефона может
+Go: все correctness-сценарии таблицы проходят; Git UI можно отключить без поломки
+core review; пользователь с телефона может
 прочитать diff, добавить old/new notes и завершить review без терминала;
 потеря сети/повторная отправка не теряют комментарии и не дублируют агентскую работу.
+Verified acceptance включается только после реализации/проверки session action
+proof; поле surface=user или один accessRoute=connect этой проверкой не являются.
 До утверждения численных latency/RSS целей измерить baseline на реальных BB-2
 diff и устройстве; не выдавать выбранные в контракте limits за benchmarks.
 

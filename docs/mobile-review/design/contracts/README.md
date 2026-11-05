@@ -19,7 +19,9 @@ change kind, признак binary, raw per-file patch и доступные old
 Файл, не загруженный на телефон из-за lazy loading, отличен от файла,
 отсутствующего в snapshot. Обрезанный patch не считается полным.
 
-Host снимает данные по Git objects, а не mutable working-tree paths. Ref
+Raw Git primitive сначала выделяется из bb--git в packages/host-workspace;
+нового второго backend не добавляется. Затем host снимает данные по Git objects,
+а не mutable working-tree paths. Ref
 разрешается ровно один раз до подготовки; повторный retry использует те же IDs.
 Если объект исчез/GC до завершения — `snapshot_unavailable`, без смены head.
 Binary и mode-only остаются в manifest, даже если у них нет текстовых hunks.
@@ -55,8 +57,8 @@ new, но сохраняется обеим версиям файла; UI явн
 | review_comments | versionId/commentId, anchor, revision, draft/submitted; индекс(versionId,fileId) |
 | review_comment_revisions | Замороженные body/anchor/author/revision для истории и batches |
 | review_feedback_batches | idempotency key, version, frozen comment refs, целевой thread |
-| review_deliveries | batchId, dedupe token, pending/accepted/failed, message receipt |
-| review_decisions | version/digest, accepted/changes_requested, user authority evidence, policy version |
+| review_deliveries | UNIQUE(batchId), pending/accepted/failed, queuedMessageId receipt |
+| review_decisions | version/digest, accepted/changes_requested, authorityEvidence/trust level, policy version |
 
 Artifacts content-addressed вне worktree, с reference accounting/retention;
 место в структуре server data dir и включение в server-move/export определяется
@@ -78,7 +80,7 @@ notification используют существующий серверный п
 | files/patch/context | versionId + fileId + bounded range → snapshot bytes, а не текущий checkout |
 | upsert/deleteDraft | versionId, commentId, expectedRevision, anchor/body; submitted не удаляется |
 | submitFeedback | versionId, snapshotDigest, frozen draft revisions, idempotencyKey → batch/delivery |
-| decide | versionId/digest, explicit human decision evidence, idempotencyKey → decision record |
+| decide | versionId/digest, interactive-session proof, idempotencyKey → verified decision record |
 | deliveryStatus | batchId → queue acceptance receipt / failure, отдельно от выполнения агентом |
 | import/export | versionId и revdiff Markdown; экспорт без изменения decisions |
 
@@ -144,7 +146,8 @@ snapshot. Успешная валидация возвращает канони�
 не переписывая сторону или диапазон по текущему checkout.
 
 Worker не принимает paths для чтения, git refs для исполнения, argv или shell.
-Задача чтения объектов остаётся на host daemon. Если для exact two-ref snapshot
+Задача чтения объектов остаётся на машине worktree через общий host-workspace
+primitive, после явного extraction из plugin Git owner. Если для exact two-ref snapshot
 нужны новые daemon поля/команды, поднять protocol version, либо явно доказать
 совместимость с ранее выпущенным daemon. Статический TS build этого не доказывает.
 
@@ -162,13 +165,23 @@ Range содержит inclusive EndLine в той же стороне. Export �
 Проверить escaping строки body, похожей на заголовок аннотации, пути с двоеточием,
 context range и file-level на pinned upstream и установленном revdiff v1.3.0.
 Режим compatibility имеет версию; неподдерживаемый вариант не угадывается.
+Подтверждённый на revdiff v1.3.0 случай: file-level path `a:12` разбирается как
+файл `a` и строка12. Для такого export выдавать lossy/unsupported с сохранением
+полного JSON BB, а не обещать roundtrip по одному Markdown.
 
 ## Доставка и решение
 
-submitFeedback в транзакции замораживает revisions и создаёт outbox. Dispatcher
-добавляет один message в тред штатным сервисом с dedupe token=batchId. Нужна
-атомарная проверка этого token на стороне enqueue: один HTTP idempotency key
-не предотвращает дубль после crash между enqueue и отметкой delivered.
+submitFeedback в транзакции замораживает revisions и создаёт outbox. На базе
+публичный sendMessage не имеет idempotency token; operationId editMessage
+этого не решает. Выбираем внутренний transactional enqueue: dispatcher вызывает
+общий серверный сервис очереди, который в одной SQLite-транзакции проверяет
+UNIQUE(batchId), создаёт queued-message и записывает delivery.accepted +
+queuedMessageId. Notification/scheduler wake — только afterCommit и повторяемый
+restart scan очереди. Сбой после commit не вставляет второе сообщение.
+Нужное transaction-aware расширение общего enqueue service является новой работой;
+не писать в очередь обходным SQL из review service и не использовать публичный
+send как псевдоатомарный шаг. Если позднее потребуется доставка между серверами
+через API/плагин, receiver-side dedupe станет отдельным новым API/CLI/SDK контрактом.
 `accepted` означает принятие сообщения очередью BB, не завершение исправления.
 Ошибка/архивированный тред видны пользователю и не переводят задачу в done.
 
@@ -195,14 +208,36 @@ Revision комментария и ordinal версии — разные счё�
 pending/accepted/failed состояния и не меняет decision. Решение записывается в
 append-only историю; отмена текущего решения — новое явное событие, не удаление.
 
-Сервис проверяет полномочия по доверенному серверному контексту. Поле
-`reviewer: user`, APP_SURFACE header и text из агента не являются доказательством.
-На базе BB loopback и plugins — доверенные локальные процессы, а не изолированные
-user identities. Поэтому MVP может честно гарантировать фиксацию явного UI-действия
-и отсутствие agent approve в поддерживаемом workflow, но не защиту от враждебного
-агента с тем же UNIX-пользователем. Для более сильного обещания нужен отдельный
-аутентифицированный browser session / action proof и его threat-model review.
-Не выпускать «защищённое human-only approval», проверяя лишь подделываемый header.
+На базе UI, CLI и SDK loopback-запросы не имеют отдельных пользовательских credentials.
+Поэтому поле reviewer=user, APP_SURFACE header, surface/actor claims и обычный
+запрос decide не доказывают UI-клик. Сохраняется authorityEvidence с доверенными
+accessRoute/authKind и отдельно недоверенными surfaceClaim/actorClaim.
+`resolveRequestAccessRoute()=connect` определяется доверенным tunnel ingress,
+а не принимается из пользовательского header. Но connect сам по себе доказывает
+маршрут, не физическое действие человека.
+
+Выбор для мобильного пилота: verified accepted/changes_requested допускаются
+только с одноразовым action proof, привязанным к authenticated interactive
+Connect session, reviewVersionId, digest, decision и expiry. Это НОВАЯ prerequisite
+возможность R5: существующий gate token не объявляется готовым action proof.
+Issuer/validator используют сервером проверенную session identity и trusted
+ingress marker; machine auth и произвольный bearer/header не допускаются.
+Клиент получает challenge после открытия версии, подтверждает явной кнопкой;
+server атомарно consumes proof при записи decision. Replay/другой head/другая
+session/истёкший proof отклоняются. Защиту session, Origin/CSRF и proof binding
+нужно проверить до включения кнопки принятия.
+
+Loopback/direct без proof может читать/комментировать в рамках текущих прав,
+но не даёт verified decision и не разблокирует integration. CLI/SDK инициируют
+challenge с deep link для подтверждения на телефоне, а не approve от имени агента.
+Пока session identity/proof недоступны, acceptance UI fail-closed; сохраняется
+нынешняя явная приёмка сообщением пользователя и ручная проверка менеджером,
+без нового автоматического accepted record. Этот fallback не выдается за
+проверенную сервисом личность. Local desktop pairing — отдельная будущая работа.
+
+Это workflow authority, а не обещание защиты от процесса с полным доступом
+к credentials/браузеру пользователя или данным самого сервера. В таком threat
+model нужны отдельная идентичность/изоляция, не секрет в env агента.
 
 BB-owned integration actions используют общую проверку принятого version/digest;
 при rebase/merge, меняющем показанный результат, требуется новая review version.

@@ -22,7 +22,7 @@ product policy и не открывает HTTP-порт.
 ```mermaid
 flowchart TD
     U[Телефон: UI BB / Pierre] --> S[Сервер BB: review service]
-    S --> H[Host daemon: существующие Git reads]
+    S --> H[Host daemon: общий host-workspace Git primitive]
     H --> S
     S --> R[Rust review-core: parse / anchors / annotation codec]
     R --> S
@@ -43,15 +43,18 @@ flowchart TD
 ## Ключевые решения
 
 - Источник diff — точные полные base/head object IDs, не текущая ветка.
-- Один существующий путь Git-операций на машине worktree, без второго Git backend.
+- Git-операции сейчас принадлежат плагину bb--git. До review snapshot выделить
+  общий primitive в host-workspace и перевести на него plugin и core, без двух backend.
 - Оригинальный патч и содержимое нужных файлов сохраняются до удаления worktree.
 - Rust-ядро не зависит от React, TUI, SQLite, сети или структуры BB-тредов.
 - BB хранит несколько замечаний на одной строке; revdiff Store не является БД BB.
 - Отправка замечаний и принятие версии — разные действия.
-- Доставленный пакет замечаний имеет квитанцию; HTTP retry не запускает двух агентов.
+- Enqueue сообщения и квитанция batch фиксируются одной DB-транзакцией;
+  HTTP retry не запускает двух агентов.
 - Новый head создаёт новую версию, прежняя приёмка на неё не переносится.
-- UI, CLI и SDK вызывают общий review service. Агентская запись не является
-  человеческим решением; текущая модель доверия BB не объявляется сильной OS-изоляцией.
+- UI, CLI и SDK вызывают общий review service. Loopback-запрос без проверяемого
+  interactive-session proof не создаёт принятие; текущая модель доверия BB
+  не объявляется сильной OS-изоляцией.
 
 ## Границы поручения
 

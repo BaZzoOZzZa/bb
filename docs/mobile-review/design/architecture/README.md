@@ -28,7 +28,7 @@ layout, keyboard handling, Bubble Tea, подсветку Chroma или всю �
 | `bb-review-core` | Строгий unified parser, проверка line anchors, revdiff codec | Нет subprocess, сети, SQLite, файловой системы, TUI |
 | `bb-review-worker` | Bounded stdin/stdout transport, вызов core, capability handshake | Нет Git reads, product policy, DB writes, HTTP listener |
 | Review service TS, затем Rust | Snapshot, comments, feedback, decisions, policy | Не выполняет host-local Git напрямую |
-| Git host provider | Разрешение refs и raw Git snapshot через существующий путь | Не принимает решение о review/approval |
+| Общий host-workspace Git primitive | Разрешение refs и raw Git snapshot после выделения из bb--git | Не принимает решение о review/approval |
 | UI BB / Pierre | Показывает оригинальный patch и annotations | Не вычисляет источник истины anchor/approval |
 
 Общий parser при выделении размещается в `packages/rust/bb-diff` как leaf crate
@@ -78,7 +78,21 @@ OldNum для удалённой строки и NewNum для остальны�
 
 ## Raw patch и renderer
 
-Host получает deterministic base..head patch без external diff/textconv,
+На базе Git reads — функции `plugins/git/host`, вызываемые через plugin.host.call,
+а не готовые Git-команды core daemon. Плагин bb--git отключаемый. Core review
+не должен зависеть от включённости этого плагина. Выбираем выделение общих raw
+Git reads в `packages/host-workspace`; и plugin, и новый core snapshot path
+используют один primitive с общей contract-table. Отдельная команда daemon
+допускается только как transport к этому primitive, не как второй Git backend.
+Это новая prerequisite-работа R3, а не имеющаяся возможность. До её завершения
+production snapshot не включается. Отключение Git UI не ломает core review.
+
+Viewed на базе принадлежит bb--git (migration0151). Не создавать параллельную
+таблицу Viewed в review DB. Для MVP review прогресс файлов можно держать как
+локальный UI-state по versionId/fileId, без трактовки как approval; общая синхронизация
+Viewed между поверхностями — отдельная операция через один существующий owner.
+
+После этого host получает deterministic base..head patch без external diff/textconv,
 фиксирует rename policy/version, file manifest и old/new blob IDs/modes.
 Сервер хранит оригинальные bytes и вычисляет digest по versioned manifest.
 Rust разбирает patch для проверки anchors; Pierre показывает тот же оригинальный
