@@ -1,6 +1,12 @@
 import { DiffLoadingSkeleton } from "@bb/shared-ui/diff-loading-skeleton";
 import { usePointerCoarse } from "@bb/shared-ui/hooks/use-pointer-coarse";
-import { useCallback, useMemo, useRef, type CSSProperties } from "react";
+import {
+  useCallback,
+  useMemo,
+  useRef,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 import type { FileDiffOptions, SelectedLineRange } from "@pierre/diffs";
 import { FileDiff as DiffView } from "@pierre/diffs/react";
 import { usePierreLineSelectionActions } from "@/components/git-diff/PierreLineSelectionActions.js";
@@ -30,6 +36,35 @@ const REVIEW_TOUCH_VIEW_STYLE = {
 } as CSSProperties;
 
 const DEFAULT_DIFF_EXPANSION_LINE_COUNT = 30;
+
+function ReviewDiffViewFrame({ children }: { children: ReactNode }) {
+  const isPointerCoarse = usePointerCoarse();
+  return (
+    <div
+      className="w-full max-w-full"
+      style={isPointerCoarse ? REVIEW_TOUCH_VIEW_STYLE : DIFF_VIEW_STYLE}
+    >
+      {children}
+    </div>
+  );
+}
+
+function DiffViewFrame({
+  isReview,
+  children,
+}: {
+  isReview: boolean;
+  children: ReactNode;
+}) {
+  if (isReview) {
+    return <ReviewDiffViewFrame>{children}</ReviewDiffViewFrame>;
+  }
+  return (
+    <div className="w-full max-w-full" style={DIFF_VIEW_STYLE}>
+      {children}
+    </div>
+  );
+}
 
 function BbDiff({
   file,
@@ -88,7 +123,6 @@ function BbDiff({
       buildDiffDomSelectionText({ containerElement, fileDiff: resolvedFile }),
     [resolvedFile],
   );
-  const isPointerCoarse = usePointerCoarse();
   const isChatSelectionEnabled =
     onSelectionAddToChat !== undefined && review === undefined;
   const onReviewLineTap = review?.onLineTap;
@@ -159,14 +193,7 @@ function BbDiff({
       onPointerMoveCapture={lineSelectionActions.onPointerMoveCapture}
       onPointerUpCapture={lineSelectionActions.onPointerUpCapture}
     >
-      <div
-        className="w-full max-w-full"
-        style={
-          review !== undefined && isPointerCoarse
-            ? REVIEW_TOUCH_VIEW_STYLE
-            : DIFF_VIEW_STYLE
-        }
-      >
+      <DiffViewFrame isReview={review !== undefined}>
         <PierreWorkerPoolBoundary>
           <DiffView
             fileDiff={resolvedFile}
@@ -180,7 +207,7 @@ function BbDiff({
             renderAnnotation={review?.renderAnnotation}
           />
         </PierreWorkerPoolBoundary>
-      </div>
+      </DiffViewFrame>
       {lineSelectionActions.menu}
     </div>
   );

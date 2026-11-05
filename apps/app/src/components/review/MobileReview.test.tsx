@@ -9,7 +9,7 @@ import {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BbDiffReviewBinding } from "@/components/code/code-rendering";
 import { MobileReview } from "./MobileReview";
-import { BB2_SNAPSHOT } from "./fixtures/snapshots";
+import { BB1_SNAPSHOT, BB2_SNAPSHOT } from "./fixtures/snapshots";
 import { BB2_STALE_SNAPSHOT } from "./fixtures/variants";
 
 vi.mock("@/components/code/DiffHost", async () => {
@@ -42,6 +42,15 @@ vi.mock("@/components/code/DiffHost", async () => {
               review?.onLineTap({ side: "deletions", lineNumber: 207 }),
           },
           "tap removed line 207",
+        ),
+        React.createElement(
+          "button",
+          {
+            type: "button",
+            onClick: () =>
+              review?.onLineTap({ side: "additions", lineNumber: 30 }),
+          },
+          "tap added line 30",
         ),
         React.createElement(
           "button",
@@ -114,7 +123,7 @@ describe("MobileReview", () => {
 
     const inline = await screen.findByText("why was the resolver dropped");
     expect(inline.closest("[data-review-note]")?.textContent).toContain(
-      "Draft on this device, not sent",
+      "Session draft, not sent",
     );
     expect(screen.getByRole("tab", { name: "Notes (1)" })).toBeTruthy();
   });
@@ -173,5 +182,68 @@ describe("MobileReview", () => {
       const button = await screen.findByRole("button", { name: label });
       expect(button).toHaveProperty("disabled", true);
     }
+  });
+
+  it("refuses a range across unloaded lines and opens no note", async () => {
+    render(<MobileReview snapshot={BB2_SNAPSHOT} />);
+    await openFile(/src\/main\.rs/);
+
+    fireEvent.click(screen.getByText("tap added line 3"));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Select range end" }),
+    );
+    fireEvent.click(screen.getByText("tap added line 30"));
+
+    const statuses = screen
+      .getAllByRole("status")
+      .map((element) => element.textContent ?? "");
+    expect(
+      statuses.some((text) => text.includes("not in the loaded snapshot")),
+    ).toBe(true);
+    expect(screen.queryByRole("textbox", { name: "Note text" })).toBeNull();
+  });
+
+  it("restores a deleted draft note through Undo", async () => {
+    render(<MobileReview snapshot={BB2_SNAPSHOT} />);
+    fireEvent.click(screen.getByText("tap added line 3"));
+    fireEvent.change(
+      await screen.findByRole("textbox", { name: "Note text" }),
+      {
+        target: { value: "kept after undo" },
+      },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save note as draft" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Delete draft" }),
+    );
+
+    expect(screen.queryByText("kept after undo")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    expect(await screen.findByText("kept after undo")).toBeTruthy();
+  });
+
+  it("keeps each version's session notes apart and says so when the snapshot changes", async () => {
+    const { rerender } = render(<MobileReview snapshot={BB2_SNAPSHOT} />);
+    fireEvent.click(screen.getByText("tap added line 3"));
+    fireEvent.change(
+      await screen.findByRole("textbox", { name: "Note text" }),
+      {
+        target: { value: "version one note" },
+      },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save note as draft" }));
+
+    rerender(<MobileReview snapshot={BB1_SNAPSHOT} />);
+    expect(screen.queryByText("version one note")).toBeNull();
+    expect(
+      screen
+        .getAllByRole("status")
+        .some((element) =>
+          (element.textContent ?? "").includes("other versions"),
+        ),
+    ).toBe(true);
+
+    rerender(<MobileReview snapshot={BB2_SNAPSHOT} />);
+    expect(await screen.findByText("version one note")).toBeTruthy();
   });
 });

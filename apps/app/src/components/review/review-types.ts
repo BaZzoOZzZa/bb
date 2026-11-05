@@ -30,10 +30,13 @@ export interface ReviewFile {
 
 export type ReviewCheckStatus = "passed" | "failed" | "not_run";
 
+export type ReviewCheckSource = "demo" | "reported";
+
 export interface ReviewCheck {
   id: string;
   label: string;
   status: ReviewCheckStatus;
+  source: ReviewCheckSource;
   detail: string;
 }
 

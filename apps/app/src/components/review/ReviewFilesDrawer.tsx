@@ -12,6 +12,7 @@ interface ReviewFilesDrawerProps {
   files: readonly ReviewFile[];
   notes: readonly ReviewNote[];
   draftFileIds: ReadonlySet<string>;
+  malformedFileIds: ReadonlySet<string>;
   activeFileId: string;
   onSelectFile: (fileId: string) => void;
 }
@@ -33,6 +34,7 @@ export function ReviewFilesDrawer({
   files,
   notes,
   draftFileIds,
+  malformedFileIds,
   activeFileId,
   onSelectFile,
 }: ReviewFilesDrawerProps) {
@@ -82,6 +84,11 @@ export function ReviewFilesDrawer({
                           {loadLabel}
                         </Pill>
                       )}
+                      {malformedFileIds.has(file.id) ? (
+                        <Pill variant="destructive" size="sm">
+                          Malformed patch
+                        </Pill>
+                      ) : null}
                       {noteCount === 0 ? null : (
                         <Pill variant="secondary" size="sm">
                           {noteCount} {noteCount === 1 ? "note" : "notes"}

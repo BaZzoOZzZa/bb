@@ -34,15 +34,6 @@ export function lineTapToSideAndLine(tap: BbDiffReviewLineTap): {
   return { side: reviewSideFromPierre(tap.side), line: tap.lineNumber };
 }
 
-export function orderedRange(
-  first: number,
-  second: number,
-): { startLine: number; endLine: number } {
-  return first <= second
-    ? { startLine: first, endLine: second }
-    : { startLine: second, endLine: first };
-}
-
 export function selectionToAnchor(
   fileId: string,
   selection: LineSelection,

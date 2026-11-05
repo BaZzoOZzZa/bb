@@ -95,7 +95,8 @@ export function ReviewNoteDrawer({
               </p>
             )}
             <p className="text-xs text-muted-foreground">
-              Pilot: notes stay as drafts on this device. Nothing is sent to the
+              Pilot: notes exist only in this session. Reload, remount or the
+              browser discarding this tab loses them. Nothing is sent to the
               agent or the server.
             </p>
             <div className="flex flex-col gap-2">

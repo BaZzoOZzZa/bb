@@ -73,19 +73,24 @@ export const BB2_SNAPSHOT: ReviewSnapshot = {
       id: "bb2-check-unit",
       label: "Unit and contract tests",
       status: "passed",
-      detail: "Fixture value. Not a real run of this snapshot.",
+      source: "demo",
+      detail:
+        "Demo check invented for this fixture. Not a real run of this snapshot.",
     },
     {
       id: "bb2-check-lint",
       label: "Lint",
       status: "failed",
-      detail: "Fixture value showing a failed check. Not a real run.",
+      source: "demo",
+      detail: "Demo check invented to show a failed state. Not a real run.",
     },
     {
       id: "bb2-check-device",
       label: "Real device check",
       status: "not_run",
-      detail: "Not run. Needs a phone, which the fixture does not have.",
+      source: "demo",
+      detail:
+        "Demo check: not run. Needs a phone, which the fixture does not have.",
     },
   ],
 };

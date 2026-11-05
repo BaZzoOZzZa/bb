@@ -1,4 +1,10 @@
-import { useCallback, useMemo, useReducer, useState } from "react";
+import {
+  useCallback,
+  useMemo,
+  useReducer,
+  useState,
+  type ReactNode,
+} from "react";
 import type { CodeOverflowMode } from "@get-bb/plugin-sdk";
 import { Button } from "@bb/shared-ui/button";
 import { Pill } from "@bb/shared-ui/pill";
@@ -19,6 +25,8 @@ import {
   createReviewUiState,
   getEditorText,
   reviewReducer,
+  type ReviewAction,
+  type ReviewUiState,
 } from "./review-state";
 import type {
   ReviewConnection,
@@ -28,6 +36,7 @@ import type {
   ReviewTab,
 } from "./review-types";
 
+const EMPTY_NOTES: readonly ReviewNote[] = [];
 const SHORT_SHA_LENGTH = 7;
 const CONTEXT_LINE_LIMIT = 4;
 
@@ -50,27 +59,65 @@ function describeLoadReason(file: ReviewFile): string | null {
   return file.load.kind === "loaded" ? null : file.load.reason;
 }
 
-function Banner({ children }: { children: string }) {
+function Banner({ children }: { children: ReactNode }) {
   return (
-    <p
-      role="status"
-      className="rounded-md border border-border bg-muted px-3 py-2 text-xs"
-    >
+    <div className="rounded-md border border-border bg-muted px-3 py-2 text-xs">
       {children}
-    </p>
+    </div>
   );
 }
 
-function MobileReviewInner({
+interface SessionAction {
+  identity: string;
+  initial: ReviewUiState;
+  action: ReviewAction;
+}
+
+function sessionsReducer(
+  sessions: Readonly<Record<string, ReviewUiState>>,
+  { identity, initial, action }: SessionAction,
+): Readonly<Record<string, ReviewUiState>> {
+  const current = sessions[identity] ?? initial;
+  return { ...sessions, [identity]: reviewReducer(current, action) };
+}
+
+function snapshotIdentity(snapshot: ReviewSnapshot): string {
+  return `${snapshot.taskKey}:${snapshot.versionOrdinal}:${snapshot.headSha}`;
+}
+
+function countSessionNotes(state: ReviewUiState): number {
+  return (
+    state.notes.filter((note) => note.status === "draft").length +
+    state.drafts.filter((entry) => entry.noteId === null).length
+  );
+}
+
+export function MobileReview({
   snapshot,
   connection = "online",
-  initialNotes = [],
+  initialNotes = EMPTY_NOTES,
   className,
 }: MobileReviewProps) {
-  const [state, dispatch] = useReducer(reviewReducer, undefined, () =>
-    createReviewUiState(snapshot, initialNotes),
+  const identity = snapshotIdentity(snapshot);
+  const [sessions, dispatchSession] = useReducer(sessionsReducer, {});
+  const initialState = useMemo(
+    () => createReviewUiState(snapshot, initialNotes),
+    [snapshot, initialNotes],
   );
-  const [finishOpen, setFinishOpen] = useState(false);
+  const state = sessions[identity] ?? initialState;
+  const dispatch = useCallback(
+    (action: ReviewAction) =>
+      dispatchSession({ identity, initial: initialState, action }),
+    [identity, initialState],
+  );
+  const otherVersionNoteCount = Object.entries(sessions).reduce(
+    (total, [key, other]) =>
+      key === identity ? total : total + countSessionNotes(other),
+    0,
+  );
+  const [finishFor, setFinishFor] = useState<string | null>(null);
+  const finishOpen = finishFor === identity;
+  const setFinishOpen = (open: boolean) => setFinishFor(open ? identity : null);
   const [overflow, setOverflow] = useState<CodeOverflowMode>("scroll");
   const files = snapshot.files;
   const fileIndex = files.findIndex((file) => file.id === state.activeFileId);
@@ -85,15 +132,24 @@ function MobileReviewInner({
     return indexes;
   }, [files]);
 
-  const onTapLine = useCallback((tap: ReviewLineTap) => {
-    dispatch({ type: "tapLine", ...tap });
-  }, []);
-  const onEditNote = useCallback((noteId: string) => {
-    dispatch({ type: "editNote", noteId });
-  }, []);
-  const onDeleteNote = useCallback((noteId: string) => {
-    dispatch({ type: "deleteNote", noteId });
-  }, []);
+  const onTapLine = useCallback(
+    (tap: ReviewLineTap) => {
+      dispatch({ type: "tapLine", ...tap });
+    },
+    [dispatch],
+  );
+  const onEditNote = useCallback(
+    (noteId: string) => {
+      dispatch({ type: "editNote", noteId });
+    },
+    [dispatch],
+  );
+  const onDeleteNote = useCallback(
+    (noteId: string) => {
+      dispatch({ type: "deleteNote", noteId });
+    },
+    [dispatch],
+  );
 
   const editor = state.editor;
   const editorFile =
@@ -117,9 +173,21 @@ function MobileReviewInner({
     );
   }, [editor, lineIndexes]);
 
+  const malformedFileIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const [fileId, index] of lineIndexes) {
+      if (index.problems.length > 0) {
+        ids.add(fileId);
+      }
+    }
+    return ids;
+  }, [lineIndexes]);
   const incompleteFileCount = files.filter(
-    (file) => file.load.kind !== "loaded",
+    (file) => file.load.kind !== "loaded" || malformedFileIds.has(file.id),
   ).length;
+  const hasDemoChecks = snapshot.checks.some(
+    (check) => check.source === "demo",
+  );
   const failedCheckCount = snapshot.checks.filter(
     (check) => check.status === "failed",
   ).length;
@@ -150,6 +218,9 @@ function MobileReviewInner({
     activeFile === null ? undefined : lineIndexes.get(activeFile.id);
   const loadReason =
     activeFile === null ? null : describeLoadReason(activeFile);
+  const activeProblemCount =
+    activeLineIndex === undefined ? 0 : activeLineIndex.problems.length;
+  const isEditorOpen = editor !== null && editor.open;
 
   return (
     <div
@@ -171,18 +242,49 @@ function MobileReviewInner({
           <p className="text-xs text-muted-foreground">
             {snapshot.checks.length === 0
               ? "No checks reported"
-              : `Checks: ${passedCheckCount} passed · ${failedCheckCount} failed · ${notRunCheckCount} not run`}
+              : `${hasDemoChecks ? "Demo checks (not real runs)" : "Checks"}: ${passedCheckCount} passed · ${failedCheckCount} failed · ${notRunCheckCount} not run`}
           </p>
         </div>
-        {connection === "offline" ? (
-          <Banner>You are offline. Notes stay on this device as drafts.</Banner>
-        ) : null}
-        {snapshot.newerVersionOrdinal === null ? null : (
-          <Banner>{`Version ${snapshot.newerVersionOrdinal} exists. You are viewing version ${snapshot.versionOrdinal}. Notes and decisions here do not carry over.`}</Banner>
-        )}
-        {incompleteFileCount === 0 ? null : (
-          <Banner>{`${incompleteFileCount} of ${files.length} files are not fully loaded. This snapshot is incomplete and cannot be accepted.`}</Banner>
-        )}
+        <div role="status" className="flex flex-col gap-2 empty:hidden">
+          {connection === "offline" ? (
+            <Banner>
+              You are offline. Notes exist only in this session and are lost on
+              reload.
+            </Banner>
+          ) : null}
+          {snapshot.newerVersionOrdinal === null ? null : (
+            <Banner>{`Version ${snapshot.newerVersionOrdinal} exists. You are viewing version ${snapshot.versionOrdinal}. Notes and decisions here do not carry over.`}</Banner>
+          )}
+          {incompleteFileCount === 0 ? null : (
+            <Banner>{`${incompleteFileCount} of ${files.length} files are not fully loaded. This snapshot is incomplete and cannot be accepted.`}</Banner>
+          )}
+          {otherVersionNoteCount === 0 ? null : (
+            <Banner>{`${otherVersionNoteCount} session notes on other versions stay with those versions and are not moved to this one.`}</Banner>
+          )}
+          {state.deleted === null ? null : (
+            <Banner>
+              <span className="flex items-center gap-2">
+                <span className="min-w-0 flex-1">Draft note deleted.</span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="min-h-11"
+                  onClick={() => dispatch({ type: "undoDelete" })}
+                >
+                  Undo
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="min-h-11"
+                  onClick={() => dispatch({ type: "dismissUndo" })}
+                >
+                  Dismiss
+                </Button>
+              </span>
+            </Banner>
+          )}
+        </div>
       </header>
       <Tabs
         value={state.tab}
@@ -242,7 +344,12 @@ function MobileReviewInner({
               <Banner>{loadReason}</Banner>
             </div>
           )}
-          {state.hint === null ? null : (
+          {activeProblemCount === 0 ? null : (
+            <div className="px-3 pt-2">
+              <Banner>{`${activeProblemCount} hunks in this patch are malformed. Their lines are excluded and cannot be annotated.`}</Banner>
+            </div>
+          )}
+          {state.hint === null || isEditorOpen ? null : (
             <div className="flex items-center gap-2 px-3 pt-2">
               <p role="status" className="min-w-0 flex-1 text-xs">
                 {state.hint}
@@ -277,7 +384,7 @@ function MobileReviewInner({
                 This snapshot has no files.
               </p>
             ) : activePatch === null || activeLineIndex === undefined ? (
-              <p role="status" className="p-4 text-sm text-muted-foreground">
+              <p className="p-4 text-sm text-muted-foreground">
                 The patch for this file is not loaded, so lines cannot be shown
                 or annotated. You can still add a file note.
               </p>
@@ -343,7 +450,7 @@ function MobileReviewInner({
                   setOverflow(overflow === "wrap" ? "scroll" : "wrap")
                 }
               >
-                {overflow === "wrap" ? "Scroll lines" : "Wrap lines"}
+                Wrap long lines
               </Button>
               <Button className="min-h-11" onClick={() => setFinishOpen(true)}>
                 Finish review
@@ -442,6 +549,11 @@ function MobileReviewInner({
                         : "Not run"}
                   </Pill>
                   <h2 className="text-sm font-medium">{check.label}</h2>
+                  {check.source === "demo" ? (
+                    <Pill variant="outline" size="sm">
+                      Demo data
+                    </Pill>
+                  ) : null}
                 </div>
                 <p className="text-xs text-muted-foreground">{check.detail}</p>
               </article>
@@ -457,6 +569,7 @@ function MobileReviewInner({
         files={files}
         notes={state.notes}
         draftFileIds={draftFileIds}
+        malformedFileIds={malformedFileIds}
         activeFileId={state.activeFileId}
         onSelectFile={(fileId) => dispatch({ type: "selectFile", fileId })}
       />
@@ -490,14 +603,5 @@ function MobileReviewInner({
         isStale={snapshot.newerVersionOrdinal !== null}
       />
     </div>
-  );
-}
-
-export function MobileReview(props: MobileReviewProps) {
-  return (
-    <MobileReviewInner
-      key={`${props.snapshot.taskKey}:${props.snapshot.headSha}`}
-      {...props}
-    />
   );
 }

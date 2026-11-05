@@ -22,7 +22,7 @@ export function ReviewNoteCard({
     >
       <header className="flex flex-wrap items-center gap-2">
         <Pill variant={isDraft ? "outline" : "secondary"}>
-          {isDraft ? "Draft on this device, not sent" : "Saved (fixture)"}
+          {isDraft ? "Session draft, not sent" : "Saved (fixture)"}
         </Pill>
         <span className="text-xs text-muted-foreground">
           {describeAnchor(note.anchor)}

@@ -42,7 +42,7 @@ export function ReviewFinishDrawer({
           Finish review of {taskKey} at {shortHeadSha}
         </h2>
         <ul className="flex flex-col gap-1 text-sm">
-          <li>{draftCount} draft notes on this device</li>
+          <li>{draftCount} session draft notes (lost on reload)</li>
           <li>{incompleteFileCount} files not fully loaded</li>
           <li>{failedCheckCount} failed checks</li>
           {isStale ? <li>A newer version exists</li> : null}

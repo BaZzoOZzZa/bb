@@ -1,6 +1,6 @@
 import {
   anchorKey,
-  orderedRange,
+  describeAnchor,
   selectionToAnchor,
   type LineSelection,
 } from "./review-anchor";
@@ -25,6 +25,12 @@ export interface DraftEntry {
   text: string;
 }
 
+export interface DeletedNote {
+  note: ReviewNote;
+  index: number;
+  draftText: string | null;
+}
+
 export interface ReviewUiState {
   tab: ReviewTab;
   activeFileId: string;
@@ -34,6 +40,7 @@ export interface ReviewUiState {
   drafts: readonly DraftEntry[];
   notes: readonly ReviewNote[];
   hint: string | null;
+  deleted: DeletedNote | null;
   nextNoteSeq: number;
 }
 
@@ -47,7 +54,7 @@ export type ReviewAction =
       fileId: string;
       side: ReviewSide;
       line: number;
-      available: boolean;
+      hasLine: (side: ReviewSide, line: number) => boolean;
     }
   | { type: "openFileNote"; fileId: string }
   | { type: "editNote"; noteId: string }
@@ -59,6 +66,8 @@ export type ReviewAction =
   | { type: "cancelExtend" }
   | { type: "saveNote" }
   | { type: "deleteNote"; noteId: string }
+  | { type: "undoDelete" }
+  | { type: "dismissUndo" }
   | { type: "dismissHint" };
 
 export function createReviewUiState(
@@ -75,6 +84,7 @@ export function createReviewUiState(
     drafts: [],
     notes,
     hint: null,
+    deleted: null,
     nextNoteSeq: 1,
   };
 }
@@ -142,11 +152,25 @@ function withHint(state: ReviewUiState, hint: string): ReviewUiState {
   return { ...state, hint };
 }
 
+function coversRange(
+  hasLine: (side: ReviewSide, line: number) => boolean,
+  side: ReviewSide,
+  startLine: number,
+  endLine: number,
+): boolean {
+  for (let line = startLine; line <= endLine; line++) {
+    if (!hasLine(side, line)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function reduceTapLine(
   state: ReviewUiState,
   action: Extract<ReviewAction, { type: "tapLine" }>,
 ): ReviewUiState {
-  if (!action.available) {
+  if (!action.hasLine(action.side, action.line)) {
     return withHint(
       state,
       "This line is not in the loaded snapshot. Add a file note instead.",
@@ -160,11 +184,18 @@ function reduceTapLine(
         `A range stays on one side. Tap a line on the ${previous.side} side.`,
       );
     }
-    const range = orderedRange(previous.startLine, action.line);
+    const startLine = Math.min(previous.startLine, action.line);
+    const endLine = Math.max(previous.endLine, action.line);
+    if (!coversRange(action.hasLine, action.side, startLine, endLine)) {
+      return withHint(
+        state,
+        `Lines ${startLine}–${endLine} include lines that are not in the loaded snapshot. Pick a range inside one loaded block.`,
+      );
+    }
     const selection: LineSelection = {
       side: action.side,
-      startLine: range.startLine,
-      endLine: range.endLine,
+      startLine,
+      endLine,
       extending: false,
     };
     const anchor = selectionToAnchor(action.fileId, selection);
@@ -172,8 +203,18 @@ function reduceTapLine(
     const carried = findDraft(state.drafts, previousKey);
     const nextEditor: ReviewEditor = { anchor, noteId: null, open: true };
     const nextKey = draftKey(nextEditor);
+    const existing =
+      nextKey === previousKey ? undefined : findDraft(state.drafts, nextKey);
+    if (carried !== undefined && existing !== undefined) {
+      return {
+        ...state,
+        selection,
+        editor: nextEditor,
+        hint: `A draft already exists on ${describeAnchor(anchor)}. Your earlier text stays as a separate draft on ${describeAnchor(carried.anchor)}.`,
+      };
+    }
     const drafts =
-      carried === undefined
+      carried === undefined || nextKey === previousKey
         ? state.drafts
         : upsertDraft(removeDraft(state.drafts, previousKey), {
             ...carried,
@@ -366,12 +407,14 @@ export function reviewReducer(
       };
     }
     case "deleteNote": {
-      const note = state.notes.find(
+      const index = state.notes.findIndex(
         (candidate) => candidate.id === action.noteId,
       );
+      const note = state.notes[index];
       if (note === undefined || note.status !== "draft") {
         return state;
       }
+      const editDraft = findDraft(state.drafts, `note:${note.id}`);
       return {
         ...state,
         notes: state.notes.filter((candidate) => candidate.id !== note.id),
@@ -380,8 +423,37 @@ export function reviewReducer(
           state.editor !== null && state.editor.noteId === note.id
             ? null
             : state.editor,
+        deleted: {
+          note,
+          index,
+          draftText: editDraft === undefined ? null : editDraft.text,
+        },
       };
     }
+    case "undoDelete": {
+      const deleted = state.deleted;
+      if (deleted === null) {
+        return state;
+      }
+      const notes = [...state.notes];
+      notes.splice(Math.min(deleted.index, notes.length), 0, deleted.note);
+      return {
+        ...state,
+        notes,
+        drafts:
+          deleted.draftText === null
+            ? state.drafts
+            : upsertDraft(state.drafts, {
+                key: `note:${deleted.note.id}`,
+                anchor: deleted.note.anchor,
+                noteId: deleted.note.id,
+                text: deleted.draftText,
+              }),
+        deleted: null,
+      };
+    }
+    case "dismissUndo":
+      return { ...state, deleted: null };
     case "dismissHint":
       return { ...state, hint: null };
   }

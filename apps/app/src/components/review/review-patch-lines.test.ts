@@ -54,6 +54,49 @@ describe("patch line index", () => {
   });
 });
 
+describe("patch line index coverage", () => {
+  it("excludes a hunk that ends before its declared counts", () => {
+    const patch = [
+      "@@ -1,3 +1,3 @@",
+      " one",
+      "-two",
+      "@@ -10,1 +10,1 @@",
+      "-ten",
+      "+TEN",
+      "",
+    ].join("\n");
+    const index = buildPatchLineIndex(patch);
+    expect(index.old.has(1)).toBe(false);
+    expect(index.old.get(10)).toBe("ten");
+    expect(index.new.get(10)).toBe("TEN");
+    expect(index.problems).toHaveLength(1);
+  });
+
+  it("excludes a hunk truncated at the end of the patch", () => {
+    const index = buildPatchLineIndex(
+      ["@@ -1,4 +1,4 @@", " one", " two", ""].join("\n"),
+    );
+    expect(index.new.size).toBe(0);
+    expect(index.problems).toHaveLength(1);
+  });
+
+  it("flags rows that exceed a hunk's declared counts", () => {
+    const index = buildPatchLineIndex(
+      ["@@ -1,1 +1,1 @@", " one", "+surplus", ""].join("\n"),
+    );
+    expect(index.new.has(2)).toBe(false);
+    expect(index.problems).toHaveLength(1);
+  });
+
+  it("keeps well-formed fixture patches free of problems", () => {
+    for (const file of BB2_SNAPSHOT.files) {
+      if (file.patch !== null) {
+        expect(buildPatchLineIndex(file.patch).problems).toEqual([]);
+      }
+    }
+  });
+});
+
 describe("fixture snapshots", () => {
   it("resolve every seeded note anchor against the loaded patch", () => {
     for (const note of BB2_SAVED_NOTES) {

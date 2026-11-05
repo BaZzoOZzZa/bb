@@ -6,7 +6,9 @@ import {
   type ReviewAction,
   type ReviewUiState,
 } from "./review-state";
-import type { ReviewNote, ReviewSnapshot } from "./review-types";
+import { buildPatchLineIndex, hasSnapshotLine } from "./review-patch-lines";
+import { BB2_SNAPSHOT } from "./fixtures/snapshots";
+import type { ReviewNote, ReviewSide, ReviewSnapshot } from "./review-types";
 
 const SNAPSHOT: ReviewSnapshot = {
   taskKey: "T-1",
@@ -50,12 +52,30 @@ function run(
   );
 }
 
-const tapOld = (line: number): Extract<ReviewAction, { type: "tapLine" }> => ({
+type TapAction = Extract<ReviewAction, { type: "tapLine" }>;
+
+const anyLine = () => true;
+
+const tapOld = (
+  line: number,
+  hasLine: TapAction["hasLine"] = anyLine,
+): TapAction => ({
   type: "tapLine",
   fileId: "f1",
   side: "old",
   line,
-  available: true,
+  hasLine,
+});
+
+const tapNew = (
+  line: number,
+  hasLine: TapAction["hasLine"] = anyLine,
+): TapAction => ({
+  type: "tapLine",
+  fileId: "f1",
+  side: "new",
+  line,
+  hasLine,
 });
 
 describe("review state", () => {
@@ -75,7 +95,7 @@ describe("review state", () => {
   });
 
   it("refuses a line that is not in the loaded snapshot and keeps the state", () => {
-    const state = run([{ ...tapOld(7), available: false }]);
+    const state = run([tapOld(7, () => false)]);
     expect(state.editor).toBeNull();
     expect(state.selection).toBeNull();
     expect(state.hint).toContain("file note");
@@ -101,11 +121,7 @@ describe("review state", () => {
   });
 
   it("rejects a range end on the other side", () => {
-    const state = run([
-      tapOld(9),
-      { type: "startExtend" },
-      { type: "tapLine", fileId: "f1", side: "new", line: 3, available: true },
-    ]);
+    const state = run([tapOld(9), { type: "startExtend" }, tapNew(3)]);
     expect(state.selection).toMatchObject({ side: "old", extending: true });
     expect(state.hint).toContain("old");
   });
@@ -210,5 +226,85 @@ describe("review state", () => {
     expect(state.notes).toHaveLength(0);
     expect(state.drafts).toHaveLength(0);
     expect(state.editor).toBeNull();
+  });
+
+  it("refuses a range that spans a gap between loaded hunks of the real fixture", () => {
+    const main = BB2_SNAPSHOT.files.find((file) => file.id === "bb2-main");
+    const index = buildPatchLineIndex(main?.patch ?? "");
+    const hasLine = (side: ReviewSide, line: number) =>
+      hasSnapshotLine(index, side, line);
+    expect(hasLine("new", 3)).toBe(true);
+    expect(hasLine("new", 30)).toBe(true);
+    expect(hasLine("new", 15)).toBe(false);
+
+    const state = run([
+      tapNew(3, hasLine),
+      { type: "startExtend" },
+      tapNew(30, hasLine),
+    ]);
+
+    expect(state.selection).toMatchObject({
+      startLine: 3,
+      endLine: 3,
+      extending: true,
+    });
+    expect(state.editor?.open).toBe(false);
+    expect(state.hint).toContain("3–30");
+  });
+
+  it("extends from the previous range ends, not only the first tapped line", () => {
+    const state = run([
+      tapOld(207),
+      { type: "startExtend" },
+      tapOld(208),
+      { type: "startExtend" },
+      tapOld(205),
+    ]);
+    expect(state.editor?.anchor).toEqual({
+      kind: "lineRange",
+      fileId: "f1",
+      side: "old",
+      startLine: 205,
+      endLine: 208,
+    });
+  });
+
+  it("keeps both drafts when extending a range onto an existing draft", () => {
+    const state = run([
+      tapOld(5),
+      { type: "startExtend" },
+      tapOld(8),
+      { type: "setDraftText", text: "x" },
+      { type: "closeEditor" },
+      tapOld(5),
+      { type: "setDraftText", text: "y" },
+      { type: "startExtend" },
+      tapOld(8),
+    ]);
+    expect(state.drafts.map((entry) => entry.text).sort()).toEqual(["x", "y"]);
+    expect(getEditorText(state)).toBe("x");
+    expect(state.hint).toContain("separate draft");
+  });
+
+  it("restores a deleted draft note with its pending edit text on undo", () => {
+    const state = run([
+      { type: "openFileNote", fileId: "f1" },
+      { type: "setDraftText", text: "first" },
+      { type: "saveNote" },
+      { type: "openFileNote", fileId: "f2" },
+      { type: "setDraftText", text: "second" },
+      { type: "saveNote" },
+      { type: "editNote", noteId: "local-1" },
+      { type: "setDraftText", text: "first edited" },
+      { type: "deleteNote", noteId: "local-1" },
+      { type: "undoDelete" },
+    ]);
+    expect(state.notes.map((note) => note.id)).toEqual(["local-1", "local-2"]);
+    expect(state.deleted).toBeNull();
+    const resumed = reviewReducer(state, {
+      type: "editNote",
+      noteId: "local-1",
+    });
+    expect(getEditorText(resumed)).toBe("first edited");
   });
 });

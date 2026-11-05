@@ -21,7 +21,7 @@ export interface ReviewLineTap {
   fileId: string;
   side: ReviewSide;
   line: number;
-  available: boolean;
+  hasLine: (side: ReviewSide, line: number) => boolean;
 }
 
 interface ReviewDiffSurfaceProps {
@@ -56,7 +56,8 @@ export function ReviewDiffSurface({
         fileId,
         side,
         line,
-        available: hasSnapshotLine(lineIndex, side, line),
+        hasLine: (candidateSide, candidateLine) =>
+          hasSnapshotLine(lineIndex, candidateSide, candidateLine),
       });
     },
     [fileId, lineIndex, onTapLine],
