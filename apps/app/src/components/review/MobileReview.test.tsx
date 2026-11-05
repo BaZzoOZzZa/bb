@@ -29,7 +29,8 @@ vi.mock("@/components/code/DiffHost", async () => {
           "button",
           {
             type: "button",
-            onClick: () => review?.onLineTap({ side: "additions", lineNumber: 3 }),
+            onClick: () =>
+              review?.onLineTap({ side: "additions", lineNumber: 3 }),
           },
           "tap added line 3",
         ),
@@ -82,7 +83,10 @@ describe("MobileReview", () => {
 
     await openFile(/src\/main\.rs/);
     await openFile(/README\.md/);
-    fireEvent.click(screen.getByRole("tab", { name: /Notes/ }));
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /Notes/ }), {
+      button: 0,
+      ctrlKey: false,
+    });
     fireEvent.click(await screen.findByText("check this wording"));
 
     const resumed = await screen.findByRole("textbox", { name: "Note text" });
@@ -100,9 +104,12 @@ describe("MobileReview", () => {
       name: "Add a review note",
     });
     expect(within(drawer).getByText("old line 207")).toBeTruthy();
-    fireEvent.change(await screen.findByRole("textbox", { name: "Note text" }), {
-      target: { value: "why was the resolver dropped" },
-    });
+    fireEvent.change(
+      await screen.findByRole("textbox", { name: "Note text" }),
+      {
+        target: { value: "why was the resolver dropped" },
+      },
+    );
     fireEvent.click(screen.getByRole("button", { name: "Save note as draft" }));
 
     const inline = await screen.findByText("why was the resolver dropped");
@@ -145,7 +152,9 @@ describe("MobileReview", () => {
       .getAllByRole("status")
       .map((element) => element.textContent ?? "");
     expect(statuses.some((text) => text.includes("offline"))).toBe(true);
-    expect(statuses.some((text) => text.includes("Version 2 exists"))).toBe(true);
+    expect(statuses.some((text) => text.includes("Version 2 exists"))).toBe(
+      true,
+    );
     expect(statuses.some((text) => text.includes("cannot be accepted"))).toBe(
       true,
     );

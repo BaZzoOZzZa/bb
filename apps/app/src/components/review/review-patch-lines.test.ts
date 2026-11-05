@@ -10,7 +10,7 @@ const PATCH = [
   "diff --git a/a.ts b/a.ts",
   "--- a/a.ts",
   "+++ b/a.ts",
-  "@@ -10,4 +10,4 @@ fn",
+  "@@ -10,3 +10,3 @@ fn",
   " keep one",
   "-removed",
   "+added",
@@ -61,7 +61,9 @@ describe("fixture snapshots", () => {
         continue;
       }
       const anchor = note.anchor;
-      const file = BB2_SNAPSHOT.files.find((entry) => entry.id === anchor.fileId);
+      const file = BB2_SNAPSHOT.files.find(
+        (entry) => entry.id === anchor.fileId,
+      );
       expect(file?.patch).not.toBeNull();
       const lines = buildPatchLineIndex(file?.patch ?? "");
       for (let line = anchor.startLine; line <= anchor.endLine; line++) {

@@ -50,7 +50,7 @@ function run(
   );
 }
 
-const tapOld = (line: number): ReviewAction => ({
+const tapOld = (line: number): Extract<ReviewAction, { type: "tapLine" }> => ({
   type: "tapLine",
   fileId: "f1",
   side: "old",

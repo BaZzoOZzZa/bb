@@ -126,7 +126,11 @@ describe("BbDiff", () => {
     const onLineTap = vi.fn();
     const review = {
       lineAnnotations: [
-        { side: "deletions" as const, lineNumber: 2, metadata: { noteIds: ["n1"] } },
+        {
+          side: "deletions" as const,
+          lineNumber: 2,
+          metadata: { noteIds: ["n1"] },
+        },
       ],
       selectedLines: { start: 2, end: 2, side: "deletions" as const },
       renderAnnotation: () => null,

@@ -15,10 +15,7 @@ import { enrichGitDiffFileForContext } from "@bb/shared-ui/git-diff/parsing";
 import { useResolvedCodeThemePair } from "@/lib/code-theme";
 import { usePreferredTheme } from "@/hooks/useTheme";
 import { cn } from "@bb/shared-ui/lib/utils";
-import type {
-  BbDiffProps,
-  BbDiffReviewAnnotationMeta,
-} from "./code-rendering";
+import type { BbDiffProps, BbDiffReviewAnnotationMeta } from "./code-rendering";
 
 const DIFF_VIEW_STYLE = {
   "--diffs-font-size": "12px",

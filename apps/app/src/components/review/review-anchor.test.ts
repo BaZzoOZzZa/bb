@@ -35,7 +35,12 @@ describe("review anchors", () => {
       lineNote("a", "f1", "new", 2, 2),
       lineNote("b", "f1", "new", 1, 2),
       lineNote("c", "f2", "new", 2, 2),
-      { id: "d", anchor: { kind: "file", fileId: "f1" }, body: "d", status: "draft" },
+      {
+        id: "d",
+        anchor: { kind: "file", fileId: "f1" },
+        body: "d",
+        status: "draft",
+      },
     ];
     expect(notesToPierreAnnotations(notes, "f1")).toEqual([
       { side: "additions", lineNumber: 2, metadata: { noteIds: ["a", "b"] } },

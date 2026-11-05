@@ -53,7 +53,8 @@ export const BB2_SNAPSHOT: ReviewSnapshot = {
       patch: null,
       load: {
         kind: "not_loaded",
-        reason: "The file is in the snapshot manifest but its patch is not loaded.",
+        reason:
+          "The file is in the snapshot manifest but its patch is not loaded.",
       },
     },
     {

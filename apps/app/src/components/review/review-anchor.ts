@@ -3,11 +3,7 @@ import type {
   BbDiffReviewAnnotation,
   BbDiffReviewLineTap,
 } from "@/components/code/code-rendering";
-import type {
-  ReviewAnchor,
-  ReviewNote,
-  ReviewSide,
-} from "./review-types";
+import type { ReviewAnchor, ReviewNote, ReviewSide } from "./review-types";
 
 export interface LineSelection {
   side: ReviewSide;

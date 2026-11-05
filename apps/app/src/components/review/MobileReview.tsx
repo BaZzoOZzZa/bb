@@ -67,10 +67,8 @@ function MobileReviewInner({
   initialNotes = [],
   className,
 }: MobileReviewProps) {
-  const [state, dispatch] = useReducer(
-    reviewReducer,
-    undefined,
-    () => createReviewUiState(snapshot, initialNotes),
+  const [state, dispatch] = useReducer(reviewReducer, undefined, () =>
+    createReviewUiState(snapshot, initialNotes),
   );
   const [finishOpen, setFinishOpen] = useState(false);
   const [overflow, setOverflow] = useState<CodeOverflowMode>("scroll");
@@ -150,7 +148,8 @@ function MobileReviewInner({
   const activePatch = activeFile === null ? null : activeFile.patch;
   const activeLineIndex =
     activeFile === null ? undefined : lineIndexes.get(activeFile.id);
-  const loadReason = activeFile === null ? null : describeLoadReason(activeFile);
+  const loadReason =
+    activeFile === null ? null : describeLoadReason(activeFile);
 
   return (
     <div
@@ -194,14 +193,14 @@ function MobileReviewInner({
         }}
         className="flex min-h-0 flex-1 flex-col"
       >
-        <TabsList className="mx-3 mt-2 grid h-11 shrink-0 grid-cols-3">
-          <TabsTrigger value="changes" className="h-full">
+        <TabsList className="mx-3 mt-2 grid h-auto shrink-0 grid-cols-3">
+          <TabsTrigger value="changes" className="min-h-11">
             Changes
           </TabsTrigger>
-          <TabsTrigger value="notes" className="h-full">
+          <TabsTrigger value="notes" className="min-h-11">
             Notes ({state.notes.length})
           </TabsTrigger>
-          <TabsTrigger value="checks" className="h-full">
+          <TabsTrigger value="checks" className="min-h-11">
             Checks
           </TabsTrigger>
         </TabsList>
@@ -278,12 +277,9 @@ function MobileReviewInner({
                 This snapshot has no files.
               </p>
             ) : activePatch === null || activeLineIndex === undefined ? (
-              <p
-                role="status"
-                className="p-4 text-sm text-muted-foreground"
-              >
-                The patch for this file is not loaded, so lines cannot be
-                shown or annotated. You can still add a file note.
+              <p role="status" className="p-4 text-sm text-muted-foreground">
+                The patch for this file is not loaded, so lines cannot be shown
+                or annotated. You can still add a file note.
               </p>
             ) : (
               <ReviewDiffSurface
@@ -349,10 +345,7 @@ function MobileReviewInner({
               >
                 {overflow === "wrap" ? "Scroll lines" : "Wrap lines"}
               </Button>
-              <Button
-                className="min-h-11"
-                onClick={() => setFinishOpen(true)}
-              >
+              <Button className="min-h-11" onClick={() => setFinishOpen(true)}>
                 Finish review
               </Button>
             </div>

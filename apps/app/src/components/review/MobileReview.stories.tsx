@@ -1,5 +1,9 @@
 import { MobileReview } from "./MobileReview";
-import { BB2_SAVED_NOTES, BB1_SNAPSHOT, BB2_SNAPSHOT } from "./fixtures/snapshots";
+import {
+  BB2_SAVED_NOTES,
+  BB1_SNAPSHOT,
+  BB2_SNAPSHOT,
+} from "./fixtures/snapshots";
 import { BB2_STALE_SNAPSHOT } from "./fixtures/variants";
 
 export default {

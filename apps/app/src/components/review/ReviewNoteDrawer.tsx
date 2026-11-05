@@ -95,8 +95,8 @@ export function ReviewNoteDrawer({
               </p>
             )}
             <p className="text-xs text-muted-foreground">
-              Pilot: notes stay as drafts on this device. Nothing is sent to
-              the agent or the server.
+              Pilot: notes stay as drafts on this device. Nothing is sent to the
+              agent or the server.
             </p>
             <div className="flex flex-col gap-2">
               <Button className="min-h-11" onClick={onSave}>
@@ -120,11 +120,7 @@ export function ReviewNoteDrawer({
                   Close, keep draft
                 </Button>
               </div>
-              <Button
-                variant="ghost"
-                className="min-h-11"
-                onClick={onDiscard}
-              >
+              <Button variant="ghost" className="min-h-11" onClick={onDiscard}>
                 Discard draft
               </Button>
             </div>
