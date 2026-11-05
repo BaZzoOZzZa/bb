@@ -14,10 +14,24 @@ interface RenderedOptions {
   disableLineNumbers: boolean;
   disableFileHeader: boolean;
   expansionLineCount?: number;
+  enableGutterUtility?: boolean;
+  enableLineSelection?: boolean;
+  controlledSelection?: boolean;
+  onLineNumberClick?: (props: {
+    annotationSide: "deletions" | "additions";
+    lineNumber: number;
+  }) => void;
+}
+
+interface RenderedFileDiffProps {
+  selectedLines?: unknown;
+  lineAnnotations?: unknown;
+  renderAnnotation?: unknown;
 }
 
 const pierre = vi.hoisted(() => ({
   lastOptions: null as RenderedOptions | null,
+  lastProps: null as RenderedFileDiffProps | null,
   lastFileDiff: null as object | null,
   processFileCalls: 0,
 }));
@@ -39,12 +53,14 @@ vi.mock("@pierre/diffs/react", async () => {
     FileDiff: ({
       fileDiff,
       options,
+      ...rest
     }: {
       fileDiff: object;
       options: RenderedOptions;
-    }) => {
+    } & RenderedFileDiffProps) => {
       pierre.lastFileDiff = fileDiff;
       pierre.lastOptions = options;
+      pierre.lastProps = rest;
       return React.createElement("div", { "data-testid": "pierre-file-diff" });
     },
   };
@@ -93,6 +109,7 @@ function fixture() {
 
 beforeEach(() => {
   pierre.lastOptions = null;
+  pierre.lastProps = null;
   pierre.lastFileDiff = null;
   pierre.processFileCalls = 0;
   applyResolvedCodeTheme(defaultResolvedCodeTheme);
@@ -105,6 +122,65 @@ afterEach(() => {
 });
 
 describe("BbDiff", () => {
+  it("routes line number taps, selection and annotations through the review binding", async () => {
+    const onLineTap = vi.fn();
+    const review = {
+      lineAnnotations: [
+        { side: "deletions" as const, lineNumber: 2, metadata: { noteIds: ["n1"] } },
+      ],
+      selectedLines: { start: 2, end: 2, side: "deletions" as const },
+      renderAnnotation: () => null,
+      onLineTap,
+    };
+    render(
+      <BbDiff
+        file={fixture()}
+        view="unified"
+        overflow="scroll"
+        showLineNumbers
+        fullFileContents={null}
+        onSelectionAddToChat={() => {}}
+        review={review}
+      />,
+    );
+    await screen.findByTestId("pierre-file-diff");
+
+    expect(pierre.lastOptions?.controlledSelection).toBe(true);
+    expect(pierre.lastOptions?.enableLineSelection).toBe(true);
+    expect(pierre.lastOptions?.enableGutterUtility).toBe(false);
+    expect(pierre.lastProps?.lineAnnotations).toBe(review.lineAnnotations);
+    expect(pierre.lastProps?.selectedLines).toBe(review.selectedLines);
+    expect(pierre.lastProps?.renderAnnotation).toBe(review.renderAnnotation);
+
+    pierre.lastOptions?.onLineNumberClick?.({
+      annotationSide: "deletions",
+      lineNumber: 2,
+    });
+    expect(onLineTap).toHaveBeenCalledWith({
+      side: "deletions",
+      lineNumber: 2,
+    });
+  });
+
+  it("keeps chat selection actions and ignores line taps without a review binding", async () => {
+    render(
+      <BbDiff
+        file={fixture()}
+        view="unified"
+        overflow="scroll"
+        showLineNumbers
+        fullFileContents={null}
+        onSelectionAddToChat={() => {}}
+      />,
+    );
+    await screen.findByTestId("pierre-file-diff");
+
+    expect(pierre.lastOptions?.enableGutterUtility).toBe(true);
+    expect(pierre.lastOptions?.enableLineSelection).toBe(true);
+    expect(pierre.lastOptions?.controlledSelection).toBe(false);
+    expect(pierre.lastOptions?.onLineNumberClick).toBeUndefined();
+  });
+
   it("follows the resolved code theme without any consumer watching the DOM", async () => {
     render(
       <BbDiff

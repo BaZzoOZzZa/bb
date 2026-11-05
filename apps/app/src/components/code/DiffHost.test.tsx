@@ -121,6 +121,33 @@ afterEach(() => {
 });
 
 describe("DiffHost", () => {
+  it("keeps the original renderer and forwards the review binding even when a plugin diff renderer is registered", async () => {
+    registerDiffRenderer((props) => {
+      receivedProps.push(props);
+      return <div data-testid="plugin-diff">plugin diff</div>;
+    });
+    const review = {
+      lineAnnotations: [],
+      selectedLines: null,
+      renderAnnotation: () => null,
+      onLineTap: () => {},
+    };
+
+    render(
+      <DiffHost
+        file={parseFixture()}
+        patchText={PATCH}
+        fullFileContents={null}
+        review={review}
+      />,
+    );
+
+    await screen.findByTestId("bb-diff");
+    expect(screen.queryByTestId("plugin-diff")).toBeNull();
+    expect(receivedProps).toHaveLength(0);
+    expect(bbDiff.lastProps?.review).toBe(review);
+  });
+
   it("hands the replacement resolved semantic props, not BB's host-only inputs", async () => {
     registerDiffRenderer((props) => {
       receivedProps.push(props);
