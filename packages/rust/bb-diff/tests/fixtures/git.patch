@@ -1,0 +1,10 @@
+diff --git a/fixture.txt b/fixture.txt
+index 07dda90..108ed0b 100644
+--- a/fixture.txt
++++ b/fixture.txt
+@@ -1,4 +1,4 @@
+ same
+-old
++new
+ context
+ end

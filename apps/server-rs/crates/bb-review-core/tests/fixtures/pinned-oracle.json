@@ -1,0 +1,334 @@
+{
+  "SourceSHA": "507f8a3c85be195807bd124ccd782a7781e29341",
+  "Annotations": [
+    {
+      "Input": "## fixture.txt (file-level)\nfile note\n\n## fixture.txt:2 (-)\nold note\n\n## fixture.txt:2 (+)\nnew note\n\n## fixture.txt:3-4 ( )\ncontext note\n ## heading\n  ## indent\n",
+      "Parsed": [
+        {
+          "File": "fixture.txt",
+          "Line": 0,
+          "EndLine": 0,
+          "Type": "",
+          "Comment": "file note"
+        },
+        {
+          "File": "fixture.txt",
+          "Line": 2,
+          "EndLine": 0,
+          "Type": "-",
+          "Comment": "old note"
+        },
+        {
+          "File": "fixture.txt",
+          "Line": 2,
+          "EndLine": 0,
+          "Type": "+",
+          "Comment": "new note"
+        },
+        {
+          "File": "fixture.txt",
+          "Line": 3,
+          "EndLine": 4,
+          "Type": " ",
+          "Comment": "context note\n## heading\n ## indent"
+        }
+      ],
+      "Formatted": "## fixture.txt (file-level)\nfile note\n\n## fixture.txt:2 (-)\nold note\n\n## fixture.txt:2 (+)\nnew note\n\n## fixture.txt:3-4 ( )\ncontext note\n ## heading\n  ## indent\n",
+      "Error": ""
+    },
+    {
+      "Input": "## a:12 (file-level)\nfile note\n\n## a:12:2 (-)\nold note\n\n## a:12:2 (+)\nnew note\n\n## a:12:3-4 ( )\ncontext note\n ## heading\n  ## indent\n",
+      "Parsed": [
+        {
+          "File": "a:12",
+          "Line": 0,
+          "EndLine": 0,
+          "Type": "",
+          "Comment": "file note"
+        },
+        {
+          "File": "a:12",
+          "Line": 2,
+          "EndLine": 0,
+          "Type": "-",
+          "Comment": "old note"
+        },
+        {
+          "File": "a:12",
+          "Line": 2,
+          "EndLine": 0,
+          "Type": "+",
+          "Comment": "new note"
+        },
+        {
+          "File": "a:12",
+          "Line": 3,
+          "EndLine": 4,
+          "Type": " ",
+          "Comment": "context note\n## heading\n ## indent"
+        }
+      ],
+      "Formatted": "## a:12 (file-level)\nfile note\n\n## a:12:2 (-)\nold note\n\n## a:12:2 (+)\nnew note\n\n## a:12:3-4 ( )\ncontext note\n ## heading\n  ## indent\n",
+      "Error": ""
+    },
+    {
+      "Input": "## a:12-34 (file-level)\nfile note\n\n## a:12-34:2 (-)\nold note\n\n## a:12-34:2 (+)\nnew note\n\n## a:12-34:3-4 ( )\ncontext note\n ## heading\n  ## indent\n",
+      "Parsed": [
+        {
+          "File": "a:12-34",
+          "Line": 0,
+          "EndLine": 0,
+          "Type": "",
+          "Comment": "file note"
+        },
+        {
+          "File": "a:12-34",
+          "Line": 2,
+          "EndLine": 0,
+          "Type": "-",
+          "Comment": "old note"
+        },
+        {
+          "File": "a:12-34",
+          "Line": 2,
+          "EndLine": 0,
+          "Type": "+",
+          "Comment": "new note"
+        },
+        {
+          "File": "a:12-34",
+          "Line": 3,
+          "EndLine": 4,
+          "Type": " ",
+          "Comment": "context note\n## heading\n ## indent"
+        }
+      ],
+      "Formatted": "## a:12-34 (file-level)\nfile note\n\n## a:12-34:2 (-)\nold note\n\n## a:12-34:2 (+)\nnew note\n\n## a:12-34:3-4 ( )\ncontext note\n ## heading\n  ## indent\n",
+      "Error": ""
+    },
+    {
+      "Input": "## a:12:34 (file-level)\nfile note\n\n## a:12:34:2 (-)\nold note\n\n## a:12:34:2 (+)\nnew note\n\n## a:12:34:3-4 ( )\ncontext note\n ## heading\n  ## indent\n",
+      "Parsed": [
+        {
+          "File": "a:12:34",
+          "Line": 0,
+          "EndLine": 0,
+          "Type": "",
+          "Comment": "file note"
+        },
+        {
+          "File": "a:12:34",
+          "Line": 2,
+          "EndLine": 0,
+          "Type": "-",
+          "Comment": "old note"
+        },
+        {
+          "File": "a:12:34",
+          "Line": 2,
+          "EndLine": 0,
+          "Type": "+",
+          "Comment": "new note"
+        },
+        {
+          "File": "a:12:34",
+          "Line": 3,
+          "EndLine": 4,
+          "Type": " ",
+          "Comment": "context note\n## heading\n ## indent"
+        }
+      ],
+      "Formatted": "## a:12:34 (file-level)\nfile note\n\n## a:12:34:2 (-)\nold note\n\n## a:12:34:2 (+)\nnew note\n\n## a:12:34:3-4 ( )\ncontext note\n ## heading\n  ## indent\n",
+      "Error": ""
+    },
+    {
+      "Input": "## a:3 (+)\nfirst\n\n## a:3 (+)\nsecond\n",
+      "Parsed": [
+        {
+          "File": "a",
+          "Line": 3,
+          "EndLine": 0,
+          "Type": "+",
+          "Comment": "first"
+        },
+        {
+          "File": "a",
+          "Line": 3,
+          "EndLine": 0,
+          "Type": "+",
+          "Comment": "second"
+        }
+      ],
+      "Formatted": "## a:3 (+)\nsecond\n",
+      "Error": ""
+    },
+    {
+      "Input": "## a (file-level)\ntrailing\n\n",
+      "Parsed": [
+        {
+          "File": "a",
+          "Line": 0,
+          "EndLine": 0,
+          "Type": "",
+          "Comment": "trailing"
+        }
+      ],
+      "Formatted": "## a (file-level)\ntrailing\n",
+      "Error": ""
+    },
+    {
+      "Input": "## a:12:3-4 (-)\nrange\n",
+      "Parsed": [
+        {
+          "File": "a:12",
+          "Line": 3,
+          "EndLine": 4,
+          "Type": "-",
+          "Comment": "range"
+        }
+      ],
+      "Formatted": "## a:12:3-4 (-)\nrange\n",
+      "Error": ""
+    }
+  ],
+  "Diffs": [
+    {
+      "Input": "diff --git a/fixture.txt b/fixture.txt\nindex 07dda90..108ed0b 100644\n--- a/fixture.txt\n+++ b/fixture.txt\n@@ -1,4 +1,4 @@\n same\n-old\n+new\n context\n end\n",
+      "Files": [
+        {
+          "Path": "fixture.txt",
+          "OldPath": "",
+          "Status": "M"
+        }
+      ],
+      "Lines": [
+        [
+          {
+            "OldNum": 1,
+            "NewNum": 1,
+            "Content": "same",
+            "ChangeType": " ",
+            "IsBinary": false,
+            "IsPlaceholder": false,
+            "IsSubmodule": false
+          },
+          {
+            "OldNum": 2,
+            "NewNum": 0,
+            "Content": "old",
+            "ChangeType": "-",
+            "IsBinary": false,
+            "IsPlaceholder": false,
+            "IsSubmodule": false
+          },
+          {
+            "OldNum": 0,
+            "NewNum": 2,
+            "Content": "new",
+            "ChangeType": "+",
+            "IsBinary": false,
+            "IsPlaceholder": false,
+            "IsSubmodule": false
+          },
+          {
+            "OldNum": 3,
+            "NewNum": 3,
+            "Content": "context",
+            "ChangeType": " ",
+            "IsBinary": false,
+            "IsPlaceholder": false,
+            "IsSubmodule": false
+          },
+          {
+            "OldNum": 4,
+            "NewNum": 4,
+            "Content": "end",
+            "ChangeType": " ",
+            "IsBinary": false,
+            "IsPlaceholder": false,
+            "IsSubmodule": false
+          },
+          {
+            "OldNum": 5,
+            "NewNum": 5,
+            "Content": "",
+            "ChangeType": " ",
+            "IsBinary": false,
+            "IsPlaceholder": false,
+            "IsSubmodule": false
+          }
+        ]
+      ],
+      "Error": ""
+    },
+    {
+      "Input": "diff --git a/fixture.txt b/fixture.txt\nindex 07dda90..108ed0b 100644\n--- a/fixture.txt\n+++ b/fixture.txt\n@@ -1,5 +1,4 @@\n same\n-old\n+new\n context\n end\n",
+      "Files": [
+        {
+          "Path": "fixture.txt",
+          "OldPath": "",
+          "Status": "M"
+        }
+      ],
+      "Lines": [
+        [
+          {
+            "OldNum": 1,
+            "NewNum": 1,
+            "Content": "same",
+            "ChangeType": " ",
+            "IsBinary": false,
+            "IsPlaceholder": false,
+            "IsSubmodule": false
+          },
+          {
+            "OldNum": 2,
+            "NewNum": 0,
+            "Content": "old",
+            "ChangeType": "-",
+            "IsBinary": false,
+            "IsPlaceholder": false,
+            "IsSubmodule": false
+          },
+          {
+            "OldNum": 0,
+            "NewNum": 2,
+            "Content": "new",
+            "ChangeType": "+",
+            "IsBinary": false,
+            "IsPlaceholder": false,
+            "IsSubmodule": false
+          },
+          {
+            "OldNum": 3,
+            "NewNum": 3,
+            "Content": "context",
+            "ChangeType": " ",
+            "IsBinary": false,
+            "IsPlaceholder": false,
+            "IsSubmodule": false
+          },
+          {
+            "OldNum": 4,
+            "NewNum": 4,
+            "Content": "end",
+            "ChangeType": " ",
+            "IsBinary": false,
+            "IsPlaceholder": false,
+            "IsSubmodule": false
+          },
+          {
+            "OldNum": 5,
+            "NewNum": 5,
+            "Content": "",
+            "ChangeType": " ",
+            "IsBinary": false,
+            "IsPlaceholder": false,
+            "IsSubmodule": false
+          }
+        ]
+      ],
+      "Error": ""
+    }
+  ]
+}

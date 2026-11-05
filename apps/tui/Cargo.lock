@@ -334,6 +334,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bb-diff"
+version = "0.1.0"
+
+[[package]]
 name = "bb-store"
 version = "0.1.0"
 dependencies = [
@@ -387,6 +391,7 @@ dependencies = [
 name = "bb-view"
 version = "0.1.0"
 dependencies = [
+ "bb-diff",
  "bb-wire",
  "chrono",
  "serde_json",

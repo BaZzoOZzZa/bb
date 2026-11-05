@@ -1,0 +1,65 @@
+{
+  "version": "version: v1.3.0-aur",
+  "cases": [
+    {
+      "file": "fixture.txt",
+      "notes_visible": true,
+      "argv": [
+        "/usr/bin/revdiff",
+        "--annotations=input.md",
+        "--output=output.md",
+        "--history-dir=history",
+        "--no-colors",
+        "--no-mouse"
+      ],
+      "exit": 0,
+      "input": "## fixture.txt (file-level)\nfile note\n\n## fixture.txt:2 (-)\nold note\n\n## fixture.txt:2 (+)\nnew note\n\n## fixture.txt:3-4 ( )\ncontext note\n ## heading\n  ## indent\n",
+      "output": "## fixture.txt (file-level)\nfile note\n\n## fixture.txt:2 (-)\nold note\n\n## fixture.txt:2 (+)\nnew note\n\n## fixture.txt:3-4 ( )\ncontext note\n ## heading\n  ## indent\n"
+    },
+    {
+      "file": "a:12",
+      "notes_visible": true,
+      "argv": [
+        "/usr/bin/revdiff",
+        "--annotations=input.md",
+        "--output=output.md",
+        "--history-dir=history",
+        "--no-colors",
+        "--no-mouse"
+      ],
+      "exit": 0,
+      "input": "## a:12 (file-level)\nfile note\n\n## a:12:2 (-)\nold note\n\n## a:12:2 (+)\nnew note\n\n## a:12:3-4 ( )\ncontext note\n ## heading\n  ## indent\n",
+      "output": "## a:12 (file-level)\nfile note\n\n## a:12:2 (-)\nold note\n\n## a:12:2 (+)\nnew note\n\n## a:12:3-4 ( )\ncontext note\n ## heading\n  ## indent\n"
+    },
+    {
+      "file": "a:12-34",
+      "notes_visible": true,
+      "argv": [
+        "/usr/bin/revdiff",
+        "--annotations=input.md",
+        "--output=output.md",
+        "--history-dir=history",
+        "--no-colors",
+        "--no-mouse"
+      ],
+      "exit": 0,
+      "input": "## a:12-34 (file-level)\nfile note\n\n## a:12-34:2 (-)\nold note\n\n## a:12-34:2 (+)\nnew note\n\n## a:12-34:3-4 ( )\ncontext note\n ## heading\n  ## indent\n",
+      "output": "## a:12-34 (file-level)\nfile note\n\n## a:12-34:2 (-)\nold note\n\n## a:12-34:2 (+)\nnew note\n\n## a:12-34:3-4 ( )\ncontext note\n ## heading\n  ## indent\n"
+    },
+    {
+      "file": "a:12:34",
+      "notes_visible": true,
+      "argv": [
+        "/usr/bin/revdiff",
+        "--annotations=input.md",
+        "--output=output.md",
+        "--history-dir=history",
+        "--no-colors",
+        "--no-mouse"
+      ],
+      "exit": 0,
+      "input": "## a:12:34 (file-level)\nfile note\n\n## a:12:34:2 (-)\nold note\n\n## a:12:34:2 (+)\nnew note\n\n## a:12:34:3-4 ( )\ncontext note\n ## heading\n  ## indent\n",
+      "output": "## a:12:34 (file-level)\nfile note\n\n## a:12:34:2 (-)\nold note\n\n## a:12:34:2 (+)\nnew note\n\n## a:12:34:3-4 ( )\ncontext note\n ## heading\n  ## indent\n"
+    }
+  ]
+}

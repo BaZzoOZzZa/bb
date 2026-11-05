@@ -1,0 +1,4 @@
+a:12-34	0	0		file note
+a:12-34	2	0	-	old note
+a:12-34	2	0	+	new note
+a:12-34	3	4	 	context note\n## heading\n ## indent

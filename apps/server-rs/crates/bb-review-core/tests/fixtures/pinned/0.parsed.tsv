@@ -1,0 +1,4 @@
+fixture.txt	0	0		file note
+fixture.txt	2	0	-	old note
+fixture.txt	2	0	+	new note
+fixture.txt	3	4	 	context note\n## heading\n ## indent
