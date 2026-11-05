@@ -15,7 +15,10 @@ import { enrichGitDiffFileForContext } from "@bb/shared-ui/git-diff/parsing";
 import { useResolvedCodeThemePair } from "@/lib/code-theme";
 import { usePreferredTheme } from "@/hooks/useTheme";
 import { cn } from "@bb/shared-ui/lib/utils";
-import type { BbDiffProps } from "./code-rendering";
+import type {
+  BbDiffProps,
+  BbDiffReviewAnnotationMeta,
+} from "./code-rendering";
 
 const DIFF_VIEW_STYLE = {
   "--diffs-font-size": "12px",
@@ -33,6 +36,7 @@ function BbDiff({
   showLineNumbers,
   className,
   onSelectionAddToChat,
+  review,
 }: BbDiffProps) {
   const oldPath = fullFileContents?.old.path;
   const oldContent = fullFileContents?.old.content;
@@ -80,14 +84,17 @@ function BbDiff({
       buildDiffDomSelectionText({ containerElement, fileDiff: resolvedFile }),
     [resolvedFile],
   );
+  const isChatSelectionEnabled =
+    onSelectionAddToChat !== undefined && review === undefined;
+  const onReviewLineTap = review?.onLineTap;
   const lineSelectionActions = usePierreLineSelectionActions({
     buildFallbackSelectionText,
     buildSelectionText,
     containerRef,
-    enabled: onSelectionAddToChat !== undefined,
+    enabled: isChatSelectionEnabled,
     onSelectionAddToChat,
   });
-  const baseOptions = useMemo<FileDiffOptions<undefined>>(
+  const baseOptions = useMemo<FileDiffOptions<BbDiffReviewAnnotationMeta>>(
     () => ({
       diffStyle: view,
       overflow,
@@ -96,14 +103,25 @@ function BbDiff({
       ...(expansionLineCount === undefined ? {} : { expansionLineCount }),
       themeType,
       theme: codeTheme,
-      enableGutterUtility: onSelectionAddToChat !== undefined,
-      enableLineSelection: onSelectionAddToChat !== undefined,
+      enableGutterUtility: isChatSelectionEnabled,
+      enableLineSelection:
+        isChatSelectionEnabled || onReviewLineTap !== undefined,
+      controlledSelection: onReviewLineTap !== undefined,
       lineHoverHighlight:
-        onSelectionAddToChat === undefined ? "disabled" : "number",
-      onGutterUtilityClick:
-        onSelectionAddToChat === undefined
+        isChatSelectionEnabled || onReviewLineTap !== undefined
+          ? "number"
+          : "disabled",
+      onGutterUtilityClick: isChatSelectionEnabled
+        ? lineSelectionActions.onGutterUtilityClick
+        : undefined,
+      onLineNumberClick:
+        onReviewLineTap === undefined
           ? undefined
-          : lineSelectionActions.onGutterUtilityClick,
+          : (props) =>
+              onReviewLineTap({
+                side: props.annotationSide,
+                lineNumber: props.lineNumber,
+              }),
       onLineSelectionChange: lineSelectionActions.onLineSelectionChange,
       onLineSelectionEnd: lineSelectionActions.onLineSelectionEnd,
       onLineSelectionStart: lineSelectionActions.onLineSelectionStart,
@@ -111,11 +129,12 @@ function BbDiff({
     [
       codeTheme,
       expansionLineCount,
+      isChatSelectionEnabled,
       lineSelectionActions.onGutterUtilityClick,
       lineSelectionActions.onLineSelectionChange,
       lineSelectionActions.onLineSelectionEnd,
       lineSelectionActions.onLineSelectionStart,
-      onSelectionAddToChat,
+      onReviewLineTap,
       overflow,
       showLineNumbers,
       themeType,
@@ -140,7 +159,13 @@ function BbDiff({
           <DiffView
             fileDiff={resolvedFile}
             options={options}
-            selectedLines={lineSelectionActions.selectedRange}
+            selectedLines={
+              review === undefined
+                ? lineSelectionActions.selectedRange
+                : review.selectedLines
+            }
+            lineAnnotations={review?.lineAnnotations}
+            renderAnnotation={review?.renderAnnotation}
           />
         </PierreWorkerPoolBoundary>
       </div>

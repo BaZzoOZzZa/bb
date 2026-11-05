@@ -1,3 +1,9 @@
+import type { ReactNode } from "react";
+import type {
+  AnnotationSide,
+  DiffLineAnnotation,
+  SelectedLineRange,
+} from "@pierre/diffs";
 import type {
   CodeOverflowMode,
   DiffViewMode,
@@ -24,10 +30,30 @@ export interface BbSourceCodeProps extends SourceCodePresentation {
   onSelectionAddToChat?: (text: string) => void;
 }
 
+export interface BbDiffReviewAnnotationMeta {
+  noteIds: readonly string[];
+}
+
+export type BbDiffReviewAnnotation =
+  DiffLineAnnotation<BbDiffReviewAnnotationMeta>;
+
+export interface BbDiffReviewLineTap {
+  side: AnnotationSide;
+  lineNumber: number;
+}
+
+export interface BbDiffReviewBinding {
+  lineAnnotations: BbDiffReviewAnnotation[];
+  selectedLines: SelectedLineRange | null;
+  renderAnnotation: (annotation: BbDiffReviewAnnotation) => ReactNode;
+  onLineTap: (tap: BbDiffReviewLineTap) => void;
+}
+
 export interface BbDiffProps extends DiffPresentation {
   file: ParsedGitDiffFile;
   patchText?: string;
   fullFileContents: ExperimentalDiffFullFileContents | null;
   className?: string;
   onSelectionAddToChat?: (text: string) => void;
+  review?: BbDiffReviewBinding;
 }
