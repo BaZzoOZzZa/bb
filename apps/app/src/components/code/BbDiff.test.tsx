@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultResolvedCodeTheme } from "@bb/domain";
 import { applyResolvedCodeTheme } from "@/lib/code-theme";
 import { parseGitDiffFiles } from "@bb/shared-ui/git-diff/parsing";
+import { POINTER_COARSE_QUERY } from "@bb/shared-ui/hooks/use-pointer-coarse";
 import BbDiff from "./BbDiff";
 
 interface RenderedOptions {
@@ -165,6 +166,55 @@ describe("BbDiff", () => {
       lineNumber: 2,
     });
   });
+
+  it.each([
+    { coarse: true, withReview: true, lineHeight: "44px" },
+    { coarse: true, withReview: false, lineHeight: "18px" },
+    { coarse: false, withReview: true, lineHeight: "18px" },
+  ])(
+    "uses a $lineHeight line height when coarse=$coarse and review=$withReview",
+    async ({ coarse, withReview, lineHeight }) => {
+      vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+        matches: query === POINTER_COARSE_QUERY && coarse,
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      }));
+      const { container } = render(
+        <BbDiff
+          file={fixture()}
+          view="unified"
+          overflow="scroll"
+          showLineNumbers
+          fullFileContents={null}
+          review={
+            withReview
+              ? {
+                  lineAnnotations: [],
+                  selectedLines: null,
+                  renderAnnotation: () => null,
+                  onLineTap: () => {},
+                }
+              : undefined
+          }
+        />,
+      );
+      await screen.findByTestId("pierre-file-diff");
+      const styled = container.querySelector<HTMLElement>(".max-w-full");
+      expect(styled?.style.getPropertyValue("--diffs-line-height")).toBe(
+        lineHeight,
+      );
+      if (lineHeight === "44px") {
+        expect(
+          styled?.style.getPropertyValue("--diffs-min-number-column-width"),
+        ).toBe("24px");
+      }
+    },
+  );
 
   it("keeps chat selection actions and ignores line taps without a review binding", async () => {
     render(

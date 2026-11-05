@@ -1,4 +1,5 @@
 import { DiffLoadingSkeleton } from "@bb/shared-ui/diff-loading-skeleton";
+import { usePointerCoarse } from "@bb/shared-ui/hooks/use-pointer-coarse";
 import { useCallback, useMemo, useRef, type CSSProperties } from "react";
 import type { FileDiffOptions, SelectedLineRange } from "@pierre/diffs";
 import { FileDiff as DiffView } from "@pierre/diffs/react";
@@ -20,6 +21,12 @@ import type { BbDiffProps, BbDiffReviewAnnotationMeta } from "./code-rendering";
 const DIFF_VIEW_STYLE = {
   "--diffs-font-size": "12px",
   "--diffs-line-height": "18px",
+} as CSSProperties;
+
+const REVIEW_TOUCH_VIEW_STYLE = {
+  "--diffs-font-size": "12px",
+  "--diffs-line-height": "44px",
+  "--diffs-min-number-column-width": "24px",
 } as CSSProperties;
 
 const DEFAULT_DIFF_EXPANSION_LINE_COUNT = 30;
@@ -81,6 +88,7 @@ function BbDiff({
       buildDiffDomSelectionText({ containerElement, fileDiff: resolvedFile }),
     [resolvedFile],
   );
+  const isPointerCoarse = usePointerCoarse();
   const isChatSelectionEnabled =
     onSelectionAddToChat !== undefined && review === undefined;
   const onReviewLineTap = review?.onLineTap;
@@ -151,7 +159,14 @@ function BbDiff({
       onPointerMoveCapture={lineSelectionActions.onPointerMoveCapture}
       onPointerUpCapture={lineSelectionActions.onPointerUpCapture}
     >
-      <div className="w-full max-w-full" style={DIFF_VIEW_STYLE}>
+      <div
+        className="w-full max-w-full"
+        style={
+          review !== undefined && isPointerCoarse
+            ? REVIEW_TOUCH_VIEW_STYLE
+            : DIFF_VIEW_STYLE
+        }
+      >
         <PierreWorkerPoolBoundary>
           <DiffView
             fileDiff={resolvedFile}
