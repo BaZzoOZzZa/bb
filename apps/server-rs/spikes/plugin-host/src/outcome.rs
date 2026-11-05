@@ -3,8 +3,49 @@ use std::process::ExitCode;
 
 use serde_json::Value;
 
-pub const DEFAULT_EXPECTED_PLUGINS: &[&str] =
-    &["thread-list", "automations", "secrets", "provider-claude-code"];
+pub const DEFAULT_EXPECTED_PLUGINS: &[(&str, bool)] = &[
+    ("thread-list", false),
+    ("automations", false),
+    ("secrets", false),
+    ("provider-claude-code", true),
+];
+
+pub const KNOWN_UNSUPPORTED_PROBES: &[&str] = &[];
+
+enum ProbeValue {
+    Json(&'static str),
+    Prefix(&'static str),
+    NonEmptyString,
+}
+
+impl ProbeValue {
+    fn matches(&self, value: &Value) -> bool {
+        match self {
+            ProbeValue::Json(text) => {
+                serde_json::from_str::<Value>(text).is_ok_and(|want| &want == value)
+            }
+            ProbeValue::Prefix(prefix) => {
+                value.as_str().is_some_and(|text| text.starts_with(prefix))
+            }
+            ProbeValue::NonEmptyString => value.as_str().is_some_and(|text| !text.is_empty()),
+        }
+    }
+}
+
+const PROBE_CONTRACT: &[(&str, ProbeValue)] = &[
+    ("process.version", ProbeValue::Prefix("v")),
+    ("Buffer", ProbeValue::Json("\"6262\"")),
+    ("os.homedir", ProbeValue::Json("true")),
+    ("child_process.execFile", ProbeValue::NonEmptyString),
+    (
+        "child_process.spawn+stdio",
+        ProbeValue::Json("{\"code\":0,\"out\":\"ping\\n\"}"),
+    ),
+    ("fs.promises", ProbeValue::Json("\"hello\"")),
+    ("crypto.randomUUID", ProbeValue::Json("36")),
+    ("fetch", ProbeValue::Json("\"function\"")),
+    ("createRequire(node:path)", ProbeValue::Json("\"function\"")),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -154,17 +195,32 @@ pub fn classify(expect: &Expect, result: &Result<Value, String>) -> (Outcome, St
     }
 }
 
-pub fn probe_entries(value: &Value) -> Vec<(String, Outcome, String)> {
-    let Some(object) = value.as_object() else {
-        return vec![("result".into(), Outcome::Failure, value.to_string())];
-    };
-    object
+pub fn probe_entries(value: &Value, known_unsupported: &[&str]) -> Vec<(String, Outcome, String)> {
+    PROBE_CONTRACT
         .iter()
-        .map(|(key, entry)| match entry.as_str() {
-            Some(text) if text.starts_with("ERROR:") => {
-                (key.clone(), Outcome::Unsupported, text.to_string())
+        .map(|(key, want)| {
+            let label = key.to_string();
+            match value.get(key) {
+                None => (label, Outcome::Failure, "probe result is missing".into()),
+                Some(entry)
+                    if entry
+                        .as_str()
+                        .is_some_and(|text| text.starts_with("ERROR:")) =>
+                {
+                    let text = entry.as_str().unwrap_or_default().to_string();
+                    if known_unsupported.contains(key) {
+                        (label, Outcome::Unsupported, text)
+                    } else {
+                        (label, Outcome::Failure, text)
+                    }
+                }
+                Some(entry) if want.matches(entry) => (label, Outcome::Pass, entry.to_string()),
+                Some(entry) => (
+                    label,
+                    Outcome::Failure,
+                    format!("unexpected probe value {entry}"),
+                ),
             }
-            _ => (key.clone(), Outcome::Pass, entry.to_string()),
         })
         .collect()
 }
@@ -209,7 +265,10 @@ pub fn expected_plugins(configured: Option<&str>) -> Result<Vec<String>, String>
             .filter(|name| !name.is_empty())
             .map(String::from)
             .collect(),
-        None => DEFAULT_EXPECTED_PLUGINS.iter().map(|name| name.to_string()).collect(),
+        None => DEFAULT_EXPECTED_PLUGINS
+            .iter()
+            .map(|(name, _)| name.to_string())
+            .collect(),
     };
     if names.is_empty() {
         return Err("the expected plugin set must not be empty".into());
@@ -225,9 +284,22 @@ pub fn missing_plugins(found: &[String], expected: &[String]) -> Vec<String> {
         .collect()
 }
 
-pub fn bundle_failure(required: bool, has_server: bool, has_host: bool) -> Option<&'static str> {
+fn requires_host(name: &str) -> bool {
+    DEFAULT_EXPECTED_PLUGINS
+        .iter()
+        .any(|(known, needs_host)| *known == name && *needs_host)
+}
+
+pub fn bundle_failure(
+    name: &str,
+    required: bool,
+    has_server: bool,
+    has_host: bool,
+) -> Option<&'static str> {
     if required && !has_server {
         Some("required plugin has no dist/server.js bundle")
+    } else if required && requires_host(name) && !has_host {
+        Some("required plugin has no dist/host.js bundle")
     } else if !has_server && !has_host {
         Some("plugin has neither dist/server.js nor dist/host.js")
     } else {
@@ -245,9 +317,15 @@ mod tests {
 
     #[test]
     fn classify_separates_failure_from_expected_rejection() {
-        let thrown = |message: &str| json!({ "thrown": true, "name": "CliError", "message": message });
+        let thrown =
+            |message: &str| json!({ "thrown": true, "name": "CliError", "message": message });
         let cases: Vec<(&str, Expect, Result<Value, String>, Outcome)> = vec![
-            ("success", Expect::Success, Ok(json!({ "ok": 1 })), Outcome::Pass),
+            (
+                "success",
+                Expect::Success,
+                Ok(json!({ "ok": 1 })),
+                Outcome::Pass,
+            ),
             (
                 "broken import",
                 Expect::Success,
@@ -317,7 +395,12 @@ mod tests {
     fn sweep_inventory_rejects_empty_and_missing_sets() {
         assert_eq!(
             expected_plugins(None).unwrap(),
-            vec!["thread-list", "automations", "secrets", "provider-claude-code"]
+            vec![
+                "thread-list",
+                "automations",
+                "secrets",
+                "provider-claude-code"
+            ]
         );
         assert_eq!(expected_plugins(Some(" a, b ,,")).unwrap(), vec!["a", "b"]);
         assert!(expected_plugins(Some(" , ")).is_err());
@@ -333,15 +416,21 @@ mod tests {
 
     #[test]
     fn bundle_failure_covers_missing_bundles() {
-        assert!(bundle_failure(true, false, true).is_some());
-        assert!(bundle_failure(false, false, false).is_some());
-        assert!(bundle_failure(false, false, true).is_none());
-        assert!(bundle_failure(true, true, false).is_none());
+        assert!(bundle_failure("thread-list", true, false, true).is_some());
+        assert!(bundle_failure("other", false, false, false).is_some());
+        assert!(bundle_failure("other", false, false, true).is_none());
+        assert!(bundle_failure("thread-list", true, true, false).is_none());
+        assert!(bundle_failure("provider-claude-code", true, true, false).is_some());
+        assert!(bundle_failure("provider-claude-code", true, true, true).is_none());
+        assert!(bundle_failure("custom-server-only", true, true, false).is_none());
     }
 
     #[test]
     fn sweep_report_fails_on_load_or_import_error() {
-        assert_eq!(classify_sweep(&json!({ "pluginId": "a", "server": {} })).0, Outcome::Pass);
+        assert_eq!(
+            classify_sweep(&json!({ "pluginId": "a", "server": {} })).0,
+            Outcome::Pass
+        );
         assert_eq!(
             classify_sweep(&json!({ "pluginId": "a", "serverError": "boom" })).0,
             Outcome::Failure
@@ -364,16 +453,44 @@ mod tests {
             unimplemented_apis(&records).into_iter().collect::<Vec<_>>(),
             vec!["automations:ui.registerPanel", "secrets:http.route"]
         );
+    }
 
-        let probe = json!({ "Buffer": "6262", "fetch": "ERROR: not available" });
-        let outcomes: Vec<_> = probe_entries(&probe).into_iter().map(|(k, o, _)| (k, o)).collect();
-        assert_eq!(
-            outcomes,
-            vec![
-                ("Buffer".to_string(), Outcome::Pass),
-                ("fetch".to_string(), Outcome::Unsupported)
-            ]
-        );
+    fn healthy_probe() -> Value {
+        json!({
+            "process.version": "v22.0.0",
+            "Buffer": "6262",
+            "os.homedir": true,
+            "child_process.execFile": "Linux",
+            "child_process.spawn+stdio": { "code": 0, "out": "ping\n" },
+            "fs.promises": "hello",
+            "crypto.randomUUID": 36,
+            "fetch": "function",
+            "createRequire(node:path)": "function"
+        })
+    }
+
+    fn outcome_of(entries: &[(String, Outcome, String)], key: &str) -> Outcome {
+        entries.iter().find(|entry| entry.0 == key).unwrap().1
+    }
+
+    #[test]
+    fn node_probe_regression_is_a_failure_unless_declared_unsupported() {
+        let healthy = probe_entries(&healthy_probe(), &[]);
+        assert!(healthy.iter().all(|entry| entry.1 == Outcome::Pass));
+
+        let mut broken = healthy_probe();
+        broken["Buffer"] = json!("ERROR: Buffer is not defined");
+        broken["fs.promises"] = json!("goodbye");
+        broken.as_object_mut().unwrap().remove("fetch");
+        let entries = probe_entries(&broken, &[]);
+        assert_eq!(outcome_of(&entries, "Buffer"), Outcome::Failure);
+        assert_eq!(outcome_of(&entries, "fs.promises"), Outcome::Failure);
+        assert_eq!(outcome_of(&entries, "fetch"), Outcome::Failure);
+        assert_eq!(outcome_of(&entries, "os.homedir"), Outcome::Pass);
+
+        let declared = probe_entries(&broken, &["Buffer"]);
+        assert_eq!(outcome_of(&declared, "Buffer"), Outcome::Unsupported);
+        assert_eq!(outcome_of(&declared, "fs.promises"), Outcome::Failure);
     }
 
     #[test]

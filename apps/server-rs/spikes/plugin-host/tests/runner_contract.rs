@@ -2,7 +2,8 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 const VALID_PLUGIN: &str = "export default function (api) {}\n";
-const BROKEN_IMPORT_PLUGIN: &str = "import './does-not-exist.js';\nexport default function (api) {}\n";
+const BROKEN_IMPORT_PLUGIN: &str =
+    "import './does-not-exist.js';\nexport default function (api) {}\n";
 
 struct Case {
     name: &'static str,
@@ -59,7 +60,24 @@ fn sweep_exit_code_reflects_the_outcome() {
             plugins: &[("good", VALID_PLUGIN)],
             expected: "good,absent",
             exit_code: 1,
-            stdout_contains: &["[sweep.absent] FAIL", "required plugin bundle directory is missing"],
+            stdout_contains: &[
+                "[sweep.absent] FAIL",
+                "required plugin bundle directory is missing",
+            ],
+        },
+        Case {
+            name: "missing host bundle of provider-claude-code",
+            plugins: &[("provider-claude-code", VALID_PLUGIN)],
+            expected: "provider-claude-code",
+            exit_code: 1,
+            stdout_contains: &["[sweep.provider-claude-code] FAIL", "dist/host.js"],
+        },
+        Case {
+            name: "server-only required plugin",
+            plugins: &[("thread-list", VALID_PLUGIN)],
+            expected: "thread-list",
+            exit_code: 0,
+            stdout_contains: &["[sweep.thread-list] PASS", "verdict=PASSED"],
         },
         Case {
             name: "no plugins",
@@ -79,9 +97,18 @@ fn sweep_exit_code_reflects_the_outcome() {
     for case in &cases {
         let output = run_sweep(case);
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert_eq!(output.status.code(), Some(case.exit_code), "{}: {stdout}", case.name);
+        assert_eq!(
+            output.status.code(),
+            Some(case.exit_code),
+            "{}: {stdout}",
+            case.name
+        );
         for needle in case.stdout_contains {
-            assert!(stdout.contains(needle), "{}: missing {needle:?} in {stdout}", case.name);
+            assert!(
+                stdout.contains(needle),
+                "{}: missing {needle:?} in {stdout}",
+                case.name
+            );
         }
     }
 }
