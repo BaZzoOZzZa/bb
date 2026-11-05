@@ -90,6 +90,7 @@ impl Verdict {
 pub enum Expect<'a> {
     Success,
     Rejection(&'a str),
+    Unsupported(&'a str),
 }
 
 #[derive(Default)]
@@ -157,11 +158,13 @@ pub fn truncate(text: &str, max: usize) -> String {
 
 fn thrown_message(value: &Value) -> Option<String> {
     let object = value.as_object()?;
-    if object.get("thrown")?.as_bool()? {
-        let text = |key: &str| object.get(key).and_then(Value::as_str).unwrap_or("");
-        Some(format!("{}: {}", text("name"), text("message")))
-    } else {
-        None
+    let text = |key: &str| object.get(key).and_then(Value::as_str).unwrap_or("");
+    if object.get("thrown").and_then(Value::as_bool) == Some(true) {
+        return Some(format!("{}: {}", text("name"), text("message")));
+    }
+    match object.get("exitCode").and_then(Value::as_i64) {
+        Some(code) if code != 0 => Some(format!("exitCode {code}: {}", text("stderr"))),
+        _ => None,
     }
 }
 
@@ -191,6 +194,21 @@ pub fn classify(expect: &Expect, result: &Result<Value, String>) -> (Outcome, St
         (Expect::Rejection(needle), Observed::Accepted(value)) => (
             Outcome::Failure,
             format!("expected rejection \"{needle}\" but the call succeeded: {value}"),
+        ),
+        (Expect::Unsupported(needle), Observed::Rejected(message)) if message.contains(needle) => {
+            (Outcome::Unsupported, message)
+        }
+        (Expect::Unsupported(needle), Observed::Rejected(message)) => (
+            Outcome::Failure,
+            format!(
+                "failed for a reason other than the declared limitation \"{needle}\": {message}"
+            ),
+        ),
+        (Expect::Unsupported(needle), Observed::Accepted(value)) => (
+            Outcome::Failure,
+            format!(
+                "declared limitation \"{needle}\" no longer applies, the call succeeded: {value}"
+            ),
         ),
     }
 }
@@ -314,6 +332,7 @@ mod tests {
     use super::*;
 
     const VALIDATION: &str = "input failed validation";
+    const HOST_GAP: &str = "bb.sdk.threads.get is not served by the spike host";
 
     #[test]
     fn classify_separates_failure_from_expected_rejection() {
@@ -361,6 +380,36 @@ mod tests {
                 Expect::Rejection("no such key"),
                 Ok(thrown("no such key")),
                 Outcome::ExpectedRejection,
+            ),
+            (
+                "cli non-zero exit reported as a value",
+                Expect::Success,
+                Ok(json!({ "exitCode": 1, "stderr": "boom" })),
+                Outcome::Failure,
+            ),
+            (
+                "cli zero exit",
+                Expect::Success,
+                Ok(json!({ "exitCode": 0, "stdout": "ok" })),
+                Outcome::Pass,
+            ),
+            (
+                "declared host limitation",
+                Expect::Unsupported(HOST_GAP),
+                Ok(json!({ "exitCode": 1, "stderr": format!("{HOST_GAP} (plugin secrets)") })),
+                Outcome::Unsupported,
+            ),
+            (
+                "failure that is not the declared limitation",
+                Expect::Unsupported(HOST_GAP),
+                Ok(json!({ "exitCode": 1, "stderr": "permission denied" })),
+                Outcome::Failure,
+            ),
+            (
+                "declared limitation no longer applies",
+                Expect::Unsupported(HOST_GAP),
+                Ok(json!({ "exitCode": 0, "stdout": "ok" })),
+                Outcome::Failure,
             ),
         ];
         for (name, expect, result, wanted) in cases {

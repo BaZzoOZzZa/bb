@@ -356,7 +356,7 @@ async fn run_suite(assets: PathBuf, data_dir: PathBuf) -> Result<Report> {
         )
         .await;
         step(&mut host, &mut report, "thread-list.rpc.setPreference", Expect::Success, "globalThis.__bb.invokeRpc('thread-list', 'setPreference', { key: 'chronologicalSort', value: 'created' })").await;
-        step(&mut host, &mut report, "thread-list.rpc.setPreference(invalid)", Expect::Rejection("input failed validation"), "globalThis.__bb.invokeRpc('thread-list', 'setPreference', { key: 'chronologicalSort', value: 42 })").await;
+        step(&mut host, &mut report, "thread-list.rpc.setPreference(invalid)", Expect::Rejection("PreferenceValidationError: Invalid value for chronologicalSort"), "globalThis.__bb.invokeRpc('thread-list', 'setPreference', { key: 'chronologicalSort', value: 42 })").await;
         step(&mut host, &mut report, "thread-list.cli.prefs-get", Expect::Success, "globalThis.__bb.invokeCli('thread-list', ['prefs', 'get', 'chronologicalSort', '--json'], {})").await;
         step(
             &mut host,
@@ -408,7 +408,7 @@ async fn run_suite(assets: PathBuf, data_dir: PathBuf) -> Result<Report> {
     }
 
     if load_plugin(&mut host, &mut report, &assets, "secrets").await {
-        step(&mut host, &mut report, "secrets.cli.request", Expect::Success, "globalThis.__bb.invokeCli('secrets', ['request', 'API_KEY', '--write-env', '.env'], { cwd: '/tmp', threadId: 'thr_spike' })").await;
+        step(&mut host, &mut report, "secrets.cli.request", Expect::Unsupported("bb.sdk.threads.get is not served by the spike host"), "globalThis.__bb.invokeCli('secrets', ['request', 'API_KEY', '--write-env', '.env'], { cwd: '/tmp', threadId: 'thr_spike' })").await;
     }
 
     if load_plugin(&mut host, &mut report, &assets, "provider-claude-code").await {
