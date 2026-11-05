@@ -6,8 +6,9 @@ fn parse(input: &str) -> Vec<bb_diff::PatchFile> {
 
 #[test]
 fn text_coordinates_and_raw_crlf_content() {
-    let files =
-        parse("--- a/a\n+++ b/a\n@@ -2,2 +2,3 @@ section\n ctx\r\n-old\r\n+new\r\n+extra\r\n");
+    let files = parse(
+        "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -2,2 +2,3 @@ section\n ctx\r\n-old\r\n+new\r\n+extra\r\n",
+    );
     let h = &files[0].hunks[0];
     assert_eq!(
         (h.old_start, h.old_count, h.new_start, h.new_count),
@@ -112,7 +113,9 @@ fn structural_git_corpus_preserves_metadata_and_paths() {
 #[test]
 fn quoted_and_non_utf8_path_bytes_are_not_rewritten() {
     for path in ["space name", "юникод:12", "name b/part"] {
-        let input = format!("--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-x\n+y\n");
+        let input = format!(
+            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-x\n+y\n"
+        );
         assert_eq!(
             parse(&input)[0].new_path_bytes.as_deref(),
             Some(path.as_bytes())
@@ -129,46 +132,58 @@ fn quoted_and_non_utf8_path_bytes_are_not_rewritten() {
 fn strict_negative_corpus_has_typed_diagnostics() {
     let cases = [
         (
-            "--- a/a\n+++ b/a\n@@ -1,2 +1 @@\n-x\n+y\n",
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,2 +1 @@\n-x\n+y\n",
             E::CountMismatch,
         ),
         (
-            "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n+extra\n",
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n+extra\n",
             E::CountMismatch,
         ),
         (
-            "--- a/a\n+++ b/a\n@@ -0 +1 @@\n-x\n+y\n",
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -0 +1 @@\n-x\n+y\n",
             E::InvalidCoordinate,
         ),
         (
-            "--- a/a\n+++ b/a\n@@ -1 +2 @@\n-x\n+y\n",
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +2 @@\n-x\n+y\n",
             E::InvalidCoordinate,
         ),
-        ("--- a/a\n+++ b/a\n@@ -1,x +1 @@\n", E::InvalidHeader),
         (
-            "--- a/a\n+++ b/a\n@@ -4294967295 +1 @@\n-x\n+y\n",
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,x +1 @@\n",
+            E::InvalidHeader,
+        ),
+        (
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -4294967295 +1 @@\n-x\n+y\n",
             E::InvalidCoordinate,
         ),
-        ("--- a/../a\n+++ b/a\n", E::InvalidPath),
-        ("--- \"a/bad\\q\"\n+++ b/a\n", E::InvalidPath),
-        ("--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y", E::InvalidEof),
+        ("diff --git a/a b/a\n--- a/../a\n+++ b/a\n", E::InvalidPath),
         (
-            "--- a/a\n+++ b/a\n\\ No newline at end of file\n",
+            "diff --git a/a b/a\n--- \"a/bad\\q\"\n+++ b/a\n",
+            E::InvalidPath,
+        ),
+        (
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y",
             E::InvalidEof,
         ),
         (
-            "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n\\ nonsense\n",
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n\\ No newline at end of file\n",
             E::InvalidEof,
         ),
         (
-            "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n\\ No newline at end of file\n\\ No newline at end of file\n",
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n\\ nonsense\n",
             E::InvalidEof,
         ),
         (
-            "--- a/a\n+++ b/a\n@@ -1,2 +1,2 @@\n same\n\\ No newline at end of file\n next\n",
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n\\ No newline at end of file\n\\ No newline at end of file\n",
             E::InvalidEof,
         ),
-        ("--- a/a\n@@ -1 +1 @@\n-x\n+y\n", E::InvalidHeader),
+        (
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,2 +1,2 @@\n same\n\\ No newline at end of file\n next\n",
+            E::InvalidEof,
+        ),
+        (
+            "diff --git a/a b/a\n--- a/a\n@@ -1 +1 @@\n-x\n+y\n",
+            E::InvalidHeader,
+        ),
         ("@@ -1 +1 @@\n-x\n+y\n", E::InvalidHeader),
         (
             "diff --git a/a b/a\nindex 1234567..abcdef0\n",
@@ -202,7 +217,8 @@ fn strict_negative_corpus_has_typed_diagnostics() {
 
 #[test]
 fn zero_counts_and_multiple_hunks_obey_both_side_offsets() {
-    let input = "--- a/a\n+++ b/a\n@@ -1,0 +2,2 @@\n+x\n+y\n@@ -4 +6 @@\n-old\n+new\n";
+    let input =
+        "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,0 +2,2 @@\n+x\n+y\n@@ -4 +6 @@\n-old\n+new\n";
     let files = parse(input);
     assert_eq!(files[0].hunks[1].lines[1].new_line, Some(6));
     let invalid = input.replace("@@ -4 +6 @@", "@@ -4 +7 @@");
@@ -223,14 +239,14 @@ fn zero_counts_and_multiple_hunks_obey_both_side_offsets() {
 
 #[test]
 fn strict_limits_are_exact_and_never_return_partial_success() {
-    let input = b"--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n";
+    let input = b"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n";
     let base = Limits {
         input_bytes: input.len(),
         file_bytes: input.len(),
-        line_bytes: 11,
+        line_bytes: 18,
         files: 1,
         hunks: 1,
-        lines: 5,
+        lines: 6,
     };
     assert_eq!(parse_patch(input, base).unwrap().len(), 1);
     for limits in [
@@ -243,12 +259,12 @@ fn strict_limits_are_exact_and_never_return_partial_success() {
             ..base
         },
         Limits {
-            line_bytes: 10,
+            line_bytes: 17,
             ..base
         },
         Limits { files: 0, ..base },
         Limits { hunks: 0, ..base },
-        Limits { lines: 4, ..base },
+        Limits { lines: 5, ..base },
     ] {
         assert_eq!(
             parse_patch(input, limits).unwrap_err().kind,
@@ -266,7 +282,7 @@ fn generated_valid_coordinates_and_mutated_counts() {
                     continue;
                 }
                 let mut input = format!(
-                    "--- a/a\n+++ b/a\n@@ -1,{} +1,{} @@\n",
+                    "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,{} +1,{} @@\n",
                     context + removed,
                     context + added
                 );
@@ -311,7 +327,7 @@ fn generated_valid_coordinates_and_mutated_counts() {
 
 #[test]
 fn arbitrary_bounded_bytes_and_truncation_never_panic() {
-    let valid = b"--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n";
+    let valid = b"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+new\n";
     for end in 0..valid.len() {
         let _ = parse_patch(&valid[..end], Limits::default());
     }
@@ -390,4 +406,114 @@ fn a_later_invalid_file_or_limit_never_publishes_the_valid_prefix() {
             .kind,
         E::CountMismatch
     );
+}
+
+fn captured_patch(hex: &str) -> Vec<u8> {
+    hex.trim_end()
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn real_git_path_delimiters_preserve_exact_modify_add_delete_rename_paths() {
+    let corpus = [
+        [
+            include_str!("fixtures/git-paths/0.hex"),
+            include_str!("fixtures/git-paths/1.hex"),
+            include_str!("fixtures/git-paths/2.hex"),
+            include_str!("fixtures/git-paths/3.hex"),
+        ],
+        [
+            include_str!("fixtures/git-paths/4.hex"),
+            include_str!("fixtures/git-paths/5.hex"),
+            include_str!("fixtures/git-paths/6.hex"),
+            include_str!("fixtures/git-paths/7.hex"),
+        ],
+        [
+            include_str!("fixtures/git-paths/8.hex"),
+            include_str!("fixtures/git-paths/9.hex"),
+            include_str!("fixtures/git-paths/10.hex"),
+            include_str!("fixtures/git-paths/11.hex"),
+        ],
+        [
+            include_str!("fixtures/git-paths/12.hex"),
+            include_str!("fixtures/git-paths/13.hex"),
+            include_str!("fixtures/git-paths/14.hex"),
+            include_str!("fixtures/git-paths/15.hex"),
+        ],
+        [
+            include_str!("fixtures/git-paths/16.hex"),
+            include_str!("fixtures/git-paths/17.hex"),
+            include_str!("fixtures/git-paths/18.hex"),
+            include_str!("fixtures/git-paths/19.hex"),
+        ],
+    ];
+    for (name, cases) in [
+        "space name.txt",
+        "quote\" space.txt",
+        "tab\t space.txt",
+        "trailing space.txt ",
+        "юни space.txt",
+    ]
+    .into_iter()
+    .zip(corpus)
+    {
+        for (op, hex) in cases.into_iter().enumerate() {
+            let raw = captured_patch(hex);
+            let files = parse_patch(&raw, Limits::default()).unwrap();
+            assert_eq!(files.len(), 1);
+            let old = if op == 3 {
+                format!("old {name}")
+            } else {
+                name.to_owned()
+            };
+            let new = if op == 3 {
+                format!("new {name}")
+            } else {
+                name.to_owned()
+            };
+            assert_eq!(
+                files[0].old_path_bytes.as_deref(),
+                if op == 1 { None } else { Some(old.as_bytes()) }
+            );
+            assert_eq!(
+                files[0].new_path_bytes.as_deref(),
+                if op == 2 { None } else { Some(new.as_bytes()) }
+            );
+            assert!(!files[0].hunks.is_empty());
+        }
+    }
+}
+
+#[test]
+fn exhausted_git_hunk_cannot_open_a_phantom_headerless_file() {
+    let valid = include_str!("fixtures/git.patch");
+    let malformed = format!("{valid}--- a/phantom\n+++ b/phantom\n@@ -1 +1 @@\n-x\n+y\n");
+    assert!(parse_patch(malformed.as_bytes(), Limits::default()).is_err());
+    assert_eq!(parse_display_patch(&malformed).len(), 2);
+    let bare = "--- a/plain\n+++ b/plain\n@@ -1 +1 @@\n-x\n+y\n";
+    assert!(parse_patch(bare.as_bytes(), Limits::default()).is_err());
+    assert_eq!(parse_display_patch(bare).len(), 1);
+}
+
+#[test]
+fn git_header_delimiter_is_not_general_whitespace_trimming() {
+    let raw = captured_patch(include_str!("fixtures/git-paths/0.hex"));
+    let valid = std::str::from_utf8(&raw).unwrap();
+    for invalid in [
+        valid.replace("\t\n", "\t\t\n"),
+        valid.replace("\t\n", "\t1970-01-01\n"),
+        valid.replace("+++ b/space name.txt\t", "+++ b/space name.txt \t"),
+        valid.replace("+++ b/space name.txt\t", "+++ b/space other.txt\t"),
+        include_str!("fixtures/git.patch").replace("+++ b/fixture.txt\n", "+++ b/fixture.txt\t\n"),
+    ] {
+        assert_eq!(
+            parse_patch(invalid.as_bytes(), Limits::default())
+                .unwrap_err()
+                .kind,
+            E::InvalidPath
+        );
+    }
 }

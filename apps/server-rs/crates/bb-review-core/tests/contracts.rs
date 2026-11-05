@@ -118,13 +118,6 @@ fn same_store_key_comments_are_aggregated_stably_and_loss_reported() {
         export_comments(&comments, Compatibility::V1_3_0, CodecLimits::default()).unwrap(),
         exported
     );
-    comments[0].annotation.target = lines(LineType::Removed, 4, None);
-    assert_eq!(
-        export_comments(&comments, Compatibility::V1_3_0, CodecLimits::default())
-            .unwrap_err()
-            .kind,
-        CodecErrorKind::ConflictingRanges
-    );
 }
 
 #[test]
@@ -266,7 +259,7 @@ fn codec_rejects_invalid_boundaries_and_enforces_limits() {
 
 #[test]
 fn anchors_validate_both_sides_ranges_gaps_and_revdiff_mapping() {
-    let patch=ReviewPatch::parse(b"--- a/a\n+++ b/a\n@@ -1,3 +1,4 @@\n first\n-old\n+new\n+insert\n last\n@@ -8 +9 @@\n-before\n+after\n",Limits::default()).unwrap();
+    let patch=ReviewPatch::parse(b"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,3 +1,4 @@\n first\n-old\n+new\n+insert\n last\n@@ -8 +9 @@\n-before\n+after\n",Limits::default()).unwrap();
     let old = Anchor::Lines {
         file: 0,
         side: Side::Old,
@@ -333,7 +326,7 @@ fn anchors_validate_both_sides_ranges_gaps_and_revdiff_mapping() {
             },
             "".into()
         ),
-        Err(AnnotationAnchorError::Unrepresentable)
+        Err(AnnotationAnchorError::MixedLineTypes)
     );
     assert_eq!(
         patch.validate_anchor(Anchor::File { file: 1 }),
@@ -443,4 +436,125 @@ fn independent_pinned_go_corpus_matches_semantic_records_and_store_safe_format()
             }
         }
     }
+}
+
+#[test]
+fn different_same_start_ranges_export_under_one_point_with_exact_original_metadata() {
+    let comments = [
+        Comment {
+            id: "z\n## fake:1 (+)".into(),
+            annotation: ann(
+                "a",
+                lines(LineType::Removed, 5, Some(9)),
+                "long\n## b:2 (+)",
+            ),
+        },
+        Comment {
+            id: "a\"\\".into(),
+            annotation: ann("a", lines(LineType::Removed, 5, Some(6)), "short"),
+        },
+    ];
+    let exported =
+        export_comments(&comments, Compatibility::V1_3_0, CodecLimits::default()).unwrap();
+    let records = parse(&exported.markdown).annotations;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].target, lines(LineType::Removed, 5, None));
+    assert_eq!(
+        records[0].body,
+        "BB comment {\"id\":\"a\\\"\\\\\",\"file\":\"a\",\"type\":\"-\",\"start\":5,\"end\":6}\n\nshort\n\n---\n\nBB comment {\"id\":\"z\\n## fake:1 (+)\",\"file\":\"a\",\"type\":\"-\",\"start\":5,\"end\":9}\n\nlong\n## b:2 (+)"
+    );
+    assert_eq!(
+        export_comments(
+            &[comments[1].clone(), comments[0].clone()],
+            Compatibility::V1_3_0,
+            CodecLimits::default()
+        )
+        .unwrap(),
+        exported
+    );
+    assert_eq!(
+        exported.losses,
+        vec![
+            Loss::StructuredIdsInBody {
+                ids: vec![comments[1].id.clone(), comments[0].id.clone()]
+            },
+            Loss::RangesAggregated {
+                file: "a".into(),
+                exported: lines(LineType::Removed, 5, None),
+                originals: vec![
+                    OriginalRange {
+                        id: comments[1].id.clone(),
+                        target: comments[1].annotation.target
+                    },
+                    OriginalRange {
+                        id: comments[0].id.clone(),
+                        target: comments[0].annotation.target
+                    }
+                ]
+            },
+            Loss::Aggregated {
+                ids: vec![comments[1].id.clone(), comments[0].id.clone()]
+            },
+        ]
+    );
+    let exact = CodecLimits {
+        body_bytes: records[0].body.len(),
+        ..CodecLimits::default()
+    };
+    assert!(export_comments(&comments, Compatibility::V1_3_0, exact).is_ok());
+    assert_eq!(
+        export_comments(
+            &comments,
+            Compatibility::V1_3_0,
+            CodecLimits {
+                body_bytes: exact.body_bytes - 1,
+                ..exact
+            }
+        )
+        .unwrap_err()
+        .kind,
+        CodecErrorKind::LimitExceeded
+    );
+}
+
+#[test]
+fn mixed_line_type_bb_ranges_are_valid_but_not_silently_retyped_for_revdiff() {
+    let patch = ReviewPatch::parse(
+        b"diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -5,2 +5,2 @@\n-old\n context\n+new\n",
+        Limits::default(),
+    )
+    .unwrap();
+    let conversions: Vec<_> = [
+        Anchor::Lines {
+            file: 0,
+            side: Side::Old,
+            start: 5,
+            end: 6,
+        },
+        Anchor::Lines {
+            file: 0,
+            side: Side::New,
+            start: 5,
+            end: 6,
+        },
+    ]
+    .into_iter()
+    .map(|anchor| {
+        assert_eq!(patch.validate_anchor(anchor).unwrap().len(), 2);
+        let kind = match anchor {
+            Anchor::Lines {
+                side: Side::Old, ..
+            } => LineType::Removed,
+            _ => LineType::Context,
+        };
+        assert_eq!(
+            patch.anchor_for_annotation(&ann("a", lines(kind, 5, Some(6)), "body")),
+            Err(AnnotationAnchorError::MixedLineTypes)
+        );
+        patch
+            .annotation_for_anchor(anchor, "body".into())
+            .unwrap_err()
+    })
+    .collect();
+    assert_eq!(conversions, vec![AnnotationAnchorError::MixedLineTypes; 2]);
 }

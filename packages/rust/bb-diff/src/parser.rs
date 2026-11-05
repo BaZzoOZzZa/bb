@@ -83,6 +83,7 @@ impl Parser {
     fn finish_file(&mut self) -> Result<(), ErrorKind> {
         self.finish_hunk()?;
         if let Some(state) = self.current.take() {
+            self.require(state.git, ErrorKind::InvalidHeader)?;
             let f = &state.file;
             self.require(
                 f.old_path_bytes.is_some() || f.new_path_bytes.is_some(),
@@ -167,12 +168,18 @@ impl Parser {
     }
 
     fn file_path(&mut self, line: &str, old: bool) -> Result<(), ErrorKind> {
+        if self.strict && !self.current.as_ref().is_some_and(|s| s.git) {
+            return Err(ErrorKind::InvalidHeader);
+        }
         if old
             && self
                 .current
                 .as_ref()
                 .is_some_and(|s| !s.file.hunks.is_empty())
         {
+            if self.strict {
+                return Err(ErrorKind::CountMismatch);
+            }
             self.finish_file()?;
         }
         if self.strict
@@ -188,7 +195,7 @@ impl Parser {
         }
         let prefix = if old { 'a' } else { 'b' };
         let value = if self.strict {
-            paths::path(line, Some(prefix as u8))?
+            paths::file_header_path(line, prefix as u8)?
         } else {
             let line = line.split('\t').next().unwrap_or(line).trim_end();
             if line == "/dev/null" {

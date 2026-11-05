@@ -13,10 +13,12 @@ snapshot file IDs/blob IDs/context digests belong to the server service.
 
 `annotation_for_anchor` uses old numbers for removals and new numbers for
 additions/context. Old context ranges map to new only if every line is context
-and the new coordinates are contiguous. Unrepresentable mixed ranges fail.
+and the new coordinates are contiguous. Correct mixed-type BB ranges remain
+valid in `validate_anchor`, but revdiff conversion returns typed `MixedLineTypes`
+for removed+context or context+added ranges. Canonical BB ranges are unchanged.
 `anchor_for_annotation` matches exact UTF-8 path bytes, rejects ambiguous files,
-validates range coverage and checks the first line type. The revdiff range type
-classifies its first line; later lines may be context on that same side.
+validates range coverage and the declared type of every line, returning
+`MixedLineTypes` when a covered range mixes types.
 Non-UTF8 path labels never resolve through replacement characters.
 
 ## Markdown codec
@@ -31,8 +33,26 @@ accepted. Invalid UTF-8, invalid positive ranges and size limits are errors.
 `format_annotations` formats raw records in stable file/line order. It is for
 interchange records, not persistence. `export_comments` is the Store-safe BB
 export: comments sharing file/start/type are sorted by ID and grouped with
-`\n\n---\n\n`, with explicit ID-omission and aggregation loss records. Different
-end ranges under the same Store key are refused rather than overwritten.
+`\n\n---\n\n`, with explicit ID-omission and aggregation loss records.
+Different end ranges under the same Store key use one **single-line** header,
+never a falsely precise union range. Each original comment gets a JSON-escaped
+metadata line in its body, in ID order:
+
+```
+BB comment {"id":"comment-1","file":"a","type":"-","start":5,"end":9}
+
+original body
+```
+
+`end:null` denotes an original single-line comment. Original bodies are appended
+unchanged, with the same explicit separator. Transport escaping of `## ` lines
+is reversed by the codec. Quotes/backslashes/control characters in metadata are
+JSON-escaped, preventing forged annotation headers. Input/body/output limits
+also cover metadata expansion before allocation. `RangesAggregated` reports the
+actual single-line target and each original ID/target; `StructuredIdsInBody`
+means identity exists only as text rather than structured BB identity.
+`CommentIdsOmitted` applies only to groups whose IDs are absent from the text.
+The metadata text is not trusted or automatically promoted into BB identity.
 Full structured BB comments must remain the canonical copy. Import never
 creates a decision or authenticates a reviewer.
 

@@ -83,6 +83,18 @@ pub(crate) fn path(input: &str, prefix: Option<u8>) -> Result<Option<Vec<u8>>, E
     Ok(Some(bytes))
 }
 
+pub(crate) fn file_header_path(input: &str, prefix: u8) -> Result<Option<Vec<u8>>, ErrorKind> {
+    let input = if let Some(name) = input.strip_suffix('\t') {
+        if !name.contains(' ') {
+            return Err(ErrorKind::InvalidPath);
+        }
+        name
+    } else {
+        input
+    };
+    path(input, Some(prefix))
+}
+
 pub(crate) fn git_paths(input: &str) -> Result<(Vec<u8>, Vec<u8>), ErrorKind> {
     if !input.starts_with('"') {
         if input.len() % 2 == 1 {

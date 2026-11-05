@@ -74,7 +74,6 @@ pub enum CodecErrorKind {
     InvalidPath,
     InvalidRange,
     LimitExceeded,
-    ConflictingRanges,
     DuplicateId,
     InvalidBody,
 }
@@ -93,10 +92,30 @@ impl std::fmt::Display for CodecError {
 impl std::error::Error for CodecError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginalRange {
+    pub id: String,
+    pub target: Target,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Loss {
-    CommentIdsOmitted { ids: Vec<String> },
-    Aggregated { ids: Vec<String> },
-    TrailingBodyNewline { record: usize },
+    CommentIdsOmitted {
+        ids: Vec<String>,
+    },
+    StructuredIdsInBody {
+        ids: Vec<String>,
+    },
+    RangesAggregated {
+        file: String,
+        exported: Target,
+        originals: Vec<OriginalRange>,
+    },
+    Aggregated {
+        ids: Vec<String>,
+    },
+    TrailingBodyNewline {
+        record: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -336,6 +355,63 @@ pub fn format_annotations(
     Ok(result)
 }
 
+fn append_body(output: &mut String, value: &str, limit: usize) -> Result<(), CodecError> {
+    if output
+        .len()
+        .checked_add(value.len())
+        .is_none_or(|len| len > limit)
+    {
+        return Err(fail(CodecErrorKind::LimitExceeded));
+    }
+    output.push_str(value);
+    Ok(())
+}
+
+fn json_string(output: &mut String, value: &str, limit: usize) -> Result<(), CodecError> {
+    append_body(output, "\"", limit)?;
+    for ch in value.chars() {
+        let mut bytes = [0; 4];
+        let escaped = match ch {
+            '\"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            ch if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') => {
+                append_body(output, &format!("\\u{:04x}", ch as u32), limit)?;
+                continue;
+            }
+            ch => ch.encode_utf8(&mut bytes),
+        };
+        append_body(output, escaped, limit)?;
+    }
+    append_body(output, "\"", limit)
+}
+
+fn original_range_body(
+    output: &mut String,
+    comment: &Comment,
+    limit: usize,
+) -> Result<(), CodecError> {
+    let Target::Lines { kind, start, end } = comment.annotation.target else {
+        return Err(fail(CodecErrorKind::InvalidRange));
+    };
+    append_body(output, "BB comment {\"id\":", limit)?;
+    json_string(output, &comment.id, limit)?;
+    append_body(output, ",\"file\":", limit)?;
+    json_string(output, &comment.annotation.file, limit)?;
+    append_body(output, ",\"type\":", limit)?;
+    json_string(output, kind.marker(), limit)?;
+    append_body(output, &format!(",\"start\":{start},\"end\":"), limit)?;
+    append_body(
+        output,
+        &end.map(|end| end.to_string())
+            .unwrap_or_else(|| "null".to_owned()),
+        limit,
+    )?;
+    append_body(output, "}\n\n", limit)
+}
+
 pub fn export_comments(
     comments: &[Comment],
     compatibility: Compatibility,
@@ -345,7 +421,7 @@ pub fn export_comments(
         return Err(fail(CodecErrorKind::LimitExceeded));
     }
     let mut input_bytes = 0usize;
-    let mut ids = BTreeSet::new();
+    let mut seen_ids = BTreeSet::new();
     let mut groups: BTreeMap<(&str, u32, Option<LineType>), Vec<&Comment>> = BTreeMap::new();
     for c in comments {
         input_bytes = input_bytes
@@ -356,7 +432,7 @@ pub fn export_comments(
         if input_bytes > limits.input_bytes {
             return Err(fail(CodecErrorKind::LimitExceeded));
         }
-        if c.id.is_empty() || !ids.insert(c.id.as_str()) {
+        if c.id.is_empty() || !seen_ids.insert(c.id.as_str()) {
             return Err(fail(CodecErrorKind::DuplicateId));
         }
         validate(&c.annotation, limits)?;
@@ -370,41 +446,69 @@ pub fn export_comments(
             .push(c);
     }
     let mut annotations = Vec::new();
-    let mut losses = Vec::new();
-    if !comments.is_empty() {
-        losses.push(Loss::CommentIdsOmitted {
-            ids: ids.into_iter().map(str::to_owned).collect(),
-        });
-    }
+    let mut group_losses = Vec::new();
+    let mut omitted_ids = Vec::new();
+    let mut structured_ids = Vec::new();
     for mut group in groups.into_values() {
         group.sort_by_key(|c| &c.id);
-        let body_len = group
-            .iter()
-            .try_fold(0usize, |n, c| n.checked_add(c.annotation.body.len()))
-            .and_then(|n| n.checked_add((group.len() - 1).checked_mul(7)?))
-            .ok_or(fail(CodecErrorKind::LimitExceeded))?;
-        if body_len > limits.body_bytes {
-            return Err(fail(CodecErrorKind::LimitExceeded));
-        }
         let mut annotation = group[0].annotation.clone();
-        if group
+        let ranges_differ = group
             .iter()
-            .any(|c| c.annotation.target != annotation.target)
-        {
-            return Err(fail(CodecErrorKind::ConflictingRanges));
+            .any(|c| c.annotation.target != annotation.target);
+        if ranges_differ {
+            let Target::Lines { kind, start, .. } = annotation.target else {
+                return Err(fail(CodecErrorKind::InvalidRange));
+            };
+            annotation.target = Target::Lines {
+                kind,
+                start,
+                end: None,
+            };
+            group_losses.push(Loss::RangesAggregated {
+                file: annotation.file.clone(),
+                exported: annotation.target,
+                originals: group
+                    .iter()
+                    .map(|c| OriginalRange {
+                        id: c.id.clone(),
+                        target: c.annotation.target,
+                    })
+                    .collect(),
+            });
         }
+        let mut body = String::new();
+        for (i, c) in group.iter().enumerate() {
+            if i > 0 {
+                append_body(&mut body, "\n\n---\n\n", limits.body_bytes)?;
+            }
+            if ranges_differ {
+                original_range_body(&mut body, c, limits.body_bytes)?;
+                structured_ids.push(c.id.clone());
+            } else {
+                omitted_ids.push(c.id.clone());
+            }
+            append_body(&mut body, &c.annotation.body, limits.body_bytes)?;
+        }
+        annotation.body = body;
         if group.len() > 1 {
-            annotation.body = group
-                .iter()
-                .map(|c| c.annotation.body.as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n---\n\n");
-            losses.push(Loss::Aggregated {
+            group_losses.push(Loss::Aggregated {
                 ids: group.iter().map(|c| c.id.clone()).collect(),
             });
         }
         annotations.push(annotation);
     }
+    omitted_ids.sort();
+    structured_ids.sort();
+    let mut losses = Vec::new();
+    if !omitted_ids.is_empty() {
+        losses.push(Loss::CommentIdsOmitted { ids: omitted_ids });
+    }
+    if !structured_ids.is_empty() {
+        losses.push(Loss::StructuredIdsInBody {
+            ids: structured_ids,
+        });
+    }
+    losses.append(&mut group_losses);
     let mut result = format_annotations(&annotations, compatibility, limits)?;
     losses.append(&mut result.losses);
     result.losses = losses;

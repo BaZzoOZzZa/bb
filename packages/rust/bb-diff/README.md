@@ -14,9 +14,19 @@ Git's no-newline marker represents a source file without final LF.
 Text payload CR bytes are preserved, including CRLF source content.
 Callers retain the original input bytes for snapshot hashing and rendering.
 
+Every strict file section must start with `diff --git`; bare unified sections
+are display-only. An exhausted hunk cannot open a phantom file through `---`.
 Git `a/` and `b/` prefixes are required for text paths. C-quoted Git paths decode
 to bytes (including non-UTF8 octal escapes); lossy labels are for display only.
-No filesystem lookup or path normalization is performed. Absolute paths, NUL,
+No filesystem lookup or path normalization is performed.
+Only in `---`/`+++` headers, one trailing TAB delimiter is accepted when the
+rendered name contains an ASCII space. This follows Git 2.56.0
+[`DIFF_SYMBOL_FILEPAIR_PLUS/MINUS`](https://github.com/git/git/blob/v2.56.0/diff.c#L1561).
+The remaining quoted/unquoted path is decoded and compared exactly with
+`diff --git` and rename metadata. Actual trailing spaces and escaped TAB bytes
+inside names remain intact. Extra TABs, timestamps, changed bytes and delimiter
+TABs after names without spaces are rejected; arbitrary whitespace is never
+trimmed. The rule does not apply to rename/copy metadata or binary paths. Absolute paths, NUL,
 empty/dot/dotdot components, malformed quoting, ambiguous Git header splitting,
 timestamps and raw control characters in unquoted paths are refused.
 Rename/copy paths, modes and index metadata are retained. `Binary files ... differ`

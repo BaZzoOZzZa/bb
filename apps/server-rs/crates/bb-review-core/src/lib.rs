@@ -106,6 +106,7 @@ impl ReviewPatch {
 pub enum AnnotationAnchorError {
     Anchor(AnchorError),
     Unrepresentable,
+    MixedLineTypes,
     MissingPath,
     AmbiguousPath,
 }
@@ -130,6 +131,9 @@ impl ReviewPatch {
                 let first = coordinates
                     .first()
                     .ok_or(AnnotationAnchorError::Unrepresentable)?;
+                if coordinates.iter().any(|line| line.kind != first.kind) {
+                    return Err(AnnotationAnchorError::MixedLineTypes);
+                }
                 let kind = match first.kind {
                     PatchLineKind::Removed => codec::LineType::Removed,
                     PatchLineKind::Added => codec::LineType::Added,
@@ -215,6 +219,9 @@ impl ReviewPatch {
             };
             if coordinates.first().map(|c| c.kind) != Some(expected) {
                 return Err(AnnotationAnchorError::Unrepresentable);
+            }
+            if coordinates.iter().any(|c| c.kind != expected) {
+                return Err(AnnotationAnchorError::MixedLineTypes);
             }
         }
         Ok(anchor)
