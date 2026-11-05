@@ -1,8 +1,10 @@
 mod host_ops;
 mod loader;
+mod outcome;
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -25,6 +27,7 @@ use node_resolver::cache::NodeResolutionSys;
 use node_resolver::{
     DenoIsBuiltInNodeModuleChecker, NodeResolver, NodeResolverOptions, PackageJsonResolver,
 };
+use outcome::{classify, Expect, Outcome, Report};
 use sys_traits::impls::RealSys;
 
 type Sys = RealSys;
@@ -204,132 +207,183 @@ fn js_str(value: &str) -> String {
     serde_json::to_string(value).unwrap()
 }
 
-fn plugin_entry(assets: &Path, plugin: &str) -> Result<String> {
-    let path = assets.join("plugins").join(plugin).join("dist").join("server.js");
+fn bundle_path(assets: &Path, plugin: &str, file: &str) -> PathBuf {
+    assets.join("plugins").join(plugin).join("dist").join(file)
+}
+
+fn bundle_url(assets: &Path, plugin: &str, file: &str) -> Result<String> {
+    let path = bundle_path(assets, plugin, file);
     let path = path
         .canonicalize()
         .with_context(|| format!("missing {}", path.display()))?;
-    Ok(url::Url::from_file_path(path).unwrap().to_string())
+    let url = url::Url::from_file_path(&path)
+        .map_err(|_| anyhow!("not an absolute path: {}", path.display()))?;
+    Ok(url.to_string())
 }
 
-async fn step(host: &mut Host, label: &str, expression: &str) -> serde_json::Value {
+fn require_bundle(report: &mut Report, assets: &Path, plugin: &str, file: &str) -> Option<String> {
+    match bundle_url(assets, plugin, file) {
+        Ok(url) => Some(url),
+        Err(error) => {
+            report.record(&format!("{plugin}.bundle"), Outcome::Failure, &format!("{error:#}"));
+            None
+        }
+    }
+}
+
+async fn call(host: &mut Host, expression: &str) -> (Result<serde_json::Value, String>, f64) {
     let started = Instant::now();
-    let result = host.eval_json(expression).await;
-    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-    match result {
-        Ok(value) => {
-            println!(
-                "[{label}] ok in {elapsed:.1}ms: {}",
-                truncate(&value.to_string(), 1200)
+    let result = host
+        .eval_json(expression)
+        .await
+        .map_err(|error| format!("{error:#}"));
+    (result, started.elapsed().as_secs_f64() * 1000.0)
+}
+
+async fn step(
+    host: &mut Host,
+    report: &mut Report,
+    label: &str,
+    expect: Expect<'_>,
+    expression: &str,
+) {
+    let (result, elapsed) = call(host, expression).await;
+    let (outcome, detail) = classify(&expect, &result);
+    report.record(label, outcome, &format!("{elapsed:.1}ms {detail}"));
+}
+
+async fn pump(host: &mut Host, report: &mut Report, label: &str, duration: std::time::Duration) {
+    let started = Instant::now();
+    match host.run_event_loop_for(duration).await {
+        Ok(()) => report.record(
+            label,
+            Outcome::Pass,
+            &format!("event loop pumped for {:.0}ms", started.elapsed().as_secs_f64() * 1000.0),
+        ),
+        Err(error) => report.record(label, Outcome::Failure, &format!("{error:#}")),
+    }
+}
+
+fn record_unsupported(report: &mut Report, host: &mut Host) {
+    let records = host_ops::take_records(&mut host.worker.js_runtime);
+    println!("[records]");
+    for record in &records {
+        println!("  {}", outcome::truncate(record, 400));
+    }
+    for api in outcome::unimplemented_apis(&records) {
+        report.record(
+            &format!("unsupported.{api}"),
+            Outcome::Unsupported,
+            "API is not implemented by the spike host shim",
+        );
+    }
+}
+
+async fn boot(report: &mut Report, data_dir: PathBuf) -> Option<Host> {
+    let started = Instant::now();
+    match Host::new(data_dir, vec![]).await {
+        Ok(host) => {
+            report.record(
+                "boot",
+                Outcome::Pass,
+                &format!("runtime ready in {:.1}ms, rss={:?}kB", started.elapsed().as_secs_f64() * 1000.0, rss_kb()),
             );
-            value
+            Some(host)
         }
         Err(error) => {
-            println!("[{label}] FAILED in {elapsed:.1}ms: {error:#}");
-            serde_json::Value::Null
+            report.record("boot", Outcome::Failure, &format!("{error:#}"));
+            None
         }
     }
 }
 
-fn truncate(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        text.to_string()
-    } else {
-        format!("{}... ({} bytes)", &text[..max], text.len())
-    }
+async fn load_plugin(host: &mut Host, report: &mut Report, assets: &Path, plugin: &str) -> bool {
+    let Some(entry) = require_bundle(report, assets, plugin, "server.js") else {
+        return false;
+    };
+    step(
+        host,
+        report,
+        &format!("{plugin}.load"),
+        Expect::Success,
+        &format!("globalThis.__bb.loadPlugin({}, {})", js_str(plugin), js_str(&entry)),
+    )
+    .await;
+    true
 }
 
-async fn run_suite(assets: PathBuf, data_dir: PathBuf) -> Result<()> {
-    let boot = Instant::now();
-    let mut host = Host::new(data_dir, vec![]).await?;
-    println!(
-        "[boot] runtime ready in {:.1}ms, rss={:?}kB",
-        boot.elapsed().as_secs_f64() * 1000.0,
-        rss_kb()
-    );
+async fn run_suite(assets: PathBuf, data_dir: PathBuf) -> Result<Report> {
+    let mut report = Report::default();
+    let Some(mut host) = boot(&mut report, data_dir).await else {
+        return Ok(report);
+    };
 
-    step(&mut host, "node-probe", "globalThis.__bb.probeNode()").await;
+    let (probe, elapsed) = call(&mut host, "globalThis.__bb.probeNode()").await;
+    match &probe {
+        Ok(value) => {
+            for (key, outcome, detail) in outcome::probe_entries(value) {
+                report.record(&format!("node-probe.{key}"), outcome, &detail);
+            }
+        }
+        Err(_) => {
+            let (outcome, detail) = classify(&Expect::Success, &probe);
+            report.record("node-probe", outcome, &format!("{elapsed:.1}ms {detail}"));
+        }
+    }
     println!("[rss] after node probe: {:?}kB", rss_kb());
 
-    let thread_list = plugin_entry(&assets, "thread-list")?;
-    step(
-        &mut host,
-        "thread-list.load",
-        &format!("globalThis.__bb.loadPlugin('thread-list', {})", js_str(&thread_list)),
-    )
-    .await;
-    step(&mut host, "thread-list.rpc.listPreferences", "globalThis.__bb.invokeRpc('thread-list', 'listPreferences', null)").await;
-    step(&mut host, "thread-list.rpc.setPreference", "globalThis.__bb.invokeRpc('thread-list', 'setPreference', { key: 'chronologicalSort', value: 'created' })").await;
-    step(&mut host, "thread-list.rpc.setPreference(invalid)", "globalThis.__bb.invokeRpc('thread-list', 'setPreference', { key: 'chronologicalSort', value: 42 })").await;
-    step(&mut host, "thread-list.cli.prefs-get", "globalThis.__bb.invokeCli('thread-list', ['prefs', 'get', 'chronologicalSort', '--json'], {})").await;
-    step(&mut host, "thread-list.cli.prefs-list", "globalThis.__bb.invokeCli('thread-list', ['prefs', 'list'], {})").await;
-
-    let automations = plugin_entry(&assets, "automations")?;
-    step(
-        &mut host,
-        "automations.load",
-        &format!("globalThis.__bb.loadPlugin('automations', {})", js_str(&automations)),
-    )
-    .await;
-    step(&mut host, "automations.rpc.overview", "globalThis.__bb.invokeRpc('automations', 'automations_overview', null)").await;
-    step(&mut host, "automations.rpc.list", "globalThis.__bb.invokeRpc('automations', 'automations_list', { projectId: 'proj_spike' })").await;
-    step(&mut host, "automations.event.thread.deleted", "globalThis.__bb.emitEvent('automations', 'thread.deleted', { thread: { id: 'thr_spike' } })").await;
-    step(&mut host, "automations.services.start", "globalThis.__bb.startServices('automations')").await;
-    let loop_started = Instant::now();
-    host.run_event_loop_for(std::time::Duration::from_millis(1500)).await?;
-    println!("[automations.services] event loop pumped for {:.0}ms", loop_started.elapsed().as_secs_f64() * 1000.0);
-    step(&mut host, "automations.services.stop", "globalThis.__bb.stopServices('automations')").await;
-    step(&mut host, "automations.cli.help", "globalThis.__bb.invokeCli('automations', ['list', '--project', 'proj_spike', '--json'], {})").await;
-
-    let secrets = plugin_entry(&assets, "secrets")?;
-    step(
-        &mut host,
-        "secrets.load",
-        &format!("globalThis.__bb.loadPlugin('secrets', {})", js_str(&secrets)),
-    )
-    .await;
-    step(&mut host, "secrets.cli.request", "globalThis.__bb.invokeCli('secrets', ['request', 'API_KEY', '--write-env', '.env'], { cwd: '/tmp', threadId: 'thr_spike' })").await;
-
-    let claude = plugin_entry(&assets, "provider-claude-code")?;
-    step(
-        &mut host,
-        "provider-claude-code.load",
-        &format!("globalThis.__bb.loadPlugin('provider-claude-code', {})", js_str(&claude)),
-    )
-    .await;
-    let host_artifact = assets
-        .join("plugins/provider-claude-code/dist/host.js")
-        .canonicalize()?;
-    let host_url = url::Url::from_file_path(host_artifact).unwrap().to_string();
-    step(
-        &mut host,
-        "provider-claude-code.host-artifact.import",
-        &format!(
-            "import({}).then((m) => ({{ exports: Object.keys(m), bridgeApiVersion: m.experimental_providerBridge?.experimental_apiVersion, bridgeHandlers: Object.keys(m.experimental_providerBridge ?? {{}}), defaultKeys: Object.keys(m.default ?? {{}}) }}))",
-            js_str(&host_url)
-        ),
-    )
-    .await;
-    step(
-        &mut host,
-        "provider-claude-code.host-artifact.resolveNativeRoots",
-        &format!(
-            "import({}).then((m) => m.default.handlers.resolveNativeRoots({{ cwd: '/tmp' }}))",
-            js_str(&host_url)
-        ),
-    )
-    .await;
-
-    println!("[records]");
-    for record in host_ops::take_records(&mut host.worker.js_runtime) {
-        println!("  {}", truncate(&record, 400));
+    if load_plugin(&mut host, &mut report, &assets, "thread-list").await {
+        step(&mut host, &mut report, "thread-list.rpc.listPreferences", Expect::Success, "globalThis.__bb.invokeRpc('thread-list', 'listPreferences', null)").await;
+        step(&mut host, &mut report, "thread-list.rpc.setPreference", Expect::Success, "globalThis.__bb.invokeRpc('thread-list', 'setPreference', { key: 'chronologicalSort', value: 'created' })").await;
+        step(&mut host, &mut report, "thread-list.rpc.setPreference(invalid)", Expect::Rejection("input failed validation"), "globalThis.__bb.invokeRpc('thread-list', 'setPreference', { key: 'chronologicalSort', value: 42 })").await;
+        step(&mut host, &mut report, "thread-list.cli.prefs-get", Expect::Success, "globalThis.__bb.invokeCli('thread-list', ['prefs', 'get', 'chronologicalSort', '--json'], {})").await;
+        step(&mut host, &mut report, "thread-list.cli.prefs-list", Expect::Success, "globalThis.__bb.invokeCli('thread-list', ['prefs', 'list'], {})").await;
     }
-    println!(
-        "[done] total {:.1}ms, rss={:?}kB",
-        boot.elapsed().as_secs_f64() * 1000.0,
-        rss_kb()
-    );
-    Ok(())
+
+    if load_plugin(&mut host, &mut report, &assets, "automations").await {
+        step(&mut host, &mut report, "automations.rpc.overview", Expect::Success, "globalThis.__bb.invokeRpc('automations', 'automations_overview', null)").await;
+        step(&mut host, &mut report, "automations.rpc.list", Expect::Success, "globalThis.__bb.invokeRpc('automations', 'automations_list', { projectId: 'proj_spike' })").await;
+        step(&mut host, &mut report, "automations.event.thread.deleted", Expect::Success, "globalThis.__bb.emitEvent('automations', 'thread.deleted', { thread: { id: 'thr_spike' } })").await;
+        step(&mut host, &mut report, "automations.services.start", Expect::Success, "globalThis.__bb.startServices('automations')").await;
+        pump(&mut host, &mut report, "automations.services.pump", std::time::Duration::from_millis(1500)).await;
+        step(&mut host, &mut report, "automations.services.stop", Expect::Success, "globalThis.__bb.stopServices('automations')").await;
+        step(&mut host, &mut report, "automations.cli.list", Expect::Success, "globalThis.__bb.invokeCli('automations', ['list', '--project', 'proj_spike', '--json'], {})").await;
+    }
+
+    if load_plugin(&mut host, &mut report, &assets, "secrets").await {
+        step(&mut host, &mut report, "secrets.cli.request", Expect::Success, "globalThis.__bb.invokeCli('secrets', ['request', 'API_KEY', '--write-env', '.env'], { cwd: '/tmp', threadId: 'thr_spike' })").await;
+    }
+
+    if load_plugin(&mut host, &mut report, &assets, "provider-claude-code").await {
+        if let Some(host_url) = require_bundle(&mut report, &assets, "provider-claude-code", "host.js") {
+            step(
+                &mut host,
+                &mut report,
+                "provider-claude-code.host-artifact.import",
+                Expect::Success,
+                &format!(
+                    "import({}).then((m) => ({{ exports: Object.keys(m), bridgeApiVersion: m.experimental_providerBridge?.experimental_apiVersion, bridgeHandlers: Object.keys(m.experimental_providerBridge ?? {{}}), defaultKeys: Object.keys(m.default ?? {{}}) }}))",
+                    js_str(&host_url)
+                ),
+            )
+            .await;
+            step(
+                &mut host,
+                &mut report,
+                "provider-claude-code.host-artifact.resolveNativeRoots",
+                Expect::Success,
+                &format!(
+                    "import({}).then((m) => m.default.handlers.resolveNativeRoots({{ cwd: '/tmp' }}))",
+                    js_str(&host_url)
+                ),
+            )
+            .await;
+        }
+    }
+
+    record_unsupported(&mut report, &mut host);
+    println!("[done] rss={:?}kB", rss_kb());
+    Ok(report)
 }
 
 async fn run_bridge(assets: PathBuf, data_dir: PathBuf, plugin: String) -> Result<()> {
@@ -350,68 +404,147 @@ async fn run_bridge(assets: PathBuf, data_dir: PathBuf, plugin: String) -> Resul
     host.run_event_loop().await
 }
 
-async fn run_sweep(assets: PathBuf, data_dir: PathBuf) -> Result<()> {
-    let mut host = Host::new(data_dir, vec![]).await?;
-    let mut names: Vec<String> = std::fs::read_dir(assets.join("plugins"))?
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
+fn discover_plugins(plugins_dir: &Path) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(plugins_dir)
+        .with_context(|| format!("cannot read {}", plugins_dir.display()))?
+    {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
     names.sort();
-    let (mut ok, mut failed) = (0, 0);
-    for name in names {
-        let dist = assets.join("plugins").join(&name).join("dist");
-        let to_url = |file: &str| -> Option<String> {
-            let path = dist.join(file);
-            path.canonicalize()
-                .ok()
-                .map(|path| url::Url::from_file_path(path).unwrap().to_string())
+    Ok(names)
+}
+
+async fn run_sweep(assets: PathBuf, data_dir: PathBuf, configured: Option<String>) -> Result<Report> {
+    let mut report = Report::default();
+    let expected = match outcome::expected_plugins(configured.as_deref()) {
+        Ok(expected) => expected,
+        Err(message) => {
+            report.record("sweep.expected", Outcome::Failure, &message);
+            return Ok(report);
+        }
+    };
+    let plugins_dir = assets.join("plugins");
+    let found = match discover_plugins(&plugins_dir) {
+        Ok(found) => found,
+        Err(error) => {
+            report.record(
+                "sweep.assets",
+                Outcome::Failure,
+                &format!("{error:#}; run build-assets.sh to produce the plugin bundles"),
+            );
+            return Ok(report);
+        }
+    };
+    if found.is_empty() {
+        report.record(
+            "sweep.assets",
+            Outcome::Failure,
+            &format!("no plugin directories under {}", plugins_dir.display()),
+        );
+    }
+    for name in outcome::missing_plugins(&found, &expected) {
+        report.record(
+            &format!("sweep.{name}"),
+            Outcome::Failure,
+            "required plugin bundle directory is missing",
+        );
+    }
+    let Some(mut host) = boot(&mut report, data_dir).await else {
+        return Ok(report);
+    };
+    for name in &found {
+        let existing = |file: &str| -> Result<Option<String>> {
+            let path = bundle_path(&assets, name, file);
+            if path.try_exists()? {
+                bundle_url(&assets, name, file).map(Some)
+            } else {
+                Ok(None)
+            }
         };
-        let server = to_url("server.js");
-        let host_artifact = to_url("host.js");
+        let (server, host_artifact) = match (existing("server.js"), existing("host.js")) {
+            (Ok(server), Ok(host_artifact)) => (server, host_artifact),
+            (Err(error), _) | (_, Err(error)) => {
+                report.record(&format!("sweep.{name}"), Outcome::Failure, &format!("{error:#}"));
+                continue;
+            }
+        };
+        let required = expected.contains(name);
+        if let Some(reason) = outcome::bundle_failure(required, server.is_some(), host_artifact.is_some()) {
+            report.record(&format!("sweep.{name}"), Outcome::Failure, reason);
+            continue;
+        }
         let expression = format!(
             "globalThis.__bb.sweepPlugin({}, {}, {})",
-            js_str(&name),
+            js_str(name),
             server.as_deref().map(js_str).unwrap_or_else(|| "null".into()),
             host_artifact.as_deref().map(js_str).unwrap_or_else(|| "null".into()),
         );
-        let report = host.eval_json(&expression).await?;
-        let has_error = report.get("serverError").is_some() || report.get("hostError").is_some();
-        if has_error { failed += 1 } else { ok += 1 }
-        println!("{} {}", if has_error { "FAIL" } else { "ok  " }, truncate(&report.to_string(), 700));
+        let (result, _) = call(&mut host, &expression).await;
+        let (outcome, detail) = match &result {
+            Ok(value) => outcome::classify_sweep(value),
+            Err(message) => (Outcome::Failure, message.clone()),
+        };
+        report.record(&format!("sweep.{name}"), outcome, &detail);
+        for api in outcome::unimplemented_apis(&host_ops::take_records(&mut host.worker.js_runtime)) {
+            report.record(
+                &format!("unsupported.{api}"),
+                Outcome::Unsupported,
+                "API is not implemented by the spike host shim",
+            );
+        }
     }
-    println!("[sweep] ok={ok} failed={failed} rss={:?}kB", rss_kb());
-    Ok(())
+    println!("[sweep] rss={:?}kB", rss_kb());
+    Ok(report)
 }
 
-async fn run_services(assets: PathBuf, data_dir: PathBuf, plugins: Vec<String>) -> Result<()> {
-    let mut host = Host::new(data_dir, vec![]).await?;
-    for plugin in &plugins {
-        let entry = plugin_entry(&assets, plugin)?;
-        step(&mut host, &format!("{plugin}.load"), &format!("globalThis.__bb.loadPlugin({}, {})", js_str(plugin), js_str(&entry))).await;
-        step(&mut host, &format!("{plugin}.services.start"), &format!("globalThis.__bb.startServices({})", js_str(plugin))).await;
+async fn run_services(assets: PathBuf, data_dir: PathBuf, plugins: Vec<String>) -> Result<Report> {
+    let mut report = Report::default();
+    if plugins.is_empty() {
+        report.record("services.plugins", Outcome::Failure, "no plugin names given");
+        return Ok(report);
     }
-    host.run_event_loop_for(std::time::Duration::from_secs(4)).await?;
+    let Some(mut host) = boot(&mut report, data_dir).await else {
+        return Ok(report);
+    };
+    let mut loaded = Vec::new();
     for plugin in &plugins {
-        step(&mut host, &format!("{plugin}.services.stop"), &format!("globalThis.__bb.stopServices({})", js_str(plugin))).await;
+        if load_plugin(&mut host, &mut report, &assets, plugin).await {
+            step(&mut host, &mut report, &format!("{plugin}.services.start"), Expect::Success, &format!("globalThis.__bb.startServices({})", js_str(plugin))).await;
+            loaded.push(plugin);
+        }
     }
-    host.run_event_loop_for(std::time::Duration::from_millis(500)).await?;
+    pump(&mut host, &mut report, "services.pump", std::time::Duration::from_secs(4)).await;
+    for plugin in loaded {
+        step(&mut host, &mut report, &format!("{plugin}.services.stop"), Expect::Success, &format!("globalThis.__bb.stopServices({})", js_str(plugin))).await;
+    }
+    pump(&mut host, &mut report, "services.drain", std::time::Duration::from_millis(500)).await;
     println!("[services] rss={:?}kB", rss_kb());
-    Ok(())
+    Ok(report)
 }
 
-async fn run_boot_only(data_dir: PathBuf) -> Result<()> {
-    let boot = Instant::now();
-    let mut host = Host::new(data_dir, vec![]).await?;
-    let value = host.eval_json("1 + 1").await?;
-    println!(
-        "boot+eval {:.1}ms value={value} rss={:?}kB",
-        boot.elapsed().as_secs_f64() * 1000.0,
-        rss_kb()
-    );
-    Ok(())
+async fn run_boot_only(data_dir: PathBuf) -> Result<Report> {
+    let mut report = Report::default();
+    let Some(mut host) = boot(&mut report, data_dir).await else {
+        return Ok(report);
+    };
+    let (result, elapsed) = call(&mut host, "1 + 1").await;
+    let result = result.and_then(|value| {
+        if value == serde_json::json!(2) {
+            Ok(value)
+        } else {
+            Err(format!("1 + 1 evaluated to {value}"))
+        }
+    });
+    let (outcome, detail) = classify(&Expect::Success, &result);
+    report.record("boot.eval", outcome, &format!("{elapsed:.1}ms {detail}"));
+    Ok(report)
 }
 
-fn main() -> Result<()> {
+fn run() -> Result<ExitCode> {
     let args: Vec<String> = std::env::args().collect();
     let mode = args.get(1).cloned().unwrap_or_else(|| "suite".to_string());
     let assets = PathBuf::from(
@@ -426,18 +559,32 @@ fn main() -> Result<()> {
                 .to_string()
         }),
     );
+    let expected_plugins = std::env::var("BB_SPIKE_EXPECTED_PLUGINS").ok();
     std::fs::create_dir_all(&data_dir)?;
+    let checked = mode.clone();
     deno_runtime::tokio_util::create_and_run_current_thread(async move {
-        match mode.as_str() {
-            "suite" => run_suite(assets, data_dir).await,
+        let report = match mode.as_str() {
+            "suite" => run_suite(assets, data_dir).await?,
             "bridge" => {
                 let plugin = args.get(2).cloned().unwrap_or_else(|| "provider-claude-code".into());
-                run_bridge(assets, data_dir, plugin).await
+                run_bridge(assets, data_dir, plugin).await?;
+                return Ok(ExitCode::SUCCESS);
             }
-            "boot" => run_boot_only(data_dir).await,
-            "sweep" => run_sweep(assets, data_dir).await,
-            "services" => run_services(assets, data_dir, args[2..].to_vec()).await,
-            other => Err(anyhow!("unknown mode {other}")),
-        }
+            "boot" => run_boot_only(data_dir).await?,
+            "sweep" => run_sweep(assets, data_dir, expected_plugins).await?,
+            "services" => run_services(assets, data_dir, args[2..].to_vec()).await?,
+            other => return Err(anyhow!("unknown mode {other}")),
+        };
+        Ok::<ExitCode, anyhow::Error>(report.finish(&checked))
     })
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::from(2)
+        }
+    }
 }
