@@ -165,9 +165,13 @@ Range содержит inclusive EndLine в той же стороне. Export �
 Проверить escaping строки body, похожей на заголовок аннотации, пути с двоеточием,
 context range и file-level на pinned upstream и установленном revdiff v1.3.0.
 Режим compatibility имеет версию; неподдерживаемый вариант не угадывается.
-Подтверждённый на revdiff v1.3.0 случай: file-level path `a:12` разбирается как
-файл `a` и строка12. Для такого export выдавать lossy/unsupported с сохранением
-полного JSON BB, а не обещать roundtrip по одному Markdown.
+Проверка 2026-11-05 опровергла предполагаемую неоднозначность путей `a:12`,
+`a:12-34` и `a:12:34`: установленный revdiff v1.3.0-aur и oracle на upstream
+`507f8a3c85be195807bd124ccd782a7781e29341` сохраняют полный File для file-level,
+line и range; для file-level сохраняются Line 0 и пустой Type. Эти пути сами
+по себе не требуют lossy/unsupported. Закрепить наблюдаемую семантику golden
+fixtures отдельно для явно выбранных compatibility modes. Остальные потери
+метаданных BB по-прежнему отражаются в lossiness report.
 
 ## Доставка и решение
 
