@@ -1,4 +1,13 @@
 import { z } from "zod";
+import { CORE_PLUGIN_ID, GIT_PLUGIN_ID } from "./plugin-id.js";
+
+const LEGACY_INFO_SECTION_KEYS: Readonly<Record<string, string>> = {
+  childThreads: `${CORE_PLUGIN_ID}/childThreads`,
+  forks: `${CORE_PLUGIN_ID}/forks`,
+  threadStorage: `${CORE_PLUGIN_ID}/threadStorage`,
+  commits: `${GIT_PLUGIN_ID}/commits`,
+  uncommittedChanges: `${GIT_PLUGIN_ID}/uncommitted-changes`,
+};
 
 const UI_PREFERENCE_STRING_MAX_LENGTH = 1_024;
 const UI_PREFERENCE_LIST_MAX_LENGTH = 10_000;
@@ -21,8 +30,6 @@ const sidebarChronologicalSortSchema = z.enum([
 
 const sidebarThreadGroupingSchema = z.union([z.literal("auto"), z.boolean()]);
 
-const collapsibleSidebarSectionIdSchema = z.enum(["pinned", "threads"]);
-
 const uiPreferenceStringSchema = z
   .string()
   .min(1)
@@ -30,6 +37,15 @@ const uiPreferenceStringSchema = z
 const uiPreferenceStringListSchema = z
   .array(uiPreferenceStringSchema)
   .max(UI_PREFERENCE_LIST_MAX_LENGTH);
+const UI_PREFERENCE_MAP_MAX_ENTRIES = 1_000;
+const pickMapSchema = z
+  .record(uiPreferenceStringSchema, uiPreferenceStringSchema)
+  .refine(
+    (value) => Object.keys(value).length <= UI_PREFERENCE_MAP_MAX_ENTRIES,
+    `At most ${UI_PREFERENCE_MAP_MAX_ENTRIES} entries`,
+  );
+const EXCLUSIVE_PICK_RULE =
+  "A pick is <pluginId>/<registrationId>; a pick whose plugin is disabled or uninstalled behaves as __automatic__ and comes back when the plugin does.";
 const sidebarHiddenGroupsSchema = z
   .array(uiPreferenceStringSchema.regex(/^(project|section|machine):\S+$/))
   .max(UI_PREFERENCE_LIST_MAX_LENGTH)
@@ -44,18 +60,28 @@ export const UI_PREFERENCE_KEYS = [
   "sidebar.manualSectionOrder",
   "sidebar.machineSectionOrder",
   "sidebar.hiddenGroups",
-  "sidebar.collapsedSections",
-  "sidebar.collapsedProjects",
-  "sidebar.collapsedThreads",
-  "sidebar.collapsedEnvironments",
-  "sidebar.collapsedThreadSections",
-  "sidebar.collapsedMachines",
   "sidebar.footerOrder",
   "sidebar.hiddenFooterItems",
   "sidebar.pluginPanelOrder",
   "sidebar.visiblePluginPanels",
+  "sidebar.navigationProvider",
   "sidebar.threadListProvider",
+  "sidebar.updates.providerCli",
+  "sidebar.updates.skipped",
+  "composer.provider",
+  "diff.provider",
+  "sourceCode.provider",
+  "terminal.provider",
+  "threadHeader.titleProvider",
+  "threadRail.outlineProvider",
+  "fileOpener.byExtension",
+  "fileOpener.byFilename",
+  "codeFence.byLanguage",
+  "messageDirective.byName",
+  "pluginPart.byName",
   "infoPanel.collapsedSections",
+  "threadContextCard.pinned",
+  "threadContextCard.collapsedSections",
 ] as const;
 export type UiPreferenceKey = (typeof UI_PREFERENCE_KEYS)[number];
 const uiPreferenceKeySchema = z.enum(UI_PREFERENCE_KEYS);
@@ -119,38 +145,6 @@ export const uiPreferenceDefinitions = {
     [],
     "Project, custom section, and machine groups moved into More, using project:<id>, section:<id>, or machine:<id>. Setting this list replaces the hidden groups across all sidebar organizations; reset shows every group.",
   ),
-  "sidebar.collapsedSections": defineUiPreference(
-    z
-      .array(collapsibleSidebarSectionIdSchema)
-      .max(UI_PREFERENCE_LIST_MAX_LENGTH),
-    [],
-    "Built-in sidebar sections that are collapsed.",
-  ),
-  "sidebar.collapsedProjects": defineUiPreference(
-    uiPreferenceStringListSchema,
-    [],
-    "Project ids whose sidebar rows are collapsed.",
-  ),
-  "sidebar.collapsedThreads": defineUiPreference(
-    uiPreferenceStringListSchema,
-    [],
-    "Thread ids whose child threads are collapsed in the sidebar.",
-  ),
-  "sidebar.collapsedEnvironments": defineUiPreference(
-    uiPreferenceStringListSchema,
-    [],
-    "Environment ids whose sidebar rows are collapsed.",
-  ),
-  "sidebar.collapsedThreadSections": defineUiPreference(
-    uiPreferenceStringListSchema,
-    [],
-    "Thread section ids that are collapsed in the sidebar.",
-  ),
-  "sidebar.collapsedMachines": defineUiPreference(
-    uiPreferenceStringListSchema,
-    [],
-    "Machine ids whose sidebar rows are collapsed.",
-  ),
   "sidebar.footerOrder": defineUiPreference(
     uiPreferenceStringListSchema,
     [],
@@ -164,24 +158,110 @@ export const uiPreferenceDefinitions = {
   "sidebar.pluginPanelOrder": defineUiPreference(
     uiPreferenceStringListSchema,
     [],
-    "Order of navigation entries in the sidebar navigation strip.",
+    "Order of sidebar navigation destinations.",
   ),
   "sidebar.visiblePluginPanels": defineUiPreference(
     uiPreferenceStringListSchema.nullable(),
     null,
-    "Navigation entries shown in the sidebar navigation strip; null shows every entry.",
+    "Sidebar navigation destinations shown; null shows every destination.",
+  ),
+  "sidebar.navigationProvider": defineUiPreference(
+    uiPreferenceStringSchema.transform((value) =>
+      value === "__builtin__" || value === "navigation/navigation"
+        ? "__automatic__"
+        : value,
+    ),
+    "__automatic__",
+    "Plugin that draws the sidebar navigation: navigation/rail (the bundled Navigation plugin's icon rail on the sidebar's left edge), navigation/top-list (its labeled rows above the thread list), another plugin key, or __automatic__ for the first navigation from a plugin other than the bundled one, falling back to navigation/rail. Legacy __builtin__ and navigation/navigation resolve to __automatic__, and so does a plugin key whose plugin is disabled or uninstalled.",
   ),
   "sidebar.threadListProvider": defineUiPreference(
     uiPreferenceStringSchema.transform((value) =>
       value === "__builtin__" ? "thread-list/thread-list" : value,
     ),
     "__automatic__",
-    "Plugin that renders the sidebar thread list, or __automatic__ for the first installed thread list plugin other than the bundled thread-list/thread-list, falling back to it. Legacy __builtin__ resolves to thread-list/thread-list.",
+    "Plugin that renders the sidebar thread list, or __automatic__ for the first installed thread list plugin other than the bundled thread-list/thread-list, falling back to it. Legacy __builtin__ resolves to thread-list/thread-list. A plugin key whose plugin is disabled or uninstalled behaves as __automatic__.",
   ),
-  "infoPanel.collapsedSections": defineUiPreference(
+  "sidebar.updates.providerCli": defineUiPreference(
+    z.boolean(),
+    true,
+    "Whether agent CLI updates appear in the sidebar update button. false leaves them out of its count, card, and the card's update button; Settings → Updates and bb updates still list them.",
+  ),
+  "sidebar.updates.skipped": defineUiPreference(
     uiPreferenceStringListSchema,
     [],
-    "Thread Info panel section ids that are collapsed, such as commits, uncommittedChanges, forks, or threadStorage.",
+    "Updates skipped from the sidebar update button's card. The button stays hidden while every update it would show is in this list and reappears when a new one arrives; [] shows it again. Settings → Updates and bb updates still list skipped updates.",
+  ),
+  "composer.provider": defineUiPreference(
+    uiPreferenceStringSchema,
+    "__automatic__",
+    "Plugin that draws the composer's input box: a plugin key such as bb--composer/composer, or __automatic__ for the first composer from a plugin you installed, then the bundled Composer plugin. A plugin key whose plugin is disabled or uninstalled behaves as __automatic__. With no composer plugin enabled, no composer is shown.",
+  ),
+  "diff.provider": defineUiPreference(
+    uiPreferenceStringSchema,
+    "__automatic__",
+    `Plugin that renders file diffs: a plugin key, __builtin__ for bb's own diff, or __automatic__ for the first diff renderer from a plugin you installed (by plugin id), then bb's own (bundled or from bb's official marketplace), then bb's built-in one. ${EXCLUSIVE_PICK_RULE}`,
+  ),
+  "sourceCode.provider": defineUiPreference(
+    uiPreferenceStringSchema,
+    "__automatic__",
+    `Plugin that renders source files: a plugin key, __builtin__ for bb's own viewer, or __automatic__ for the first source code renderer from a plugin you installed (by plugin id), then bb's own (bundled or from bb's official marketplace), then bb's built-in one. ${EXCLUSIVE_PICK_RULE}`,
+  ),
+  "terminal.provider": defineUiPreference(
+    uiPreferenceStringSchema,
+    "__automatic__",
+    `Plugin that draws terminals: a plugin key, __builtin__ for bb's own terminal, or __automatic__ for the first terminal from a plugin you installed (by plugin id), then bb's own (bundled or from bb's official marketplace), then bb's built-in one. ${EXCLUSIVE_PICK_RULE}`,
+  ),
+  "threadHeader.titleProvider": defineUiPreference(
+    uiPreferenceStringSchema,
+    "__automatic__",
+    `Plugin that draws the thread title in the thread header: a plugin key, __builtin__ for bb's own title, or __automatic__ for the first header title from a plugin you installed (by plugin id), then bb's own (bundled or from bb's official marketplace), then bb's built-in one. ${EXCLUSIVE_PICK_RULE}`,
+  ),
+  "threadRail.outlineProvider": defineUiPreference(
+    uiPreferenceStringSchema,
+    "__automatic__",
+    `Plugin that draws the thread outline at the top of the rail beside a thread's conversation: a plugin key, __builtin__ for bb's own outline, or __automatic__ for the first thread outline from a plugin you installed (by plugin id), then bb's own (bundled or from bb's official marketplace), then bb's built-in one. ${EXCLUSIVE_PICK_RULE}`,
+  ),
+  "fileOpener.byExtension": defineUiPreference(
+    pickMapSchema,
+    {},
+    `File opener per extension, as JSON such as {"md":"simple-notes/docs"}: a plugin key or __builtin__ for bb's preview. An extension that is not listed uses Automatic: the first opener from a plugin you installed (by plugin id), then bb's own (bundled or from bb's official marketplace), then bb's preview. ${EXCLUSIVE_PICK_RULE}`,
+  ),
+  "fileOpener.byFilename": defineUiPreference(
+    pickMapSchema,
+    {},
+    `File opener per file name or * pattern, lowercase, as JSON such as {".env.*":"monaco-editor/monaco"}: a plugin key or __builtin__ for bb's preview. A file whose name some opener claims is routed by name instead of by extension; a claimed name that is not listed uses Automatic: the first opener from a plugin you installed (by plugin id), then bb's own (bundled or from bb's official marketplace), then bb's preview. ${EXCLUSIVE_PICK_RULE}`,
+  ),
+  "codeFence.byLanguage": defineUiPreference(
+    pickMapSchema,
+    {},
+    `Code fence renderer per language, as JSON such as {"bash":"bang-shell/run-code-block"}: a plugin key or __builtin__ for bb's code block. A language that is not listed uses Automatic: the first renderer from a plugin you installed (by plugin id), then bb's own (bundled or from bb's official marketplace), then bb's code block. ${EXCLUSIVE_PICK_RULE}`,
+  ),
+  "messageDirective.byName": defineUiPreference(
+    pickMapSchema,
+    {},
+    `Message directive renderer per directive name, as JSON such as {"task":"tasks/task"}. A directive that one plugin claims needs no entry. A directive that several plugins claim has no automatic winner: it shows a plugin picker in the message, with its text, until it is listed here. ${EXCLUSIVE_PICK_RULE}`,
+  ),
+  "pluginPart.byName": defineUiPreference(
+    pickMapSchema,
+    {},
+    `Which plugin draws each replaceable part of another plugin's UI, as JSON such as {"tasks:view_header":"team-tasks/header"}: a plugin key or __builtin__ for the owner's own part. A part that is not listed uses Automatic: the first replacement from a plugin you installed (by plugin id), then bb's own (bundled or from bb's official marketplace), then the owner's part. ${EXCLUSIVE_PICK_RULE}`,
+  ),
+  "threadContextCard.pinned": defineUiPreference(
+    z.boolean(),
+    true,
+    "Whether a thread pane's thread context card stays open beside the transcript when the pane is wide enough; narrow panes always open it from the header.",
+  ),
+  "threadContextCard.collapsedSections": defineUiPreference(
+    uiPreferenceStringListSchema.transform((keys) => [...new Set(keys)]),
+    [],
+    "Thread context card sections that are folded, as <pluginId>/<sectionId> for plugin sections or bb--core/<sectionId> for bb's own. Sections not listed are open; the list is shared by every thread pane.",
+  ),
+  "infoPanel.collapsedSections": defineUiPreference(
+    uiPreferenceStringListSchema.transform((ids) => [
+      ...new Set(ids.map((id) => LEGACY_INFO_SECTION_KEYS[id] ?? id)),
+    ]),
+    [],
+    "Thread Info panel sections that are collapsed, as <pluginId>/<sectionId>: bb--core/childThreads, bb--core/forks and bb--core/threadStorage for bb's own, bb--git/commits and bb--git/uncommitted-changes for the Git plugin's. Legacy bare ids (childThreads, forks, threadStorage, commits, uncommittedChanges) resolve to those keys.",
   ),
 } as const satisfies Record<UiPreferenceKey, UiPreferenceDefinition>;
 

@@ -30,6 +30,7 @@ export function PluginProviderModelPicker({
   allowProviderChange = true,
   align = "start",
   disabled,
+  mixed = false,
   className,
 }: ExperimentalProviderModelPickerProps) {
   const resolvedRouting = useMemo(
@@ -44,7 +45,7 @@ export function PluginProviderModelPicker({
     initialReasoningLevel: value.reasoningLevel,
     initialServiceTier: value.serviceTier,
     resetKey: controlledKey,
-    resolveProviderRouting: () => resolvedRouting.query,
+    resolveProviderRouting: () => resolvedRouting.routing,
   });
 
   const emit = useCallback(
@@ -58,6 +59,7 @@ export function PluginProviderModelPicker({
 
   useEffect(() => {
     if (
+      mixed ||
       !controller.modelCatalogIsVerified ||
       controller.selectedModel.length === 0
     ) {
@@ -78,14 +80,25 @@ export function PluginProviderModelPicker({
     controller.selectedProviderId,
     controller.serviceTier,
     emit,
+    mixed,
   ]);
 
   const handleModelChange = useCallback(
     (model: string) => {
       if (!controller.modelCatalogIsVerified) return;
       controller.setSelectedModel(model);
+      if (mixed) {
+        onChange({
+          providerId: controller.selectedProviderId,
+          model,
+          reasoningLevel: controller.reasoningLevel,
+          ...(controller.serviceTier === undefined
+            ? {}
+            : { serviceTier: controller.serviceTier }),
+        });
+      }
     },
-    [controller],
+    [controller, mixed, onChange],
   );
   const handleReasoningChange = useCallback(
     (
@@ -170,6 +183,7 @@ export function PluginProviderModelPicker({
       formatModelLabel={formatModelLabel}
       reasoningValue={controller.reasoningLevel}
       reasoningOptions={controller.reasoningOptions}
+      reasoningIsLoading={controller.isLoadingReasoning}
       onReasoningChange={handleReasoningChange}
       serviceTierValue={controller.serviceTier}
       serviceTierOptions={controller.serviceTierOptions}
@@ -178,6 +192,7 @@ export function PluginProviderModelPicker({
       commandShortcutsEnabled={false}
       align={align}
       disabled={disabled}
+      mixed={mixed}
       className={className}
     />
   );

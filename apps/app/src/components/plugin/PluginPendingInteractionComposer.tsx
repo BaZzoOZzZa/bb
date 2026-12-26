@@ -1,17 +1,19 @@
 import {
+  InlinePendingInteractionContext,
   PendingInteractionShell,
-  type PendingInteractionSourceThread,
 } from "@/components/thread/pending-interactions/PendingInteractionShell";
-import { useCallback, useMemo, useState } from "react";
+import { usePendingInteractionCancel } from "@/components/thread/pending-interactions/usePendingInteractionCancel";
+import { useCallback, useContext, useMemo, useState } from "react";
 import { Button } from "@bb/shared-ui/button";
 import type { JsonValue, PendingInteraction } from "@bb/domain";
 import { PluginSlotMount } from "./PluginSlotMount";
 import { Skeleton } from "@bb/shared-ui/skeleton";
 import { resolvePendingInteraction } from "@/lib/plugin-slot-resolvers";
 import { usePluginDisplayName } from "@/lib/plugin-logos";
-import { usePluginFrontendsSettled } from "@/lib/plugin-frontend-boot-state";
-import { usePluginSlots } from "@/lib/plugin-slots";
-import { useStopThread } from "@/hooks/mutations/thread-runtime-mutations";
+import {
+  usePluginFrontendSettled,
+  usePluginSlotKind,
+} from "@/lib/plugin-slots";
 import { sdk } from "@/lib/sdk";
 
 export interface PluginPendingInteractionRequest {
@@ -28,19 +30,24 @@ interface PluginPendingInteractionComposerProps {
   >;
   request: PluginPendingInteractionRequest;
   origin: "plugin" | "provider";
-  sourceThread?: PendingInteractionSourceThread;
+  collapsedByDefault: boolean;
 }
 
 export function PluginPendingInteractionComposer({
   interaction,
   request,
   origin,
-  sourceThread,
+  collapsedByDefault,
 }: PluginPendingInteractionComposerProps) {
-  const { pendingInteractions } = usePluginSlots();
+  const pendingInteractions = usePluginSlotKind("pendingInteractions");
   const pluginName = usePluginDisplayName(request.pluginId);
-  const pluginsSettled = usePluginFrontendsSettled();
-  const stopThread = useStopThread();
+  const pluginSettled = usePluginFrontendSettled(request.pluginId);
+  const inline = useContext(InlinePendingInteractionContext) !== null;
+  const { cancel: cancelInteraction } = usePendingInteractionCancel({
+    interactionId: interaction.id,
+    threadId: interaction.threadId,
+    origin,
+  });
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const slot = useMemo(
@@ -75,37 +82,32 @@ export function PluginPendingInteractionComposer({
     setSubmitting(true);
     setError(null);
     try {
-      if (origin === "provider") {
-        await stopThread.mutateAsync(interaction.threadId);
-      } else {
-        await sdk.threads.interactions.cancel({
-          interactionId: interaction.id,
-          threadId: interaction.threadId,
-        });
-      }
+      await cancelInteraction();
     } catch (cause) {
       setSubmitting(false);
       setError(cause instanceof Error ? cause.message : String(cause));
       throw cause;
     }
-  }, [origin, interaction.id, interaction.threadId, stopThread]);
+  }, [cancelInteraction]);
   const dismissLabel = origin === "plugin" ? "Cancel" : "Stop turn";
 
   return (
     <PendingInteractionShell
       key={interaction.id}
       label={request.title}
+      expandedByDefault={!collapsedByDefault}
       errorMessage={error}
-      sourceThread={sourceThread}
       testId="plugin-interaction-shell"
     >
       {() => (
         <>
-          <p className="mb-4 text-xs text-muted-foreground">
-            {origin === "plugin"
-              ? `Requested by ${pluginName}`
-              : `Asked by the agent through ${pluginName}`}
-          </p>
+          {inline ? null : (
+            <p className="mb-4 text-xs text-muted-foreground">
+              {origin === "plugin"
+                ? `Requested by ${pluginName}`
+                : `Asked by the agent through ${pluginName}`}
+            </p>
+          )}
           {slot ? (
             <PluginSlotMount
               pluginId={slot.pluginId}
@@ -127,7 +129,7 @@ export function PluginPendingInteractionComposer({
                 </div>
               }
             >
-              <fieldset disabled={submitting}>
+              <fieldset disabled={submitting} className="min-w-0">
                 <slot.component
                   interaction={{
                     id: interaction.id,
@@ -142,7 +144,7 @@ export function PluginPendingInteractionComposer({
                 />
               </fieldset>
             </PluginSlotMount>
-          ) : pluginsSettled ? (
+          ) : pluginSettled ? (
             <div className="space-y-3">
               <p className="text-sm text-muted-foreground">
                 The plugin form is unavailable. {dismissLabel} to continue.

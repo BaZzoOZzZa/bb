@@ -1,138 +1,24 @@
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { mapFilesConcurrently } from "@bb/file-transfer";
 import { resolveDataDirSkillsRootPath } from "@bb/config/skill-storage-paths";
-import { resolveBundledNpxCli } from "@bb/plugin-build";
+import {
+  isSkillTreeFilePath,
+  MAX_SKILL_TREE_DEPTH,
+  MAX_SKILL_TREE_FILES,
+} from "@bb/host-daemon-contract/skill-tree";
 import matter from "gray-matter";
 import { ApiError } from "../../errors.js";
-import { REGISTRY_SKILL_NAME_PATTERN } from "./registry-parse.js";
+import { SKILL_NAME_PATTERN } from "./injected-skills.js";
 import {
   REGISTRY_SKILL_PROVENANCE_FILE_NAME,
   writeRegistrySkillProvenance,
 } from "./registry-skill-provenance.js";
 
 const SKILL_FILE_NAME = "SKILL.md";
-const SKILLS_INSTALL_TIMEOUT_MS = 120_000;
-const MAX_INSTALL_OUTPUT_BYTES = 1_000_000;
-const MAX_SKILL_FILES = 1_000;
 const MAX_SKILL_DIRECTORIES = 1_000;
-const MAX_SKILL_BYTES = 10 * 1024 * 1024;
-const MAX_SKILL_DEPTH = 24;
-const REGISTRY_SKILLS_CLI_VERSION = "1.5.19";
-
-interface InstallCommandResult {
-  ok: boolean;
-  stderr: string;
-  stdout: string;
-}
-
-function appendBounded(current: string, chunk: unknown): string {
-  if (current.length >= MAX_INSTALL_OUTPUT_BYTES) return current;
-  return `${current}${String(chunk)}`.slice(0, MAX_INSTALL_OUTPUT_BYTES);
-}
-
-function registrySkillsCliInvocation(args: {
-  cwd: string;
-  packageRef: string;
-  skillId: string;
-}): {
-  args: string[];
-  command: string;
-  options: { cwd: string; env: NodeJS.ProcessEnv };
-} {
-  const allowedKeys =
-    process.platform === "win32"
-      ? [
-          "PATH",
-          "Path",
-          "PATHEXT",
-          "SYSTEMROOT",
-          "SystemRoot",
-          "COMSPEC",
-          "ComSpec",
-          "TEMP",
-          "TMP",
-          "USERPROFILE",
-          "APPDATA",
-          "LOCALAPPDATA",
-          "ELECTRON_RUN_AS_NODE",
-        ]
-      : ["PATH", "HOME", "TMPDIR", "ELECTRON_RUN_AS_NODE"];
-  const env: NodeJS.ProcessEnv = { DISABLE_TELEMETRY: "1" };
-  for (const key of allowedKeys) {
-    const value = process.env[key];
-    if (value !== undefined) env[key] = value;
-  }
-  return {
-    command: process.execPath,
-    args: [
-      resolveBundledNpxCli(),
-      "-y",
-      `skills@${REGISTRY_SKILLS_CLI_VERSION}`,
-      "add",
-      args.packageRef,
-      "--agent",
-      "universal",
-      "--skill",
-      args.skillId,
-      "--copy",
-      "--yes",
-    ],
-    options: { cwd: args.cwd, env },
-  };
-}
-
-async function runRegistrySkillsCli(args: {
-  cwd: string;
-  packageRef: string;
-  skillId: string;
-}): Promise<InstallCommandResult> {
-  const invocation = registrySkillsCliInvocation({
-    cwd: args.cwd,
-    packageRef: args.packageRef,
-    skillId: args.skillId,
-  });
-  return new Promise((resolve) => {
-    const child = spawn(
-      invocation.command,
-      invocation.args,
-      invocation.options,
-    );
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    let settled = false;
-    const finish = (result: InstallCommandResult) => {
-      if (settled) return;
-      settled = true;
-      resolve(result);
-    };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGTERM");
-    }, SKILLS_INSTALL_TIMEOUT_MS);
-    child.stdout.on("data", (chunk) => {
-      stdout = appendBounded(stdout, chunk);
-    });
-    child.stderr.on("data", (chunk) => {
-      stderr = appendBounded(stderr, chunk);
-    });
-    child.on("error", (error) => {
-      clearTimeout(timer);
-      finish({ ok: false, stdout, stderr: stderr || error.message });
-    });
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      finish({
-        ok: !timedOut && code === 0,
-        stdout,
-        stderr: timedOut ? "Skill install timed out" : stderr,
-      });
-    });
-  });
-}
 
 async function validateSkillFile(
   skillFilePath: string,
@@ -177,14 +63,21 @@ async function copyBoundedSkillTree(args: {
   const entries = await collectBoundedSkillTree(args.sourcePath);
   await fs.mkdir(args.destinationPath, { recursive: true });
   for (const entry of entries) {
-    const destinationPath = path.join(args.destinationPath, entry.path);
     if (entry.kind === "directory") {
-      await fs.mkdir(destinationPath);
-      continue;
+      await fs.mkdir(path.join(args.destinationPath, entry.path));
     }
-    await fs.copyFile(path.join(args.sourcePath, entry.path), destinationPath);
-    await fs.chmod(destinationPath, entry.mode);
   }
+  await mapFilesConcurrently(
+    entries.filter((entry) => entry.kind === "file"),
+    async (entry) => {
+      const destinationPath = path.join(args.destinationPath, entry.path);
+      await fs.copyFile(
+        path.join(args.sourcePath, entry.path),
+        destinationPath,
+      );
+      await fs.chmod(destinationPath, entry.mode);
+    },
+  );
 }
 
 type SkillTreeEntry =
@@ -201,18 +94,22 @@ async function collectBoundedSkillTree(
   const entries: SkillTreeEntry[] = [];
   let fileCount = 0;
   let directoryCount = 0;
-  let totalBytes = 0;
 
   async function walk(currentPath: string, depth: number): Promise<void> {
-    if (depth > MAX_SKILL_DEPTH) {
-      throw new Error(`Skill tree exceeds max depth ${MAX_SKILL_DEPTH}`);
+    if (depth > MAX_SKILL_TREE_DEPTH) {
+      throw new Error(`Skill tree exceeds max depth ${MAX_SKILL_TREE_DEPTH}`);
     }
     const children = await fs.readdir(currentPath, { withFileTypes: true });
     children.sort((left, right) => left.name.localeCompare(right.name));
-    for (const child of children) {
-      const childPath = path.join(currentPath, child.name);
+    const childPaths = children.map((child) =>
+      path.join(currentPath, child.name),
+    );
+    const stats = await mapFilesConcurrently(childPaths, (childPath) =>
+      fs.lstat(childPath),
+    );
+    for (const [index, childPath] of childPaths.entries()) {
       const relativePath = path.relative(rootPath, childPath);
-      const stat = await fs.lstat(childPath);
+      const stat = stats[index]!;
       if (stat.isSymbolicLink()) {
         throw new Error("Skill tree contains a symlink");
       }
@@ -228,9 +125,11 @@ async function collectBoundedSkillTree(
       if (!stat.isFile()) {
         throw new Error("Skill tree contains a special file");
       }
+      if (!isSkillTreeFilePath(relativePath.split(path.sep).join("/"))) {
+        throw new Error(`Skill tree entry has unsafe path: ${relativePath}`);
+      }
       fileCount += 1;
-      totalBytes += stat.size;
-      if (fileCount > MAX_SKILL_FILES || totalBytes > MAX_SKILL_BYTES) {
+      if (fileCount > MAX_SKILL_TREE_FILES) {
         throw new Error("Skill tree exceeds installation limits");
       }
       entries.push({
@@ -256,6 +155,7 @@ async function boundedSkillTreesMatch(
       collectBoundedSkillTree(rightRootPath),
     ]);
     if (leftEntries.length !== rightEntries.length) return false;
+    const files: string[] = [];
     for (const [index, left] of leftEntries.entries()) {
       const right = rightEntries[index];
       if (
@@ -272,12 +172,17 @@ async function boundedSkillTreesMatch(
       ) {
         return false;
       }
-      const [leftBytes, rightBytes] = await Promise.all([
-        fs.readFile(path.join(leftRootPath, left.path)),
-        fs.readFile(path.join(rightRootPath, right.path)),
-      ]);
-      if (!leftBytes.equals(rightBytes)) return false;
+      files.push(left.path);
     }
+    await mapFilesConcurrently(files, async (filePath) => {
+      const [leftBytes, rightBytes] = await Promise.all([
+        fs.readFile(path.join(leftRootPath, filePath)),
+        fs.readFile(path.join(rightRootPath, filePath)),
+      ]);
+      if (!leftBytes.equals(rightBytes)) {
+        throw new Error(`Skill file differs: ${filePath}`);
+      }
+    });
     return true;
   } catch {
     return false;
@@ -294,11 +199,11 @@ function installConflict(skillId: string): ApiError {
 
 export async function installServerRegistrySkill(args: {
   dataDir: string;
-  packageRef: string;
+  download(directory: string): Promise<{ directory: string }>;
   registrySkillId: string;
   skillId: string;
 }): Promise<{ filePath: string }> {
-  if (!REGISTRY_SKILL_NAME_PATTERN.test(args.skillId)) {
+  if (!SKILL_NAME_PATTERN.test(args.skillId)) {
     throw new ApiError(
       400,
       "invalid_registry_skill",
@@ -337,25 +242,8 @@ export async function installServerRegistrySkill(args: {
         `Skill "${args.skillId}" is already installed in bb`,
       );
     }
-    const result = await runRegistrySkillsCli({
-      cwd: extractionRoot,
-      packageRef: args.packageRef,
-      skillId: args.skillId,
-    });
-    if (!result.ok) {
-      const detail = result.stderr.trim() || result.stdout.trim();
-      throw new ApiError(
-        502,
-        "registry_install_failed",
-        detail || "Unable to download the skill package",
-      );
-    }
-    const extractedSkillPath = path.join(
-      extractionRoot,
-      ".agents",
-      "skills",
-      args.skillId,
-    );
+    const { directory: extractedSkillPath } =
+      await args.download(extractionRoot);
     await validateSkillFile(
       path.join(extractedSkillPath, SKILL_FILE_NAME),
       args.skillId,

@@ -1,26 +1,28 @@
+import { createMigratedConnection } from "../../src/testing.js";
 import { describe, expect, it } from "vitest";
 import type { PromptHistoryScope, PromptInput } from "@bb/domain";
-import { createConnection } from "../../src/connection.js";
 import {
   createProject,
   createPromptHistoryEntry,
   createThread,
   listPromptHistoryPage,
+  listStoredProjectPromptHistoryRows,
+  listStoredThreadPromptHistoryRows,
   markThreadDeleted,
+  PROMPT_HISTORY_ENTRY_MAX_BYTES,
   upsertHost,
 } from "../../src/data/index.js";
-import { migrate } from "../../src/migrate.js";
 import { noopNotifier } from "../../src/notifier.js";
 
-type TestDb = ReturnType<typeof createConnection>;
+import { getOwnerUserId } from "../../src/data/users.js";
+type TestDb = ReturnType<typeof createMigratedConnection>;
 
 function text(text: string): PromptInput {
   return { type: "text", text, mentions: [] };
 }
 
 function setup() {
-  const db = createConnection(":memory:");
-  migrate(db);
+  const db = createMigratedConnection();
   const host = upsertHost(db, noopNotifier, { name: "test-host" });
   const firstProject = createProject(db, noopNotifier, {
     name: "First",
@@ -31,14 +33,17 @@ function setup() {
     source: { type: "local_path", hostId: host.id, path: "/tmp/second" },
   }).project;
   const firstThread = createThread(db, noopNotifier, {
+    createdByUserId: getOwnerUserId(db),
     projectId: firstProject.id,
     providerId: "codex",
   });
   const secondThread = createThread(db, noopNotifier, {
+    createdByUserId: getOwnerUserId(db),
     projectId: firstProject.id,
     providerId: "codex",
   });
   const otherProjectThread = createThread(db, noopNotifier, {
+    createdByUserId: getOwnerUserId(db),
     projectId: secondProject.id,
     providerId: "codex",
   });
@@ -144,5 +149,69 @@ describe("prompt history page query", () => {
         (entry) => entry.id,
       ),
     ).toEqual([row.id]);
+  });
+});
+
+describe("prompt history recall bounds", () => {
+  it("omits prompts whose stored UTF-8 bytes exceed the entry limit from every history query", () => {
+    const fixture = setup();
+    const kept = insert(fixture.db, {
+      projectId: fixture.firstProject.id,
+      threadId: fixture.firstThread.id,
+      scope: "project",
+      requestSequence: 1,
+      createdAt: 10,
+      input: [text("kept")],
+    });
+    const keptInThread = insert(fixture.db, {
+      projectId: fixture.firstProject.id,
+      threadId: fixture.firstThread.id,
+      scope: "thread",
+      requestSequence: 2,
+      createdAt: 20,
+      input: [text("kept in thread")],
+    });
+    const multiByteText = "\u20ac".repeat(
+      Math.ceil(PROMPT_HISTORY_ENTRY_MAX_BYTES / 2),
+    );
+    insert(fixture.db, {
+      projectId: fixture.firstProject.id,
+      threadId: fixture.firstThread.id,
+      scope: "project",
+      requestSequence: 3,
+      createdAt: 30,
+      input: [text(multiByteText)],
+    });
+    insert(fixture.db, {
+      projectId: fixture.firstProject.id,
+      threadId: fixture.firstThread.id,
+      scope: "thread",
+      requestSequence: 4,
+      createdAt: 40,
+      input: [
+        {
+          type: "image",
+          url: `data:image/png;base64,${"A".repeat(PROMPT_HISTORY_ENTRY_MAX_BYTES)}`,
+        },
+      ],
+    });
+
+    expect(
+      listStoredProjectPromptHistoryRows(fixture.db, {
+        projectId: fixture.firstProject.id,
+        limit: 10,
+      }).map((row) => row.id),
+    ).toEqual([kept.id]);
+    expect(
+      listStoredThreadPromptHistoryRows(fixture.db, {
+        threadId: fixture.firstThread.id,
+        limit: 10,
+      }).map((row) => row.id),
+    ).toEqual([keptInThread.id]);
+    expect(
+      listPromptHistoryPage(fixture.db, { before: null, limit: 10 }).map(
+        (row) => row.id,
+      ),
+    ).toEqual([keptInThread.id, kept.id]);
   });
 });

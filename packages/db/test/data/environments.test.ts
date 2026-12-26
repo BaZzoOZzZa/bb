@@ -3,19 +3,28 @@ import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { noopNotifier } from "../../src/notifier.js";
 import type { DbNotifier } from "../../src/notifier.js";
 import {
+  recordProvisionedEnvironmentWorkspace,
+} from "../../src/data/environment-lifecycle.js";
+import {
+  bindEnvironmentPath,
+  claimEnvironmentPath,
   createEnvironment,
+  findForeignManagedEnvironmentAtHostPath,
+  findOtherLiveThreadAtEnvironmentPath,
   findProjectEnvironmentByHostPath,
   findProviderEnvironmentContainingPath,
   listRetiredLoadedEnvironmentIdsOnHost,
   markHostEnvironmentsDestroyed,
   recordEnvironmentCurrentBranch,
-  recordProvisionedEnvironmentWorkspace,
+  reserveEnvironment,
   updateEnvironmentMetadata,
 } from "../../src/data/environments.js";
+import { archiveThread, createThread } from "../../src/data/threads.js";
+import { getOwnerUserId } from "../../src/data/users.js";
 import { environments } from "../../src/schema.js";
 import { createProject } from "../../src/data/projects.js";
 import { updateHost, upsertHost } from "../../src/data/hosts.js";
-import { createMigratedConnection } from "../helpers/migrated-connection.js";
+import { createMigratedConnection } from "../../src/testing.js";
 
 function setup() {
   const db = createMigratedConnection();
@@ -278,13 +287,12 @@ describe("environments", () => {
       environment.id,
       {
         branchName: "feature/current",
-        defaultBranch: "trunk",
       },
     );
 
     expect(updated).toMatchObject({
       branchName: "feature/current",
-      defaultBranch: "trunk",
+      defaultBranch: "main",
       baseBranch: null,
       mergeBaseBranch: null,
     });
@@ -399,6 +407,133 @@ describe("environment path claims", () => {
     });
   }
 
+  it.each(["provisioning", "ready"] as const)(
+    "keeps a %s environment's setup state when a preparing environment binds to its path",
+    (status) => {
+      const fixture = setup();
+      const existing = seedClaim(fixture, {
+        environmentProviderId: "project-checkout",
+        path: "/tmp/shared-checkout",
+        providerOwnsPath: false,
+      });
+      fixture.db
+        .update(environments)
+        .set({ status, statusMessage: "Running setup", pendingLog: "output" })
+        .where(eq(environments.id, existing.id))
+        .run();
+      const preparing = reserveEnvironment(fixture.db, {
+        projectId: fixture.project.id,
+        hostId: fixture.host.id,
+        ownerThreadId: "thread-adopter",
+        providerOwnsPath: false,
+        status: "creating",
+        statusMessage: "Creating environment",
+      });
+      expect(
+        claimEnvironmentPath(fixture.db, preparing, "/tmp/shared-checkout"),
+      ).toBe(true);
+
+      const bound = bindEnvironmentPath(
+        fixture.db,
+        { ...preparing, claimPath: "/tmp/shared-checkout" },
+        "/tmp/shared-checkout",
+        existing.id,
+      );
+
+      expect(bound).toMatchObject({
+        id: existing.id,
+        status,
+        ownerThreadId: "thread-adopter",
+        claimPath: "/tmp/shared-checkout",
+        statusMessage:
+          status === "provisioning" ? "Running setup" : "Creating environment",
+      });
+    },
+  );
+
+  it.each(["provisioning", "ready"] as const)(
+    "leaves a %s environment untouched when a cancelled preparation binds to its path",
+    (status) => {
+      const fixture = setup();
+      const existing = seedClaim(fixture, {
+        environmentProviderId: "project-checkout",
+        path: "/tmp/shared-checkout",
+        providerOwnsPath: false,
+      });
+      fixture.db
+        .update(environments)
+        .set({ status, attempt: 3 })
+        .where(eq(environments.id, existing.id))
+        .run();
+      const before = fixture.db
+        .select()
+        .from(environments)
+        .where(eq(environments.id, existing.id))
+        .get();
+      const preparing = reserveEnvironment(fixture.db, {
+        projectId: fixture.project.id,
+        hostId: fixture.host.id,
+        ownerThreadId: "thread-cancelled",
+        providerOwnsPath: false,
+        status: "creating",
+        statusMessage: "Creating environment",
+      });
+      expect(
+        claimEnvironmentPath(fixture.db, preparing, "/tmp/shared-checkout"),
+      ).toBe(true);
+      fixture.db
+        .update(environments)
+        .set({ teardownStatus: "running", retireAt: Date.now() })
+        .where(eq(environments.id, preparing.id))
+        .run();
+
+      const bound = bindEnvironmentPath(
+        fixture.db,
+        preparing,
+        "/tmp/shared-checkout",
+        existing.id,
+      );
+
+      expect(bound).toMatchObject({
+        id: preparing.id,
+        ownerThreadId: null,
+        status: "destroyed",
+        teardownStatus: "removed",
+        claimPath: null,
+        path: null,
+      });
+      expect(
+        fixture.db
+          .select()
+          .from(environments)
+          .where(eq(environments.id, existing.id))
+          .get(),
+      ).toEqual(before);
+    },
+  );
+
+  it("refuses to fold a preparing environment into an environment it did not declare", () => {
+    const fixture = setup();
+    const existing = seedClaim(fixture, {
+      environmentProviderId: "project-checkout",
+      path: "/tmp/undeclared",
+      providerOwnsPath: false,
+    });
+    const preparing = reserveEnvironment(fixture.db, {
+      projectId: fixture.project.id,
+      hostId: fixture.host.id,
+      ownerThreadId: "thread-undeclared",
+      providerOwnsPath: false,
+      status: "creating",
+      statusMessage: "Creating environment",
+    });
+    expect(() =>
+      bindEnvironmentPath(fixture.db, preparing, "/tmp/undeclared", null),
+    ).toThrow(
+      `Folder /tmp/undeclared already belongs to environment ${existing.id}`,
+    );
+  });
+
   it("claims a path only for a provider that owns the directory", () => {
     const fixture = setup();
     seedClaim(fixture, {
@@ -421,6 +556,41 @@ describe("environment path claims", () => {
     expect(
       findProviderEnvironmentContainingPath(fixture.db, "/tmp/owned/pkg")?.id,
     ).toBe(owned.id);
+  });
+
+  it.each([
+    ["/tmp/repo", "/tmp/repo"],
+    ["C:\\src\\Repo", "c:\\SRC\\repo"],
+  ])("only counts other live threads at %s", (storedPath, path) => {
+    const fixture = setup();
+    const { db, host, project } = fixture;
+    onTestFinished(() => {
+      db.$client.close();
+    });
+    const attach = (environmentId: string) =>
+      createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
+        projectId: project.id,
+        environmentId,
+        providerId: "codex",
+        status: "idle",
+      });
+    const checkout = (folder: string) =>
+      seedClaim(fixture, {
+        environmentProviderId: "project-checkout",
+        path: folder,
+        providerOwnsPath: false,
+      });
+
+    attach(checkout(storedPath + "-other").id);
+    const target = checkout(storedPath);
+    const self = attach(target.id);
+    const args = { hostId: host.id, path, threadId: self.id };
+    expect(findOtherLiveThreadAtEnvironmentPath(db, args)).toBeNull();
+    const blocker = attach(target.id);
+    expect(findOtherLiveThreadAtEnvironmentPath(db, args)).toBe(blocker.id);
+    archiveThread(db, noopNotifier, blocker.id);
+    expect(findOtherLiveThreadAtEnvironmentPath(db, args)).toBeNull();
   });
 
   it("matches a Windows path without regard to case", () => {
@@ -500,6 +670,46 @@ describe("environment path claims", () => {
       findProviderEnvironmentContainingPath(fixture.db, "C:\\src\\equipe"),
     ).toBeNull();
   });
+
+  it.each([
+    ["/tmp/owned", "/tmp/owned", true],
+    ["/tmp/owned", "/tmp/owned/packages/app", true],
+    ["/tmp/own", "/tmp/owned", false],
+    ["/tmp/owned/", "/tmp/owned/", true],
+    ["/tmp/owned/", "/tmp/owned/pkg", false],
+    ["/tmp/owned", "/tmp/owned//pkg", true],
+    ["/", "/tmp", false],
+    ["C:\\src\\owned", "/src/owned", false],
+    ["c:/src/Owned/", "C:\\SRC\\owned\\pkg", true],
+    ["C:\\src\\.\\x\\..\\owned", "c:\\src\\owned", true],
+    ["D:\\src", "C:\\src\\pkg", false],
+    ["/src/owned", "C:\\src\\owned", false],
+    ["\\\\Server\\Share\\repo", "//server/share/repo/pkg", true],
+    ["//server/share", "\\\\SERVER\\share\\pkg", true],
+    ["\\\\server\\other", "\\\\server\\share\\pkg", false],
+  ] as const)(
+    "decides whether owned path %j contains %j",
+    (ownedPath, path, contains) => {
+      const fixture = setup();
+      const owned = seedClaim(fixture, {
+        environmentProviderId: "git-worktree",
+        path: ownedPath,
+        providerOwnsPath: true,
+      });
+      const expected = contains ? owned.id : undefined;
+
+      expect(
+        findProviderEnvironmentContainingPath(fixture.db, path)?.id,
+      ).toBe(expected);
+      expect(
+        findForeignManagedEnvironmentAtHostPath(fixture.db, {
+          hostId: fixture.host.id,
+          path,
+          projectId: "proj_other",
+        })?.id,
+      ).toBe(expected);
+    },
+  );
 
   it("treats underscores and percent signs in an owned path literally", () => {
     const fixture = setup();

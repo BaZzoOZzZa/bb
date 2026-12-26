@@ -2,7 +2,7 @@ import { useState } from "react";
 import {
   BranchPicker,
   type BranchPickerProps,
-} from "@/components/pickers/BranchPicker";
+} from "@bb/shared-ui/branch-picker";
 import {
   EnvironmentPickerUI,
   type EnvironmentPickerUIProps,
@@ -161,7 +161,7 @@ export function Overview() {
         </StoryRow>
         <StoryRow
           label="no project · allowed"
-          hint="no project selected — Personal workspace appears before the divider and Modal sandbox"
+          hint="no project selected — Personal folder appears before the divider and Modal sandbox"
         >
           <EnvironmentOptionsStrip
             project={{ value: null, allowNoProject: true }}

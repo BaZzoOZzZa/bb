@@ -21,7 +21,7 @@ function fixture() {
               {
                 type: "step",
                 key: "workspace-failed",
-                text: "Workspace setup failed",
+                text: "Environment setup failed",
                 status: "failed",
               },
             ]
@@ -68,7 +68,7 @@ describe("timeline source ownership", () => {
       detail: expect.stringContaining("Cannot checkout branch"),
     });
     expect(rows[0]).toMatchObject({
-      detail: expect.stringContaining("Workspace setup failed"),
+      detail: expect.stringContaining("Environment setup failed"),
     });
   });
 
@@ -126,6 +126,7 @@ describe("timeline source ownership", () => {
       options: {
         completedTurnDisplay: "collapse",
         includeDiagnosticOperations: false,
+        summarizeShellCommands: true,
         sourceSeqStart: turn.sourceSeqStart,
         turnId: turn.turnId,
         threadStatus: "idle",

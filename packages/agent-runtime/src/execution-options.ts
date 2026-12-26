@@ -10,6 +10,8 @@ interface AssertProviderSupportsExecutionOptionsArgs {
 }
 
 interface ToProviderExecutionContextArgs {
+  additionalDirectories: readonly string[];
+  additionalWorkspaceWriteRoots: readonly string[];
   envVars: Record<string, string>;
   execOpts: AgentRuntimeExecutionOptions;
   instructions: string | undefined;
@@ -39,6 +41,23 @@ export function assertProviderSupportsExecutionOptions(
   }
 }
 
+interface KeepRunningTurnApprovalsArgs {
+  requested: AgentRuntimeExecutionOptions;
+  running: AgentRuntimeExecutionOptions;
+}
+
+export function keepRunningTurnApprovals(
+  args: KeepRunningTurnApprovalsArgs,
+): AgentRuntimeExecutionOptions {
+  if (
+    args.requested.permissionEscalation !== "deny" ||
+    args.running.permissionEscalation !== "ask"
+  ) {
+    return args.requested;
+  }
+  return { ...args.requested, permissionEscalation: "ask" };
+}
+
 export function toProviderExecutionContext(
   args: ToProviderExecutionContextArgs,
 ): ProviderExecutionContext {
@@ -50,9 +69,14 @@ export function toProviderExecutionContext(
     ...(args.execOpts.promptMode !== undefined
       ? { promptMode: args.execOpts.promptMode }
       : {}),
+    ...(args.execOpts.sessionOptions !== undefined
+      ? { sessionOptions: args.execOpts.sessionOptions }
+      : {}),
     providerOptions: args.execOpts.providerOptions,
     ...permissionPolicy,
     instructions: args.instructions,
     envVars: args.envVars,
+    additionalWorkspaceWriteRoots: args.additionalWorkspaceWriteRoots,
+    additionalDirectories: args.additionalDirectories,
   };
 }

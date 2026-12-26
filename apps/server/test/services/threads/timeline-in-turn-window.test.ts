@@ -7,16 +7,16 @@ import {
 } from "@bb/domain";
 import type { ClientTurnRequestId, Thread } from "@bb/domain";
 import {
-  createConnection,
   createProject,
   createThread,
   getLatestThreadSequence,
   insertEvents,
-  migrate,
   migrateNextLegacyImageGenerationOutput,
   noopNotifier,
   upsertHost,
+  getOwnerUserId,
 } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import { LOCAL_WORKFLOW_TASK_TYPE } from "@bb/domain";
 import type { DbConnection } from "@bb/db";
 import type {
@@ -29,7 +29,7 @@ import {
   THREAD_TIMELINE_EVENT_DATA_BYTE_LIMIT,
   TIMELINE_TURN_DETAILS_PAGE_LEAF_LIMIT,
 } from "../../../src/services/threads/timeline.js";
-import { TIMELINE_INLINE_OUTPUT_PREVIEW_THRESHOLD_CHARS } from "../../../src/services/threads/timeline-output-preview.js";
+import { TIMELINE_INLINE_OUTPUT_PREVIEW_THRESHOLD_CHARS } from "../../../src/services/threads/timeline-output-shortening.js";
 
 const LARGE_BUDGET = 1_000_000;
 const BYTE_WINDOW_ITEM_COUNT = 250;
@@ -50,8 +50,7 @@ function requestId(value: number): ClientTurnRequestId {
 }
 
 function setup(): { db: DbConnection; thread: Thread } {
-  const db = createConnection(":memory:");
-  migrate(db);
+  const db = createMigratedConnection();
   const host = upsertHost(db, noopNotifier, {
     name: "test-host",
   });
@@ -60,6 +59,7 @@ function setup(): { db: DbConnection; thread: Thread } {
     source: { type: "local_path", hostId: host.id, path: "/tmp/test" },
   });
   const thread = createThread(db, noopNotifier, {
+    createdByUserId: getOwnerUserId(db),
     projectId: project.id,
     providerId: "claude-code",
   });
@@ -81,6 +81,7 @@ function backgroundTaskData(status: "pending" | "completed"): string {
       status,
       taskStatus: status === "pending" ? "running" : "completed",
       skipTranscript: false,
+      foreground: false,
       workflowName: "long-workflow",
     },
   });
@@ -415,6 +416,8 @@ function buildPage(
     responseByteBudget,
     includeClearedContextHistory: false,
     includeDiagnosticOperations: false,
+    compactionOfferEnabled: false,
+    summarizeShellCommands: true,
     includeNestedRows,
     maxInlineOutputChars: 32_000,
     maxSeq: 0,
@@ -437,6 +440,8 @@ function buildNestedPage(
     responseByteBudget,
     includeClearedContextHistory: false,
     includeDiagnosticOperations: false,
+    compactionOfferEnabled: false,
+    summarizeShellCommands: true,
     includeNestedRows: true,
     maxInlineOutputChars: 32_000,
     maxSeq: 0,
@@ -472,20 +477,33 @@ function walkTurnDetailsPages(
   return { ...response, rows, olderCursor: null };
 }
 
+type DeferredContent = "load" | "keep-deferred";
+
 function expandDeferredDelegations(
   db: DbConnection,
   thread: Thread,
   options: TurnDetailsPageOptions,
   rows: TimelineRow[],
+  content: DeferredContent,
 ): TimelineRow[] {
   return rows.map((row): TimelineRow => {
     if (row.kind === "turn" && row.children !== null) {
       return {
         ...row,
-        children: expandDeferredDelegations(db, thread, options, row.children),
+        children: expandDeferredDelegations(
+          db,
+          thread,
+          options,
+          row.children,
+          content,
+        ),
       };
     }
-    if ("contentDeferred" in row && row.contentDeferred === true) {
+    if (
+      content === "load" &&
+      "contentDeferred" in row &&
+      row.contentDeferred === true
+    ) {
       const itemId =
         row.kind === "work" && "callId" in row
           ? row.callId
@@ -514,6 +532,7 @@ function expandDeferredDelegations(
           thread,
           options,
           row.childRows,
+          content,
         ),
       };
     }
@@ -537,6 +556,7 @@ function expandDeferredDelegations(
         thread,
         options,
         scoped.childRows,
+        content,
       ),
     };
   });
@@ -546,12 +566,19 @@ function buildTimelineTurnSummaryDetails(
   db: DbConnection,
   thread: Thread,
   options: Omit<TurnDetailsPageOptions, "deferContent" | "itemId">,
+  content: DeferredContent = "load",
 ) {
   const pageOptions = { ...options, deferContent: true, itemId: null };
   const response = walkTurnDetailsPages(db, thread, pageOptions);
   return {
     ...response,
-    rows: expandDeferredDelegations(db, thread, pageOptions, response.rows),
+    rows: expandDeferredDelegations(
+      db,
+      thread,
+      pageOptions,
+      response.rows,
+      content,
+    ),
   };
 }
 
@@ -607,7 +634,7 @@ function walkAllPages(
       olderRows: response.rows,
       loadedRows: mergedRows,
     });
-    if (!response.timelinePage.hasOlderRows) {
+    if (response.timelinePage.olderCursor === null) {
       break;
     }
     const next = response.timelinePage.olderCursor;
@@ -793,7 +820,7 @@ describe("in-turn timeline windows", () => {
 
     const timeline = buildPage(db, thread, LARGE_BUDGET, null).response;
     const latest = buildPage(db, thread, LARGE_BUDGET, null, 1).response;
-    expect(latest.timelinePage.hasOlderRows).toBe(true);
+    expect(latest.timelinePage.olderCursor).not.toBeNull();
     expect(latest.rows).toContainEqual(
       expect.objectContaining({
         kind: "conversation",
@@ -811,7 +838,7 @@ describe("in-turn timeline windows", () => {
       latest.timelinePage.olderCursor!,
       1,
     ).response;
-    expect(older.timelinePage.hasOlderRows).toBe(false);
+    expect(older.timelinePage.olderCursor).toBeNull();
     expect(
       prependOlderTimelineRows({
         loadedRows: latest.rows,
@@ -840,6 +867,7 @@ describe("in-turn timeline windows", () => {
     const details = buildTimelineTurnSummaryDetails(db, thread, {
       completedTurnDisplay: "collapse",
       includeDiagnosticOperations: false,
+      summarizeShellCommands: true,
       sourceSeqEnd: turnRow.sourceSeqEnd,
       sourceSeqStart: turnRow.sourceSeqStart,
       turnId: turnRow.turnId,
@@ -873,20 +901,16 @@ describe("in-turn timeline windows", () => {
 
     const unbudgeted = buildPage(db, thread, LARGE_BUDGET, null);
     expect(unbudgeted.profile.eventRowCount).toBeGreaterThan(600);
-    expect(unbudgeted.response.timelinePage.hasOlderRows).toBe(false);
+    expect(unbudgeted.response.timelinePage.olderCursor).toBeNull();
 
     const budgeted = buildPage(db, thread, 100, null);
     expect(budgeted.profile.eventRowCount).toBe(
       unbudgeted.profile.eventRowCount,
     );
-    expect(
-      budgeted.response.timelinePage.contentPage?.end! -
-        budgeted.response.timelinePage.contentPage?.start!,
-    ).toBeLessThanOrEqual(100);
     expect(budgeted.response.rows.length).toBeLessThan(
       unbudgeted.response.rows.length,
     );
-    expect(budgeted.response.timelinePage.hasOlderRows).toBe(true);
+    expect(budgeted.response.timelinePage.olderCursor).not.toBeNull();
     expect(budgeted.response.timelinePage.olderCursor?.anchorId).toMatch(
       /^timeline-v3:/,
     );
@@ -945,7 +969,6 @@ describe("in-turn timeline windows", () => {
 
     const budgeted = buildPage(db, thread, 100, null);
 
-    expect(budgeted.response.timelinePage.hasOlderRows).toBe(false);
     expect(budgeted.response.timelinePage.olderCursor).toBeNull();
     expect(budgeted.response.rows).toEqual(
       buildPage(db, thread, LARGE_BUDGET, null).response.rows,
@@ -983,13 +1006,19 @@ describe("in-turn timeline windows", () => {
         expect(row.status).toBe("completed");
         expect(row.id).not.toContain(":sequence-page:");
         turnRowIds.add(row.id);
-        const details = buildTimelineTurnSummaryDetails(db, thread, {
-          completedTurnDisplay: "collapse",
-          includeDiagnosticOperations: false,
-          sourceSeqEnd: row.sourceSeqEnd,
-          sourceSeqStart: row.sourceSeqStart,
-          turnId: row.turnId,
-        });
+        const details = buildTimelineTurnSummaryDetails(
+          db,
+          thread,
+          {
+            completedTurnDisplay: "collapse",
+            includeDiagnosticOperations: false,
+            summarizeShellCommands: true,
+            sourceSeqEnd: row.sourceSeqEnd,
+            sourceSeqStart: row.sourceSeqStart,
+            turnId: row.turnId,
+          },
+          "keep-deferred",
+        );
         const pageDetailCallIds = new Set<string>();
         collectCommandCallIds(details.rows, pageDetailCallIds);
         expect(pageDetailCallIds.size).toBeGreaterThan(0);
@@ -1002,7 +1031,7 @@ describe("in-turn timeline windows", () => {
         Buffer.byteLength(JSON.stringify(page.response.rows)),
         `page ${pages}`,
       ).toBeLessThanOrEqual(SCALED_BYTE_BUDGET);
-      if (!page.response.timelinePage.hasOlderRows) {
+      if (page.response.timelinePage.olderCursor === null) {
         break;
       }
       cursor = page.response.timelinePage.olderCursor;
@@ -1112,6 +1141,7 @@ describe("in-turn timeline windows", () => {
       itemId: null,
       completedTurnDisplay: "collapse",
       includeDiagnosticOperations: false,
+      summarizeShellCommands: true,
       sourceSeqEnd: turnRow.sourceSeqEnd,
       sourceSeqStart: turnRow.sourceSeqStart,
       turnId: turnRow.turnId,
@@ -1167,13 +1197,19 @@ describe("in-turn timeline windows", () => {
         if (pages === 1) {
           expect(row.sourceSeqStart).toBeLessThanOrEqual(4);
         }
-        const details = buildTimelineTurnSummaryDetails(db, thread, {
-          completedTurnDisplay: "collapse",
-          includeDiagnosticOperations: false,
-          sourceSeqEnd: row.sourceSeqEnd,
-          sourceSeqStart: row.sourceSeqStart,
-          turnId: row.turnId,
-        });
+        const details = buildTimelineTurnSummaryDetails(
+          db,
+          thread,
+          {
+            completedTurnDisplay: "collapse",
+            includeDiagnosticOperations: false,
+            summarizeShellCommands: true,
+            sourceSeqEnd: row.sourceSeqEnd,
+            sourceSeqStart: row.sourceSeqStart,
+            turnId: row.turnId,
+          },
+          "keep-deferred",
+        );
         const pageDetailCallIds = new Set<string>();
         collectCommandCallIds(details.rows, pageDetailCallIds);
         expect(pageDetailCallIds.size).toBe(BYTE_WINDOW_ITEM_COUNT);
@@ -1185,7 +1221,7 @@ describe("in-turn timeline windows", () => {
         Buffer.byteLength(JSON.stringify(page.response.rows)),
         `page ${pages}`,
       ).toBeLessThanOrEqual(SCALED_BYTE_BUDGET);
-      if (!page.response.timelinePage.hasOlderRows) {
+      if (page.response.timelinePage.olderCursor === null) {
         break;
       }
       cursor = page.response.timelinePage.olderCursor;
@@ -1216,7 +1252,6 @@ describe("in-turn timeline windows", () => {
     ]);
 
     const latest = buildPage(db, thread, LARGE_BUDGET, null);
-    expect(latest.response.timelinePage.hasOlderRows).toBe(false);
     expect(latest.response.timelinePage.olderCursor).toBeNull();
     expect(latest.response.rows).toHaveLength(1);
     const row = latest.response.rows[0]!;
@@ -1399,7 +1434,7 @@ describe("in-turn timeline windows", () => {
     const unbudgeted = buildNestedPage(db, thread, LARGE_BUDGET, null);
     const budgeted = buildNestedPage(db, thread, 100, null);
 
-    expect(budgeted.response.timelinePage.hasOlderRows).toBe(true);
+    expect(budgeted.response.timelinePage.olderCursor).not.toBeNull();
     expect(budgeted.profile.eventRowCount).toBeGreaterThan(600);
     expect(walkAllPages(db, thread, 100, 20, true).rows).toEqual(
       unbudgeted.response.rows.map((row) => JSON.stringify(row)),
@@ -1432,13 +1467,14 @@ describe("in-turn timeline windows", () => {
     }
     expect(delegation.status).toBe("completed");
     expect(delegation.childRows).toBeNull();
-    expect(page.response.timelinePage.hasOlderRows).toBe(false);
+    expect(page.response.timelinePage.olderCursor).toBeNull();
 
     const firstPage = buildTurnDetailsPage(db, thread, {
       deferContent: true,
       itemId: delegation.callId,
       completedTurnDisplay: "collapse",
       includeDiagnosticOperations: false,
+      summarizeShellCommands: true,
       sourceSeqEnd: delegation.sourceSeqEnd,
       sourceSeqStart: delegation.sourceSeqStart,
       turnId: delegation.turnId ?? "",
@@ -1467,6 +1503,7 @@ describe("in-turn timeline windows", () => {
     const walked = buildTimelineTurnSummaryDetails(db, thread, {
       completedTurnDisplay: "collapse",
       includeDiagnosticOperations: false,
+      summarizeShellCommands: true,
       sourceSeqEnd: nestedDelegation.sourceSeqEnd,
       sourceSeqStart: nestedDelegation.sourceSeqStart,
       turnId: nestedDelegation.turnId ?? "",
@@ -1528,6 +1565,7 @@ describe("in-turn timeline windows", () => {
         const details = buildTimelineTurnSummaryDetails(db, thread, {
           completedTurnDisplay: "collapse",
           includeDiagnosticOperations: false,
+          summarizeShellCommands: true,
           sourceSeqEnd: row.sourceSeqEnd,
           sourceSeqStart: row.sourceSeqStart,
           turnId: row.turnId,
@@ -1542,7 +1580,7 @@ describe("in-turn timeline windows", () => {
           }
         }
       }
-      if (!page.response.timelinePage.hasOlderRows) {
+      if (page.response.timelinePage.olderCursor === null) {
         break;
       }
       cursor = page.response.timelinePage.olderCursor;
@@ -1680,7 +1718,6 @@ describe("timeline window hints", () => {
 
     const timeline = buildPage(db, thread, 1_501, null).response;
 
-    expect(timeline.timelinePage.hasOlderRows).toBe(false);
     expect(timeline.timelinePage.olderCursor).toBeNull();
     expect(timeline.rows).toEqual(
       expect.arrayContaining([
@@ -1714,7 +1751,7 @@ describe("timeline window hints", () => {
     expect(exactFloor.olderCursor).toMatchObject({ anchorSeq: 3 });
 
     const latest = buildPage(db, thread, LARGE_BUDGET, null, 1).response;
-    expect(latest.timelinePage.hasOlderRows).toBe(true);
+    expect(latest.timelinePage.olderCursor).not.toBeNull();
     expect(latest.rows).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -1735,7 +1772,6 @@ describe("timeline window hints", () => {
       latest.timelinePage.olderCursor,
       1,
     ).response;
-    expect(older.timelinePage.hasOlderRows).toBe(false);
     expect(older.timelinePage.olderCursor).toBeNull();
     expect(older.rows).toEqual([
       expect.objectContaining({
@@ -1903,7 +1939,7 @@ describe("timeline window hints", () => {
         },
       ]);
       const reference = buildPage(db, thread, LARGE_BUDGET, null, 100).response;
-      expect(reference.timelinePage.hasOlderRows).toBe(false);
+      expect(reference.timelinePage.olderCursor).toBeNull();
       for (const segmentLimit of [1, 2]) {
         const walked = walkAllPages(db, thread, LARGE_BUDGET, segmentLimit);
         expect(walked.rows).toEqual(
@@ -1956,6 +1992,71 @@ describe("timeline window hints", () => {
     const walked = walkAllPages(db, thread, 20);
     expect(walked.pages).toBeGreaterThan(1);
     expect(walked.rows).toEqual(walkAllPages(db, thread, LARGE_BUDGET).rows);
+  });
+
+  it("builds a page holding a rejected steer whose target turn started before it", () => {
+    const { db, thread } = setup();
+    seedTurns(db, thread, { completeLastTurn: true, itemsPerTurn: [40] });
+    const steerRequestId = requestId(99);
+    insertEvents(db, noopNotifier, [
+      {
+        threadId: thread.id,
+        sequence: 1_000,
+        type: "client/turn/requested",
+        scope: threadScope(),
+        itemId: null,
+        itemKind: null,
+        parentToolCallId: null,
+        data: JSON.stringify({
+          direction: "outbound",
+          source: "tell",
+          initiator: "user",
+          request: { method: "turn/start", params: {} },
+          requestId: steerRequestId,
+          senderThreadId: null,
+          input: [{ type: "text", text: "Late steer", mentions: [] }],
+          target: { kind: "steer", expectedTurnId: "turn-1" },
+          execution,
+        }),
+      },
+      {
+        threadId: thread.id,
+        sequence: 1_001,
+        type: "client/turn/rejected",
+        scope: threadScope(),
+        itemId: null,
+        itemKind: null,
+        parentToolCallId: null,
+        data: JSON.stringify({
+          requestId: steerRequestId,
+          reason: "steer_unconfirmed",
+          message: "The turn ended before the agent confirmed this steer",
+        }),
+      },
+      ...Array.from({ length: 5 }, (_, index) => ({
+        threadId: thread.id,
+        sequence: 1_002 + index,
+        type: "system/operation" as const,
+        scope: threadScope(),
+        itemId: null,
+        itemKind: null,
+        parentToolCallId: null,
+        data: JSON.stringify({
+          operation: "fixture_output",
+          status: "completed",
+          operationId: `op-${index}`,
+          message: `Output ${index}`,
+        }),
+      })),
+    ]);
+
+    const latest = buildPage(db, thread, 20, null).response;
+    expect(
+      latest.rows.some(
+        (row) => row.kind === "conversation" && row.role === "user",
+      ),
+    ).toBe(true);
+    expect(latest.timelinePage.olderCursor).not.toBeNull();
   });
 });
 
@@ -2022,7 +2123,9 @@ describe("timeline inline output reads", () => {
       eventBudget: LARGE_BUDGET,
       includeClearedContextHistory: false,
       includeDiagnosticOperations: false,
-      includeNestedRows: false,
+      compactionOfferEnabled: false,
+      summarizeShellCommands: true,
+      includeNestedRows: true,
       maxInlineOutputChars: 32_000,
       maxSeq: 0,
       page: { kind: "latest", segmentLimit: 20 },
@@ -2032,6 +2135,8 @@ describe("timeline inline output reads", () => {
       eventBudget: LARGE_BUDGET,
       includeClearedContextHistory: false,
       includeDiagnosticOperations: false,
+      compactionOfferEnabled: false,
+      summarizeShellCommands: true,
       includeNestedRows: false,
       maxInlineOutputChars: null,
       maxSeq: 0,
@@ -2078,10 +2183,6 @@ describe("background tasks across an in-turn window", () => {
       /^timeline-v3:/,
     );
     expect(budgeted.profile.eventRowCount).toBeGreaterThan(600);
-    expect(
-      budgeted.response.timelinePage.contentPage?.end! -
-        budgeted.response.timelinePage.contentPage?.start!,
-    ).toBeLessThanOrEqual(100);
     expect(budgeted.response.activeWorkflows).toHaveLength(1);
     expect(budgeted.response.activeWorkflows).toEqual(
       buildPage(db, thread, LARGE_BUDGET, null).response.activeWorkflows,
@@ -2180,7 +2281,7 @@ describe("in-turn windows and items that only stream", () => {
         (row) => row.kind === "conversation" && row.role === "assistant",
       );
 
-      expect(budgeted.response.timelinePage.hasOlderRows).toBe(true);
+      expect(budgeted.response.timelinePage.olderCursor).not.toBeNull();
       expect(assistant?.text).toBe(chunks.join(""));
       const laterChunks = Array.from(
         { length: 25 },
@@ -2337,6 +2438,7 @@ function collectTurnDetailsAndChildren(
       details: buildTimelineTurnSummaryDetails(db, thread, {
         completedTurnDisplay: "collapse",
         includeDiagnosticOperations: false,
+        summarizeShellCommands: true,
         sourceSeqEnd: row.sourceSeqEnd,
         sourceSeqStart: row.sourceSeqStart,
         turnId: row.turnId,
@@ -2414,6 +2516,8 @@ describe("turn details for an item that finishes in a later turn", () => {
       eventBudget: LARGE_BUDGET,
       includeClearedContextHistory: false,
       includeDiagnosticOperations: false,
+      compactionOfferEnabled: false,
+      summarizeShellCommands: true,
       includeNestedRows: true,
       maxInlineOutputChars: 32_000,
       maxSeq: 0,
@@ -2485,6 +2589,7 @@ describe("turn details for an item that finishes in a later turn", () => {
       buildTimelineTurnSummaryDetails(db, thread, {
         completedTurnDisplay: "collapse",
         includeDiagnosticOperations: false,
+        summarizeShellCommands: true,
         sourceSeqEnd: olderTurn.sourceSeqEnd,
         sourceSeqStart: olderTurn.sourceSeqStart,
         turnId,

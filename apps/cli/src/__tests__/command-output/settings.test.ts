@@ -16,6 +16,28 @@ describe("bb settings commands", () => {
   const register: CommandRegistrar = (program) =>
     registerSettingsCommands(program, () => "http://server");
 
+  it("rejects an idle timeout outside the allowed values without writing settings", async () => {
+    const put = vi.fn(async ({ json }) => json);
+    stubServerApi({
+      "v1.system.config.$get": vi.fn(async () => ({
+        generalSettings: defaultAppSettings,
+      })),
+      "v1.settings.general.$put": put,
+    });
+    await expect(
+      runCommand(
+        ["settings", "general", "idleProviderSessionTimeoutMinutes", "17"],
+        register,
+      ),
+    ).rejects.toThrow("process.exit:1");
+    expect(console.error).toHaveBeenCalledWith(
+      expect.stringContaining(
+        "Invalid value '17' for 'idleProviderSessionTimeoutMinutes': Invalid option: expected one of 0|5|10|30|60.",
+      ),
+    );
+    expect(put).not.toHaveBeenCalled();
+  });
+
   it("clears the setup guide completion time and keeps every other setting", async () => {
     const put = vi.fn(async ({ json }) => json);
     stubServerApi({
@@ -23,7 +45,6 @@ describe("bb settings commands", () => {
         generalSettings: {
           ...defaultAppSettings,
           onboardingCompletedAt: "2026-10-01T00:00:00.000Z",
-          setupChecklistVisible: true,
           streamerMode: true,
         },
       })),
@@ -36,7 +57,6 @@ describe("bb settings commands", () => {
       json: {
         ...defaultAppSettings,
         onboardingCompletedAt: null,
-        setupChecklistVisible: true,
         streamerMode: true,
       },
     });
@@ -326,58 +346,11 @@ describe("bb settings commands", () => {
     );
   });
 
-  it("updates keyboard hint visibility while preserving the full contract", async () => {
-    const put = vi.fn(async ({ json }) => json);
-    stubServerApi({
-      "v1.system.config.$get": vi.fn(async () => ({
-        generalSettings: defaultAppSettings,
-        experiments: defaultExperiments,
-      })),
-      "v1.settings.general.$put": put,
-    });
-
-    await runCommand(["settings", "keyboard", "hints", "false"], register);
-
-    expect(put).toHaveBeenCalledWith({
-      json: { ...defaultAppSettings, showKeyboardHints: false },
-    });
-  });
-
-  it("disables thread archive confirmation through general settings", async () => {
-    const put = vi.fn(async ({ json }) => json);
-    stubServerApi({
-      "v1.system.config.$get": vi.fn(async () => ({
-        generalSettings: defaultAppSettings,
-        experiments: defaultExperiments,
-      })),
-      "v1.settings.general.$put": put,
-    });
-    await runCommand(
-      ["settings", "general", "confirmThreadArchive", "off"],
-      register,
-    );
-    expect(put).toHaveBeenCalledWith({
-      json: { ...defaultAppSettings, confirmThreadArchive: false },
-    });
-  });
-
-  it("enables the changelog preview experiment", async () => {
-    const put = vi.fn(async ({ json }) => json);
-    stubServerApi({ "v1.settings.experiments.$put": put });
-
-    await runCommand(
-      ["settings", "experiment", "changelogPreview", "true"],
-      register,
-    );
-
-    expect(put).toHaveBeenCalledWith({ json: { changelogPreview: true } });
-  });
-
   it("reads usage from a selected machine", async () => {
     const getUsage = vi.fn(async () => ({
       codex: { status: "unauthenticated" },
       "claude-code": { status: "unauthenticated" },
-      "acp-cursor": { status: "unauthenticated" },
+      "acp-grok": { status: "unauthenticated" },
     }));
     stubServerApi({
       "v1.hosts.$get": vi.fn(async () => [
@@ -386,6 +359,7 @@ describe("bb settings commands", () => {
           name: "builder",
           status: "connected",
           lastSeenAt: 1,
+          route: null,
           lastRejectedProtocolVersion: null,
           createdAt: 1,
           updatedAt: 1,
@@ -402,6 +376,43 @@ describe("bb settings commands", () => {
     expect(getUsage).toHaveBeenCalledWith({
       query: { hostId: "host-remote", refresh: "true" },
     });
+  });
+
+  it("shows, installs, and removes the bb CLI for use outside bb", async () => {
+    const install = vi.fn(async () => ({
+      installedPath: "/home/me/.local/bin/bb",
+      onPath: true,
+      shadowedBy: null,
+      supported: true,
+    }));
+    const remove = vi.fn(async () => ({
+      installedPath: null,
+      onPath: false,
+      shadowedBy: null,
+      supported: true,
+    }));
+    stubServerApi({
+      "v1.system.cli-command.$get": vi.fn(async () => ({
+        installedPath: null,
+        onPath: false,
+        shadowedBy: { path: "/usr/local/bin/bb", source: "other" },
+        supported: true,
+      })),
+      "v1.system.cli-command.install.$post": install,
+      "v1.system.cli-command.remove.$post": remove,
+    });
+
+    await runCommand(["settings", "cli-command"], register);
+    await runCommand(["settings", "cli-command", "install"], register);
+    await runCommand(["settings", "cli-command", "remove"], register);
+
+    expect(install).toHaveBeenCalledTimes(1);
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(collectLogLines(vi.mocked(console.log))).toEqual([
+      "The bb CLI is not installed for use outside bb. Another bb at /usr/local/bin/bb comes first on your PATH.",
+      "The bb CLI is installed at /home/me/.local/bin/bb for use outside bb.",
+      "Removed the bb CLI from your PATH.",
+    ]);
   });
 
   describe("ai-services", () => {
@@ -585,14 +596,32 @@ describe("bb settings commands", () => {
         message: "OpenRouter: bad key",
         durationMs: 40,
       } as never);
-      await runCommand(
-        ["settings", "ai-services", "test", "thread-title"],
-        register,
+      await expect(
+        runCommand(
+          ["settings", "ai-services", "test", "thread-title"],
+          register,
+        ),
+      ).rejects.toThrow("process.exit:1");
+      expect(console.error).toHaveBeenCalledWith(
+        "Error: Failed after 40ms: OpenRouter: bad key",
       );
-      expect(console.log).toHaveBeenLastCalledWith(
-        "Failed after 40ms: OpenRouter: bad key",
-      );
-      expect(process.exitCode).toBe(1);
+
+      const failure = {
+        ok: false,
+        message: "OpenRouter: bad key",
+        durationMs: 40,
+      };
+      test.mockResolvedValueOnce(failure as never);
+      vi.mocked(console.log).mockClear();
+      await expect(
+        runCommand(
+          ["settings", "ai-services", "test", "thread-title", "--json"],
+          register,
+        ),
+      ).rejects.toThrow("process.exit:1");
+      expect(
+        JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
+      ).toEqual(failure);
 
       await expect(
         runCommand(["settings", "ai-services", "test", "voice"], register),

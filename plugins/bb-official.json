@@ -22,11 +22,23 @@
     "category": "cloud-and-remote",
     "screenshots": []
   },
+  "ai-services": {
+    "category": "cloud-and-remote",
+    "screenshots": []
+  },
   "bb-ai": {
     "category": "cloud-and-remote",
     "screenshots": []
   },
   "connect": {
+    "category": "cloud-and-remote",
+    "screenshots": []
+  },
+  "local-network": {
+    "category": "cloud-and-remote",
+    "screenshots": []
+  },
+  "tailscale": {
     "category": "cloud-and-remote",
     "screenshots": []
   },
@@ -66,8 +78,20 @@
     "category": "agents-and-providers",
     "screenshots": []
   },
+  "bb-harness": {
+    "category": "agents-and-providers",
+    "screenshots": []
+  },
   "keep-awake": {
     "category": "utilities",
+    "screenshots": []
+  },
+  "github-star": {
+    "category": "utilities",
+    "screenshots": []
+  },
+  "server-switcher": {
+    "category": "cloud-and-remote",
     "screenshots": []
   },
   "plugin-api-docs": {
@@ -94,12 +118,36 @@
     "category": "tasks-and-workflows",
     "screenshots": []
   },
+  "bulk-reply": {
+    "category": "tasks-and-workflows",
+    "screenshots": []
+  },
   "drafts": {
     "category": "tasks-and-workflows",
     "screenshots": []
   },
+  "skills": {
+    "category": "agents-and-providers",
+    "screenshots": []
+  },
+  "skills-marketplace": {
+    "category": "agents-and-providers",
+    "screenshots": []
+  },
+  "navigation": {
+    "category": "thread-management",
+    "screenshots": []
+  },
   "thread-list": {
     "category": "thread-management",
+    "screenshots": []
+  },
+  "composer": {
+    "category": "thread-management",
+    "screenshots": []
+  },
+  "terminals": {
+    "category": "utilities",
     "screenshots": []
   },
   "concurrency-limit": {
@@ -115,6 +163,14 @@
     "screenshots": []
   },
   "github": {
+    "category": "code-and-reviews",
+    "screenshots": []
+  },
+  "git": {
+    "category": "code-and-reviews",
+    "screenshots": []
+  },
+  "github-pr-status": {
     "category": "code-and-reviews",
     "screenshots": []
   },
@@ -134,6 +190,10 @@
     "screenshots": []
   },
   "tasks": {
+    "category": "tasks-and-workflows",
+    "screenshots": []
+  },
+  "task-dependencies": {
     "category": "tasks-and-workflows",
     "screenshots": []
   },
@@ -171,6 +231,14 @@
   },
   "prompt-library": {
     "category": "memory-and-context",
+    "screenshots": []
+  },
+  "mcp-gateway": {
+    "category": "cloud-and-remote",
+    "screenshots": []
+  },
+  "mcp": {
+    "category": "cloud-and-remote",
     "screenshots": []
   },
   "storage-retention": {

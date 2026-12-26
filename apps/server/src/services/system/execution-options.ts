@@ -12,16 +12,18 @@ import {
   type ProviderInfo,
 } from "@bb/domain";
 import { getAppSettings } from "@bb/db";
+import type { HostDaemonBridgeLaunch } from "@bb/host-daemon-contract";
 import type { LoggedWorkSessionDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
-import { callHostRetryableOnlineRpc } from "../hosts/online-rpc.js";
 import { getHostPermissionCeiling } from "../hosts/permission-ceiling.js";
 import {
   requireConnectedHostSession,
   requireEnvironment,
+  requireProject,
 } from "../lib/entity-lookup.js";
 import { expectedFallbackErrorLogFields } from "../lib/error-log-fields.js";
 import { isSuspendedHostUnavailableError } from "../lib/lifecycle-api-errors.js";
+import { projectCheckoutPathOnHost } from "../projects/project-workspace.js";
 import {
   createProviderListingBudget,
   type ProviderListingBudget,
@@ -33,11 +35,16 @@ import {
 } from "../providers/provider-model-catalog-store.js";
 import type {
   ProviderHealthCacheKey,
+  ProviderRegistration,
   ProviderRegistryService,
 } from "../providers/provider-registry.js";
 import { getSupportedReasoningLevelsForProvider } from "../threads/thread-reasoning-policy.js";
 import { resolveSystemLookupHostId } from "./host-lookup.js";
 import { resolveBridgeLaunchForProviderId } from "./provider-bridge-launch.js";
+import {
+  requestProviderHealth,
+  type ProviderHealthResult,
+} from "./provider-health-requests.js";
 import { mapProviderMaintenanceRequests } from "./provider-maintenance-concurrency.js";
 
 type SystemExecutionOptionsRequest = SystemExecutionOptionsQuery;
@@ -87,6 +94,7 @@ type ListSystemProviderInfosRequest = Omit<
 > & {
   capability?: ProviderCapabilityFilter;
   onlyProviderId?: string;
+  projectId?: string;
 };
 
 interface ProviderFilter {
@@ -115,7 +123,7 @@ function providerMatchesFilter(
   }
 }
 
-function listConfiguredSystemProviderInfos(
+export function listConfiguredSystemProviderInfos(
   deps: Pick<LoggedWorkSessionDeps, "providerRegistry">,
   filter: ProviderFilter = {},
 ): ProviderInfo[] {
@@ -155,13 +163,12 @@ function canOmitProviderDiscoveryForError(error: unknown): error is ApiError {
   );
 }
 
-async function listInstalledPluginProviderInfos(
-  deps: LoggedWorkSessionDeps,
-  hostId: string,
-  filter: ProviderFilter,
-): Promise<ProviderInfo[]> {
+export function listInstalledOnlyProviderRegistrations(
+  deps: Pick<LoggedWorkSessionDeps, "providerRegistry">,
+  filter: ProviderFilter = {},
+): ProviderRegistration[] {
   const disabled = deps.providerRegistry.disabledProviderIds();
-  const registrations = deps.providerRegistry
+  return deps.providerRegistry
     .list()
     .filter(
       (registration) =>
@@ -169,6 +176,58 @@ async function listInstalledPluginProviderInfos(
         registration.visibility === "installed" &&
         providerMatchesFilter(registration.info, filter),
     );
+}
+
+export function isInstalledProviderHealth(
+  result: ProviderHealthResult,
+): boolean {
+  return result.supported && result.health.status !== "not_installed";
+}
+
+export function probeInstalledProvider(
+  deps: LoggedWorkSessionDeps,
+  args: {
+    hostId: string;
+    providerId: string;
+    bridgeLaunch: HostDaemonBridgeLaunch;
+    budget: ProviderListingBudget;
+  },
+): Promise<boolean> {
+  return requestProviderHealth(deps, {
+    hostId: args.hostId,
+    providerId: args.providerId,
+    bridgeLaunch: args.bridgeLaunch,
+    timeoutMs: args.budget.remainingMs(),
+  }).then(isInstalledProviderHealth);
+}
+
+export function omitInstalledProviderAfterError(
+  deps: LoggedWorkSessionDeps,
+  key: ProviderHealthCacheKey,
+  error: unknown,
+): void {
+  deps.providerRegistry.forgetInstalledKey(key);
+  if (!canOmitProviderDiscoveryForError(error)) {
+    throw error;
+  }
+  if (!isSuspendedHostUnavailableError(error)) {
+    deps.logger.warn(
+      {
+        ...expectedFallbackErrorLogFields(error),
+        hostId: key.hostId,
+        providerId: key.providerId,
+      },
+      "Failed to resolve installed-only provider status",
+    );
+  }
+}
+
+async function listInstalledPluginProviderInfos(
+  deps: LoggedWorkSessionDeps,
+  hostId: string,
+  filter: ProviderFilter,
+): Promise<ProviderInfo[]> {
+  const registrations = listInstalledOnlyProviderRegistrations(deps, filter);
   const budget = createProviderListingBudget();
   const results = await mapProviderMaintenanceRequests(
     registrations,
@@ -182,18 +241,13 @@ async function listInstalledPluginProviderInfos(
         hostId,
         providerId: registration.info.id,
       };
-      const probe = async (probeBudget: ProviderListingBudget) => {
-        const result = await callHostRetryableOnlineRpc(deps, {
+      const probe = (probeBudget: ProviderListingBudget) =>
+        probeInstalledProvider(deps, {
           hostId,
-          timeoutMs: probeBudget.remainingMs(),
-          command: {
-            type: "provider.health",
-            providerId: registration.info.id,
-            bridgeLaunch,
-          },
+          providerId: registration.info.id,
+          bridgeLaunch,
+          budget: probeBudget,
         });
-        return result.supported && result.health.status !== "not_installed";
-      };
       const cached = deps.providerRegistry.lookupInstalled(cacheKey);
       try {
         const installed = cached ?? probe(budget);
@@ -206,20 +260,7 @@ async function listInstalledPluginProviderInfos(
         }
         return (await installed) ? registration.info : null;
       } catch (error) {
-        deps.providerRegistry.forgetInstalledKey(cacheKey);
-        if (!canOmitProviderDiscoveryForError(error)) {
-          throw error;
-        }
-        if (!isSuspendedHostUnavailableError(error)) {
-          deps.logger.warn(
-            {
-              ...expectedFallbackErrorLogFields(error),
-              hostId,
-              providerId: registration.info.id,
-            },
-            "Failed to resolve installed-only provider status",
-          );
-        }
+        omitInstalledProviderAfterError(deps, cacheKey, error);
         return null;
       }
     },
@@ -354,6 +395,7 @@ function buildCustomModel(
     model: customModel.model,
     displayName: customModel.displayName ?? customModel.model,
     description: "Custom model from config.json",
+    reasoningDiscovery: "known",
     supportedReasoningEfforts: reasoningEffortsForLevels(
       getSupportedReasoningLevelsForProvider(registry, customModel.providerId),
     ),
@@ -413,7 +455,17 @@ export function resolveSystemExecutionOptions(
   deps: LoggedWorkSessionDeps,
   query: SystemExecutionOptionsRequest,
 ): Promise<SystemExecutionOptionsResponse> {
-  return resolveExecutionOptions(deps, query, { kind: "picker" });
+  return resolveExecutionOptions(
+    deps,
+    query,
+    query.preferCached === "true"
+      ? { kind: "picker", selectedModel: query.selectedModel }
+      : {
+          kind: "validation",
+          requiredModel: query.selectedModel ?? null,
+          selectedModel: query.selectedModel,
+        },
+  );
 }
 
 export function resolveSystemExecutionOptionsForValidation(
@@ -437,12 +489,17 @@ async function resolveExecutionOptions(
   } else {
     await deps.providerRegistry.whenProviderRegistered(query.providerId);
   }
-  const cwd =
-    query.environmentId === undefined
-      ? undefined
-      : (requireEnvironment(deps.db, query.environmentId).path ?? undefined);
+  if (query.projectId !== undefined) {
+    requireProject(deps.db, query.projectId);
+  }
   const { hostId, hostLookupError, providersPromise } =
     resolveSystemProviderInfosPlan(deps, query);
+  const cwd =
+    query.environmentId !== undefined
+      ? (requireEnvironment(deps.db, query.environmentId).path ?? undefined)
+      : query.projectId !== undefined && hostId !== null
+        ? projectCheckoutPathOnHost(deps, query.projectId, hostId)
+        : undefined;
   const configuredRequestedProvider = query.providerId
     ? includeRequestedRegisteredProvider(
         deps,
@@ -502,13 +559,17 @@ async function resolveExecutionOptions(
   }
 
   if (hostId === null) {
+    const serverPlaced = await loadServerPlacedProviderModels(
+      deps,
+      modelsProvider.id,
+    );
     const { models, selectedOnlyModels } = appendCustomModels(
       deps.providerRegistry,
       {
         customModels: listVisibleCustomModels(deps),
-        models: [],
+        models: serverPlaced?.models ?? [],
         providerId: modelsProvider.id,
-        selectedOnlyModels: [],
+        selectedOnlyModels: serverPlaced?.selectedOnlyModels ?? [],
       },
     );
     return {
@@ -517,12 +578,14 @@ async function resolveExecutionOptions(
       models,
       selectedOnlyModels,
       modelLoadError:
-        hostLookupError === null
-          ? null
-          : buildModelLoadError({
-              error: hostLookupError,
-              provider: modelsProvider,
-            }),
+        serverPlaced !== null
+          ? serverPlaced.modelLoadError
+          : hostLookupError === null
+            ? null
+            : buildModelLoadError({
+                error: hostLookupError,
+                provider: modelsProvider,
+              }),
     };
   }
 
@@ -555,11 +618,46 @@ async function resolveExecutionOptions(
   };
 }
 
+export async function loadServerPlacedProviderModels(
+  deps: Pick<LoggedWorkSessionDeps, "providerRegistry">,
+  providerId: string,
+): Promise<ModelListResult | null> {
+  const registration = deps.providerRegistry.get(providerId);
+  if (registration?.placement !== "server") {
+    return null;
+  }
+  try {
+    const listed = (await registration.serverBridge?.listModels()) ?? null;
+    return {
+      models:
+        listed?.models ??
+        registration.fallbackModels.map((model) => ({
+          ...model,
+          supportedReasoningEfforts: model.supportedReasoningEfforts.map(
+            (effort) => ({ ...effort }),
+          ),
+        })),
+      selectedOnlyModels: listed?.selectedOnlyModels ?? [],
+      modelLoadError: null,
+    };
+  } catch (error) {
+    return {
+      models: [],
+      selectedOnlyModels: [],
+      modelLoadError: {
+        providerId,
+        code: "failed",
+        detail: error instanceof Error ? error.message : String(error),
+      },
+    };
+  }
+}
+
 async function loadSystemProviderModels(
   deps: LoggedWorkSessionDeps,
   args: {
     cwd: string | null;
-    hostId: string;
+    hostId: string | null;
     provider: ProviderInfo;
     access: ProviderModelCatalogAccess;
   },
@@ -567,9 +665,20 @@ async function loadSystemProviderModels(
   if (!args.provider.available) {
     return unavailableProviderModelResult(args.provider.id);
   }
+  const serverPlaced = await loadServerPlacedProviderModels(
+    deps,
+    args.provider.id,
+  );
+  if (serverPlaced !== null) {
+    return serverPlaced;
+  }
+  if (args.hostId === null) {
+    return { models: [], selectedOnlyModels: [], modelLoadError: null };
+  }
+  const hostArgs = { ...args, hostId: args.hostId };
   const result = await deps.lifecycleDedupers.providerModelCatalogs.read(
     deps,
-    args,
+    hostArgs,
   );
   if (result.kind === "catalog") {
     return {

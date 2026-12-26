@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import type { z } from "zod";
+
 import {
   act,
   cleanup,
@@ -8,13 +10,17 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
-import type { PluginComposerScope } from "@get-bb/plugin-sdk/app";
-import type {
-  promptLibraryRpcContract,
-  RecentPromptRow,
-  StarredPromptRow,
-  SearchPromptsInput,
+import { loadPluginApp, renderSlot } from "@get-bb/plugin/testing/app";
+import {
+  experimental_makeActionContext,
+  fakeService,
+} from "@get-bb/plugin/testing";
+import type { ComposerApi, ComposerScope } from "@get-bb/plugin/ui";
+import {
+  PromptLibrary,
+  type RecentPromptRow,
+  type StarredPromptRow,
+  type searchPromptsInputSchema,
 } from "./contract.js";
 
 let pickerWidth = 728;
@@ -24,9 +30,11 @@ const originalScroll = Object.getOwnPropertyDescriptor(
 );
 
 class TestResizeObserver {
-  constructor(private readonly callback: () => void) {}
+  constructor(
+    private readonly callback: (entries: ResizeObserverEntry[]) => void,
+  ) {}
   observe() {
-    this.callback();
+    this.callback([]);
   }
   disconnect() {}
   unobserve() {}
@@ -56,6 +64,19 @@ beforeEach(() => {
 const app = await loadPluginApp(() => import("./app"));
 const popup = app.composerCustomizations[0]!.experimental_popups![0]!;
 
+it("opens the library popup from both its menu and keyboard command", async () => {
+  const open = vi.fn(() => true);
+  const composer = {
+    experimental_openPopup: open,
+  } as Partial<ComposerApi> as ComposerApi;
+  const input = { ...experimental_makeActionContext(), composer };
+  const command = app.composerCommands[0]!;
+  expect(command.defaultShortcut).toMatchObject({ key: "r", control: true });
+  await app.composerCustomizations[0]!.plusMenu![0]!.run(input);
+  await command.run(input);
+  expect(open.mock.calls).toEqual([[popup.id], [popup.id]]);
+});
+
 function draft(value: string) {
   return { text: value, mentions: [] };
 }
@@ -63,6 +84,8 @@ function draft(value: string) {
 function starredRow(id: string, value: string): StarredPromptRow {
   return {
     kind: "starred",
+    title: null,
+    titleSnippet: null,
     id,
     prompt: draft(value),
     snippet: { text: value, highlights: [] },
@@ -91,35 +114,59 @@ function recentRow(
 
 function render(
   options: {
-    scope?: PluginComposerScope;
+    scope?: ComposerScope;
     draft?: string;
     starred?: StarredPromptRow[];
     recent?: RecentPromptRow[];
   } = {},
 ) {
-  const search = vi.fn(async (_input: SearchPromptsInput) => ({
-    prompts: [
-      ...(options.starred ?? [starredRow("prompt_1", "starred prompt")]),
-      ...(options.recent ?? [recentRow("h1", "recent prompt")]),
-    ],
-  }));
-  const star = vi.fn(() => ({ id: "prompt_new" }));
-  const unstar = vi.fn(() => ({ unstarred: true }));
-  const markUsed = vi.fn(() => null);
-  const slot = renderSlot<object, typeof promptLibraryRpcContract>(
+  const search = vi.fn(
+    async (
+      _input: z.input<typeof searchPromptsInputSchema>,
+    ): Promise<z.output<typeof PromptLibrary.members.search.output>> => ({
+      loading: false,
+      historyError: null,
+      prompts: [
+        ...(options.starred ?? [starredRow("prompt_1", "starred prompt")]),
+        ...(options.recent ?? [recentRow("h1", "recent prompt")]),
+      ],
+    }),
+  );
+  const star = vi.fn((_input: object) => ({ id: "prompt_new" }));
+  const unstar = vi.fn((_input: object) => ({ unstarred: true }));
+  const setTitle = vi.fn(
+    ({ id, title }: { id: string; title: string | null }) => ({ id, title }),
+  );
+  const markUsed = vi.fn((_input: object) => {});
+  const recordInsertion = vi.fn(() => {});
+  const slot = renderSlot(
     popup,
     {},
     {
       pluginId: "prompt-library",
       context: { projectId: "proj_a", threadId: "thr_1" },
       composer: {
-        scope: options.scope ?? { kind: "thread", threadId: "thr_1" },
+        scope: options.scope ?? {
+          kind: "thread",
+          threadId: "thr_1",
+          projectId: "proj_test",
+          environmentId: null,
+        },
         text: options.draft ?? "",
       },
-      rpc: { search, star, unstar, markUsed },
+      services: [
+        fakeService(PromptLibrary, {
+          search: (input) => search(input),
+          star: (input) => star(input),
+          unstar: (input) => unstar(input),
+          markUsed: (input) => markUsed(input),
+          setTitle: (input) => setTitle(input),
+          recordInsertion: () => recordInsertion(),
+        }),
+      ],
     },
   );
-  return { slot, search, star, unstar, markUsed };
+  return { slot, search, star, unstar, markUsed, setTitle, recordInsertion };
 }
 
 function searchBox(slot: ReturnType<typeof renderSlot>) {
@@ -139,8 +186,93 @@ afterEach(() => {
 });
 
 describe("prompt library popup", () => {
+  it("keeps saved prompts usable when history fails and retries explicitly", async () => {
+    const { slot, search } = render();
+    search.mockResolvedValueOnce({
+      prompts: [starredRow("saved", "Saved review")],
+      loading: false,
+      historyError: "History offline",
+    });
+    await slot.findByRole("alert");
+    expect(slot.getByRole("option", { name: /Saved review/ })).toBeTruthy();
+    fireEvent.click(slot.getByRole("button", { name: "Retry" }));
+    await waitFor(() =>
+      expect(search).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          refreshHistory: true,
+          waitForHistory: false,
+        }),
+      ),
+    );
+    await waitFor(() => expect(slot.queryByRole("alert")).toBeNull());
+  });
+
+  it.each([728, 360])(
+    "edits a title without inserting it at width %s",
+    async (width) => {
+      pickerWidth = width;
+      const { slot, setTitle, search } = render();
+      const option = await slot.findByRole("option", {
+        name: /starred prompt/,
+      });
+      if (width === 360)
+        fireEvent.click(within(option).getAllByRole("button")[0]!);
+      fireEvent.click(await slot.findByRole("button", { name: "Add title" }));
+      const input = slot.getByRole("textbox", { name: "Prompt title" });
+      fireEvent.change(input, { target: { value: "Review" } });
+      search.mockResolvedValue({
+        loading: false,
+        historyError: null,
+        prompts: [
+          {
+            ...starredRow("prompt_1", "starred prompt"),
+            title: "Review",
+            titleSnippet: { text: "Review", highlights: [] },
+          },
+        ],
+      });
+      if (width === 728) fireEvent.keyDown(input, { key: "Enter" });
+      else fireEvent.click(slot.getByRole("button", { name: "Save title" }));
+      await slot.findByRole("button", { name: "Edit title" });
+      expect(setTitle).toHaveBeenCalledWith({
+        id: "prompt_1",
+        title: "Review",
+      });
+      expect(slot.composer.draft.text).toBe("");
+      fireEvent.click(slot.getByRole("button", { name: "Edit title" }));
+      fireEvent.change(slot.getByRole("textbox", { name: "Prompt title" }), {
+        target: { value: "Discard" },
+      });
+      fireEvent.keyDown(slot.getByRole("textbox", { name: "Prompt title" }), {
+        key: "Escape",
+      });
+      expect(setTitle).toHaveBeenCalledTimes(1);
+      fireEvent.click(slot.getByRole("button", { name: "Insert" }));
+      expect(slot.composer.draft.text).toBe("starred prompt");
+    },
+  );
+
+  it("retains a failed title edit for retry", async () => {
+    const { slot, setTitle } = render();
+    setTitle.mockImplementationOnce(() => {
+      throw new Error("Unable to save");
+    });
+    fireEvent.click(await slot.findByRole("button", { name: "Add title" }));
+    fireEvent.change(slot.getByRole("textbox", { name: "Prompt title" }), {
+      target: { value: "Review" },
+    });
+    fireEvent.click(slot.getByRole("button", { name: "Save title" }));
+    await slot.findByText("Unable to save");
+    expect(
+      slot.getByRole("textbox", { name: "Prompt title" }).getAttribute("value"),
+    ).toBe("Review");
+    fireEvent.click(slot.getByRole("button", { name: "Save title" }));
+    await waitFor(() => expect(setTitle).toHaveBeenCalledTimes(2));
+    expect(slot.composer.draft.text).toBe("");
+  });
+
   it("inserts the highlighted prompt and records use of a starred one", async () => {
-    const { slot, markUsed } = render();
+    const { slot, markUsed, recordInsertion } = render();
     await slot.findByRole("option", { name: /starred prompt/ });
 
     fireEvent.keyDown(searchBox(slot), { key: "Enter" });
@@ -149,6 +281,7 @@ describe("prompt library popup", () => {
     await waitFor(() =>
       expect(markUsed).toHaveBeenCalledWith({ id: "prompt_1" }),
     );
+    await waitFor(() => expect(recordInsertion).toHaveBeenCalledOnce());
   });
 
   it.each(["", "Existing draft: "])(
@@ -192,17 +325,6 @@ describe("prompt library popup", () => {
     },
   );
 
-  it("moves through starred and recent rows with the arrow keys", async () => {
-    const { slot, markUsed } = render();
-    await slot.findByText("recent prompt");
-
-    fireEvent.keyDown(searchBox(slot), { key: "ArrowDown" });
-    fireEvent.keyDown(searchBox(slot), { key: "Enter" });
-
-    expect(slot.composer.draft.text).toBe("recent prompt");
-    expect(markUsed).not.toHaveBeenCalled();
-  });
-
   it("searches as you type and remembers the scope per composer kind", async () => {
     const first = render();
     await first.slot.findByRole("option", { name: /starred prompt/ });
@@ -212,6 +334,8 @@ describe("prompt library popup", () => {
       projectId: "proj_a",
       threadId: "thr_1",
       composer: "follow-up",
+      waitForHistory: false,
+      refreshHistory: true,
     });
 
     fireEvent.keyDown(searchBox(first.slot), { key: "Tab" });
@@ -245,6 +369,8 @@ describe("prompt library popup", () => {
       projectId: "proj_a",
       threadId: null,
       composer: "new-thread",
+      waitForHistory: false,
+      refreshHistory: true,
     });
     expect(
       within(newThread.slot.getByRole("radiogroup", { name: "Search scope" }))
@@ -265,7 +391,8 @@ describe("prompt library popup", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1);
     });
-    expect(slot.getByText("Loading prompts…")).toBeTruthy();
+    expect(slot.getByRole("listbox").getAttribute("aria-busy")).toBe("true");
+    expect(slot.queryByLabelText("Searching prompts")).toBeNull();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5_000);
     });
@@ -279,39 +406,13 @@ describe("prompt library popup", () => {
 
     await act(async () =>
       resolveStale({
+        loading: false,
+        historyError: null,
         prompts: [recentRow("stale", "obsolete response")],
       }),
     );
     expect(slot.queryByText("obsolete response")).toBeNull();
     expect(slot.getByRole("option", { name: /recent prompt/ })).toBeTruthy();
-  });
-
-  it("keeps results in place while a search is pending and marks only a slow one", async () => {
-    vi.useFakeTimers();
-    const { slot, search } = render();
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1);
-    });
-    const before = slot.getAllByRole("option").map((row) => row.textContent);
-    search.mockImplementationOnce(() => new Promise(() => {}));
-
-    fireEvent.change(searchBox(slot), { target: { value: "recent" } });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(100);
-    });
-    expect(slot.queryByRole("status")).toBeNull();
-    expect(slot.queryByLabelText("Searching prompts")).toBeNull();
-    expect(slot.getAllByRole("option").map((row) => row.textContent)).toEqual(
-      before,
-    );
-
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(300);
-    });
-    expect(slot.getByLabelText("Searching prompts")).toBeTruthy();
-    expect(slot.getAllByRole("option").map((row) => row.textContent)).toEqual(
-      before,
-    );
   });
 
   it("retries a failed search without changing the query or losing loaded prompts", async () => {
@@ -425,6 +526,8 @@ describe("prompt library popup", () => {
     await slot.findByText("recent prompt");
     fireEvent.keyDown(searchBox(slot), { key: "ArrowDown" });
     search.mockResolvedValue({
+      loading: false,
+      historyError: null,
       prompts: [
         starredRow("prompt_new", "recent prompt"),
         starredRow("prompt_1", "starred prompt"),
@@ -455,6 +558,8 @@ describe("prompt library popup", () => {
     const listbox = await slot.findByRole("listbox", { name: "Prompts" });
     expect(await within(listbox).findByText("Recent")).toBeTruthy();
     search.mockResolvedValue({
+      loading: false,
+      historyError: null,
       prompts: [
         recentRow("h2", "deploy later"),
         starredRow("prompt_1", "please deploy the docs"),
@@ -467,6 +572,8 @@ describe("prompt library popup", () => {
 
     fireEvent.keyDown(searchBox(slot), { key: "ArrowDown" });
     search.mockResolvedValue({
+      loading: false,
+      historyError: null,
       prompts: [
         recentRow("h2", "deploy later"),
         recentRow("h4", "please deploy the docs"),

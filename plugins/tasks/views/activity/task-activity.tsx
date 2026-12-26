@@ -14,11 +14,13 @@ import {
 } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { TasksEditor } from "../../editor/tasks-editor.js";
-import { useBbNavigate } from "@get-bb/plugin-sdk/app";
+import { Navigate } from "@get-bb/plugin";
+import { useService } from "@get-bb/plugin/app";
+import { saveFile } from "@get-bb/plugin/experimental-ui";
 import {
   useMentionItems,
   useTasksQuery,
-  useTasksRpc,
+  useTasksUi,
 } from "../../shell/data.js";
 import { Lightbox } from "../detail/attachments.js";
 import {
@@ -70,19 +72,32 @@ export function activityFeedEntries(
   }));
 }
 
+const selectComments = (result: { comments: DisplayComment[] }) =>
+  result.comments;
+const selectAttachments = (result: { attachments: Attachment[] }) =>
+  result.attachments;
+
 function useActivityFeed(taskId: string) {
-  return useTasksQuery<FeedEntry[]>(
-    async (rpc) => {
-      const [{ comments }, { attachments }] = await Promise.all([
-        rpc.call("listComments", { taskId }),
-        rpc.call("listAttachments", { commentsOfTaskId: taskId }),
-      ]);
-      return activityFeedEntries(comments, attachments);
-    },
-    ["comments:changed", "tasks:changed"],
-    [taskId],
-    { relevantTaskIds: [taskId] },
+  const comments = useTasksQuery(
+    (api) => api.listComments({ taskId }),
+    selectComments,
   );
+  const attachments = useTasksQuery(
+    (api) => api.listAttachments({ commentsOfTaskId: taskId }),
+    selectAttachments,
+  );
+  const data = useMemo(
+    () =>
+      comments.data === undefined || attachments.data === undefined
+        ? undefined
+        : activityFeedEntries(comments.data, attachments.data),
+    [comments.data, attachments.data],
+  );
+  return {
+    data,
+    error: comments.error ?? attachments.error,
+    isLoading: comments.isLoading || attachments.isLoading,
+  };
 }
 
 type AgentNotificationTarget =
@@ -125,6 +140,13 @@ function FileAttachmentCard({ attachment }: { attachment: Attachment }) {
     <a
       href={attachmentDownloadUrl(attachment.id)}
       download={attachment.fileName}
+      onClick={(event) => {
+        event.preventDefault();
+        void saveFile({
+          url: attachmentDownloadUrl(attachment.id),
+          fileName: attachment.fileName,
+        });
+      }}
       title={`${attachment.fileName} · ${formatFileSize(attachment.sizeBytes)}`}
       className="inline-flex min-w-0 max-w-60 items-center gap-2 rounded-md border border-border bg-card px-2.5 py-1.5 text-xs shadow-2xs hover:border-input hover:bg-state-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
     >
@@ -241,7 +263,7 @@ function SystemEvent({ comment, nowMs }: { comment: Comment; nowMs: number }) {
 function CommentCard({ entry, nowMs }: { entry: FeedEntry; nowMs: number }) {
   const { comment, attachments } = entry;
   const agent = comment.kind === "agent";
-  const navigate = useBbNavigate();
+  const navigate = useService(Navigate);
   const [lightbox, setLightbox] = useState<Attachment | null>(null);
   return (
     <div className="relative mb-3.5 flex gap-2.5">
@@ -295,8 +317,8 @@ interface ComposerProps {
 }
 
 export function CommentComposer({ taskId, notificationTarget }: ComposerProps) {
-  const rpc = useTasksRpc();
-  const navigate = useBbNavigate();
+  const api = useTasksUi();
+  const navigate = useService(Navigate);
   const mentionItems = useMentionItems();
   const [body, setBody] = useState("");
   const [notify, setNotify] = useState(true);
@@ -308,6 +330,12 @@ export function CommentComposer({ taskId, notificationTarget }: ComposerProps) {
 
   const staged = pendingFiles.filter((entry) => entry.status === "staged");
   const canSend = !sending && (body.trim().length > 0 || staged.length > 0);
+
+  const stageMore = (files: File[]) => {
+    if (files.length === 0) return;
+    const additions = stageFiles(files);
+    setPendingFiles((current) => [...current, ...additions]);
+  };
 
   const removeFile = (id: number) =>
     setPendingFiles((files) => files.filter((entry) => entry.id !== id));
@@ -324,7 +352,7 @@ export function CommentComposer({ taskId, notificationTarget }: ComposerProps) {
     const text = body.trim();
     try {
       const comment: Comment = (
-        await rpc.call("createComment", {
+        await api.createComment({
           taskId,
           body: text,
           notify: notify && notificationTarget.kind === "ready",
@@ -359,6 +387,7 @@ export function CommentComposer({ taskId, notificationTarget }: ComposerProps) {
         className="min-h-11"
         mentionItems={mentionItems}
         onOpenThread={(threadId) => navigate.toThread(threadId)}
+        onAttachFiles={stageMore}
         onSubmit={() => void send()}
       />
       {pendingFiles.length > 0 ? (
@@ -392,9 +421,7 @@ export function CommentComposer({ taskId, notificationTarget }: ComposerProps) {
           multiple
           className="hidden"
           onChange={(event) => {
-            const files = [...(event.target.files ?? [])];
-            if (files.length > 0)
-              setPendingFiles((current) => [...current, ...stageFiles(files)]);
+            stageMore([...(event.target.files ?? [])]);
             event.target.value = "";
           }}
         />

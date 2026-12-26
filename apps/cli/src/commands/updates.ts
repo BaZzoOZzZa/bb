@@ -12,10 +12,16 @@ import type {
   SystemVersionResponse,
 } from "@bb/server-contract";
 import { action, CliExitError } from "../action.js";
+import { CliUsageError } from "../cli-usage-error.js";
 import { createCliBbSdk } from "../client.js";
+import { outputJson, reportCommandResult } from "../command-result.js";
 import { columnWidths, printBorderlessTable } from "../table.js";
-import { confirmDestructiveAction, outputJson } from "./helpers.js";
-import { resolveMachineId, selectMachines } from "./machine.js";
+import { confirmDestructiveAction } from "./helpers.js";
+import {
+  providerCliInstallFailure,
+  resolveMachineId,
+  selectMachines,
+} from "./machine.js";
 
 const APP_UPDATE_POLL_INTERVAL_MS = 1_000;
 const APP_UPDATE_WAIT_TIMEOUT_MS = 15 * 60 * 1000;
@@ -37,6 +43,7 @@ interface AppUpdateStatusOptions {
 interface AppUpdateApplyOptions {
   json?: boolean;
   wait: boolean;
+  whenIdle?: boolean;
   yes?: boolean;
 }
 
@@ -108,6 +115,7 @@ async function collectMachineUpdates(
           host,
           providerStatus: await sdk.hosts.providerCliStatus({
             hostId: host.id,
+            refresh: true,
           }),
           statusError: null,
         };
@@ -195,6 +203,47 @@ function unsupportedAppUpdateMessage(status: SystemAppUpdateStatus): string {
   }
 }
 
+function threadCountLabel(count: number): string {
+  return `${String(count)} running thread${count === 1 ? "" : "s"}`;
+}
+
+function hasScheduledUpdate(status: SystemAppUpdateStatus): boolean {
+  return (status.scheduled ?? null) !== null;
+}
+
+function isWaitingForThreads(status: SystemAppUpdateStatus): boolean {
+  return hasScheduledUpdate(status) && status.activity.phase === "idle";
+}
+
+function printScheduledUpdate(status: SystemAppUpdateStatus): void {
+  console.log(describeScheduledUpdate(status));
+  console.log(
+    "Run bb updates app apply --yes to update now, or bb updates app cancel to skip this version.",
+  );
+}
+
+function describeScheduledUpdate(status: SystemAppUpdateStatus): string {
+  const available = status.available;
+  const target =
+    available === null
+      ? "the latest version"
+      : available.commit === null
+        ? available.version
+        : available.commit.slice(0, 10);
+  const count = status.runningThreadCount;
+  const requiredIdleMs = status.scheduled?.requiredIdleMs ?? 0;
+  if (requiredIdleMs >= 60_000) {
+    const minutes = Math.round(requiredIdleMs / 60_000);
+    const idle = `${String(minutes)} minute${minutes === 1 ? "" : "s"}`;
+    return count === 0
+      ? `bb will update to ${target} once no thread has run for ${idle}.`
+      : `bb will update to ${target} once no thread has run for ${idle} (${String(count)} running).`;
+  }
+  return count === 0
+    ? `All threads are idle; bb will update to ${target} shortly.`
+    : `bb will update to ${target} when all threads are idle (${String(count)} running).`;
+}
+
 function describeAppUpdateResult(result: SystemAppUpdateResult): string {
   const target = formatRevision(result.to);
   switch (result.outcome) {
@@ -221,24 +270,31 @@ function appRowFromStatus(args: {
   version: SystemVersionResponse;
 }): readonly [string, string, string] {
   const { appUpdate, version } = args;
-  if (appUpdate !== null && appUpdate.support.kind === "supported") {
+  if (
+    appUpdate !== null &&
+    (appUpdate.support.kind === "supported" ||
+      appUpdate.desktopUpdateSupported === true)
+  ) {
     const target = formatAvailableTarget(appUpdate);
     const current = formatRevision(appUpdate.current);
     const state =
       appUpdate.activity.phase !== "idle"
         ? `Updating to ${appUpdate.activity.targetVersion}`
-        : target === null
-          ? appUpdate.blocked?.reason === "fetch-failed"
-            ? `${UPDATE_STATE_PRESENTATION["latest-unknown"].label} (${appUpdate.blocked.message})`
+        : isWaitingForThreads(appUpdate)
+          ? `Scheduled (waiting for ${threadCountLabel(appUpdate.runningThreadCount)})`
+          : target === null
+            ? appUpdate.blocked?.reason === "fetch-failed"
+              ? `${UPDATE_STATE_PRESENTATION["latest-unknown"].label} (${appUpdate.blocked.message})`
+              : appUpdate.blocked !== null
+                ? `${UPDATE_STATE_PRESENTATION["update-manually"].label} (${appUpdate.blocked.message})`
+                : appUpdate.support.kind === "supported" &&
+                    appUpdate.support.mode === "npm" &&
+                    version.latestVersion === null
+                  ? UPDATE_STATE_PRESENTATION["latest-unknown"].label
+                  : UPDATE_STATE_PRESENTATION["up-to-date"].label
             : appUpdate.blocked !== null
-              ? `${UPDATE_STATE_PRESENTATION["update-manually"].label} (${appUpdate.blocked.message})`
-              : appUpdate.support.mode === "npm" &&
-                  version.latestVersion === null
-                ? UPDATE_STATE_PRESENTATION["latest-unknown"].label
-                : UPDATE_STATE_PRESENTATION["up-to-date"].label
-          : appUpdate.blocked !== null
-            ? `${UPDATE_STATE_PRESENTATION["update-available"].label} (blocked: ${appUpdate.blocked.message})`
-            : `${UPDATE_STATE_PRESENTATION["update-available"].label} (run: bb updates app apply)`;
+              ? `${UPDATE_STATE_PRESENTATION["update-available"].label} (blocked: ${appUpdate.blocked.message})`
+              : `${UPDATE_STATE_PRESENTATION["update-available"].label} (run: bb updates app apply)`;
     return [
       "bb-app",
       target === null ? current : `${current} -> ${target}`,
@@ -269,7 +325,10 @@ function appRowFromStatus(args: {
 
 function printAppUpdateStatus(status: SystemAppUpdateStatus): void {
   const current = formatRevision(status.current);
-  if (status.support.kind !== "supported") {
+  if (
+    status.support.kind !== "supported" &&
+    status.desktopUpdateSupported !== true
+  ) {
     console.log(`bb-app ${current}`);
     console.log(unsupportedAppUpdateMessage(status));
     return;
@@ -286,6 +345,9 @@ function printAppUpdateStatus(status: SystemAppUpdateStatus): void {
         : `bb-app ${current} is up to date.`
       : `bb-app ${current} -> ${target}`,
   );
+  if (status.available?.behindSince != null) {
+    console.log(`Behind origin/main since ${status.available.behindSince}`);
+  }
   if (status.activity.phase === "preparing") {
     console.log(
       `Updating to ${status.activity.targetVersion}: ${status.activity.step}`,
@@ -303,8 +365,15 @@ function printAppUpdateStatus(status: SystemAppUpdateStatus): void {
   if (hiddenCount > 0) {
     console.log(`  … ${String(hiddenCount)} more`);
   }
+  if (status.autoUpdate && status.availableSkipped) {
+    console.log(
+      "Skipped: automatic updates wait for a newer version. bb updates app apply still installs this one.",
+    );
+  }
   if (status.blocked !== null) {
     console.log(`Blocked: ${status.blocked.message}`);
+  } else if (isWaitingForThreads(status)) {
+    printScheduledUpdate(status);
   } else if (target !== null && status.activity.phase === "idle") {
     console.log("Run bb updates app apply to update and restart bb.");
   }
@@ -340,6 +409,7 @@ async function waitForAppUpdate(args: {
     if (result !== null && result.id !== args.previousResultId) {
       return status;
     }
+    if (isWaitingForThreads(status)) return status;
     if (status.activity.phase === "preparing") {
       report(`${status.activity.step}…`);
     } else if (status.activity.phase === "restarting") {
@@ -376,7 +446,11 @@ function registerAppUpdateCommands(
   app
     .command("apply")
     .description("Download the available bb update and restart bb into it")
-    .option("--yes", "Interrupt running threads without asking")
+    .option("--yes", "Update without asking about running threads")
+    .option(
+      "--when-idle",
+      "Update once no thread is running instead of interrupting running threads",
+    )
     .option(
       "--no-wait",
       "Return once the update starts instead of following it",
@@ -384,9 +458,19 @@ function registerAppUpdateCommands(
     .option("--json", "Print machine-readable JSON output")
     .action(
       action(async (opts: AppUpdateApplyOptions) => {
+        if (opts.whenIdle === true && opts.yes === true) {
+          throw new CliUsageError({
+            code: "invalid_value",
+            hint: null,
+            message: "Use either --when-idle or --yes, not both.",
+          });
+        }
         const sdk = createCliBbSdk(getUrl());
         const status = await sdk.system.appUpdate({ force: true });
-        if (status.support.kind !== "supported") {
+        if (
+          status.support.kind !== "supported" &&
+          status.desktopUpdateSupported !== true
+        ) {
           throw new CliExitError(unsupportedAppUpdateMessage(status), 1);
         }
         if (status.blocked !== null) {
@@ -399,21 +483,45 @@ function registerAppUpdateCommands(
           );
           return;
         }
-        let confirmInterruptingThreads = opts.yes === true;
-        if (status.runningThreadCount > 0 && !confirmInterruptingThreads) {
-          const count = status.runningThreadCount;
-          confirmInterruptingThreads = await confirmDestructiveAction(
-            `${String(count)} thread${count === 1 ? " is" : "s are"} running. Updating restarts bb and interrupts ${count === 1 ? "it" : "them"}. Continue?`,
-          );
-          if (!confirmInterruptingThreads) {
-            console.log("Update cancelled.");
+        const previousResultId = status.lastResult?.id ?? null;
+        let started: SystemAppUpdateStatus;
+        if (opts.whenIdle === true) {
+          started = await sdk.system.experimental_scheduleAppUpdate();
+          if (isWaitingForThreads(started)) {
+            if (outputJson(opts, started)) return;
+            printScheduledUpdate(started);
             return;
           }
+        } else {
+          let confirmInterruptingThreads = opts.yes === true;
+          if (status.runningThreadCount > 0 && !confirmInterruptingThreads) {
+            const count = status.runningThreadCount;
+            const { generalSettings } = await sdk.system.config();
+            const threadsResume = generalSettings.resumeThreadsAfterRestart;
+            const running = `${String(count)} thread${count === 1 ? " is" : "s are"} running.`;
+            const warning = threadsResume
+              ? `${running} Updating restarts bb, and ${count === 1 ? "it resumes" : "they resume"} after the update.`
+              : `${running} Updating restarts bb and interrupts ${count === 1 ? "it" : "them"}.`;
+            if (!process.stdin.isTTY || !process.stdout.isTTY) {
+              throw new CliExitError(
+                `${warning} Re-run with --when-idle to update once they finish, or --yes to ${threadsResume ? "update now" : "interrupt them"}.`,
+                1,
+              );
+            }
+            confirmInterruptingThreads = await confirmDestructiveAction(
+              `${warning} Continue?`,
+            );
+            if (!confirmInterruptingThreads) {
+              console.log(
+                "Update cancelled. Run bb updates app apply --when-idle to update once they finish.",
+              );
+              return;
+            }
+          }
+          started = await sdk.system.applyAppUpdate({
+            confirmInterruptingThreads,
+          });
         }
-        const previousResultId = status.lastResult?.id ?? null;
-        const started = await sdk.system.applyAppUpdate({
-          confirmInterruptingThreads,
-        });
         if (!opts.wait) {
           if (outputJson(opts, started)) return;
           console.log(
@@ -429,17 +537,78 @@ function registerAppUpdateCommands(
           previousResultId,
           sdk,
         });
-        const result = finished.lastResult;
-        if (outputJson(opts, finished)) {
-          if (result?.outcome !== "updated") process.exitCode = 1;
+        if (isWaitingForThreads(finished)) {
+          if (outputJson(opts, finished)) return;
+          printScheduledUpdate(finished);
           return;
         }
-        if (result === null) return;
-        if (result.outcome !== "updated") {
-          throw new CliExitError(describeAppUpdateResult(result), 1);
-        }
-        console.log(describeAppUpdateResult(result));
+        const result = finished.lastResult;
+        const summary =
+          result === null
+            ? "bb did not report an update result. Run bb updates app to check on it."
+            : describeAppUpdateResult(result);
+        reportCommandResult(
+          opts,
+          finished,
+          result?.outcome === "updated"
+            ? { text: [summary], failure: null }
+            : {
+                text: [],
+                failure: { message: summary, code: "error", hint: null },
+              },
+        );
       }),
+    );
+
+  app
+    .command("cancel")
+    .description("Skip a waiting update until a newer version appears")
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(async (opts: AppUpdateStatusOptions) => {
+        const sdk = createCliBbSdk(getUrl());
+        const before = await sdk.system.appUpdate();
+        const status = await sdk.system.experimental_cancelScheduledAppUpdate();
+        if (outputJson(opts, status)) return;
+        console.log(
+          hasScheduledUpdate(before)
+            ? "Skipped this version until a newer one appears."
+            : "No update is scheduled.",
+        );
+      }),
+    );
+
+  app
+    .command("auto [state]")
+    .description(
+      "Show whether bb updates itself automatically, or turn it on or off. `on` checks every hour and restarts bb into a new version once no thread has run for 15 minutes; `off` stops checking and drops a waiting update",
+    )
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(
+        async (state: string | undefined, opts: AppUpdateStatusOptions) => {
+          if (state !== undefined && state !== "on" && state !== "off") {
+            throw new CliUsageError({
+              code: "invalid_value",
+              hint: "Use bb updates app auto on or bb updates app auto off.",
+              message: `Expected "on" or "off", got "${state}".`,
+            });
+          }
+          const sdk = createCliBbSdk(getUrl());
+          const status =
+            state === undefined
+              ? await sdk.system.appUpdate()
+              : await sdk.system.experimental_setAppUpdateAuto({
+                  enabled: state === "on",
+                });
+          if (outputJson(opts, status)) return;
+          console.log(
+            status.autoUpdate
+              ? "Automatic updates are on: bb checks every hour and restarts into a new version once no thread has run for 15 minutes."
+              : "Automatic updates are off.",
+          );
+        },
+      ),
     );
 
   app
@@ -524,8 +693,16 @@ export function registerUpdatesCommands(
           selectUpdateHosts(hosts, opts.machine),
         );
         const targets = actionableTargets(entries);
+        const uncheckedMachines = entries.flatMap((entry) =>
+          entry.statusError === null
+            ? []
+            : [`${entry.host.name}: ${entry.statusError}`],
+        );
+        const uncheckedFailure =
+          uncheckedMachines.length === 0
+            ? null
+            : `Couldn't check ${uncheckedMachines.length} machine${uncheckedMachines.length === 1 ? "" : "s"} for updates.\n${uncheckedMachines.join("\n")}`;
         if (targets.length === 0) {
-          if (outputJson(opts, { results: [] })) return;
           const hasManualUpdates = entries.some(
             (entry) =>
               entry.providerStatus !== null &&
@@ -536,10 +713,26 @@ export function registerUpdatesCommands(
                   status.installAction === null,
               ),
           );
-          console.log(
-            hasManualUpdates
-              ? "No updates bb can apply. Run bb updates status for manual updates."
-              : "Everything is up to date.",
+          reportCommandResult(
+            opts,
+            { results: [] },
+            {
+              text: [
+                hasManualUpdates
+                  ? "No updates bb can apply. Run bb updates status for manual updates."
+                  : uncheckedFailure === null
+                    ? "Everything is up to date."
+                    : "No updates bb can apply on the machines it could check.",
+              ],
+              failure:
+                uncheckedFailure === null
+                  ? null
+                  : {
+                      message: uncheckedFailure,
+                      code: "updates_check_failed",
+                      hint: null,
+                    },
+            },
           );
           return;
         }
@@ -564,28 +757,19 @@ export function registerUpdatesCommands(
               provider: target.provider,
               actionKind,
             });
-            const completed = events.find(
-              (event) => event.type === "completed",
-            );
-            const errorEvent = events.find((event) => event.type === "error");
-            const success =
-              completed?.type === "completed" && completed.success;
+            const failure = providerCliInstallFailure(events);
             results.push({
               hostId: target.host.id,
               hostName: target.host.name,
               provider: target.provider,
-              success,
-              message: errorEvent?.type === "error" ? errorEvent.message : null,
+              success: failure === null,
+              message: failure,
             });
             if (!opts.json) {
               console.log(
-                success
+                failure === null
                   ? `${target.status.displayName} on ${target.host.name}: done`
-                  : `${target.status.displayName} on ${target.host.name}: failed${
-                      errorEvent?.type === "error"
-                        ? ` (${errorEvent.message})`
-                        : ""
-                    }`,
+                  : `${target.status.displayName} on ${target.host.name}: failed (${failure})`,
               );
             }
           } catch (error) {
@@ -605,13 +789,30 @@ export function registerUpdatesCommands(
             }
           }
         }
-        if (outputJson(opts, { results })) return;
         const failures = results.filter((result) => !result.success);
-        if (failures.length > 0) {
-          throw new Error(
-            `${failures.length} update${failures.length === 1 ? "" : "s"} failed.`,
-          );
-        }
+        const failureMessages = [
+          ...(failures.length === 0
+            ? []
+            : [
+                `${failures.length} update${failures.length === 1 ? "" : "s"} failed.`,
+              ]),
+          ...(uncheckedFailure === null ? [] : [uncheckedFailure]),
+        ];
+        reportCommandResult(
+          opts,
+          { results },
+          {
+            text: [],
+            failure:
+              failureMessages.length === 0
+                ? null
+                : {
+                    message: failureMessages.join("\n"),
+                    code: "updates_apply_failed",
+                    hint: null,
+                  },
+          },
+        );
       }),
     );
 }

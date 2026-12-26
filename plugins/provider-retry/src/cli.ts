@@ -1,11 +1,12 @@
+import type { RetryDiagnostic } from "../contract.js";
+import type { Cli, Client, Threads } from "@get-bb/plugin";
 import {
-  PluginCliError,
+  CliError,
   cliCommand,
   defineCli,
-  type BbPluginApi,
-  type PluginCliContext,
-  type PluginCliResult,
-} from "@get-bb/plugin-sdk";
+  type CliContext,
+  type CliResult,
+} from "@get-bb/plugin/server";
 import {
   findQueuedRetry,
   listQueuedRetries,
@@ -32,12 +33,12 @@ function textQueuedRetry(queued: QueuedRetry): string {
 
 function requiredThreadId(
   requested: string | undefined,
-  context: PluginCliContext,
-  command: "cancel" | "retry",
+  context: CliContext,
+  command: "cancel" | "retry" | "explain",
 ): string {
   const threadId = requested ?? context.threadId;
   if (threadId === undefined) {
-    throw new PluginCliError(
+    throw new CliError(
       `A thread id is required: bb provider-retry ${command} <thread-id>`,
       { code: "missing_thread_id", exitCode: 2 },
     );
@@ -46,33 +47,20 @@ function requiredThreadId(
 }
 
 async function act(
-  bb: BbPluginApi,
+  queue: Client<typeof Threads>["queue"],
   threadId: string,
   json: boolean,
   command: "cancel" | "retry",
-): Promise<PluginCliResult> {
-  const queued = await findQueuedRetry(bb, threadId);
+): Promise<CliResult> {
+  const queued = await findQueuedRetry(queue, threadId);
   if (queued === null) {
-    throw new PluginCliError(
-      `No pending provider retry exists for ${threadId}.`,
-      {
-        code: "no_pending_retry",
-        hint: "Run `bb provider-retry status` for the threads with a pending retry.",
-      },
-    );
-  }
-  if (command === "cancel") {
-    await bb.sdk.threads.queuedMessages.delete({
-      threadId: queued.threadId,
-      queuedMessageId: queued.id,
-    });
-  } else {
-    await bb.sdk.threads.queuedMessages.send({
-      threadId: queued.threadId,
-      queuedMessageId: queued.id,
-      mode: "auto",
+    throw new CliError(`No pending provider retry exists for ${threadId}.`, {
+      code: "no_pending_retry",
+      hint: "Run `bb provider-retry status` for the threads with a pending retry.",
     });
   }
+  if (command === "cancel") await queue.cancel(queued);
+  else await queue.send(queued);
   if (json) {
     return {
       exitCode: 0,
@@ -88,8 +76,12 @@ async function act(
   };
 }
 
-export function registerProviderRetryCli(bb: BbPluginApi): void {
-  bb.cli.register(
+export function registerProviderRetryCli(
+  cli: Client<typeof Cli>,
+  queue: Client<typeof Threads>["queue"],
+  getDecision: (threadId: string) => Promise<RetryDiagnostic | null>,
+): void {
+  cli.register(
     defineCli({
       name: "provider-retry",
       summary: "Manage pending automatic provider retries",
@@ -111,7 +103,7 @@ export function registerProviderRetryCli(bb: BbPluginApi): void {
             const threadId =
               input.positionals["thread-id"] ?? context.threadId ?? null;
             const queued = await listQueuedRetries(
-              bb,
+              queue,
               threadId === null ? undefined : threadId,
             );
             if (input.options.json) {
@@ -129,13 +121,41 @@ export function registerProviderRetryCli(bb: BbPluginApi): void {
             };
           },
         }),
+        explain: cliCommand({
+          summary: "Explain the last automatic retry decision for a thread",
+          positionals: [THREAD_ID_POSITIONAL],
+          options: { json: JSON_OPTION },
+          async run(input, context) {
+            const threadId = requiredThreadId(
+              input.positionals["thread-id"],
+              context,
+              "explain",
+            );
+            const diagnostic = await getDecision(threadId);
+            if (input.options.json)
+              return {
+                exitCode: 0,
+                stdout: `${JSON.stringify({ threadId, diagnostic }, null, 2)}\n`,
+              };
+            if (diagnostic === null)
+              return {
+                exitCode: 0,
+                stdout: `No automatic retry decision recorded for ${threadId}.\n`,
+              };
+            const { decision, availability } = diagnostic;
+            return {
+              exitCode: 0,
+              stdout: `${threadId}: ${decision.kind === "retry" ? `Scheduled for ${new Date(decision.sendAt).toISOString()}` : "Skipped"}: ${decision.reason}${availability.kind === "unavailable" ? ` (${availability.reason})` : ""}.\n`,
+            };
+          },
+        }),
         cancel: cliCommand({
           summary: "Cancel a pending automatic provider retry",
           positionals: [THREAD_ID_POSITIONAL],
           options: { json: JSON_OPTION },
           run: (input, context) =>
             act(
-              bb,
+              queue,
               requiredThreadId(
                 input.positionals["thread-id"],
                 context,
@@ -151,7 +171,7 @@ export function registerProviderRetryCli(bb: BbPluginApi): void {
           options: { json: JSON_OPTION },
           run: (input, context) =>
             act(
-              bb,
+              queue,
               requiredThreadId(
                 input.positionals["thread-id"],
                 context,

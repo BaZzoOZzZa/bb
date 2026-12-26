@@ -1,79 +1,137 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { migrations } from "./data.js";
+import {
+  Background,
+  Cli,
+  Files,
+  Hosts,
+  Projects,
+  Providers,
+  Server,
+  Storage,
+  System,
+  Threads,
+} from "@get-bb/plugin";
+import { definePlugin } from "@get-bb/plugin/server";
+import { ProviderRetry } from "bb-plugin-provider-retry/contract";
+import { listRunningAutomationRuns, migrations } from "./data.js";
 import { ingestLegacyImport } from "./legacy-import.js";
 import { pluginDataDirFromDb } from "./path.js";
-import { automationRpcContract, createRpcHandlers } from "./rpc.js";
+import { Automations, type AutomationChange } from "./contract.js";
 import {
-  closeAutomationRunForSettledThread,
-  disableAutomationsForDeletedThreadEvent,
   errorMessage,
   reconcileRunningAutomationRuns,
+  settleAutomationRunsForThread,
 } from "./run.js";
 import { registerAutomationCli } from "./cli.js";
+import { createScriptRunScope } from "./script-runner.js";
 import { createAutomationService } from "./service.js";
-import { sleep, sweepDueAutomations, SWEEP_INTERVAL_MS } from "./sweep.js";
+import { followRetryDecisions } from "./retry-handoff.js";
+import { sweepDueAutomations, SWEEP_INTERVAL_MS } from "./sweep.js";
 
-function resolveServerUrl(): string {
-  return process.env.BB_SERVER_URL?.trim() || "http://127.0.0.1:38886";
-}
-
-export default async function plugin(bb: BbPluginApi) {
-  const db = bb.storage.database();
-  bb.storage.migrate(db, migrations);
-  const pluginDataDir = pluginDataDirFromDb(db);
-  await ingestLegacyImport({ bb, db, pluginDataDir });
-
-  const service = createAutomationService({
-    bb,
-    db,
-    pluginDataDir,
-    serverUrl: resolveServerUrl(),
-  });
-
-  bb.rpc.register(automationRpcContract, createRpcHandlers(service));
-  registerAutomationCli({ bb, service });
-
-  bb.events.on("thread.idle", ({ thread }) => {
-    closeAutomationRunForSettledThread(bb, db, {
-      threadId: thread.id,
-      status: "idle",
+export default definePlugin({
+  inject: [
+    Background,
+    Cli,
+    Files,
+    Hosts,
+    Projects,
+    Providers,
+    Server,
+    Storage,
+    System,
+    Threads,
+  ],
+  optional: [ProviderRetry],
+  provides: [Automations],
+  async apply(ctx) {
+    const bb = {
+      pluginId: ctx.pluginId,
+      logger: ctx.log,
+      hosts: ctx.hosts,
+      threads: ctx.threads,
+      projects: ctx.projects,
+      server: ctx.server,
+      changed(event: AutomationChange) {
+        if (ctx.signal.aborted) return;
+        void provided.emit("changed", event).catch((error: unknown) => {
+          if (!ctx.signal.aborted)
+            ctx.log.warn(
+              "Could not publish automation change: " + errorMessage(error),
+            );
+        });
+      },
+    };
+    const readDecision = followRetryDecisions(ctx);
+    const db = ctx.storage.sqlite();
+    ctx.storage.migrate(db, migrations);
+    const pluginDataDir = pluginDataDirFromDb(db);
+    await ingestLegacyImport({
+      bb: { storage: ctx.storage, logger: ctx.log },
+      db,
+      pluginDataDir,
     });
-  });
-  bb.events.on("thread.failed", ({ thread, error }) => {
-    closeAutomationRunForSettledThread(bb, db, {
-      threadId: thread.id,
-      status: "failed",
-      error,
+    const scriptRuns = createScriptRunScope();
+    ctx.effect(() => () => scriptRuns.stop());
+
+    const service = createAutomationService({
+      system: ctx.system,
+      projects: ctx.projects,
+      providers: ctx.providers,
+      bb,
+      threads: ctx.threads,
+      db,
+      pluginDataDir,
+      scriptRuns,
     });
-  });
 
-  bb.events.on("thread.deleted", ({ thread }) => {
-    disableAutomationsForDeletedThreadEvent(bb, db, thread.id);
-  });
+    const provided = ctx.provide(Automations, {
+      ...service,
+      list: async (input) => service.list(input),
+      pause: async (input) => service.pause(input),
+      resume: async (input) => service.resume(input),
+      runs: async (input) => service.runs(input),
+    });
+    registerAutomationCli({
+      bb: ctx,
+      service,
+      providers: ctx.providers,
+      readScript: ({ hostId, path }) =>
+        (hostId === undefined
+          ? ctx.files.defaultHost()
+          : ctx.files.onHost(hostId)
+        ).read({ path }),
+    });
 
-  bb.background.service("automation-sweep", {
-    async start(signal) {
-      try {
-        await reconcileRunningAutomationRuns(bb, db);
-      } catch (error) {
-        bb.log.error(
-          `Automation startup reconciliation failed: ${errorMessage(error)}`,
-        );
-      }
+    ctx.on("threads/settled", (event) => {
+      settleAutomationRunsForThread(bb, db, event);
+    });
+
+    ctx.background.service("automation-sweep", async (run) => {
+      let uncheckedRuns: ReadonlySet<string> = new Set(
+        listRunningAutomationRuns(db).map((run) => run.id),
+      );
       let serverHostId: string | null = null;
-      while (!signal.aborted) {
+      while (!run.signal.aborted) {
         try {
-          serverHostId ??= (await bb.sdk.system.config()).primaryHostId;
+          if (uncheckedRuns.size > 0) {
+            uncheckedRuns = await reconcileRunningAutomationRuns(
+              bb,
+              db,
+              uncheckedRuns,
+            );
+          }
+          serverHostId ??= (await ctx.system.config()).primaryHostId;
           await sweepDueAutomations(bb, db, {
+            threads: ctx.threads,
+            readDecision,
             pluginDataDir,
-            serverUrl: resolveServerUrl(),
             serverHostId,
+            scriptRuns,
           });
         } catch (error) {
-          bb.log.error(`Automation sweep failed: ${errorMessage(error)}`);
+          ctx.log.error(`Automation sweep failed: ${errorMessage(error)}`);
         }
-        await sleep(SWEEP_INTERVAL_MS, signal);
+        await run.sleep(SWEEP_INTERVAL_MS);
       }
-    },
-  });
-}
+    });
+  },
+});

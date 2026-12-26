@@ -1,6 +1,8 @@
+import { realpath as resolveSymlinksPreservingDrive } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import type {
   DirectoryEntry,
   HostDaemonOnlineRpcResult,
@@ -16,15 +18,17 @@ import { userExecutableProcessOptions } from "../user-executable-env.js";
 import {
   finalizeListedFiles,
   finalizeListedPaths,
-  listWorkspacePaths,
+  listWorkspacePathCandidates,
+  throwIfPathSearchCancelled,
+  type ListedPath,
 } from "./file-list.js";
 import {
   readFileForTransport,
   readFileChunkForTransport,
   readFileFromGitRef,
-  readRootRelativeFileForTransport,
   type ReadFileContentForTransportResult,
 } from "./file-read.js";
+import { listFilesystemRoots } from "./filesystem-roots.js";
 import { resolveNonSymlinkDirectoryPath } from "./root-path.js";
 
 const SAFE_GIT_REF_REGEX = /^[A-Za-z0-9_./~^@-]+$/;
@@ -58,7 +62,9 @@ function assertAbsoluteHostDiskPathCommand(command: HostDiskPathCommand): void {
 
 export async function listHostFiles(
   command: CommandOf<"host.list_files">,
+  signal: AbortSignal,
 ): Promise<HostDaemonOnlineRpcResult<"host.list_files">> {
+  throwIfPathSearchCancelled(signal);
   if (!path.isAbsolute(command.path)) {
     throw new CommandDispatchError("invalid_path", "Path must be absolute");
   }
@@ -66,24 +72,33 @@ export async function listHostFiles(
   try {
     const realRootPath = await resolveNonSymlinkDirectoryPath({
       description: "Path",
-      path: command.path,
+      path: command.followRootSymlink
+        ? await fs.realpath(command.path)
+        : command.path,
     });
 
-    return finalizeListedFiles({
+    return await finalizeListedFiles({
       filePaths: (
-        await listWorkspacePaths({
-          root: realRootPath,
-          includeHidden: command.includeHidden,
-          excludeNames: command.excludeNames,
-          respectGitIgnore: command.respectGitIgnore,
-          includeFiles: true,
-          includeDirectories: false,
-        })
+        await listWorkspacePathCandidates(
+          {
+            root: realRootPath,
+            includeHidden: command.includeHidden,
+            excludeNames: command.excludeNames,
+            respectGitIgnore: command.respectGitIgnore,
+            includeFiles: true,
+            includeDirectories: false,
+            limit: command.limit,
+            ...(command.query ? { query: command.query } : {}),
+          },
+          signal,
+        )
       ).map((entry) => entry.path),
       limit: command.limit,
+      signal,
       ...(command.query ? { query: command.query } : {}),
     });
   } catch (error) {
+    throwIfPathSearchCancelled(signal);
     if (isFsErrorWithCode(error, "ENOENT")) {
       return { files: [], truncated: false };
     }
@@ -91,48 +106,75 @@ export async function listHostFiles(
   }
 }
 
-export async function listHostPaths(
-  command: CommandOf<"host.list_paths">,
-): Promise<HostDaemonOnlineRpcResult<"host.list_paths">> {
-  if (!path.isAbsolute(command.path)) {
-    throw new CommandDispatchError("invalid_path", "Path must be absolute");
-  }
+interface RootedListedPath extends ListedPath {
+  rootPath: string;
+}
 
+async function listHostRootPathCandidates(
+  command: CommandOf<"host.list_paths">,
+  rootPath: string,
+  signal: AbortSignal,
+): Promise<RootedListedPath[]> {
   try {
     const realRootPath = await resolveNonSymlinkDirectoryPath({
       description: "Path",
-      path: command.path,
+      path: command.followRootSymlink ? await fs.realpath(rootPath) : rootPath,
     });
-
-    return finalizeListedPaths({
-      paths: await listWorkspacePaths({
+    const candidates = await listWorkspacePathCandidates(
+      {
         root: realRootPath,
         includeFiles: command.includeFiles,
         includeDirectories: command.includeDirectories,
         includeHidden: command.includeHidden,
         excludeNames: command.excludeNames,
         respectGitIgnore: command.respectGitIgnore,
-      }),
-      limit: command.limit,
-      includeFiles: command.includeFiles,
-      includeDirectories: command.includeDirectories,
-      ...(command.query ? { query: command.query } : {}),
-    });
+        limit: command.limit,
+        ...(command.query ? { query: command.query } : {}),
+      },
+      signal,
+    );
+    return candidates.map((candidate) => ({ ...candidate, rootPath }));
   } catch (error) {
-    if (isFsErrorWithCode(error, "ENOENT")) {
-      return { paths: [], truncated: false };
-    }
+    throwIfPathSearchCancelled(signal);
+    if (isFsErrorWithCode(error, "ENOENT")) return [];
     throw error;
   }
 }
 
+export async function listHostPaths(
+  command: CommandOf<"host.list_paths">,
+  signal: AbortSignal,
+): Promise<HostDaemonOnlineRpcResult<"host.list_paths">> {
+  throwIfPathSearchCancelled(signal);
+  if (!command.rootPaths.every((rootPath) => path.isAbsolute(rootPath))) {
+    throw new CommandDispatchError("invalid_path", "Path must be absolute");
+  }
+  const candidatesByRoot = await Promise.all(
+    command.rootPaths.map((rootPath) =>
+      listHostRootPathCandidates(command, rootPath, signal),
+    ),
+  );
+  return finalizeListedPaths({
+    paths: candidatesByRoot.flat(),
+    limit: command.limit,
+    includeFiles: command.includeFiles,
+    includeDirectories: command.includeDirectories,
+    signal,
+    ...(command.query ? { query: command.query } : {}),
+  });
+}
+
+const DIRECTORY_NAME_COLLATOR = new Intl.Collator(undefined, {
+  sensitivity: "base",
+});
 const DIRECTORY_BROWSE_SKIP_NAMES = new Set(["node_modules"]);
+const resolveBrowsedDirectory = promisify(resolveSymlinksPreservingDrive);
 
 function compareDirectoryEntries(a: DirectoryEntry, b: DirectoryEntry): number {
   if (a.kind !== b.kind) {
     return a.kind === "directory" ? -1 : 1;
   }
-  return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+  return DIRECTORY_NAME_COLLATOR.compare(a.name, b.name);
 }
 
 export async function browseHostDirectory(
@@ -150,7 +192,7 @@ export async function browseHostDirectory(
       `Path "${requestedPath}" is not a directory`,
     );
   }
-  const directory = await fs.realpath(requestedPath);
+  const directory = await resolveBrowsedDirectory(requestedPath);
 
   const dirents = await fs.readdir(directory, { withFileTypes: true });
   const entries: DirectoryEntry[] = [];
@@ -184,6 +226,7 @@ export async function browseHostDirectory(
     directory,
     parent: parent === directory ? null : parent,
     entries,
+    roots: await listFilesystemRoots(),
   };
 }
 
@@ -236,6 +279,7 @@ export async function readHostFile(
     ...(command.ifNoneMatch !== undefined
       ? { ifNoneMatch: command.ifNoneMatch }
       : {}),
+    followRootSymlink: command.followRootSymlink,
     resolvedPath: command.path,
     resultPath: command.path,
     ...(command.rootPath !== undefined ? { rootPath: command.rootPath } : {}),
@@ -247,22 +291,14 @@ export async function readHostFileChunk(
 ): Promise<HostDaemonOnlineRpcResult<"host.read_file_chunk">> {
   assertAbsoluteHostDiskPathCommand(command);
   return readFileChunkForTransport({
+    followRootSymlink: false,
     resolvedPath: command.path,
     resultPath: command.path,
     rootPath: command.rootPath,
     offset: command.offset,
     length: command.length,
     revision: command.revision,
-  });
-}
-
-export async function readHostRelativeFile(
-  command: CommandOf<"host.read_file_relative">,
-): Promise<HostDaemonOnlineRpcResult<"host.read_file_relative">> {
-  return readRootRelativeFileForTransport({
-    rootPath: command.rootPath,
-    relativePath: command.path,
-    dotfiles: command.dotfiles,
+    knownRevisions: command.knownRevisions,
   });
 }
 

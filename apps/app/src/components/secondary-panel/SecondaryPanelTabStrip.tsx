@@ -41,17 +41,19 @@ import { useIsCompactViewport } from "@bb/shared-ui/hooks/use-compact-viewport";
 import {
   OverflowFade,
   type OverflowFadeTone,
-} from "@/components/ui/overflow-fade";
+} from "@bb/shared-ui/overflow-fade";
 import { TabPill } from "@/components/ui/tab-pill";
-import { useDragClickSuppression } from "@/components/ui/use-drag-click-suppression";
+import { useDragClickSuppression } from "@bb/shared-ui/use-drag-click-suppression";
+import { observeSharedResize } from "@bb/shared-ui/lib/shared-resize-observer";
 import { cn } from "@bb/shared-ui/lib/utils";
 import {
   MACOS_APP_REGION_NO_DRAG_CLASS,
   MACOS_WINDOW_NO_DRAG_CLASS,
 } from "@/lib/bb-desktop";
-import type {
-  SecondaryPanelRenderableTab,
-  SecondaryPanelTabReorderHandler,
+import {
+  PANEL_TAB_DRAG_DISTANCE_PX,
+  type SecondaryPanelRenderableTab,
+  type SecondaryPanelTabReorderHandler,
 } from "./secondaryPanelTab";
 
 const CHEVRON_SCROLL_STEP_PX = 140;
@@ -146,6 +148,7 @@ export function SecondaryPanelTabStrip({
     INITIAL_OVERFLOW_STATE,
   );
   const maxScrollLeftRef = useRef(0);
+  const stripWidthRef = useRef(0);
   const hasOverflowRef = useRef(false);
   const scrollFrameRef = useRef<number | null>(null);
   const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
@@ -156,7 +159,7 @@ export function SecondaryPanelTabStrip({
   } = useDragClickSuppression();
   const dragDisabled = tabs.length < 2;
   const mouseSensor = useSensor(MouseSensor, {
-    activationConstraint: { distance: 4 },
+    activationConstraint: { distance: { x: PANEL_TAB_DRAG_DISTANCE_PX } },
   });
   const touchSensor = useSensor(
     isPanelOpen && !dragDisabled ? TouchSensor : InertTouchSensor,
@@ -190,6 +193,13 @@ export function SecondaryPanelTabStrip({
     );
   }, []);
 
+  const revealActiveTab = useCallback(() => {
+    activeTabRef.current?.scrollIntoView({
+      inline: "nearest",
+      block: "nearest",
+    });
+  }, []);
+
   const measureCapacity = useCallback(() => {
     const strip = stripRef.current;
     const viewport = viewportRef.current;
@@ -197,14 +207,22 @@ export function SecondaryPanelTabStrip({
     if (strip === null || viewport === null || content === null) {
       return;
     }
-    const hasOverflow =
-      content.scrollWidth > strip.clientWidth + EDGE_EPSILON_PX;
+    const stripWidth = strip.clientWidth;
+    const hasOverflow = content.scrollWidth > stripWidth + EDGE_EPSILON_PX;
+    if (
+      hasOverflow &&
+      hasOverflowRef.current &&
+      stripWidth < stripWidthRef.current
+    ) {
+      revealActiveTab();
+    }
+    stripWidthRef.current = stripWidth;
     hasOverflowRef.current = hasOverflow;
     maxScrollLeftRef.current = hasOverflow
       ? Math.max(0, viewport.scrollWidth - viewport.clientWidth)
       : 0;
     applyEdgeFlags();
-  }, [applyEdgeFlags]);
+  }, [applyEdgeFlags, revealActiveTab]);
 
   useEffect(() => {
     const viewport = viewportRef.current;
@@ -221,17 +239,15 @@ export function SecondaryPanelTabStrip({
       });
     };
     viewport.addEventListener("scroll", handleScroll, { passive: true });
-    const resizeObserver = new ResizeObserver(measureCapacity);
-    if (stripRef.current !== null) {
-      resizeObserver.observe(stripRef.current);
-    }
-    resizeObserver.observe(viewport);
-    if (contentRef.current !== null) {
-      resizeObserver.observe(contentRef.current);
-    }
+    const unobserve = observeSharedResize(
+      [stripRef.current, viewport, contentRef.current].filter(
+        (target) => target !== null,
+      ),
+      { read: () => undefined, write: measureCapacity },
+    );
     return () => {
       viewport.removeEventListener("scroll", handleScroll);
-      resizeObserver.disconnect();
+      unobserve();
       if (scrollFrameRef.current !== null) {
         window.cancelAnimationFrame(scrollFrameRef.current);
         scrollFrameRef.current = null;
@@ -248,12 +264,8 @@ export function SecondaryPanelTabStrip({
   }, [measureCapacity]);
 
   useLayoutEffect(() => {
-    const activeTabElement = activeTabRef.current;
-    if (activeTabElement === null) {
-      return;
-    }
-    activeTabElement.scrollIntoView({ inline: "nearest", block: "nearest" });
-  }, [activeTabId, overflow.hasOverflow]);
+    revealActiveTab();
+  }, [activeTabId, overflow.hasOverflow, revealActiveTab]);
 
   useLayoutEffect(() => {
     const focusedElement = document.activeElement;
@@ -474,7 +486,7 @@ export function SecondaryPanelTabStrip({
           ref={viewportRef}
           onClickCapture={handleClickCapture}
           className={cn(
-            "no-scrollbar min-w-0 overflow-x-auto overflow-y-hidden",
+            "no-scrollbar min-w-0 scroll-px-6 overflow-x-auto overflow-y-hidden",
             usesDesktopChrome && MACOS_APP_REGION_NO_DRAG_CLASS,
           )}
         >
@@ -651,7 +663,8 @@ function PanelTab({
       enlargeCloseTargetOnCoarsePointer={
         tab.tab.kind === "workspace-file-preview" ||
         tab.tab.kind === "host-file-preview" ||
-        tab.tab.kind === "thread-storage-file-preview"
+        tab.tab.kind === "thread-storage-file-preview" ||
+        tab.tab.kind === "attachment-file-preview"
       }
       closeAction={
         tab.isPinned

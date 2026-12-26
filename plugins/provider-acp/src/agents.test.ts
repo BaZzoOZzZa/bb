@@ -1,12 +1,16 @@
+import { existsSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { z } from "zod";
 import {
   customAcpAgentDefinition,
   formatCustomAcpProviderId,
   parseCustomAcpAgents,
+  type AcpAgentDefinition,
   type CustomAcpAgent,
 } from "./agents.js";
 import { acpProviderDeclaration } from "./declaration.js";
 import { KNOWN_ACP_AGENTS, RESERVED_ACP_PROVIDER_IDS } from "./known-agents.js";
+import { REGISTRY_ICON_AGENT_IDS } from "./registry-icons.js";
 import { experimental_acpLaunchSpecSchema } from "@get-bb/plugin-sdk/provider-bridge/acp";
 
 const reserved = RESERVED_ACP_PROVIDER_IDS;
@@ -35,7 +39,7 @@ describe("parseCustomAcpAgents", () => {
     const parsed = parseCustomAcpAgents({
       entries: [
         { id: "Bad Slug", displayName: "x", command: "x" },
-        { id: "cursor", displayName: "Mine", command: "mine" },
+        { id: "grok", displayName: "Mine", command: "mine" },
         { id: "amp", displayName: "Amp", command: "amp" },
         { id: "amp", displayName: "Amp again", command: "amp" },
       ],
@@ -45,7 +49,7 @@ describe("parseCustomAcpAgents", () => {
     expect(parsed.agents.map((agent) => agent.id)).toEqual(["amp"]);
     expect(parsed.problems).toHaveLength(3);
     expect(parsed.problems[1]).toContain(
-      'resolves to built-in provider "acp-cursor"',
+      'resolves to built-in provider "acp-grok"',
     );
     expect(parsed.problems[2]).toContain("configured more than once");
   });
@@ -111,8 +115,8 @@ describe("parseCustomAcpAgents", () => {
   it.each([
     ["an absolute skill root", { nativeSkillRoots: { user: ["/etc/skills"] } }],
     [
-      "a level outside bb's ladder",
-      { reasoningCli: { flag: "-e", supportedLevels: ["turbo"] } },
+      "an empty level id",
+      { reasoningCli: { flag: "-e", supportedLevels: [""] } },
     ],
     [
       "a default level it does not support",
@@ -133,6 +137,37 @@ describe("parseCustomAcpAgents", () => {
 
     expect(parsed.agents).toEqual([]);
     expect(parsed.problems).toHaveLength(1);
+  });
+});
+
+describe("custom agent icons", () => {
+  it("ships and declares an icon file for every registry agent it names", () => {
+    const manifest = z
+      .object({
+        bb: z.object({
+          branding: z.object({
+            experimental_icons: z.record(z.string(), z.string()),
+          }),
+        }),
+      })
+      .parse(
+        JSON.parse(
+          readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+        ),
+      );
+    const declared = manifest.bb.branding.experimental_icons;
+    for (const agentId of REGISTRY_ICON_AGENT_IDS) {
+      const path = declared[`registry-${agentId}`];
+      expect(path).toBe(`./icons/registry-${agentId}.svg`);
+      expect(
+        existsSync(
+          new URL(`../icons/registry-${agentId}.svg`, import.meta.url),
+        ),
+      ).toBe(true);
+    }
+    expect(
+      Object.keys(declared).filter((name) => name.startsWith("registry-")),
+    ).toHaveLength(REGISTRY_ICON_AGENT_IDS.length);
   });
 });
 
@@ -167,6 +202,37 @@ describe("customAcpAgentDefinition", () => {
     expect(definition.supportsManualCompaction).toBe(true);
     expect(definition.fork).toBe("none");
   });
+
+  it("gives a registry agent launched with npx its dialect from the registry id", () => {
+    const definitionOf = (entry: Record<string, unknown>) => {
+      const [agent] = parseCustomAcpAgents({
+        entries: [entry],
+        reservedProviderIds: reserved,
+      }).agents;
+      if (agent === undefined) throw new Error("expected the agent to parse");
+      return customAcpAgentDefinition(agent);
+    };
+
+    expect(
+      definitionOf({
+        id: "grok-build",
+        displayName: "Grok Build",
+        command: "npx",
+        args: ["-y", "@xai-official/grok@1.0.107", "agent", "stdio"],
+      }).dialect,
+    ).toBe("grok");
+    expect(
+      definitionOf({
+        id: "grok-build",
+        displayName: "Grok Build",
+        command: "npx",
+        dialect: "acp",
+      }).dialect,
+    ).toBe("acp");
+    expect(
+      definitionOf({ id: "amp", displayName: "Amp", command: "amp" }).dialect,
+    ).toBeUndefined();
+  });
 });
 
 describe("custom agents that report usage", () => {
@@ -179,53 +245,64 @@ describe("custom agents that report usage", () => {
     return agent;
   };
 
-  it("declares the usage capability when the entry asks for it", () => {
-    const agent = parse({
-      id: "cursor-pooled",
-      displayName: "Cursor (pooled)",
-      command: "cursor-route",
-      args: ["acp"],
-      dialect: "cursor",
-      providerUsage: true,
+  it("exposes quota collection for the detected Antigravity CLI and custom wrappers", () => {
+    const known = KNOWN_ACP_AGENTS.find(
+      (agent) => agent.id === "acp-antigravity",
+    )!;
+    expect(acpProviderDeclaration(known)).toMatchObject({
+      maintenance: { usage: true, installation: false },
+      visibility: "installed",
+      bridgeOptions: {
+        acpDialect: "antigravity",
+        acpLaunchSpec: { command: "agy", args: ["acp"] },
+      },
     });
-
-    expect(customAcpAgentDefinition(agent).providerUsage).toBe(true);
-    expect(
-      acpProviderDeclaration(customAcpAgentDefinition(agent)).maintenance?.usage,
-    ).toBe(true);
+    const custom = customAcpAgentDefinition(
+      parse({
+        id: "antigravity",
+        displayName: "Antigravity",
+        command: "/custom/agy",
+        args: ["acp"],
+        dialect: "antigravity",
+        providerUsage: true,
+      }),
+      known,
+    );
+    expect(acpProviderDeclaration(custom)).toMatchObject({
+      maintenance: { usage: true },
+      bridgeOptions: {
+        acpDialect: "antigravity",
+        acpLaunchSpec: { command: "/custom/agy" },
+      },
+    });
   });
 
-  it("stays out of the usage surface by default", () => {
-    const agent = parse({
-      id: "amp-plain",
-      displayName: "Amp",
-      command: "amp",
-      args: ["acp"],
-    });
+  it("reads an opencode agent's models and modes per workspace and any other agent's once per machine", () => {
+    const scopeOf = (agent: AcpAgentDefinition) =>
+      acpProviderDeclaration(agent).models?.scope;
+    const custom = (dialect: string | undefined) =>
+      customAcpAgentDefinition(
+        parse({
+          id: "routed",
+          displayName: "Routed",
+          command: "routed",
+          args: ["acp"],
+          ...(dialect === undefined ? {} : { dialect }),
+        }),
+      );
 
-    expect(customAcpAgentDefinition(agent).providerUsage).toBeUndefined();
     expect(
-      acpProviderDeclaration(customAcpAgentDefinition(agent)).maintenance?.usage,
-    ).toBe(false);
+      KNOWN_ACP_AGENTS.filter((agent) => scopeOf(agent) === "workspace").map(
+        (agent) => agent.id,
+      ),
+    ).toEqual(["acp-opencode"]);
+    expect(scopeOf(custom("opencode"))).toBe("workspace");
+    expect(scopeOf(custom("grok"))).toBe("host");
+    expect(scopeOf(custom(undefined))).toBe("host");
   });
 });
 
 describe("acpProviderDeclaration", () => {
-  it("declares no skill roots for an agent that names none", () => {
-    for (const agent of KNOWN_ACP_AGENTS) {
-      if (agent.launch.nativeSkillRoots !== undefined) continue;
-      expect(
-        acpProviderDeclaration(agent).experimental_nativeSkillRoots,
-      ).toBeUndefined();
-    }
-  });
-
-  it("groups every agent under the acp family instead of an id prefix", () => {
-    for (const agent of KNOWN_ACP_AGENTS) {
-      expect(acpProviderDeclaration(agent).family).toBe("acp");
-    }
-  });
-
   it("declares each known agent's own fork support and dialect", () => {
     const byId = new Map(
       KNOWN_ACP_AGENTS.map((agent) => [
@@ -234,33 +311,11 @@ describe("acpProviderDeclaration", () => {
       ]),
     );
 
-    expect(byId.get("acp-cursor")?.capabilities.fork).toBe("none");
     expect(byId.get("acp-grok")?.capabilities.fork).toBe("none");
     expect(byId.get("acp-opencode")?.capabilities.fork).toBe("tip");
-    expect(byId.get("acp-cursor")?.experimental_bridgeOptions).toMatchObject({
-      acpDialect: "cursor",
-      parameterizedModelPicker: true,
-      primaryModels: [
-        "default",
-        "grok-4.6",
-        "gpt-5.6-sol",
-        "claude-opus-5",
-        "claude-fable-5",
-        "composer-2.5",
-      ],
-      reasoningProbePriorityModelIds: ["grok-4.6", "grok-4.5"],
-      acpLaunchSpec: {
-        command: "cursor-agent",
-        args: ["acp"],
-        modelCli: {
-          listArgs: ["--list-models"],
-          primaryModels: [],
-        },
-      },
-    });
-    expect(byId.get("acp-grok")?.experimental_bridgeOptions).toMatchObject({
+    expect(byId.get("acp-antigravity")?.capabilities.fork).toBe("tip");
+    expect(byId.get("acp-grok")?.bridgeOptions).toMatchObject({
       acpDialect: "grok",
-      reasoningProbePriorityModelIds: ["grok-4.6", "grok-4.5"],
       acpLaunchSpec: {
         command: "grok",
         args: ["agent", "stdio"],
@@ -271,12 +326,12 @@ describe("acpProviderDeclaration", () => {
       },
     });
     expect(
-      byId.get("acp-grok")?.experimental_bridgeOptions?.["acpLaunchSpec"],
+      byId.get("acp-grok")?.bridgeOptions?.["acpLaunchSpec"],
     ).not.toHaveProperty("modelCli");
     expect(
-      byId.get("acp-grok")?.experimental_bridgeOptions?.["acpLaunchSpec"],
+      byId.get("acp-grok")?.bridgeOptions?.["acpLaunchSpec"],
     ).not.toHaveProperty("reasoningCli");
-    expect(byId.get("acp-opencode")?.experimental_bridgeOptions).toMatchObject({
+    expect(byId.get("acp-opencode")?.bridgeOptions).toMatchObject({
       acpDialect: "opencode",
     });
     expect(byId.get("acp-opencode")?.maintenance).toEqual({
@@ -287,54 +342,8 @@ describe("acpProviderDeclaration", () => {
     expect(
       byId.get("acp-opencode")?.capabilities.supportsManualCompaction,
     ).toBe(true);
-    expect(byId.get("acp-cursor")?.capabilities.supportsManualCompaction).toBe(
+    expect(byId.get("acp-fx")?.capabilities.supportsManualCompaction).toBe(
       false,
     );
-  });
-
-  it("keeps each agent's own reasoning ladder and installed-only visibility", () => {
-    const grok = acpProviderDeclaration(
-      KNOWN_ACP_AGENTS.find((agent) => agent.id === "acp-grok")!,
-    );
-    expect(grok.capabilities.reasoningLevels).toEqual([
-      "low",
-      "medium",
-      "high",
-      "xhigh",
-      "max",
-    ]);
-    expect(grok.experimental_visibility).toBe("installed");
-
-    const cursor = acpProviderDeclaration(
-      KNOWN_ACP_AGENTS.find((agent) => agent.id === "acp-cursor")!,
-    );
-    expect(cursor.capabilities.reasoningLevels).toEqual([
-      "low",
-      "medium",
-      "high",
-      "xhigh",
-      "max",
-    ]);
-    expect(cursor.experimental_visibility).toBeUndefined();
-    expect(cursor.maintenance?.usage).toBe(true);
-    expect(cursor.maintenance?.installation).toBe(true);
-  });
-
-  it("gives a configured agent honest copy when it names no sign-in command", () => {
-    const declaration = acpProviderDeclaration(
-      customAcpAgentDefinition({
-        id: "amp",
-        displayName: "Amp",
-        command: "amp",
-        args: [],
-        env: {},
-        supportsManualCompaction: false,
-      }),
-    );
-
-    expect(declaration.strings?.signInHint).toBe(
-      "Sign in to Amp on the machine, then reload.",
-    );
-    expect(declaration.maintenance?.usage).toBe(false);
   });
 });

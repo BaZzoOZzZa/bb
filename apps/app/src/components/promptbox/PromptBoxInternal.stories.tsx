@@ -1,31 +1,49 @@
-import { useState } from "react";
+import "../../../.ladle/composer-plugin";
+import { useState, type ReactNode } from "react";
 import type { PromptMentionResource, PromptTextMention } from "@bb/domain";
 import type { UploadedPromptAttachment } from "@bb/server-contract";
+import { CompactBeforeSendChip } from "@/components/promptbox/CompactBeforeSendChip";
 import { ExecutionControls } from "@/components/promptbox/ExecutionControls";
 import type {
   PromptMentionSuggestion,
   ProviderCommandSuggestion,
 } from "@bb/client-core";
 import {
-  PromptBoxInternal,
   type HistoryConfig,
   type PromptBoxAction,
   type PromptBoxSubmissionConfig,
   type PromptVoiceConfig,
-} from "@/components/promptbox/PromptBoxInternal";
+} from "@/components/promptbox/ComposerBox";
+import { ControlledComposerBox } from "@/test/fixtures/controlled-composer-box";
 import { StoryCard, StoryRow } from "../../../.ladle/story-card";
 import {
   makeAttachmentsConfig as makeAttachments,
   makeExecutionControlsProps,
   makeTypeaheadConfig as makeTypeahead,
 } from "../../../.ladle/story-fixtures";
+import {
+  composerMentionGroupsFromOrdered,
+  groupCommandSuggestions,
+  orderCommandSuggestions,
+} from "@bb/client-core";
 import { orderPromptMentionSuggestions } from "@/hooks/promptMentionCandidates";
+import type { ExperimentalComposerCommandSearch } from "@get-bb/plugin-sdk";
+import { StoryComposerSearchProvider } from "../../../.ladle/composer-search-story";
 
 export default {
   title: "promptbox/Prompt Box Internal",
 };
 
 const noop = () => {};
+
+const IDLE_STORY_COMMAND_SEARCH: Omit<
+  ExperimentalComposerCommandSearch,
+  "search"
+> = {
+  status: "idle",
+  refreshing: false,
+  groups: [],
+};
 
 const mockExecution = makeExecutionControlsProps();
 const promptActions: readonly PromptBoxAction[] = [
@@ -44,12 +62,18 @@ const promptActions: readonly PromptBoxAction[] = [
 
 const idleVoice: PromptVoiceConfig = {
   state: "idle",
+  delivery: "insert",
   microphoneWarning: null,
   isSupported: true,
   stream: null,
+  levels: null,
+  failedRecordings: [],
   start: noop,
   stop: noop,
   send: noop,
+  retry: noop,
+  discard: noop,
+  download: noop,
   cancel: noop,
 };
 
@@ -97,7 +121,6 @@ const historyEntries = [
 ];
 
 const baseHistory: HistoryConfig = {
-  currentDraft: { text: "", mentions: [], attachments: [] },
   entries: historyEntries,
   onSelectEntry: noop,
 };
@@ -168,7 +191,7 @@ const liveMentionThreads: PromptMentionSuggestion[] = [
 ];
 
 const liveMentionPaths: PromptMentionSuggestion[] = [
-  workspaceFile("apps/app/src/components/promptbox/PromptBoxInternal.tsx"),
+  workspaceFile("plugins/composer/src/PromptBoxInternal.tsx"),
   workspaceFile("apps/app/src/components/promptbox/FollowUpPromptBox.tsx"),
   workspaceFile("apps/app/src/components/promptbox/NewThreadPromptBox.tsx"),
   workspaceFile("apps/app/src/hooks/usePromptMentions.ts"),
@@ -184,6 +207,7 @@ const liveCommandSuggestions: ProviderCommandSuggestion[] = [
     origin: "user",
     description: "Run a hardening review for Moss persistence paths",
     argumentHint: "[branch | staged] [base=<ref>]",
+    submitOnSelect: false,
   },
   {
     kind: "command",
@@ -192,6 +216,7 @@ const liveCommandSuggestions: ProviderCommandSuggestion[] = [
     origin: "user",
     description: "Debug failing GitHub Actions checks",
     argumentHint: null,
+    submitOnSelect: false,
   },
   {
     kind: "command",
@@ -200,6 +225,7 @@ const liveCommandSuggestions: ProviderCommandSuggestion[] = [
     origin: "user",
     description: "Open and inspect local web targets",
     argumentHint: null,
+    submitOnSelect: false,
   },
   {
     kind: "command",
@@ -208,6 +234,7 @@ const liveCommandSuggestions: ProviderCommandSuggestion[] = [
     origin: "project",
     description: "Create or update a project component",
     argumentHint: "$ARGUMENTS",
+    submitOnSelect: false,
   },
   {
     kind: "command",
@@ -216,6 +243,7 @@ const liveCommandSuggestions: ProviderCommandSuggestion[] = [
     origin: "user",
     description: "Review local changes",
     argumentHint: "[target]",
+    submitOnSelect: false,
   },
 ];
 
@@ -327,7 +355,8 @@ function PromptBoxStoryInstance({
     fixture.mentions,
   );
   return (
-    <PromptBoxInternal
+    <ControlledComposerBox
+      surface="thread"
       value={value}
       mentionRanges={mentionRanges}
       onChange={onChange}
@@ -339,7 +368,7 @@ function PromptBoxStoryInstance({
       history={baseHistory}
       submission={makeSubmission()}
       voice={idleVoice}
-      footerStart={<ExecutionControls {...mockExecution} />}
+      executionControls={<ExecutionControls {...mockExecution} />}
     />
   );
 }
@@ -614,7 +643,8 @@ const planGoalCommandPillsFixture = buildPromptPillsFixture(
 function DefaultRow() {
   const { value, mentionRanges, onChange } = useControlledValue("");
   return (
-    <PromptBoxInternal
+    <ControlledComposerBox
+      surface="thread"
       value={value}
       mentionRanges={mentionRanges}
       onChange={onChange}
@@ -625,7 +655,7 @@ function DefaultRow() {
       history={baseHistory}
       submission={makeSubmission()}
       voice={idleVoice}
-      footerStart={<ExecutionControls {...mockExecution} />}
+      executionControls={<ExecutionControls {...mockExecution} />}
     />
   );
 }
@@ -635,18 +665,19 @@ function WithAttachmentsRow() {
     "Take a look at this screenshot and the diff.",
   );
   return (
-    <PromptBoxInternal
+    <ControlledComposerBox
+      surface="thread"
       value={value}
       mentionRanges={mentionRanges}
       onChange={onChange}
       onSubmit={noop}
       typeahead={makeTypeahead()}
       mentionMenuPlacement="bottom"
-      attachments={makeAttachments({ items: mockAttachments })}
+      attachments={{ ...makeAttachments(), items: mockAttachments }}
       history={baseHistory}
       submission={makeSubmission()}
       voice={idleVoice}
-      footerStart={<ExecutionControls {...mockExecution} />}
+      executionControls={<ExecutionControls {...mockExecution} />}
     />
   );
 }
@@ -656,7 +687,8 @@ function WithBlockquoteRow() {
     "> First we backfill the new column with a default value at the server\n> boundary, then flip reads once every row is populated.\nWhich phase is safe to deploy on a Friday?",
   );
   return (
-    <PromptBoxInternal
+    <ControlledComposerBox
+      surface="thread"
       value={value}
       mentionRanges={mentionRanges}
       onChange={onChange}
@@ -667,7 +699,7 @@ function WithBlockquoteRow() {
       history={baseHistory}
       submission={makeSubmission()}
       voice={idleVoice}
-      footerStart={<ExecutionControls {...mockExecution} />}
+      executionControls={<ExecutionControls {...mockExecution} />}
     />
   );
 }
@@ -698,7 +730,8 @@ function WithMentionsRow() {
     }),
   ]);
   return (
-    <PromptBoxInternal
+    <ControlledComposerBox
+      surface="thread"
       value={value}
       mentionRanges={mentionRanges}
       onChange={onChange}
@@ -709,7 +742,7 @@ function WithMentionsRow() {
       history={baseHistory}
       submission={makeSubmission()}
       voice={idleVoice}
-      footerStart={<ExecutionControls {...mockExecution} />}
+      executionControls={<ExecutionControls {...mockExecution} />}
     />
   );
 }
@@ -733,7 +766,8 @@ function WithSkillPillRow() {
     }),
   ]);
   return (
-    <PromptBoxInternal
+    <ControlledComposerBox
+      surface="thread"
       value={value}
       mentionRanges={mentionRanges}
       onChange={onChange}
@@ -744,50 +778,50 @@ function WithSkillPillRow() {
       history={baseHistory}
       submission={makeSubmission()}
       voice={idleVoice}
-      footerStart={<ExecutionControls {...mockExecution} />}
+      executionControls={<ExecutionControls {...mockExecution} />}
     />
   );
 }
 
 function WithLiveSkillsRow() {
   const { value, mentionRanges, onChange } = useControlledValue("");
-  const [query, setQuery] = useState<string | null>(null);
-  const suggestions =
-    query === null ? [] : filterLiveCommands(query).slice(0, 4);
   return (
-    <PromptBoxInternal
-      value={value}
-      mentionRanges={mentionRanges}
-      onChange={onChange}
-      onSubmit={noop}
-      placeholder="Type / to insert a skill or command"
-      typeahead={makeTypeahead(
-        {},
-        {
-          triggers: ["/"],
-          suggestions,
-          isLoading: false,
-          isError: false,
-          hasMore: query !== null && filterLiveCommands(query).length > 4,
-          isLoadingMore: false,
-          loadMore: noop,
-          onQueryChange: setQuery,
-        },
-      )}
-      mentionMenuPlacement="bottom"
-      attachments={makeAttachments()}
-      history={baseHistory}
-      submission={makeSubmission()}
-      voice={idleVoice}
-      footerStart={<ExecutionControls {...mockExecution} />}
-    />
+    <StoryComposerSearchProvider
+      command={(query) => {
+        if (query === null) return IDLE_STORY_COMMAND_SEARCH;
+        return {
+          ...IDLE_STORY_COMMAND_SEARCH,
+          status: "ready",
+          groups: groupCommandSuggestions(
+            orderCommandSuggestions(filterLiveCommands(query.text), query.text),
+          ),
+        };
+      }}
+    >
+      <ControlledComposerBox
+        surface="thread"
+        value={value}
+        mentionRanges={mentionRanges}
+        onChange={onChange}
+        onSubmit={noop}
+        placeholder="Type / to insert a skill or command"
+        typeahead={makeTypeahead({ commandTriggers: ["/"] })}
+        mentionMenuPlacement="bottom"
+        attachments={makeAttachments()}
+        history={baseHistory}
+        submission={makeSubmission()}
+        voice={idleVoice}
+        executionControls={<ExecutionControls {...mockExecution} />}
+      />
+    </StoryComposerSearchProvider>
   );
 }
 
 function WithPromptActionsRow() {
   const { value, mentionRanges, onChange } = useControlledValue("");
   return (
-    <PromptBoxInternal
+    <ControlledComposerBox
+      surface="thread"
       value={value}
       mentionRanges={mentionRanges}
       onChange={onChange}
@@ -800,36 +834,45 @@ function WithPromptActionsRow() {
       submission={makeSubmission()}
       voice={idleVoice}
       promptActions={promptActions}
-      footerStart={<ExecutionControls {...mockExecution} />}
+      executionControls={<ExecutionControls {...mockExecution} />}
     />
   );
 }
 
 function WithLiveMentionsRow() {
   const { value, mentionRanges, onChange } = useControlledValue("");
-  const [query, setQuery] = useState<string | null>(null);
-  const suggestions = filterLiveMentions(query ?? "");
   return (
-    <PromptBoxInternal
-      value={value}
-      mentionRanges={mentionRanges}
-      onChange={onChange}
-      onSubmit={noop}
-      placeholder="Type @ to mention a file, folder, section, or thread"
-      typeahead={makeTypeahead({
-        results: orderPromptMentionSuggestions({
-          query: query ?? "",
-          suggestions,
-        }),
-        onQueryChange: setQuery,
+    <StoryComposerSearchProvider
+      mention={(query) => ({
+        status: query === null ? "idle" : "ready",
+        refreshing: false,
+        groups:
+          query === null
+            ? []
+            : composerMentionGroupsFromOrdered(
+                orderPromptMentionSuggestions({
+                  query: query.text,
+                  suggestions: filterLiveMentions(query.text),
+                }),
+              ),
       })}
-      mentionMenuPlacement="bottom"
-      attachments={makeAttachments()}
-      history={baseHistory}
-      submission={makeSubmission()}
-      voice={idleVoice}
-      footerStart={<ExecutionControls {...mockExecution} />}
-    />
+    >
+      <ControlledComposerBox
+        surface="thread"
+        value={value}
+        mentionRanges={mentionRanges}
+        onChange={onChange}
+        onSubmit={noop}
+        placeholder="Type @ to mention a file, folder, section, or thread"
+        typeahead={makeTypeahead()}
+        mentionMenuPlacement="bottom"
+        attachments={makeAttachments()}
+        history={baseHistory}
+        submission={makeSubmission()}
+        voice={idleVoice}
+        executionControls={<ExecutionControls {...mockExecution} />}
+      />
+    </StoryComposerSearchProvider>
   );
 }
 
@@ -838,7 +881,8 @@ function SubmittingRow() {
     "Review thread workspace.",
   );
   return (
-    <PromptBoxInternal
+    <ControlledComposerBox
+      surface="thread"
       value={value}
       mentionRanges={mentionRanges}
       onChange={onChange}
@@ -853,7 +897,7 @@ function SubmittingRow() {
         title: "Submitting...",
       })}
       voice={idleVoice}
-      footerStart={<ExecutionControls {...mockExecution} />}
+      executionControls={<ExecutionControls {...mockExecution} />}
     />
   );
 }
@@ -861,7 +905,8 @@ function SubmittingRow() {
 function RunningWithStopRow() {
   const { value, mentionRanges, onChange } = useControlledValue("");
   return (
-    <PromptBoxInternal
+    <ControlledComposerBox
+      surface="thread"
       value={value}
       mentionRanges={mentionRanges}
       onChange={onChange}
@@ -877,7 +922,7 @@ function RunningWithStopRow() {
         title: "Queue follow-up (Enter)",
       })}
       voice={idleVoice}
-      footerStart={<ExecutionControls {...mockExecution} />}
+      executionControls={<ExecutionControls {...mockExecution} />}
     />
   );
 }
@@ -885,7 +930,8 @@ function RunningWithStopRow() {
 function RecordingActiveRow() {
   const { value, mentionRanges, onChange } = useControlledValue("");
   return (
-    <PromptBoxInternal
+    <ControlledComposerBox
+      surface="thread"
       value={value}
       mentionRanges={mentionRanges}
       onChange={onChange}
@@ -896,7 +942,7 @@ function RecordingActiveRow() {
       history={baseHistory}
       submission={makeSubmission()}
       voice={recordingVoice}
-      footerStart={<ExecutionControls {...mockExecution} />}
+      executionControls={<ExecutionControls {...mockExecution} />}
     />
   );
 }
@@ -906,7 +952,8 @@ function RecordingWithExistingDraftRow() {
     "Keep this existing prompt visible while I dictate the rest of the request.",
   );
   return (
-    <PromptBoxInternal
+    <ControlledComposerBox
+      surface="thread"
       value={value}
       mentionRanges={mentionRanges}
       onChange={onChange}
@@ -917,7 +964,7 @@ function RecordingWithExistingDraftRow() {
       history={baseHistory}
       submission={makeSubmission()}
       voice={recordingVoice}
-      footerStart={<ExecutionControls {...mockExecution} />}
+      executionControls={<ExecutionControls {...mockExecution} />}
     />
   );
 }
@@ -925,7 +972,8 @@ function RecordingWithExistingDraftRow() {
 function RecordingProcessingRow() {
   const { value, mentionRanges, onChange } = useControlledValue("");
   return (
-    <PromptBoxInternal
+    <ControlledComposerBox
+      surface="thread"
       value={value}
       mentionRanges={mentionRanges}
       onChange={onChange}
@@ -936,7 +984,7 @@ function RecordingProcessingRow() {
       history={baseHistory}
       submission={makeSubmission()}
       voice={transcribingVoice}
-      footerStart={<ExecutionControls {...mockExecution} />}
+      executionControls={<ExecutionControls {...mockExecution} />}
     />
   );
 }
@@ -1098,15 +1146,20 @@ function CompactVoiceComparisonRow({
   compact = true,
   initialValue = "",
   running = false,
+  attachmentItems = [],
+  compactBeforeSend = null,
 }: {
   compact?: boolean;
   initialValue?: string;
   running?: boolean;
+  attachmentItems?: UploadedPromptAttachment[];
+  compactBeforeSend?: ReactNode;
 }) {
   const { value, mentionRanges, onChange } = useControlledValue(initialValue);
   const [state, setState] = useState<PromptVoiceConfig["state"]>("idle");
   return (
-    <PromptBoxInternal
+    <ControlledComposerBox
+      surface="thread"
       value={value}
       mentionRanges={mentionRanges}
       onChange={onChange}
@@ -1114,14 +1167,15 @@ function CompactVoiceComparisonRow({
       placeholder="Ask for a follow-up"
       compact={
         compact
-          ? { isCompact: true, placeholder: "Ask for a follow-up" }
+          ? { when: "always", placeholder: "Ask for a follow-up" }
           : undefined
       }
       typeahead={makeTypeahead()}
       mentionMenuPlacement="bottom"
-      attachments={makeAttachments()}
+      attachments={{ ...makeAttachments(), items: attachmentItems }}
       history={baseHistory}
       submission={makeSubmission({ isRunning: running, onStop: noop })}
+      compactBeforeSend={compactBeforeSend}
       voice={{
         ...idleVoice,
         state,
@@ -1129,7 +1183,7 @@ function CompactVoiceComparisonRow({
         stop: () => setState("transcribing"),
         cancel: () => setState("idle"),
       }}
-      footerStart={<ExecutionControls {...mockExecution} />}
+      executionControls={<ExecutionControls {...mockExecution} />}
     />
   );
 }
@@ -1148,6 +1202,25 @@ export function CompactVoiceComparison() {
       </StoryRow>
       <StoryRow label="Compact stop">
         <CompactVoiceComparisonRow running />
+      </StoryRow>
+      <StoryRow label="Compact long text with attachments">
+        <CompactVoiceComparisonRow
+          initialValue="Take a look at this screenshot and the diff, then explain why the compact composer clips its text"
+          attachmentItems={mockAttachments}
+        />
+      </StoryRow>
+      <StoryRow label="Compact long text with attachments and accessory">
+        <CompactVoiceComparisonRow
+          initialValue="Take a look at this screenshot and the diff, then explain why the compact composer clips its text"
+          attachmentItems={mockAttachments}
+          compactBeforeSend={
+            <CompactBeforeSendChip
+              compactFirst
+              tokens={331_000}
+              onCompactFirstChange={noop}
+            />
+          }
+        />
       </StoryRow>
     </StoryCard>
   );

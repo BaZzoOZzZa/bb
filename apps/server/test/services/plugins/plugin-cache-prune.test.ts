@@ -5,22 +5,21 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
-  createConnection,
   createPluginArtifact,
   createPluginStateSnapshot,
-  getInstalledPluginRegistration,
+  getInstalledPlugin,
   listPluginArtifacts,
-  migrate,
   upsertInstalledPlugin,
   type DbConnection,
 } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import type { Logger } from "@bb/logger";
 import {
   garbageCollectPluginArtifacts,
   prunePluginCache,
   removeUnusedPluginArtifacts,
 } from "../../../src/services/plugins/plugin-artifact-gc.js";
-import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
+import { createAiServices } from "../../../src/services/ai/ai-services.js";
 import {
   createPluginService,
   type PluginService,
@@ -74,7 +73,6 @@ function installGitRow(
     rootDir: args.rootDir,
     version: "1.0.0",
     enabled: true,
-    enabledFollowsDefault: false,
   });
 }
 
@@ -84,8 +82,7 @@ describe("plugin cache pruning", () => {
   let gitRepoCache: string;
 
   beforeEach(async () => {
-    db = createConnection(":memory:");
-    migrate(db);
+    db = createMigratedConnection();
     dataDir = await mkdtemp(join(tmpdir(), "bb-plugin-prune-"));
     gitRepoCache = join(
       dataDir,
@@ -137,6 +134,7 @@ describe("plugin cache pruning", () => {
       registrationPath: null,
       status,
       rollbackCandidateVersion: status === "ready" ? null : "candidate",
+      rollbackCandidateLabel: status === "ready" ? null : "candidate",
       rollbackSourceFingerprint: status === "ready" ? null : "source",
       rollbackBbVersion: status === "ready" ? null : "1.0.0",
       rollbackSdkVersion: status === "ready" ? null : "0.6.0",
@@ -283,7 +281,6 @@ describe("plugin cache pruning", () => {
           rootDir,
           version: "1.0.0",
           enabled: true,
-          enabledFollowsDefault: false,
         });
         protectedRoots.push(rootDir);
       }
@@ -306,6 +303,7 @@ describe("plugin cache pruning", () => {
           ...args,
           now: Date.now() + 1,
           retentionMs: 0,
+          snapshotsCreatedBefore: 0,
         });
       }
 
@@ -383,8 +381,7 @@ describe("git plugin cache lifecycle", () => {
   }
 
   beforeEach(async () => {
-    db = createConnection(":memory:");
-    migrate(db);
+    db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-plugin-cache-"));
     repo = join(workDir, "repo");
     await mkdir(repo, { recursive: true });
@@ -393,11 +390,13 @@ describe("git plugin cache lifecycle", () => {
     await git(["config", "user.name", "Test"]);
     await commitPlugin("1.0.0");
     service = createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: () => {},
       },
@@ -417,7 +416,7 @@ describe("git plugin cache lifecycle", () => {
   });
 
   function activeRoot(): string {
-    const registration = getInstalledPluginRegistration(db, "cached");
+    const registration = getInstalledPlugin(db, "cached");
     const artifact = listPluginArtifacts(db, "cached").find(
       (candidate) => candidate.id === registration?.activeArtifactId,
     );

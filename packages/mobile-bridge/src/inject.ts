@@ -1,7 +1,8 @@
-import type { NativeShellHandshake } from "./handshake.js";
+import type { BridgeServer, NativeShellHandshake } from "./handshake.js";
 import { NATIVE_BRIDGE_GLOBAL } from "./version.js";
 
 export interface NativeShellApi extends NativeShellHandshake {
+  servers?: readonly BridgeServer[];
   post(message: unknown): void;
   request(kind: string, payload: unknown): Promise<unknown>;
   copyTextAndImage?(text: string, imageUrl: string): Promise<unknown>;
@@ -18,16 +19,19 @@ function encodeForScript(value: unknown): string {
 
 export function buildBridgeInjectionScript(
   handshake: NativeShellHandshake,
+  servers?: readonly BridgeServer[],
 ): string {
+  const injected =
+    servers === undefined ? handshake : { ...handshake, servers };
   return `
 (function () {
   try {
     var root = window.${NATIVE_BRIDGE_GLOBAL} = window.${NATIVE_BRIDGE_GLOBAL} || {};
     if (root.native && root.native.__installed) {
-      root.native.__apply(${encodeForScript(handshake)});
+      root.native.__apply(${encodeForScript(injected)});
       return;
     }
-    var handshake = ${encodeForScript(handshake)};
+    var handshake = ${encodeForScript(injected)};
     var listeners = [];
     var pending = {};
     var nextId = 0;
@@ -56,9 +60,13 @@ export function buildBridgeInjectionScript(
       }));
     };
 
+    var send = function (message) {
+      window.ReactNativeWebView.postMessage(JSON.stringify(message));
+    };
+
     var post = function (message) {
       try {
-        window.ReactNativeWebView.postMessage(JSON.stringify(message));
+        send(message);
       } catch (error) {
         // A navigation can tear the bridge down mid-call. Losing a haptic is
         // never worth an exception in the page.
@@ -69,7 +77,7 @@ export function buildBridgeInjectionScript(
       __installed: true,
       __beginImagePaste: function (id, url) {
         var target = document.activeElement;
-        if (!target || !target.isContentEditable || !target.closest("[data-promptbox]")) return false;
+        if (!target || !target.isContentEditable || !target.closest("[data-composer-box], [data-promptbox]")) return false;
         var controller = new AbortController();
         var timer = setTimeout(function () { discardImagePaste(id); }, 30000);
         imagePastes[id] = { target: target, timer: timer, href: window.location.href, controller: controller };
@@ -118,6 +126,9 @@ export function buildBridgeInjectionScript(
         if (event && event.type === "safe-area" && event.safeArea) {
           native.safeArea = event.safeArea;
         }
+        if (event && event.type === "servers" && event.servers) {
+          native.servers = event.servers;
+        }
         for (var i = 0; i < listeners.length; i += 1) {
           try {
             listeners[i](event);
@@ -136,12 +147,18 @@ export function buildBridgeInjectionScript(
       request: function (kind, payload) {
         return new Promise(function (resolve, reject) {
           var id = "r" + String(nextId++) + "-" + String(Date.now());
-          var timer = setTimeout(function () {
+          var timer = kind === "voice-recording" ? null : setTimeout(function () {
             delete pending[id];
             reject(new Error("native request timed out"));
           }, kind === "clipboard" ? 30000 : 10000);
           pending[id] = { resolve: resolve, reject: reject, timer: timer };
-          post({ type: "request", id: id, request: { kind: kind, payload: payload } });
+          try {
+            send({ type: "request", id: id, request: { kind: kind, payload: payload } });
+          } catch (error) {
+            delete pending[id];
+            clearTimeout(timer);
+            reject(new Error("native bridge unavailable"));
+          }
         });
       },
       subscribe: function (listener) {

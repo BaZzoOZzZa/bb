@@ -1,20 +1,18 @@
 import type { ReactNode } from "react";
-import { AnimatedDisclosureBody } from "@/components/promptbox/banner/AnimatedBody";
 import {
   PROMPT_STACK_CARD_ROW_HEIGHT,
   PromptStackCard,
 } from "@/components/promptbox/banner/PromptStackCard";
-import {
-  activityIconClass,
-  activityRowClass,
-  activityTextClass,
-} from "@bb/shared-ui/activity-row-styles";
-import { Icon, type IconName } from "@bb/shared-ui/icon";
+import { ActivityRowIcon, ActivityRowText } from "@bb/shared-ui/activity-row";
+import { activityRowClass } from "@bb/shared-ui/activity-row-styles";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
+import { type IconName } from "@bb/shared-ui/icon";
 import { cn } from "@bb/shared-ui/lib/utils";
 import {
   PROMPT_STACK_DISCLOSURE_TRIGGER_CLASS,
   PromptStackHoverChevron,
   useDisclosureFocusHandoff,
+  AnimatedDisclosureBody,
 } from "@bb/shared-ui/prompt-stack-disclosure";
 
 const HEADER_GROUP_CLASS = activityRowClass(
@@ -24,7 +22,7 @@ const HEADER_GROUP_CLASS = activityRowClass(
 const HEADER_BUTTON_CLASS =
   "flex min-h-8 min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-none bg-transparent px-3 py-1.5 text-xs text-foreground transition-colors hover:bg-background/80";
 const DISMISS_BUTTON_CLASS =
-  "flex min-h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-none border-l border-border/35 bg-transparent text-muted-foreground transition-colors hover:text-foreground disabled:cursor-wait disabled:text-muted-foreground/60";
+  "flex min-h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-none border-l border-border/35 bg-transparent text-muted-foreground transition-colors hover:text-foreground disabled:text-muted-foreground/60";
 
 interface CollapsibleActiveStackCardProps {
   cardAriaLabel: string;
@@ -34,6 +32,7 @@ interface CollapsibleActiveStackCardProps {
   toggleAriaLabel: string;
   iconName: IconName;
   title: string;
+  isActive: boolean;
   isExpanded: boolean;
   onToggle: () => void;
   dismiss: {
@@ -52,12 +51,15 @@ export function CollapsibleActiveStackCard({
   toggleAriaLabel,
   iconName,
   title,
+  isActive,
   isExpanded,
   onToggle,
   dismiss,
   children,
 }: CollapsibleActiveStackCardProps) {
-  const focus = useDisclosureFocusHandoff(isExpanded, onToggle);
+  const activity = isActive ? "active" : "pending";
+  const { triggerRef, collapseRef, onTriggerClick, onCollapseClick } =
+    useDisclosureFocusHandoff(isExpanded, onToggle);
   return (
     <PromptStackCard
       ariaLabel={cardAriaLabel}
@@ -70,31 +72,29 @@ export function CollapsibleActiveStackCard({
         className={HEADER_GROUP_CLASS}
       >
         <button
-          ref={focus.triggerRef}
+          ref={triggerRef}
           type="button"
           id={toggleId}
           aria-expanded={isExpanded}
           aria-controls={bodyId}
           aria-label={toggleAriaLabel}
-          onClick={focus.onTriggerClick}
+          onClick={onTriggerClick}
           className={cn(
             HEADER_BUTTON_CLASS,
             PROMPT_STACK_DISCLOSURE_TRIGGER_CLASS,
           )}
         >
-          <Icon
+          <ActivityRowIcon
+            state={activity}
             name={iconName}
-            className={activityIconClass("active", "size-3.5 shrink-0")}
-            aria-hidden="true"
+            className="size-3.5 shrink-0"
           />
-          <span
-            className={activityTextClass(
-              "active",
-              "min-w-0 flex-1 truncate text-left",
-            )}
+          <ActivityRowText
+            state={activity}
+            className="min-w-0 flex-1 truncate text-left"
           >
             {title}
-          </span>
+          </ActivityRowText>
           <PromptStackHoverChevron isExpanded={isExpanded} />
         </button>
         {dismiss ? (
@@ -105,9 +105,11 @@ export function CollapsibleActiveStackCard({
             disabled={dismiss.isPending}
             className={DISMISS_BUTTON_CLASS}
           >
-            <Icon
-              name={dismiss.isPending ? "Loading" : "X"}
-              className={cn("size-3.5", dismiss.isPending && "animate-spin")}
+            <ActivityMotion
+              motion="spin"
+              active={dismiss.isPending}
+              icon={dismiss.isPending ? "Loading" : "X"}
+              iconClassName="size-3.5"
               aria-hidden="true"
             />
           </button>
@@ -119,8 +121,8 @@ export function CollapsibleActiveStackCard({
         isExpanded={isExpanded}
         collapsedBorder="none"
         collapseLabel={`Collapse ${title}`}
-        collapseRef={focus.collapseRef}
-        onCollapse={focus.onCollapseClick}
+        collapseRef={collapseRef}
+        onCollapse={onCollapseClick}
       >
         {children}
       </AnimatedDisclosureBody>

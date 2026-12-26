@@ -1,30 +1,76 @@
+import {
+  Cli,
+  Environments,
+  Files,
+  Hosts,
+  Http,
+  Mentions,
+  Projects,
+  Storage,
+  System,
+  Threads,
+  type Client,
+  type Implementation,
+} from "@get-bb/plugin";
+import {
+  CliError,
+  Refusal,
+  cliCommand,
+  defineCli,
+  definePlugin,
+  getHostPathDirname,
+  getRelativeHostPath,
+  joinHostPath as joinPath,
+  normalizeHostPath,
+  resolveHostPath as resolvePath,
+  sliceUtf16Head,
+  type CliContext,
+  type ServerContext,
+} from "@get-bb/plugin/server";
 import { proposalSchema, type Proposal } from "./proposals.js";
-import { watch } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isRecord, parseMarkdownDocument } from "./markdown-document.js";
-import {
-  defineRpcContract,
-  PluginCliError,
-  cliCommand,
-  defineCli,
-  type BbPluginApi,
-  type PluginCliContext,
-  type PluginCliResult,
-  type PluginRpcHandlers,
-} from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import {
+  Docs,
+  MAX_TREE_ENTRIES,
+  VAULTS_TAG,
+  documentTag,
+  documentTags,
+  errorMessage,
+  openedFileTag,
+  pathTags,
+  requireString,
+  requireVaultPath,
+  syncDeleteSchema,
+  syncScopeSchema,
+  syncSnapshotEntrySchema,
+  syncStateEntrySchema,
+  syncWriteSchema,
+  treeTag,
+  vaultPathSchema,
+  vaultSchema,
+  vaultTag,
+  type OpenerSource,
+  type Vault,
+} from "./contract.js";
+import {
+  createVaultWatches,
+  watchNativeVault,
+  type WatchVault,
+} from "./vault-watches.js";
 
 const DEFAULT_DIR = "~/Notes";
 const PREVIEW_LENGTH = 100;
-const MAX_TREE_ENTRIES = 5_000;
 const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 const SYNC_STATE_FILE = ".bb-docs-state.json";
 const SYNC_STATE_VERSION = 1;
 const MENTION_SUMMARY_TTL_MS = 10_000;
+const PREVIEW_RENEW_BEFORE_MS = 2 * 60_000;
 const SUMMARY_READ_CONCURRENCY = 8;
 
-class CliUsageError extends PluginCliError {
+class CliUsageError extends CliError {
   constructor(message: string) {
     super(message, { code: "usage_error", exitCode: 2 });
   }
@@ -32,7 +78,7 @@ class CliUsageError extends PluginCliError {
 
 const DOCS_DESCRIPTION = [
   "Vaults hold the documents; every path is relative to its vault.",
-  "Pull a scope into a workspace directory, edit the files with normal tools, then run status and push.",
+  "Pull a scope into a local directory, edit the files with normal tools, then run status and push.",
 ].join("\n");
 
 const DOCS_STATUS_DESCRIPTION = [
@@ -64,7 +110,7 @@ const WORKSPACE_HOST_OPTION = {
   placeholder: "id",
   aliases: ["host", "host-id"],
   description:
-    "Host holding the workspace directory; defaults to the thread environment's host",
+    "Host holding the local directory; required for file operations from a thread without an environment",
 } as const;
 
 const JSON_OPTION = {
@@ -95,23 +141,6 @@ interface SyncCliArgs {
   diff: boolean;
 }
 
-interface VaultWatcher {
-  close(): void;
-  on(event: "error", listener: () => void): void;
-}
-
-type WatchVault = (rootPath: string, onChange: () => void) => VaultWatcher;
-
-const watchNativeVault: WatchVault = (rootPath, onChange) => {
-  const watcher = watch(rootPath, { recursive: true }, onChange);
-  return {
-    close: () => watcher.close(),
-    on: (event, listener) => {
-      watcher.on(event, listener);
-    },
-  };
-};
-
 interface VaultEntry {
   kind: "file" | "directory";
   path: string;
@@ -130,100 +159,6 @@ interface ResolvedOpenerFile {
   hostId: string | null;
 }
 
-const vaultIdSchema = z.string().min(1).optional();
-const vaultSchema = z
-  .object({
-    id: z.string().min(1),
-    name: z.string().min(1),
-    hostId: z.string().min(1).nullable(),
-    rootPath: z.string().min(1),
-  })
-  .strict();
-const vaultPathSchema = z.string().transform((value, context) => {
-  try {
-    return requireVaultPath(value);
-  } catch (error) {
-    context.addIssue({
-      code: "custom",
-      message: errorMessage(error),
-    });
-    return z.NEVER;
-  }
-});
-const vaultDirectorySchema = z
-  .union([z.literal(""), vaultPathSchema])
-  .optional();
-const openerSourceSchema = z
-  .object({
-    kind: z.enum(["workspace", "host", "thread-storage"]),
-    threadId: z.string().nullable(),
-    environmentId: z.string().nullable(),
-    projectId: z.string().nullable(),
-    experimental_hostId: z.string().min(1).optional(),
-  })
-  .strict();
-const fileReadSchema = z
-  .object({
-    path: z.string(),
-    content: z.string(),
-    contentEncoding: z.enum(["base64", "utf8"]),
-    mimeType: z.string().optional(),
-    sizeBytes: z.number().int().nonnegative(),
-    modifiedAtMs: z.number().nonnegative().optional(),
-    sha256: z.string(),
-  })
-  .strict();
-const fileWriteSchema = z.discriminatedUnion("outcome", [
-  z
-    .object({
-      outcome: z.literal("written"),
-      sha256: z.string(),
-      sizeBytes: z.number().int().nonnegative(),
-    })
-    .strict(),
-  z
-    .object({
-      outcome: z.literal("conflict"),
-      currentSha256: z.string().nullable(),
-    })
-    .strict(),
-]);
-const previewSchema = z
-  .object({
-    baseUrl: z.string().min(1),
-    expiresAtMs: z.number().nonnegative(),
-  })
-  .strict();
-const hostSchema = z
-  .object({
-    id: z.string().min(1),
-    name: z.string().min(1),
-    status: z.enum(["connected", "disconnected"]),
-    maxPermissionMode: z.enum(["full", "auto", "accept-edits"]),
-    lastSeenAt: z.number().nullable(),
-    lastRejectedProtocolVersion: z.number().int().positive().nullable(),
-    createdAt: z.number(),
-    updatedAt: z.number(),
-  })
-  .strip();
-const pathResultSchema = z.object({ path: z.string().min(1) }).strict();
-const okResultSchema = z.object({ ok: z.literal(true) }).strict();
-const syncScopeSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("all") }).strict(),
-  z.object({ kind: z.literal("file"), path: vaultPathSchema }).strict(),
-  z.object({ kind: z.literal("folder"), path: vaultPathSchema }).strict(),
-]);
-const syncStateEntrySchema = z
-  .object({
-    remotePath: vaultPathSchema,
-    localPath: vaultPathSchema,
-    sha256: z.string().min(1),
-    sizeBytes: z.number().int().nonnegative(),
-    contentEncoding: z.enum(["base64", "utf8"]),
-    mimeType: z.string().nullable(),
-    modifiedAtMs: z.number().nonnegative().nullable(),
-  })
-  .strict();
 const syncStateSchema = z
   .object({
     schemaVersion: z.literal(SYNC_STATE_VERSION),
@@ -236,282 +171,14 @@ const syncStateSchema = z
     directories: z.array(vaultPathSchema).max(MAX_TREE_ENTRIES),
   })
   .strict();
-const syncSnapshotEntrySchema = syncStateEntrySchema.extend({
-  content: z.string(),
-});
-const syncWriteSchema = z
-  .object({
-    path: vaultPathSchema,
-    content: z.string(),
-    contentEncoding: z.enum(["base64", "utf8"]),
-    expectedSha256: z.string().nullable(),
-  })
-  .strict();
-const syncDeleteSchema = z
-  .object({ path: vaultPathSchema, expectedSha256: z.string().min(1) })
-  .strict();
-
-type Vault = z.infer<typeof vaultSchema>;
 type SyncScope = z.infer<typeof syncScopeSchema>;
 type SyncStateEntry = z.infer<typeof syncStateEntrySchema>;
 type SyncState = z.infer<typeof syncStateSchema>;
 type SyncFile = z.infer<typeof syncSnapshotEntrySchema>;
-type OpenerSource = z.infer<typeof openerSourceSchema>;
-
-export const docsRpcContract = defineRpcContract({
-  readProposal: {
-    input: z.object({ vaultId: vaultIdSchema, path: vaultPathSchema }).strict(),
-    output: proposalSchema.nullable(),
-  },
-  proposeNote: {
-    input: z
-      .object({
-        vaultId: vaultIdSchema,
-        path: vaultPathSchema,
-        content: z.string(),
-        expectedSha256: z.string().min(1),
-        expectedVersion: z.number().int().positive().nullable(),
-      })
-      .strict(),
-    output: proposalSchema,
-  },
-  updateProposal: {
-    input: z
-      .object({
-        vaultId: vaultIdSchema,
-        path: vaultPathSchema,
-        content: z.string(),
-        expectedVersion: z.number().int().positive(),
-      })
-      .strict(),
-    output: proposalSchema,
-  },
-  resolveProposal: {
-    input: z
-      .object({
-        vaultId: vaultIdSchema,
-        path: vaultPathSchema,
-        action: z.enum(["accept", "reject", "undo", "redo"]),
-        expectedVersion: z.number().int().positive(),
-      })
-      .strict(),
-    output: proposalSchema,
-  },
-  syncSnapshot: {
-    input: z
-      .object({ vaultId: vaultIdSchema, scope: syncScopeSchema })
-      .strict(),
-    output: z
-      .object({
-        vault: vaultSchema,
-        scope: syncScopeSchema,
-        files: z.array(syncSnapshotEntrySchema),
-        directories: z.array(vaultPathSchema),
-      })
-      .strict(),
-  },
-  syncApply: {
-    input: z
-      .object({
-        vaultId: vaultIdSchema,
-        writes: z.array(syncWriteSchema).max(MAX_TREE_ENTRIES),
-        deletes: z.array(syncDeleteSchema).max(MAX_TREE_ENTRIES),
-        directories: z.array(vaultPathSchema).max(MAX_TREE_ENTRIES),
-        deleteDirectories: z.array(vaultPathSchema).max(MAX_TREE_ENTRIES),
-        dryRun: z.boolean(),
-      })
-      .strict(),
-    output: z
-      .object({
-        outcome: z.enum(["applied", "conflict", "partial"]),
-        written: z.array(syncStateEntrySchema),
-        deleted: z.array(vaultPathSchema),
-        createdDirectories: z.array(vaultPathSchema),
-        deletedDirectories: z.array(vaultPathSchema),
-        conflicts: z.array(
-          z
-            .object({
-              path: vaultPathSchema,
-              expectedSha256: z.string().nullable(),
-              currentSha256: z.string().nullable(),
-            })
-            .strict(),
-        ),
-        errors: z.array(
-          z.object({ path: z.string(), message: z.string() }).strict(),
-        ),
-      })
-      .strict(),
-  },
-  listNotes: {
-    input: z.object({ vaultId: vaultIdSchema }).strict(),
-    output: z
-      .object({
-        vaults: z.array(vaultSchema),
-        vault: vaultSchema,
-        hosts: z.array(hostSchema),
-        entries: z.array(
-          z
-            .object({
-              kind: z.enum(["file", "directory"]),
-              path: z.string(),
-            })
-            .strict(),
-        ),
-        entryOrder: z.array(z.string()),
-        notes: z.array(
-          z
-            .object({
-              path: z.string(),
-              title: z.string(),
-              preview: z.string(),
-              modifiedAtMs: z.number().nonnegative(),
-            })
-            .strict(),
-        ),
-        truncated: z.boolean(),
-        error: z.string().nullable(),
-      })
-      .strict(),
-  },
-  readNote: {
-    input: z.object({ vaultId: vaultIdSchema, path: vaultPathSchema }).strict(),
-    output: fileReadSchema,
-  },
-  saveNote: {
-    input: z
-      .object({
-        vaultId: vaultIdSchema,
-        path: vaultPathSchema,
-        content: z.string(),
-        expectedSha256: z.string().nullable().optional(),
-      })
-      .strict(),
-    output: fileWriteSchema,
-  },
-  createNote: {
-    input: z
-      .object({
-        vaultId: vaultIdSchema,
-        parent: vaultDirectorySchema,
-        name: z.string().optional(),
-        content: z.string().optional(),
-      })
-      .strict(),
-    output: pathResultSchema,
-  },
-  deletePath: {
-    input: z
-      .object({
-        vaultId: vaultIdSchema,
-        path: vaultPathSchema,
-        recursive: z.boolean().optional(),
-      })
-      .strict(),
-    output: okResultSchema,
-  },
-  createFolder: {
-    input: z.object({ vaultId: vaultIdSchema, path: vaultPathSchema }).strict(),
-    output: pathResultSchema,
-  },
-  reorderFiles: {
-    input: z
-      .object({
-        vaultId: vaultIdSchema,
-        parent: vaultDirectorySchema,
-        paths: z.array(vaultPathSchema),
-      })
-      .strict(),
-    output: z.object({ paths: z.array(vaultPathSchema) }).strict(),
-  },
-  movePath: {
-    input: z
-      .object({
-        vaultId: vaultIdSchema,
-        from: vaultPathSchema,
-        to: vaultPathSchema,
-      })
-      .strict(),
-    output: pathResultSchema,
-  },
-  renameToTitle: {
-    input: z.object({ vaultId: vaultIdSchema, path: vaultPathSchema }).strict(),
-    output: pathResultSchema,
-  },
-  createVault: {
-    input: z
-      .object({
-        name: z.string().min(1),
-        rootPath: z.string().min(1),
-        hostId: z.string().min(1).optional(),
-      })
-      .strict(),
-    output: vaultSchema,
-  },
-  removeVault: {
-    input: z.object({ vaultId: z.string().min(1) }).strict(),
-    output: okResultSchema,
-  },
-  uploadAttachment: {
-    input: z
-      .object({
-        vaultId: vaultIdSchema,
-        notePath: vaultPathSchema,
-        content: z.string().min(1),
-        name: z.string().min(1),
-      })
-      .strict(),
-    output: z
-      .object({
-        path: z.string().min(1),
-        markdownPath: z.string().min(1),
-        result: fileWriteSchema,
-      })
-      .strict(),
-  },
-  preparePreview: {
-    input: z.object({ vaultId: vaultIdSchema, path: vaultPathSchema }).strict(),
-    output: previewSchema,
-  },
-  openFile: {
-    input: z
-      .object({ source: openerSourceSchema, path: z.string().min(1) })
-      .strict(),
-    output: z
-      .object({
-        file: fileReadSchema,
-        preview: previewSchema,
-        previewPath: z.string(),
-      })
-      .strict(),
-  },
-  saveOpenedFile: {
-    input: z
-      .object({
-        source: openerSourceSchema,
-        path: z.string().min(1),
-        content: z.string(),
-        expectedSha256: z.string().nullable().optional(),
-      })
-      .strict(),
-    output: fileWriteSchema,
-  },
-});
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 function requireRecord(value: unknown): Record<string, unknown> {
   if (!isRecord(value)) throw new Error("Expected an object");
   return value;
-}
-
-function requireString(value: unknown, field: string): string {
-  if (typeof value !== "string" || value.trim().length === 0) {
-    throw new Error(`"${field}" must be a non-empty string`);
-  }
-  return value.trim();
 }
 
 function optionalString(value: unknown): string | undefined {
@@ -525,36 +192,6 @@ function expandHome(rawPath: string): string {
   return rawPath;
 }
 
-function requireVaultPath(
-  value: unknown,
-  options?: { extension?: string },
-): string {
-  const raw = requireString(value, "path").replace(/\\/g, "/");
-  if (raw.startsWith("/") || /^[a-zA-Z]:\//.test(raw) || raw.includes("\0")) {
-    throw new Error(`Invalid vault path: ${raw}`);
-  }
-  const segments = raw.split("/");
-  if (
-    segments.some(
-      (segment) =>
-        segment.length === 0 ||
-        segment === "." ||
-        segment === ".." ||
-        segment.startsWith("."),
-    )
-  ) {
-    throw new Error(`Invalid vault path: ${raw}`);
-  }
-  const normalized = path.posix.normalize(raw);
-  if (
-    options?.extension &&
-    !normalized.toLowerCase().endsWith(options.extension)
-  ) {
-    throw new Error(`Path must end with ${options.extension}: ${normalized}`);
-  }
-  return normalized;
-}
-
 function requireOptionalDirectory(value: unknown): string {
   if (value === undefined || value === null || value === "") return "";
   return requireVaultPath(value);
@@ -563,9 +200,8 @@ function requireOptionalDirectory(value: unknown): string {
 function requireThreadStoragePath(value: unknown): string {
   const raw = requireString(value, "path").replace(/\\/g, "/");
   if (
-    path.posix.isAbsolute(raw) ||
-    path.win32.isAbsolute(raw) ||
-    raw.includes("\0") ||
+    isAbsoluteHostPath(raw) ||
+    resolvePath({ rootPath: "/", path: raw }) === null ||
     raw.split("/").includes("..")
   ) {
     throw new Error(`Invalid thread-storage path: ${raw}`);
@@ -573,35 +209,34 @@ function requireThreadStoragePath(value: unknown): string {
   return path.posix.normalize(raw);
 }
 
-function absolutePath(vault: Vault, relativePath: string): string {
-  const parts = relativePath.split("/");
-  return /^[a-zA-Z]:[\\/]/.test(vault.rootPath) ||
-    vault.rootPath.startsWith("\\\\")
-    ? path.win32.join(vault.rootPath, ...parts)
-    : path.posix.join(vault.rootPath, ...parts);
-}
-
 function isAbsoluteHostPath(value: string): boolean {
-  return path.posix.isAbsolute(value) || path.win32.isAbsolute(value);
+  return normalizeHostPath(value) !== null;
 }
 
 function normalizeHostRoot(value: string): string {
-  return path.win32.isAbsolute(value) && !path.posix.isAbsolute(value)
-    ? path.win32.normalize(value)
-    : path.posix.normalize(value);
+  const normalized = normalizeHostPath(value);
+  if (normalized === null)
+    throw new Error(`Invalid absolute host path: ${value}`);
+  return normalized;
 }
 
-function hostIdArgs(hostId: string | null | undefined): { hostId?: string } {
-  return hostId ? { hostId } : {};
+function localFilePath(rootPath: string, relativePath: string): string {
+  const joined = joinPath({ rootPath, relativePath });
+  if (joined === null)
+    throw new Error(`Invalid absolute host path: ${rootPath}`);
+  return joined;
 }
 
-function hostArgs(vault: Vault): { hostId?: string } {
-  return hostIdArgs(vault.hostId);
+function hostPathDirname(filePath: string): string {
+  const dirname = getHostPathDirname(filePath);
+  if (dirname === null)
+    throw new Error(`Invalid absolute host path: ${filePath}`);
+  return dirname;
 }
 
 function syncEntryFromFile(
   relativePath: string,
-  file: Awaited<ReturnType<BbPluginApi["sdk"]["files"]["read"]>>,
+  file: HostFile,
 ): SyncStateEntry {
   return {
     remotePath: relativePath,
@@ -646,11 +281,12 @@ function summarizeMarkdown(
     : documentHeadingIndex >= 0
       ? documentHeadingIndex
       : firstContentIndex;
-  const title = (
+  const title = sliceUtf16Head(
     document.title ??
-    (titleLineIndex >= 0 ? cleanedLines[titleLineIndex] : null) ??
-    fallback
-  ).slice(0, 120);
+      (titleLineIndex >= 0 ? cleanedLines[titleLineIndex] : null) ??
+      fallback,
+    120,
+  );
   const firstHeadingIndex = lines.findIndex(
     (line) => markdownHeadingLevel(line) !== null,
   );
@@ -660,16 +296,18 @@ function summarizeMarkdown(
       : firstHeadingIndex >= 0 && cleanedLines[firstHeadingIndex] === title
         ? firstHeadingIndex
         : -1;
-  const preview = cleanedLines
-    .filter(
-      (line, index) =>
-        index !== previewHeadingIndex &&
-        line &&
-        line !== title &&
-        !line.startsWith("::html{"),
-    )
-    .join(" ")
-    .slice(0, PREVIEW_LENGTH);
+  const preview = sliceUtf16Head(
+    cleanedLines
+      .filter(
+        (line, index) =>
+          index !== previewHeadingIndex &&
+          line &&
+          line !== title &&
+          !line.startsWith("::html{"),
+      )
+      .join(" "),
+    PREVIEW_LENGTH,
+  );
   return { title, preview };
 }
 
@@ -687,12 +325,14 @@ function kebabCase(text: string): string {
 }
 
 function sanitizeName(raw: string): string {
-  return raw
-    .replace(/\.(md|html?)$/i, "")
-    .replace(/[/\\:*?"<>|]/g, "-")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 80);
+  return sliceUtf16Head(
+    raw
+      .replace(/\.(md|html?)$/i, "")
+      .replace(/[/\\:*?"<>|]/g, "-")
+      .replace(/\s+/g, " ")
+      .trim(),
+    80,
+  );
 }
 
 function parseVaultRow(value: unknown): Vault {
@@ -718,12 +358,42 @@ function waitForDelay(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-export default async function plugin(
-  bb: BbPluginApi,
-  watchVault: WatchVault = watchNativeVault,
+const inject = [
+  Cli,
+  Environments,
+  Files,
+  Hosts,
+  Http,
+  Mentions,
+  Projects,
+  Storage,
+  System,
+  Threads,
+] as const;
+type HostFile = Awaited<
+  ReturnType<ReturnType<Client<typeof Files>["defaultHost"]>["read"]>
+>;
+
+export function createDocsPlugin(watchVault: WatchVault = watchNativeVault) {
+  return definePlugin({
+    inject,
+    provides: [Docs],
+    apply(ctx) {
+      return register(ctx, watchVault);
+    },
+  });
+}
+export default createDocsPlugin();
+async function register(
+  ctx: ServerContext<typeof inject, readonly [typeof Docs]>,
+  watchVault: WatchVault,
 ) {
-  const db = bb.storage.database();
-  bb.storage.migrate(db, [
+  const { files, system: info } = ctx;
+  function fs(hostId: string | null | undefined) {
+    return hostId == null ? files.defaultHost() : files.onHost(hostId);
+  }
+  const db = ctx.storage.sqlite();
+  ctx.storage.migrate(db, [
     `CREATE TABLE IF NOT EXISTS vaults (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -791,15 +461,14 @@ export default async function plugin(
   if (seededDefaultVault) {
     const vault = getVault("personal");
     try {
-      await bb.sdk.files.mkdir({ path: vault.rootPath, recursive: true });
+      await fs(vault.hostId).mkdir({ path: vault.rootPath, recursive: true });
     } catch (error) {
-      bb.log.warn(`could not create default vault: ${errorMessage(error)}`);
+      ctx.log.warn(`could not create default vault: ${errorMessage(error)}`);
     }
   }
 
   function listVaultPaths(vault: Vault, signal?: AbortSignal) {
-    return bb.sdk.files.listPaths({
-      ...hostArgs(vault),
+    return fs(vault.hostId).listPaths({
       path: vault.rootPath,
       includeFiles: true,
       includeDirectories: true,
@@ -848,9 +517,8 @@ export default async function plugin(
             const index = nextIndex++;
             const notePath = markdownPaths[index]!;
             try {
-              const file = await bb.sdk.files.read({
-                ...hostArgs(vault),
-                path: absolutePath(vault, notePath),
+              const file = await fs(vault.hostId).read({
+                path: localFilePath(vault.rootPath, notePath),
                 rootPath: vault.rootPath,
                 ...(signal ? { signal } : {}),
               });
@@ -885,9 +553,56 @@ export default async function plugin(
     }
   >();
   const mentionLifetime = new AbortController();
-  bb.onDispose(() => {
+  const treeSummaries = new Map<string, Map<string, string>>();
+  const watches = createVaultWatches({
+    getVault,
+    watchVault,
+    invalidate: (tags) => invalidate(tags),
+    scanRemote: async (vault, signal) => {
+      const { entries } = await listEntries(vault, signal);
+      const notes = await listNoteSummaries(vault, entries, signal);
+      const modified = new Map<string, number>(
+        entries.map((entry) => [entry.path, 0]),
+      );
+      for (const note of notes) modified.set(note.path, note.modifiedAtMs);
+      return modified;
+    },
+    onExternalChange: async (vaultId, paths) => {
+      mentionSummaries.delete(vaultId);
+      const summaries = treeSummaries.get(vaultId);
+      if (paths === null || !summaries) {
+        treeSummaries.delete(vaultId);
+        return true;
+      }
+      const vault = getVault(vaultId);
+      let changed = false;
+      for (const relativePath of paths) {
+        if (!/\.md$/i.test(relativePath)) {
+          changed = true;
+          continue;
+        }
+        const file = await readExistingFile(vault, relativePath);
+        if (file === null) {
+          if (summaries.delete(relativePath)) changed = true;
+          continue;
+        }
+        const title = deriveTitle(
+          file.content,
+          path.posix.basename(relativePath).replace(/\.md$/i, ""),
+        );
+        if (summaries.get(relativePath) !== title) {
+          summaries.set(relativePath, title);
+          changed = true;
+        }
+      }
+      return changed;
+    },
+    warn: (message) => ctx.log.warn(message),
+  });
+  ctx.effect(() => () => {
     mentionLifetime.abort();
     mentionSummaries.clear();
+    watches.stopAll();
   });
 
   function mentionNoteSummaries(vault: Vault): Promise<NoteSummary[]> {
@@ -934,9 +649,13 @@ export default async function plugin(
     try {
       const [{ entries, truncated }, hosts] = await Promise.all([
         listEntries(vault),
-        bb.sdk.hosts.list(),
+        ctx.hosts.list(),
       ]);
       const notes = await listNoteSummaries(vault, entries);
+      treeSummaries.set(
+        vault.id,
+        new Map(notes.map((note) => [note.path, note.title])),
+      );
       return {
         vaults: listVaults(),
         vault,
@@ -951,7 +670,7 @@ export default async function plugin(
       return {
         vaults: listVaults(),
         vault,
-        hosts: await bb.sdk.hosts.list().catch(() => []),
+        hosts: await ctx.hosts.list().catch(() => []),
         entries: [],
         entryOrder: listEntryOrder(vault.id),
         notes: [],
@@ -964,9 +683,8 @@ export default async function plugin(
   async function readFile(vaultId: string | undefined, rawPath: unknown) {
     const vault = getVault(vaultId);
     const relativePath = requireVaultPath(rawPath);
-    const file = await bb.sdk.files.read({
-      ...hostArgs(vault),
-      path: absolutePath(vault, relativePath),
+    const file = await fs(vault.hostId).read({
+      path: localFilePath(vault.rootPath, relativePath),
       rootPath: vault.rootPath,
     });
     return { ...file, path: relativePath };
@@ -979,15 +697,13 @@ export default async function plugin(
     contentEncoding?: "utf8" | "base64";
     expectedSha256?: unknown;
     createOnly?: boolean;
-    proposalOnly?: boolean;
   }) {
     const vault = getVault(args.vaultId);
     const relativePath = requireVaultPath(args.rawPath);
     if (typeof args.content !== "string")
       throw new Error('"content" must be a string');
-    const result = await bb.sdk.files.write({
-      ...hostArgs(vault),
-      path: absolutePath(vault, relativePath),
+    const result = await fs(vault.hostId).write({
+      path: localFilePath(vault.rootPath, relativePath),
       rootPath: vault.rootPath,
       content: args.content,
       contentEncoding: args.contentEncoding ?? "utf8",
@@ -1001,13 +717,63 @@ export default async function plugin(
     });
     if (result.outcome === "written") {
       mentionSummaries.delete(vault.id);
-      bb.realtime.publish("vault-changed", {
-        vaultId: vault.id,
-        path: relativePath,
-        ...(args.proposalOnly ? { proposalOnly: true } : {}),
-      });
+      watches.recordOwnChange(vault, [relativePath]);
+      invalidate([
+        documentTag(vault.id, relativePath),
+        ...(args.createOnly ||
+        treeChangedBy(
+          vault.id,
+          relativePath,
+          args.content,
+          args.contentEncoding,
+        )
+          ? [treeTag(vault.id)]
+          : []),
+      ]);
     }
     return result;
+  }
+
+  const observers = new Map<string, Set<() => void>>();
+  function follow(tags: readonly string[], refresh: () => void) {
+    for (const tag of tags) {
+      const listeners = observers.get(tag) ?? new Set();
+      listeners.add(refresh);
+      observers.set(tag, listeners);
+    }
+    return () => {
+      for (const tag of tags) {
+        const listeners = observers.get(tag);
+        listeners?.delete(refresh);
+        if (!listeners?.size) observers.delete(tag);
+      }
+    };
+  }
+
+  function invalidate(tags: string[]): void {
+    const changed = new Set(tags);
+    for (const tag of changed)
+      for (const refresh of observers.get(tag) ?? []) refresh();
+    documents.refreshTags([...changed]);
+  }
+
+  function treeChangedBy(
+    vaultId: string,
+    relativePath: string,
+    content: string,
+    contentEncoding: "utf8" | "base64" | undefined,
+  ): boolean {
+    if (!/\.md$/i.test(relativePath) || contentEncoding === "base64")
+      return false;
+    const summaries = treeSummaries.get(vaultId);
+    if (!summaries) return true;
+    const next = deriveTitle(
+      content,
+      path.posix.basename(relativePath).replace(/\.md$/i, ""),
+    );
+    if (summaries.get(relativePath) === next) return false;
+    summaries.set(relativePath, next);
+    return true;
   }
 
   const vaultOperations = new Map<string, Promise<unknown>>();
@@ -1048,16 +814,7 @@ export default async function plugin(
     db.prepare(
       "INSERT INTO proposals (vault_id, path, data) VALUES (?, ?, ?) ON CONFLICT(vault_id, path) DO UPDATE SET data = excluded.data",
     ).run(proposal.vaultId, proposal.path, JSON.stringify(proposal));
-    bb.realtime.publish("vault-changed", {
-      vaultId: proposal.vaultId,
-      path: proposal.path,
-      proposalOnly: true,
-    });
-    bb.realtime.publish("proposal-changed", {
-      vaultId: proposal.vaultId,
-      path: proposal.path,
-      version: proposal.version,
-    });
+    invalidate([documentTag(proposal.vaultId, proposal.path)]);
     return proposal;
   }
 
@@ -1083,38 +840,34 @@ export default async function plugin(
         throw new Error("Host file paths must be absolute");
       }
       const normalized = normalizeHostRoot(filePath);
-      const pathApi = path.win32.isAbsolute(normalized)
-        ? path.win32
-        : path.posix;
       return {
         path: normalized,
-        rootPath: pathApi.dirname(normalized),
-        hostId: source.experimental_hostId ?? null,
+        rootPath: hostPathDirname(normalized),
+        hostId:
+          source.experimental_hostId ??
+          (source.environmentId === null
+            ? null
+            : (await ctx.environments.get(source.environmentId)).hostId),
       };
     }
     if (source.kind === "workspace" && source.environmentId) {
-      const environment = await bb.sdk.environments.get({
-        environmentId: source.environmentId,
-      });
+      const environment = await ctx.environments.get(source.environmentId);
       if (!environment.path) {
-        throw new Error("This environment has no workspace path");
+        throw new Error("This environment has no folder path");
       }
       return {
-        path: path.join(environment.path, filePath),
+        path: localFilePath(environment.path, filePath),
         rootPath: environment.path,
         hostId: environment.hostId,
       };
     }
     if (source.kind === "workspace" && source.projectId) {
       const hostId =
-        source.experimental_hostId ??
-        (await bb.sdk.system.config()).primaryHostId;
+        source.experimental_hostId ?? (await info.config()).primaryHostId;
       if (!hostId) {
         throw new Error("This bb has no server machine yet");
       }
-      const project = await bb.sdk.projects.get({
-        projectId: source.projectId,
-      });
+      const project = await ctx.projects.get(source.projectId);
       const matchingSources = project.sources.filter(
         (projectSource) => projectSource.hostId === hostId,
       );
@@ -1122,19 +875,19 @@ export default async function plugin(
       if (!projectSource) {
         throw new Error(
           source.experimental_hostId
-            ? "This project has no workspace on the selected host"
-            : "This project has no workspace on the server machine",
+            ? "This project has no folder on the selected host"
+            : "This project has no folder on the server machine",
         );
       }
       if (matchingSources.length > 1) {
-        throw new Error("This project has multiple workspaces on that host");
+        throw new Error("This project has multiple folders on that host");
       }
       const rootPath = normalizeHostRoot(projectSource.path);
       if (!isAbsoluteHostPath(rootPath)) {
-        throw new Error("This project has no absolute workspace path");
+        throw new Error("This project has no absolute folder path");
       }
       return {
-        path: hostPathApi(rootPath).join(rootPath, ...filePath.split("/")),
+        path: localFilePath(rootPath, filePath),
         rootPath,
         hostId,
       };
@@ -1144,21 +897,19 @@ export default async function plugin(
         throw new Error("Thread-storage files require a thread ID");
       }
       const relativePath = requireThreadStoragePath(filePath);
-      const storage = await bb.sdk.threads.storageLocation({
-        threadId: source.threadId,
-      });
+      const storage = await ctx.threads.storage.location(source.threadId);
       if (!isAbsoluteHostPath(storage.storageRootPath)) {
         throw new Error("This thread has no absolute storage path");
       }
       const rootPath = normalizeHostRoot(storage.storageRootPath);
       return {
-        path: hostPathApi(rootPath).join(rootPath, ...relativePath.split("/")),
+        path: localFilePath(rootPath, relativePath),
         rootPath,
         hostId: storage.hostId,
       };
     }
     throw new Error(
-      "Docs can open workspace, host, and thread-storage files only",
+      "Docs can open folder, host, and thread-storage files only",
     );
   }
 
@@ -1198,35 +949,42 @@ export default async function plugin(
     const vault = getVault(vaultId);
     const from = requireVaultPath(fromValue);
     const to = requireVaultPath(toValue);
-    return serializeVault(vault.id, async () => {
-      await bb.sdk.files.move({
-        ...hostArgs(vault),
-        sourcePath: absolutePath(vault, from),
-        destinationPath: absolutePath(vault, to),
-        rootPath: vault.rootPath,
-      });
-      db.transaction(() => {
-        const rows = db
-          .prepare(
-            "SELECT data FROM proposals WHERE vault_id = ? AND (path = ? OR substr(path, 1, length(?)) = ?)",
-          )
-          .all(vault.id, from, `${from}/`, `${from}/`);
-        deleteProposals(vault.id, from);
-        deleteProposals(vault.id, to);
-        const insert = db.prepare(
-          "INSERT INTO proposals (vault_id, path, data) VALUES (?, ?, ?)",
-        );
-        for (const row of rows) {
-          const { data } = z.object({ data: z.string() }).parse(row);
-          const proposal = proposalSchema.parse(JSON.parse(data));
-          proposal.path = to + proposal.path.slice(from.length);
-          insert.run(vault.id, proposal.path, JSON.stringify(proposal));
-        }
-      })();
-      mentionSummaries.delete(vault.id);
-      bb.realtime.publish("vault-changed", { vaultId: vault.id });
-      return { path: to };
+    return serializeVault(vault.id, () => moveWithinVault(vault, from, to));
+  }
+
+  async function moveWithinVault(vault: Vault, from: string, to: string) {
+    await fs(vault.hostId).move({
+      sourcePath: localFilePath(vault.rootPath, from),
+      destinationPath: localFilePath(vault.rootPath, to),
+      rootPath: vault.rootPath,
     });
+    db.transaction(() => {
+      const rows = db
+        .prepare(
+          "SELECT data FROM proposals WHERE vault_id = ? AND (path = ? OR substr(path, 1, length(?)) = ?)",
+        )
+        .all(vault.id, from, `${from}/`, `${from}/`);
+      deleteProposals(vault.id, from);
+      deleteProposals(vault.id, to);
+      const insert = db.prepare(
+        "INSERT INTO proposals (vault_id, path, data) VALUES (?, ?, ?)",
+      );
+      for (const row of rows) {
+        const { data } = z.object({ data: z.string() }).parse(row);
+        const proposal = proposalSchema.parse(JSON.parse(data));
+        proposal.path = to + proposal.path.slice(from.length);
+        insert.run(vault.id, proposal.path, JSON.stringify(proposal));
+      }
+    })();
+    mentionSummaries.delete(vault.id);
+    treeSummaries.delete(vault.id);
+    watches.recordOwnChange(vault, [from, to]);
+    invalidate([
+      treeTag(vault.id),
+      ...pathTags(vault.id, from),
+      ...pathTags(vault.id, to),
+    ]);
+    return { path: to };
   }
 
   function deleteProposals(vaultId: string, relativePath: string) {
@@ -1243,15 +1001,16 @@ export default async function plugin(
     const vault = getVault(vaultId);
     const relativePath = requireVaultPath(rawPath);
     return serializeVault(vault.id, async () => {
-      await bb.sdk.files.remove({
-        ...hostArgs(vault),
-        path: absolutePath(vault, relativePath),
+      await fs(vault.hostId).remove({
+        path: localFilePath(vault.rootPath, relativePath),
         rootPath: vault.rootPath,
         recursive,
       });
       deleteProposals(vault.id, relativePath);
       mentionSummaries.delete(vault.id);
-      bb.realtime.publish("vault-changed", { vaultId: vault.id });
+      treeSummaries.get(vault.id)?.delete(relativePath);
+      watches.recordOwnChange(vault, [relativePath]);
+      invalidate([treeTag(vault.id), ...pathTags(vault.id, relativePath)]);
       return { ok: true };
     });
   }
@@ -1272,11 +1031,10 @@ export default async function plugin(
   async function readExistingFile(
     vault: Vault,
     relativePath: string,
-  ): Promise<Awaited<ReturnType<typeof bb.sdk.files.read>> | null> {
+  ): Promise<HostFile | null> {
     try {
-      return await bb.sdk.files.read({
-        ...hostArgs(vault),
-        path: absolutePath(vault, relativePath),
+      return await fs(vault.hostId).read({
+        path: localFilePath(vault.rootPath, relativePath),
         rootPath: vault.rootPath,
       });
     } catch (error) {
@@ -1554,9 +1312,8 @@ export default async function plugin(
     for (const directory of [...directories].sort()) {
       if (currentByPath.get(directory)?.kind === "directory") continue;
       try {
-        await bb.sdk.files.mkdir({
-          ...hostArgs(vault),
-          path: absolutePath(vault, directory),
+        await fs(vault.hostId).mkdir({
+          path: localFilePath(vault.rootPath, directory),
           rootPath: vault.rootPath,
           recursive: true,
         });
@@ -1636,6 +1393,7 @@ export default async function plugin(
       deleted.length +
       createdDirectories.length +
       deletedDirectories.length;
+    if (createdDirectories.length > 0) invalidate([treeTag(vault.id)]);
     return {
       outcome:
         errors.length > 0 || (conflicts.length > 0 && appliedCount > 0)
@@ -1652,7 +1410,47 @@ export default async function plugin(
     };
   }
 
-  const handlers: PluginRpcHandlers<typeof docsRpcContract> = {
+  const previewLeases = new Map<
+    string,
+    Promise<{ baseUrl: string; expiresAtMs: number }>
+  >();
+
+  async function previewLease(vault: Vault) {
+    const key = JSON.stringify([vault.hostId, vault.rootPath]);
+    const cached = previewLeases.get(key);
+    if (cached) {
+      const lease = await cached.catch(() => null);
+      if (lease && lease.expiresAtMs - Date.now() > PREVIEW_RENEW_BEFORE_MS)
+        return lease;
+      if (previewLeases.get(key) !== cached) return previewLease(vault);
+    }
+    const next = fs(vault.hostId).createPreview({
+      rootPath: vault.rootPath,
+    });
+    previewLeases.set(key, next);
+    next.catch(() => {
+      if (previewLeases.get(key) === next) previewLeases.delete(key);
+    });
+    return next;
+  }
+
+  async function titleRenameTarget(
+    vault: Vault,
+    currentPath: string,
+    content: string,
+  ): Promise<string | null> {
+    if (!/^untitled(?: \d+)?\.md$/i.test(path.posix.basename(currentPath)))
+      return null;
+    if (parseMarkdownDocument(content).title) return null;
+    const base = kebabCase(deriveTitle(content, ""));
+    if (!base) return null;
+    const parent = path.posix.dirname(currentPath);
+    const desired = parent === "." ? `${base}.md` : `${parent}/${base}.md`;
+    if (desired.toLowerCase() === currentPath.toLowerCase()) return null;
+    return (await readExistingFile(vault, desired)) === null ? desired : null;
+  }
+
+  const handlers = {
     async readProposal(input) {
       return readProposal(getVault(input.vaultId).id, input.path);
     },
@@ -1747,7 +1545,6 @@ export default async function plugin(
             rawPath: input.path,
             content: restoring ? proposal.baseContent : proposal.content,
             expectedSha256,
-            proposalOnly: true,
           });
           if (result.outcome === "conflict") throw new Error(conflictMessage);
           next.resolvedSha256 = result.sha256;
@@ -1771,6 +1568,52 @@ export default async function plugin(
     async readNote(input) {
       return readFile(input.vaultId, input.path);
     },
+    async readDocument(input) {
+      const vault = getVault(input.vaultId);
+      return serializeVault(vault.id, async () => {
+        const [file, preview] = await Promise.all([
+          readFile(vault.id, input.path).catch((error: unknown) => {
+            if (!isMissingFileError(error)) throw error;
+            throw new Refusal({
+              code: "not_found",
+              message: `Path does not exist: ${input.path}`,
+            });
+          }),
+          previewLease(vault),
+        ]);
+        return {
+          vaultId: vault.id,
+          path: input.path,
+          content: file.content,
+          sha256: file.sha256,
+          proposal: readProposal(vault.id, input.path),
+          preview,
+        };
+      });
+    },
+    async saveDocument(input) {
+      const vault = getVault(input.vaultId);
+      return serializeVault(vault.id, async () => {
+        const result = await writeFile({
+          vaultId: vault.id,
+          rawPath: input.path,
+          content: input.content,
+          expectedSha256: input.expectedSha256,
+        });
+        if (result.outcome === "conflict")
+          throw new Refusal({
+            code: "conflict",
+            message: "This document changed elsewhere.",
+          });
+        const destination = input.renameToTitle
+          ? await titleRenameTarget(vault, input.path, input.content)
+          : null;
+        if (destination === null)
+          return { path: input.path, sha256: result.sha256 };
+        await moveWithinVault(vault, input.path, destination);
+        return { path: destination, sha256: result.sha256 };
+      });
+    },
     async saveNote(input) {
       return serializeVault(getVault(input.vaultId).id, () =>
         writeFile({
@@ -1790,13 +1633,12 @@ export default async function plugin(
     async createFolder(input) {
       const vault = getVault(input.vaultId);
       const relativePath = requireVaultPath(input.path);
-      await bb.sdk.files.mkdir({
-        ...hostArgs(vault),
-        path: absolutePath(vault, relativePath),
+      await fs(vault.hostId).mkdir({
+        path: localFilePath(vault.rootPath, relativePath),
         rootPath: vault.rootPath,
         recursive: false,
       });
-      bb.realtime.publish("vault-changed", { vaultId: vault.id });
+      invalidate([treeTag(vault.id)]);
       return { path: relativePath };
     },
     async reorderFiles(input) {
@@ -1842,30 +1684,11 @@ export default async function plugin(
         );
       });
       replaceOrder();
-      bb.realtime.publish("vault-changed", { vaultId: vault.id });
+      invalidate([treeTag(vault.id)]);
       return { paths };
     },
     async movePath(input) {
       return movePath(input.vaultId, input.from, input.to);
-    },
-    async renameToTitle(input) {
-      const vaultId = input.vaultId;
-      const currentPath = requireVaultPath(input.path, { extension: ".md" });
-      const file = await readFile(vaultId, currentPath);
-      if (parseMarkdownDocument(file.content).title) {
-        return { path: currentPath };
-      }
-      const base = kebabCase(deriveTitle(file.content, ""));
-      if (!base) return { path: currentPath };
-      const parent = path.posix.dirname(currentPath);
-      const desired = parent === "." ? `${base}.md` : `${parent}/${base}.md`;
-      if (desired.toLowerCase() === currentPath.toLowerCase())
-        return { path: currentPath };
-      try {
-        return await movePath(vaultId, currentPath, desired);
-      } catch {
-        return { path: currentPath };
-      }
     },
     async createVault(input) {
       const name = requireString(input.name, "name");
@@ -1874,8 +1697,7 @@ export default async function plugin(
         throw new Error('"rootPath" must be absolute');
       const hostId = optionalString(input.hostId) ?? null;
       const resolvedRoot = normalizeHostRoot(rootPath);
-      await bb.sdk.files.mkdir({
-        ...hostIdArgs(hostId),
+      await fs(hostId).mkdir({
         path: resolvedRoot,
         recursive: true,
       });
@@ -1887,7 +1709,7 @@ export default async function plugin(
       db.prepare(
         "INSERT INTO vaults (id, name, host_id, root_path, created_at) VALUES (?, ?, ?, ?, ?)",
       ).run(id, name, hostId, resolvedRoot, Date.now());
-      bb.realtime.publish("vault-changed", { vaultId: id });
+      invalidate([VAULTS_TAG, vaultTag(id)]);
       return getVault(id);
     },
     async removeVault(input) {
@@ -1901,7 +1723,8 @@ export default async function plugin(
           db.prepare("DELETE FROM vaults WHERE id = ?").run(id);
         })();
         mentionSummaries.delete(id);
-        bb.realtime.publish("vault-changed", { vaultId: id });
+        treeSummaries.delete(id);
+        invalidate([VAULTS_TAG, treeTag(id)]);
         return { ok: true as const };
       });
     },
@@ -1945,45 +1768,39 @@ export default async function plugin(
     async preparePreview(input) {
       const vault = getVault(input.vaultId);
       const relativePath = requireVaultPath(input.path);
-      await bb.sdk.files.read({
-        ...hostArgs(vault),
-        path: absolutePath(vault, relativePath),
+      await fs(vault.hostId).read({
+        path: localFilePath(vault.rootPath, relativePath),
         rootPath: vault.rootPath,
       });
-      return bb.sdk.files.createPreview({
-        ...hostArgs(vault),
-        rootPath: vault.rootPath,
-      });
+      return previewLease(vault);
     },
     async openFile(input) {
       const target = await resolveOpenerFile(input.source, input.path);
+      const previewPath = getRelativeHostPath({
+        rootPath: target.rootPath,
+        candidatePath: target.path,
+      });
+      if (previewPath === null)
+        throw new Error("Opened files must stay inside their root");
       const args = {
-        ...hostIdArgs(target.hostId),
         path: target.path,
         rootPath: target.rootPath,
       };
       const [file, preview] = await Promise.all([
-        bb.sdk.files.read(args),
-        bb.sdk.files.createPreview({
-          ...hostIdArgs(target.hostId),
+        fs(target.hostId).read(args),
+        fs(target.hostId).createPreview({
           rootPath: target.rootPath,
         }),
       ]);
-      const pathApi = path.win32.isAbsolute(target.rootPath)
-        ? path.win32
-        : path.posix;
       return {
         file,
         preview,
-        previewPath: pathApi
-          .relative(target.rootPath, target.path)
-          .replace(/\\/g, "/"),
+        previewPath,
       };
     },
     async saveOpenedFile(input) {
       const target = await resolveOpenerFile(input.source, input.path);
-      const result = await bb.sdk.files.write({
-        ...hostIdArgs(target.hostId),
+      const result = await fs(target.hostId).write({
         path: target.path,
         rootPath: target.rootPath,
         content: input.content,
@@ -1992,15 +1809,87 @@ export default async function plugin(
           ? { expectedSha256: input.expectedSha256 }
           : {}),
       });
-      if (result.outcome === "written") mentionSummaries.clear();
+      if (result.outcome === "written") {
+        mentionSummaries.clear();
+        invalidate([openedFileTag(input.source, input.path)]);
+      }
       return result;
     },
-  };
+  } satisfies Implementation<typeof Docs>;
 
-  bb.rpc.register(docsRpcContract, handlers);
+  function watchVaultRead(
+    vaultId: string | undefined,
+    refresh: () => void,
+    path?: string,
+    renewPreview = false,
+  ) {
+    let current: Vault | undefined;
+    let release: (() => void) | undefined;
+    function select() {
+      const vault = listVaults().find(
+        (v) => vaultId === undefined || v.id === vaultId,
+      );
+      if (current?.id === vault?.id) return false;
+      release?.();
+      release = undefined;
+      current = vault;
+      if (vault) {
+        const watch = new AbortController();
+        watches.retain(vault.id, watch.signal);
+        if (renewPreview && path !== undefined)
+          void renewPreviewWhileWatched(vault, path, watch.signal);
+        const stop = follow(
+          path === undefined
+            ? [vaultTag(vault.id), treeTag(vault.id)]
+            : documentTags(vault.id, path),
+          refresh,
+        );
+        release = () => {
+          watch.abort();
+          stop();
+        };
+      }
+      return true;
+    }
+    select();
+    const stop = follow([VAULTS_TAG], () => {
+      if (select() || path === undefined) refresh();
+    });
+    return () => {
+      stop();
+      release?.();
+    };
+  }
+  const documents = ctx.provide(Docs, {
+    ...handlers,
+    listNotes: {
+      read: handlers.listNotes,
+      watch(input, { refresh }) {
+        return watchVaultRead(input.vaultId, refresh);
+      },
+    },
+    readDocument: {
+      read: handlers.readDocument,
+      watch(input, { refresh }) {
+        return watchVaultRead(input.vaultId, refresh, input.path, true);
+      },
+    },
+    preparePreview: {
+      read: handlers.preparePreview,
+      watch(input, { refresh }) {
+        return watchVaultRead(input.vaultId, refresh, input.path);
+      },
+    },
+    openFile: {
+      read: handlers.openFile,
+      watch(input, { refresh }) {
+        return follow([openedFileTag(input.source, input.path)], refresh);
+      },
+    },
+  });
 
   async function readHttpInput<Schema extends z.ZodType>(
-    context: Parameters<Parameters<BbPluginApi["http"]["route"]>[2]>[0],
+    context: Parameters<Parameters<Client<typeof Http>["route"]>[2]>[0],
     schema: Schema,
   ): Promise<
     { ok: true; value: z.output<Schema> } | { ok: false; response: Response }
@@ -2049,7 +1938,7 @@ export default async function plugin(
     schema: Schema,
     handle: (input: z.output<Schema>) => object | Promise<object>,
   ): void {
-    bb.http.route(
+    ctx.http.route(
       "POST",
       routePath,
       async (context) => {
@@ -2061,36 +1950,27 @@ export default async function plugin(
     );
   }
 
-  routeRpc("/list", docsRpcContract.listNotes.input, handlers.listNotes);
-
-  function hostPathApi(
-    rootPath: string,
-  ): typeof path.posix | typeof path.win32 {
-    return path.win32.isAbsolute(rootPath) && !path.posix.isAbsolute(rootPath)
-      ? path.win32
-      : path.posix;
-  }
+  routeRpc("/list", Docs.members.listNotes.input, handlers.listNotes);
 
   function resolveHostPath(rootPath: string, candidate: string): string {
-    if (isAbsoluteHostPath(candidate)) return normalizeHostRoot(candidate);
-    return hostPathApi(rootPath).resolve(rootPath, candidate);
-  }
-
-  function localFilePath(rootPath: string, relativePath: string): string {
-    return hostPathApi(rootPath).join(rootPath, ...relativePath.split("/"));
+    const resolved = resolvePath({ rootPath, path: candidate });
+    if (resolved === null)
+      throw new CliUsageError(`Invalid host path: ${candidate}`);
+    return resolved;
   }
 
   async function resolveWorkspaceHostId(
     args: SyncCliArgs,
-    context: PluginCliContext,
+    context: CliContext,
   ): Promise<string | undefined> {
     if (args.workspaceHostId) return args.workspaceHostId;
     if (!context.threadId) return undefined;
-    const thread = await bb.sdk.threads.get({ threadId: context.threadId });
-    if (!thread.environmentId) return undefined;
-    const environment = await bb.sdk.environments.get({
-      environmentId: thread.environmentId,
-    });
+    const thread = await ctx.threads.get(context.threadId);
+    if (!thread.environmentId)
+      throw new CliUsageError(
+        "This thread has no environment for local files; pass --host <machine>.",
+      );
+    const environment = await ctx.environments.get(thread.environmentId);
     return environment.hostId;
   }
 
@@ -2098,10 +1978,9 @@ export default async function plugin(
     rootPath: string,
     hostId: string | undefined,
     relativePath: string,
-  ): Promise<Awaited<ReturnType<typeof bb.sdk.files.read>> | null> {
+  ): Promise<HostFile | null> {
     try {
-      return await bb.sdk.files.read({
-        ...hostIdArgs(hostId),
+      return await fs(hostId).read({
         path: localFilePath(rootPath, relativePath),
         rootPath,
       });
@@ -2128,13 +2007,13 @@ export default async function plugin(
       parsed = JSON.parse(file.content);
     } catch {
       throw new Error(
-        `${SYNC_STATE_FILE} is malformed; move this workspace aside and pull into a clean directory`,
+        `${SYNC_STATE_FILE} is malformed; move this directory aside and pull into a clean directory`,
       );
     }
     const result = syncStateSchema.safeParse(parsed);
     if (!result.success) {
       throw new Error(
-        `${SYNC_STATE_FILE} is invalid: ${z.prettifyError(result.error)}. Move this workspace aside and pull into a clean directory`,
+        `${SYNC_STATE_FILE} is invalid: ${z.prettifyError(result.error)}. Move this directory aside and pull into a clean directory`,
       );
     }
     const remotePaths = result.data.entries.map((entry) => entry.remotePath);
@@ -2168,8 +2047,7 @@ export default async function plugin(
     state: SyncState,
     expectedSha256: string | null,
   ): Promise<void> {
-    const result = await bb.sdk.files.write({
-      ...hostIdArgs(hostId),
+    const result = await fs(hostId).write({
       path: localFilePath(rootPath, SYNC_STATE_FILE),
       rootPath,
       content: `${JSON.stringify(state, null, 2)}\n`,
@@ -2178,7 +2056,7 @@ export default async function plugin(
     });
     if (result.outcome === "conflict") {
       throw new Error(
-        `${SYNC_STATE_FILE} changed concurrently; remote changes were left intact and the workspace can be recovered by rerunning pull`,
+        `${SYNC_STATE_FILE} changed concurrently; remote changes were left intact and the directory can be recovered by rerunning pull`,
       );
     }
   }
@@ -2256,7 +2134,7 @@ export default async function plugin(
     ].join("\n");
   }
 
-  async function runPull(args: SyncCliArgs, context: PluginCliContext) {
+  async function runPull(args: SyncCliArgs, context: CliContext) {
     const scope = parsePullScope(args);
     const snapshot = await syncSnapshot(args.vaultId, scope);
     const cwd = context.cwd ?? process.cwd();
@@ -2350,22 +2228,19 @@ export default async function plugin(
     const deleted: string[] = [];
     const deletedDirectories: string[] = [];
     try {
-      await bb.sdk.files.mkdir({
-        ...hostIdArgs(hostId),
+      await fs(hostId).mkdir({
         path: rootPath,
         recursive: true,
       });
       for (const directory of snapshot.directories) {
-        await bb.sdk.files.mkdir({
-          ...hostIdArgs(hostId),
+        await fs(hostId).mkdir({
           path: localFilePath(rootPath, directory),
           rootPath,
           recursive: true,
         });
       }
       for (const write of writes) {
-        const result = await bb.sdk.files.write({
-          ...hostIdArgs(hostId),
+        const result = await fs(hostId).write({
           path: localFilePath(rootPath, write.file.localPath),
           rootPath,
           content: write.file.content,
@@ -2391,8 +2266,7 @@ export default async function plugin(
             `Local file changed during pull: ${deletion.path}; rerun pull to recover`,
           );
         }
-        await bb.sdk.files.remove({
-          ...hostIdArgs(hostId),
+        await fs(hostId).remove({
           path: localFilePath(rootPath, deletion.path),
           rootPath,
           recursive: false,
@@ -2405,8 +2279,7 @@ export default async function plugin(
           right.localeCompare(left),
       )) {
         try {
-          await bb.sdk.files.remove({
-            ...hostIdArgs(hostId),
+          await fs(hostId).remove({
             path: localFilePath(rootPath, directory),
             rootPath,
             recursive: false,
@@ -2453,7 +2326,7 @@ export default async function plugin(
 
   async function runPushPlan(
     args: SyncCliArgs,
-    context: PluginCliContext,
+    context: CliContext,
     apply: boolean,
   ) {
     const cwd = context.cwd ?? process.cwd();
@@ -2463,7 +2336,7 @@ export default async function plugin(
       args.positionals[0] ?? args.into ?? `docs-${defaultVault.id}`,
     );
     if (args.positionals.length > 1) {
-      throw new Error("push/status accepts only one workspace directory");
+      throw new Error("push/status accepts only one directory");
     }
     const hostId = await resolveWorkspaceHostId(args, context);
     const existing = await readSyncState(rootPath, hostId);
@@ -2474,15 +2347,14 @@ export default async function plugin(
     }
     if (args.vaultId && args.vaultId !== existing.state.vault.id) {
       throw new Error(
-        `Workspace belongs to vault ${existing.state.vault.id}, not ${args.vaultId}`,
+        `Directory belongs to vault ${existing.state.vault.id}, not ${args.vaultId}`,
       );
     }
     const snapshot = await syncSnapshot(
       existing.state.vault.id,
       existing.state.scope,
     );
-    const listing = await bb.sdk.files.listPaths({
-      ...hostIdArgs(hostId),
+    const listing = await fs(hostId).listPaths({
       path: rootPath,
       includeFiles: true,
       includeDirectories: true,
@@ -2491,7 +2363,7 @@ export default async function plugin(
     });
     if (listing.truncated) {
       throw new Error(
-        `Local workspace exceeds ${MAX_TREE_ENTRIES} entries; narrow the pull scope`,
+        `Local directory exceeds ${MAX_TREE_ENTRIES} entries; narrow the pull scope`,
       );
     }
     const localPaths = listing.paths
@@ -2508,10 +2380,7 @@ export default async function plugin(
           return false;
         }
       });
-    const localFiles = new Map<
-      string,
-      Awaited<ReturnType<typeof bb.sdk.files.read>>
-    >();
+    const localFiles = new Map<string, HostFile>();
     for (const entry of localPaths) {
       if (entry.kind !== "file") continue;
       const file = await readWorkspaceFile(rootPath, hostId, entry.path);
@@ -2781,7 +2650,7 @@ export default async function plugin(
       const warnings = Array.isArray(result.warnings) ? result.warnings : [];
       const conflicts = Array.isArray(result.conflicts) ? result.conflicts : [];
       const lines = [
-        `Docs workspace: ${String(result.rootPath)}`,
+        `Docs directory: ${String(result.rootPath)}`,
         `Vault: ${String(result.vaultId)}`,
         `Changes: ${writes.length} write(s), ${deletes.length} file deletion(s), ${directories.length} directory creation(s), ${deleteDirectories.length} directory deletion(s), ${warnings.length} warning(s), ${conflicts.length} conflict(s)`,
       ];
@@ -2814,30 +2683,17 @@ export default async function plugin(
     }
     return JSON.stringify(result, null, 2);
   }
-  routeRpc("/read", docsRpcContract.readNote.input, handlers.readNote);
-  routeRpc("/write", docsRpcContract.saveNote.input, handlers.saveNote);
-  routeRpc("/mkdir", docsRpcContract.createFolder.input, handlers.createFolder);
-  routeRpc("/move", docsRpcContract.movePath.input, handlers.movePath);
-  routeRpc("/remove", docsRpcContract.deletePath.input, handlers.deletePath);
+  routeRpc("/read", Docs.members.readNote.input, handlers.readNote);
+  routeRpc("/write", Docs.members.saveNote.input, handlers.saveNote);
+  routeRpc("/mkdir", Docs.members.createFolder.input, handlers.createFolder);
+  routeRpc("/move", Docs.members.movePath.input, handlers.movePath);
+  routeRpc("/remove", Docs.members.deletePath.input, handlers.deletePath);
   routeRpc(
     "/sync/snapshot",
-    docsRpcContract.syncSnapshot.input,
+    Docs.members.syncSnapshot.input,
     handlers.syncSnapshot,
   );
-  routeRpc("/sync/apply", docsRpcContract.syncApply.input, handlers.syncApply);
-
-  async function attemptCli(
-    work: () => Promise<PluginCliResult>,
-  ): Promise<PluginCliResult> {
-    try {
-      return await work();
-    } catch (error) {
-      if (error instanceof PluginCliError) throw error;
-      throw new PluginCliError(errorMessage(error), {
-        code: "operation_failed",
-      });
-    }
-  }
+  routeRpc("/sync/apply", Docs.members.syncApply.input, handlers.syncApply);
 
   function renderCliResult(
     command: string,
@@ -2922,26 +2778,23 @@ export default async function plugin(
           version: proposalVersionOption,
           json: JSON_OPTION,
         },
-        run: (input) =>
-          attemptCli(async () => {
-            const expectedVersion = parseProposalVersion(input.options.version);
-            if (expectedVersion === null)
-              throw new CliUsageError(
-                "This action requires a proposal version.",
-              );
-            const result = await handlers.resolveProposal({
-              vaultId: input.options.vault,
-              path: requireVaultPath(input.positionals.path),
-              action,
-              expectedVersion,
-            });
-            return { exitCode: 0, stdout: JSON.stringify(result, null, 2) };
-          }),
+        run: async (input) => {
+          const expectedVersion = parseProposalVersion(input.options.version);
+          if (expectedVersion === null)
+            throw new CliUsageError("This action requires a proposal version.");
+          const result = await handlers.resolveProposal({
+            vaultId: input.options.vault,
+            path: requireVaultPath(input.positionals.path),
+            action,
+            expectedVersion,
+          });
+          return { exitCode: 0, stdout: JSON.stringify(result, null, 2) };
+        },
       }),
     ]),
   );
 
-  bb.cli.register(
+  ctx.cli.register(
     defineCli({
       name: "docs",
       summary: "Discover and safely sync Docs vaults",
@@ -2953,18 +2806,17 @@ export default async function plugin(
           summary: "Read the current proposal and its version",
           positionals: proposalPositionals,
           options: { vault: VAULT_OPTION, json: JSON_OPTION },
-          run: (input) =>
-            attemptCli(async () => ({
-              exitCode: 0,
-              stdout: JSON.stringify(
-                await handlers.readProposal({
-                  vaultId: input.options.vault,
-                  path: requireVaultPath(input.positionals.path),
-                }),
-                null,
-                2,
-              ),
-            })),
+          run: async (input) => ({
+            exitCode: 0,
+            stdout: JSON.stringify(
+              await handlers.readProposal({
+                vaultId: input.options.vault,
+                path: requireVaultPath(input.positionals.path),
+              }),
+              null,
+              2,
+            ),
+          }),
         }),
         propose: cliCommand({
           summary: "Propose a Markdown revision without changing the document",
@@ -2982,49 +2834,41 @@ export default async function plugin(
               type: "string",
               required: true,
               description:
-                "Workspace UTF-8 file containing the complete proposed Markdown",
+                "Local UTF-8 file containing the complete proposed Markdown",
             },
             "workspace-host": WORKSPACE_HOST_OPTION,
           },
-          run: (input, context) =>
-            attemptCli(async () => {
-              const candidatePath = resolveHostPath(
-                context.cwd ?? process.cwd(),
-                input.options.file,
-              );
-              const hostId = await resolveWorkspaceHostId(
-                workspaceArgs({
-                  positionals: [],
-                  vaultId: input.options.vault,
-                  into: undefined,
-                  workspaceHostId: input.options["workspace-host"],
-                }),
-                context,
-              );
-              const file = await bb.sdk.files.read({
-                ...hostIdArgs(hostId),
-                path: candidatePath,
-                rootPath: (path.win32.isAbsolute(candidatePath) &&
-                !path.posix.isAbsolute(candidatePath)
-                  ? path.win32
-                  : path.posix
-                ).dirname(candidatePath),
-              });
-              if (file.contentEncoding !== "utf8")
-                throw new CliUsageError(
-                  "Proposal file must be UTF-8 Markdown.",
-                );
-              const result = await handlers.proposeNote({
+          run: async (input, context) => {
+            const candidatePath = resolveHostPath(
+              context.cwd ?? process.cwd(),
+              input.options.file,
+            );
+            const hostId = await resolveWorkspaceHostId(
+              workspaceArgs({
+                positionals: [],
                 vaultId: input.options.vault,
-                path: requireVaultPath(input.positionals.path, {
-                  extension: ".md",
-                }),
-                content: file.content,
-                expectedSha256: input.options["expected-sha256"],
-                expectedVersion: parseProposalVersion(input.options.version),
-              });
-              return { exitCode: 0, stdout: JSON.stringify(result, null, 2) };
-            }),
+                into: undefined,
+                workspaceHostId: input.options["workspace-host"],
+              }),
+              context,
+            );
+            const file = await fs(hostId).read({
+              path: candidatePath,
+              rootPath: hostPathDirname(candidatePath),
+            });
+            if (file.contentEncoding !== "utf8")
+              throw new CliUsageError("Proposal file must be UTF-8 Markdown.");
+            const result = await handlers.proposeNote({
+              vaultId: input.options.vault,
+              path: requireVaultPath(input.positionals.path, {
+                extension: ".md",
+              }),
+              content: file.content,
+              expectedSha256: input.options["expected-sha256"],
+              expectedVersion: parseProposalVersion(input.options.version),
+            });
+            return { exitCode: 0, stdout: JSON.stringify(result, null, 2) };
+          },
         }),
         "proposal-update": cliCommand({
           summary: "Edit a pending candidate using its version",
@@ -3039,37 +2883,29 @@ export default async function plugin(
               description: "Complete candidate Markdown",
             },
           },
-          run: (input) =>
-            attemptCli(async () => {
-              const expectedVersion = parseProposalVersion(
-                input.options.version,
+          run: async (input) => {
+            const expectedVersion = parseProposalVersion(input.options.version);
+            if (expectedVersion === null)
+              throw new CliUsageError(
+                "This action requires a proposal version.",
               );
-              if (expectedVersion === null)
-                throw new CliUsageError(
-                  "This action requires a proposal version.",
-                );
-              const result = await handlers.updateProposal({
-                vaultId: input.options.vault,
-                path: requireVaultPath(input.positionals.path),
-                content: input.options.content,
-                expectedVersion,
-              });
-              return { exitCode: 0, stdout: JSON.stringify(result, null, 2) };
-            }),
+            const result = await handlers.updateProposal({
+              vaultId: input.options.vault,
+              path: requireVaultPath(input.positionals.path),
+              content: input.options.content,
+              expectedVersion,
+            });
+            return { exitCode: 0, stdout: JSON.stringify(result, null, 2) };
+          },
         }),
         vaults: cliCommand({
           summary: "List configured vaults",
           suggestFor: ["vault"],
           options: { json: JSON_OPTION },
-          run: (input) =>
-            attemptCli(async () => ({
-              exitCode: 0,
-              stdout: renderCliResult(
-                "vaults",
-                listVaults(),
-                input.options.json,
-              ),
-            })),
+          run: async (input) => ({
+            exitCode: 0,
+            stdout: renderCliResult("vaults", listVaults(), input.options.json),
+          }),
         }),
         "vault-add": cliCommand({
           summary: "Add a vault",
@@ -3093,19 +2929,18 @@ export default async function plugin(
             },
           ],
           options: { json: JSON_OPTION },
-          run: (input) =>
-            attemptCli(async () => ({
-              exitCode: 0,
-              stdout: renderCliResult(
-                "vault-add",
-                await handlers.createVault({
-                  name: input.positionals.name,
-                  rootPath: input.positionals["absolute-root"],
-                  hostId: input.positionals["host-id"],
-                }),
-                input.options.json,
-              ),
-            })),
+          run: async (input) => ({
+            exitCode: 0,
+            stdout: renderCliResult(
+              "vault-add",
+              await handlers.createVault({
+                name: input.positionals.name,
+                rootPath: input.positionals["absolute-root"],
+                hostId: input.positionals["host-id"],
+              }),
+              input.options.json,
+            ),
+          }),
         }),
         "vault-remove": cliCommand({
           summary: "Remove a vault configuration",
@@ -3118,29 +2953,27 @@ export default async function plugin(
             },
           ],
           options: { json: JSON_OPTION },
-          run: (input) =>
-            attemptCli(async () => ({
-              exitCode: 0,
-              stdout: renderCliResult(
-                "vault-remove",
-                await handlers.removeVault({ vaultId: input.positionals.id }),
-                input.options.json,
-              ),
-            })),
+          run: async (input) => ({
+            exitCode: 0,
+            stdout: renderCliResult(
+              "vault-remove",
+              await handlers.removeVault({ vaultId: input.positionals.id }),
+              input.options.json,
+            ),
+          }),
         }),
         list: cliCommand({
           summary: "List notes and folders",
           aliases: ["ls"],
           options: { vault: VAULT_OPTION, json: JSON_OPTION },
-          run: (input) =>
-            attemptCli(async () => ({
-              exitCode: 0,
-              stdout: renderCliResult(
-                "list",
-                await notebookData(input.options.vault),
-                input.options.json,
-              ),
-            })),
+          run: async (input) => ({
+            exitCode: 0,
+            stdout: renderCliResult(
+              "list",
+              await notebookData(input.options.vault),
+              input.options.json,
+            ),
+          }),
         }),
         read: cliCommand({
           summary: "Read a file",
@@ -3153,27 +2986,26 @@ export default async function plugin(
             },
           ],
           options: { vault: VAULT_OPTION, json: JSON_OPTION },
-          run: (input) =>
-            attemptCli(async () => {
-              const result = await readFile(
-                input.options.vault,
-                input.positionals.path,
-              );
-              return {
-                exitCode: 0,
-                stdout:
-                  !input.options.json &&
-                  isRecord(result) &&
-                  typeof result.content === "string"
-                    ? result.content
-                    : renderCliResult("read", result, input.options.json),
-              };
-            }),
+          run: async (input) => {
+            const result = await readFile(
+              input.options.vault,
+              input.positionals.path,
+            );
+            return {
+              exitCode: 0,
+              stdout:
+                !input.options.json &&
+                isRecord(result) &&
+                typeof result.content === "string"
+                  ? result.content
+                  : renderCliResult("read", result, input.options.json),
+            };
+          },
         }),
         pull: cliCommand({
           summary: "Pull one file, a folder subtree, or a whole vault",
           description:
-            "Writes the scope into a workspace directory with a .bb-docs-state.json manifest. Edit the files with ordinary tools, then run bb docs status and bb docs push.",
+            "Writes the scope into a local directory with a .bb-docs-state.json manifest. Edit the files with ordinary tools, then run bb docs status and bb docs push.",
           suggestFor: ["fetch", "clone", "checkout"],
           positionals: [
             {
@@ -3189,7 +3021,7 @@ export default async function plugin(
               placeholder: "dir",
               aliases: ["dir", "target"],
               description:
-                "Workspace directory to pull into; defaults to docs-<vault-id> under the working directory",
+                "Local directory to pull into; defaults to docs-<vault-id> under the working directory",
             },
             "workspace-host": WORKSPACE_HOST_OPTION,
             all: {
@@ -3204,40 +3036,39 @@ export default async function plugin(
             json: JSON_OPTION,
           },
           constraints: [{ kind: "at-most-one", options: ["all", "folder"] }],
-          run: (input, context) =>
-            attemptCli(async () => {
-              const path = input.positionals.path;
-              const result = await runPull(
-                workspaceArgs({
-                  positionals: path === undefined ? [] : [path],
-                  vaultId: input.options.vault,
-                  into: input.options.into,
-                  workspaceHostId: input.options["workspace-host"],
-                  all: input.options.all,
-                  folder: input.options.folder,
-                }),
-                context,
-              );
-              return {
-                exitCode: !isRecord(result)
-                  ? 0
-                  : result.outcome === "conflict"
-                    ? 3
-                    : result.outcome === "partial"
-                      ? 1
-                      : 0,
-                stdout: renderCliResult("pull", result, input.options.json),
-              };
-            }),
+          run: async (input, context) => {
+            const path = input.positionals.path;
+            const result = await runPull(
+              workspaceArgs({
+                positionals: path === undefined ? [] : [path],
+                vaultId: input.options.vault,
+                into: input.options.into,
+                workspaceHostId: input.options["workspace-host"],
+                all: input.options.all,
+                folder: input.options.folder,
+              }),
+              context,
+            );
+            return {
+              exitCode: !isRecord(result)
+                ? 0
+                : result.outcome === "conflict"
+                  ? 3
+                  : result.outcome === "partial"
+                    ? 1
+                    : 0,
+              stdout: renderCliResult("pull", result, input.options.json),
+            };
+          },
         }),
         status: cliCommand({
           summary: "Show local edits, conflicts, and ignored deletions",
           description: DOCS_STATUS_DESCRIPTION,
           positionals: [
             {
-              name: "workspace-dir",
+              name: "directory",
               description:
-                "Pulled workspace directory; defaults to --into or docs-<vault-id>",
+                "Pulled local directory; defaults to --into or docs-<vault-id>",
             },
           ],
           options: {
@@ -3247,26 +3078,25 @@ export default async function plugin(
             diff: DIFF_OPTION,
             json: JSON_OPTION,
           },
-          run: (input, context) =>
-            attemptCli(async () => {
-              const directory = input.positionals["workspace-dir"];
-              const result = await runPushPlan(
-                workspaceArgs({
-                  positionals: directory === undefined ? [] : [directory],
-                  vaultId: input.options.vault,
-                  into: undefined,
-                  workspaceHostId: input.options["workspace-host"],
-                  delete: input.options.delete,
-                  diff: input.options.diff,
-                }),
-                context,
-                false,
-              );
-              return {
-                exitCode: statusExitCode(result),
-                stdout: renderCliResult("status", result, input.options.json),
-              };
-            }),
+          run: async (input, context) => {
+            const directory = input.positionals["directory"];
+            const result = await runPushPlan(
+              workspaceArgs({
+                positionals: directory === undefined ? [] : [directory],
+                vaultId: input.options.vault,
+                into: undefined,
+                workspaceHostId: input.options["workspace-host"],
+                delete: input.options.delete,
+                diff: input.options.diff,
+              }),
+              context,
+              false,
+            );
+            return {
+              exitCode: statusExitCode(result),
+              stdout: renderCliResult("status", result, input.options.json),
+            };
+          },
         }),
         push: cliCommand({
           summary: "Safely push local edits using optimistic concurrency",
@@ -3274,9 +3104,9 @@ export default async function plugin(
             "Refuses to write when a vault file changed since the pull; resolve the conflict, then pull or push again.",
           positionals: [
             {
-              name: "workspace-dir",
+              name: "directory",
               description:
-                "Pulled workspace directory; defaults to --into or docs-<vault-id>",
+                "Pulled local directory; defaults to --into or docs-<vault-id>",
             },
           ],
           options: {
@@ -3291,33 +3121,32 @@ export default async function plugin(
             diff: DIFF_OPTION,
             json: JSON_OPTION,
           },
-          run: (input, context) =>
-            attemptCli(async () => {
-              const directory = input.positionals["workspace-dir"];
-              const result = await runPushPlan(
-                workspaceArgs({
-                  positionals: directory === undefined ? [] : [directory],
-                  vaultId: input.options.vault,
-                  into: undefined,
-                  workspaceHostId: input.options["workspace-host"],
-                  delete: input.options.delete,
-                  dryRun: input.options["dry-run"],
-                  diff: input.options.diff,
-                }),
-                context,
-                true,
-              );
-              return {
-                exitCode: !isRecord(result)
-                  ? 0
-                  : result.outcome === "conflict"
-                    ? 3
-                    : result.outcome === "partial"
-                      ? 1
-                      : 0,
-                stdout: renderCliResult("push", result, input.options.json),
-              };
-            }),
+          run: async (input, context) => {
+            const directory = input.positionals["directory"];
+            const result = await runPushPlan(
+              workspaceArgs({
+                positionals: directory === undefined ? [] : [directory],
+                vaultId: input.options.vault,
+                into: undefined,
+                workspaceHostId: input.options["workspace-host"],
+                delete: input.options.delete,
+                dryRun: input.options["dry-run"],
+                diff: input.options.diff,
+              }),
+              context,
+              true,
+            );
+            return {
+              exitCode: !isRecord(result)
+                ? 0
+                : result.outcome === "conflict"
+                  ? 3
+                  : result.outcome === "partial"
+                    ? 1
+                    : 0,
+              stdout: renderCliResult("push", result, input.options.json),
+            };
+          },
         }),
         write: cliCommand({
           summary: "Deprecated: write a UTF-8 file directly",
@@ -3341,20 +3170,19 @@ export default async function plugin(
             },
             json: JSON_OPTION,
           },
-          run: (input) =>
-            attemptCli(async () => ({
-              exitCode: 0,
-              stdout: renderCliResult(
-                "write",
-                await writeFile({
-                  vaultId: input.options.vault,
-                  rawPath: input.positionals.path,
-                  content: input.options.content,
-                }),
-                input.options.json,
-              ),
-              stderr: DEPRECATED_MUTATION_WARNING,
-            })),
+          run: async (input) => ({
+            exitCode: 0,
+            stdout: renderCliResult(
+              "write",
+              await writeFile({
+                vaultId: input.options.vault,
+                rawPath: input.positionals.path,
+                content: input.options.content,
+              }),
+              input.options.json,
+            ),
+            stderr: DEPRECATED_MUTATION_WARNING,
+          }),
         }),
         mkdir: cliCommand({
           summary: "Deprecated: create a folder directly",
@@ -3368,19 +3196,18 @@ export default async function plugin(
             },
           ],
           options: { vault: VAULT_OPTION, json: JSON_OPTION },
-          run: (input) =>
-            attemptCli(async () => ({
-              exitCode: 0,
-              stdout: renderCliResult(
-                "mkdir",
-                await handlers.createFolder({
-                  vaultId: input.options.vault,
-                  path: input.positionals.path,
-                }),
-                input.options.json,
-              ),
-              stderr: DEPRECATED_MUTATION_WARNING,
-            })),
+          run: async (input) => ({
+            exitCode: 0,
+            stdout: renderCliResult(
+              "mkdir",
+              await handlers.createFolder({
+                vaultId: input.options.vault,
+                path: input.positionals.path,
+              }),
+              input.options.json,
+            ),
+            stderr: DEPRECATED_MUTATION_WARNING,
+          }),
         }),
         move: cliCommand({
           summary: "Deprecated: move a path directly",
@@ -3399,20 +3226,19 @@ export default async function plugin(
             },
           ],
           options: { vault: VAULT_OPTION, json: JSON_OPTION },
-          run: (input) =>
-            attemptCli(async () => ({
-              exitCode: 0,
-              stdout: renderCliResult(
-                "move",
-                await movePath(
-                  input.options.vault,
-                  input.positionals.from,
-                  input.positionals.to,
-                ),
-                input.options.json,
+          run: async (input) => ({
+            exitCode: 0,
+            stdout: renderCliResult(
+              "move",
+              await movePath(
+                input.options.vault,
+                input.positionals.from,
+                input.positionals.to,
               ),
-              stderr: DEPRECATED_MUTATION_WARNING,
-            })),
+              input.options.json,
+            ),
+            stderr: DEPRECATED_MUTATION_WARNING,
+          }),
         }),
         remove: cliCommand({
           summary: "Deprecated: remove a file or directory directly",
@@ -3434,33 +3260,34 @@ export default async function plugin(
             },
             json: JSON_OPTION,
           },
-          run: (input) =>
-            attemptCli(async () => ({
-              exitCode: 0,
-              stdout: renderCliResult(
-                "remove",
-                await removePath(
-                  input.options.vault,
-                  input.positionals.path,
-                  input.options.recursive,
-                ),
-                input.options.json,
+          run: async (input) => ({
+            exitCode: 0,
+            stdout: renderCliResult(
+              "remove",
+              await removePath(
+                input.options.vault,
+                input.positionals.path,
+                input.options.recursive,
               ),
-              stderr: DEPRECATED_DELETION_WARNING,
-            })),
+              input.options.json,
+            ),
+            stderr: DEPRECATED_DELETION_WARNING,
+          }),
         }),
       },
     }),
   );
 
-  bb.ui.registerMentionProvider({
+  ctx.mentions.register({
     id: "note",
     label: "Docs",
-    async search({ query }) {
+    async search({ query, signal }) {
       const needle = query.trim().toLowerCase();
       const matches = [];
       for (const vault of listVaults()) {
-        for (const note of await mentionNoteSummaries(vault)) {
+        const notes = await mentionNoteSummaries(vault);
+        signal.throwIfAborted();
+        for (const note of notes) {
           if (
             needle &&
             !`${vault.name} ${note.title} ${note.preview} ${note.path}`
@@ -3496,85 +3323,26 @@ export default async function plugin(
     },
   });
 
-  bb.background.service("watch-vaults", {
-    async start(signal) {
-      const watchers = new Map<string, VaultWatcher>();
-      const retryNative = new Set<string>();
-      let debounce: NodeJS.Timeout | null = null;
-      let previous = "";
+  async function renewPreviewWhileWatched(
+    vault: Vault,
+    relativePath: string,
+    signal: AbortSignal,
+  ) {
+    while (!signal.aborted) {
+      let lease: { expiresAtMs: number };
       try {
-        while (!signal.aborted) {
-          const vaults = listVaults();
-          const localIds = new Set(
-            vaults.filter((vault) => !vault.hostId).map((vault) => vault.id),
-          );
-          for (const [vaultId, watcher] of watchers) {
-            if (!localIds.has(vaultId)) {
-              watcher.close();
-              watchers.delete(vaultId);
-            }
-          }
-          for (const vault of vaults) {
-            if (vault.hostId || watchers.has(vault.id)) continue;
-            try {
-              const watcher = watchVault(vault.rootPath, () => {
-                mentionSummaries.delete(vault.id);
-                if (debounce) clearTimeout(debounce);
-                debounce = setTimeout(() => {
-                  bb.realtime.publish("vault-changed", {
-                    vaultId: vault.id,
-                  });
-                }, 250);
-              });
-              watcher.on("error", () => {
-                watcher.close();
-                watchers.delete(vault.id);
-                retryNative.add(vault.id);
-              });
-              watchers.set(vault.id, watcher);
-              retryNative.delete(vault.id);
-            } catch (error) {
-              if (!retryNative.has(vault.id)) {
-                bb.log.warn(
-                  `cannot watch ${vault.rootPath}; using polling: ${errorMessage(error)}`,
-                );
-              }
-              retryNative.add(vault.id);
-            }
-          }
-
-          const snapshots: string[] = [];
-          for (const vault of vaults) {
-            if (watchers.has(vault.id)) continue;
-            try {
-              const { entries } = await listEntries(vault);
-              const notes = await listNoteSummaries(vault, entries);
-              snapshots.push(
-                JSON.stringify({
-                  id: vault.id,
-                  entries: entries.map(
-                    (entry) => `${entry.kind}:${entry.path}`,
-                  ),
-                  notes: notes.map(
-                    (note) => `${note.path}:${note.modifiedAtMs}`,
-                  ),
-                }),
-              );
-            } catch {
-              snapshots.push(`${vault.id}:offline`);
-            }
-          }
-          const next = snapshots.join("\n");
-          if (previous && previous !== next) {
-            bb.realtime.publish("vault-changed", {});
-          }
-          previous = next;
-          await waitForDelay(10_000, signal);
-        }
-      } finally {
-        if (debounce) clearTimeout(debounce);
-        for (const watcher of watchers.values()) watcher.close();
+        lease = await previewLease(vault);
+      } catch {
+        return;
       }
-    },
-  });
+      await waitForDelay(
+        Math.max(
+          1_000,
+          lease.expiresAtMs - PREVIEW_RENEW_BEFORE_MS - Date.now() + 1_000,
+        ),
+        signal,
+      );
+      if (!signal.aborted) invalidate([documentTag(vault.id, relativePath)]);
+    }
+  }
 }

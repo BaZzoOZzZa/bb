@@ -1,13 +1,13 @@
 import {
-  createConnection,
   heartbeatSession,
-  migrate,
   noopNotifier,
   openSession,
   updateHost,
   upsertHost,
 } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import {
+  HOST_DAEMON_COMPATIBLE_PROTOCOL_VERSIONS,
   HOST_DAEMON_PROTOCOL_VERSION,
   hostDaemonServerWsMessageSchema,
   hostDaemonSessionOpenResponseSchema,
@@ -25,11 +25,11 @@ import { createMockHubSocket } from "../helpers/mock-hub-socket.js";
 import {
   createTestDaemonHostKey,
   withTestHarness,
+  type TestAppHarness,
 } from "../helpers/test-app.js";
 
 function setup(args: { enrolled?: boolean; online?: boolean } = {}) {
-  const db = createConnection(":memory:");
-  migrate(db);
+  const db = createMigratedConnection();
   const hub = new NotificationHub();
   const sharedPorts = new HostSharedPortCoordinator({ db, hub });
   const host = upsertHost(db, noopNotifier, {
@@ -390,7 +390,9 @@ describe("HostSharedPortCoordinator", () => {
   });
 
   it("stores only daemon-reported tunnel identity", () => {
-    const { host, sharedPorts } = setup();
+    const { host, hub, session, sharedPorts } = setup();
+    if (!session) throw new Error("expected an online host session");
+    hub.registerDaemon(session.id, host.id, createMockHubSocket());
     expect(sharedPorts.getTunnelIdentity(host.id)).toBeNull();
     expect(
       sharedPorts.recordTunnelIdentity(host.id, {
@@ -402,6 +404,21 @@ describe("HostSharedPortCoordinator", () => {
       label: "sawyer-air",
       baseDomain: "getbb.app",
     });
+  });
+
+  it("treats a host as connected while the hub holds its socket, whatever the persisted lease says", () => {
+    const { db, host, hub, session, sharedPorts } = setup();
+    if (!session) throw new Error("expected an online host session");
+    hub.registerDaemon(session.id, host.id, createMockHubSocket());
+    heartbeatSession(db, session.id, Date.now() - 1);
+    expect(sharedPorts.getTunnelIdentity(host.id)).toBeNull();
+
+    hub.unregisterDaemon(session.id);
+    expect(() => sharedPorts.getTunnelIdentity(host.id)).toThrow(
+      expect.objectContaining({
+        body: expect.objectContaining({ code: "connect_host_offline" }),
+      }),
+    );
   });
 });
 
@@ -449,6 +466,7 @@ describe("daemon session connect shares", () => {
           localApiPort: null,
           protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
           activeThreads: [],
+          openThreadWork: [],
         }),
       });
 
@@ -482,6 +500,7 @@ describe("daemon session connect shares", () => {
           localApiPort: null,
           protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
           activeThreads: [],
+          openThreadWork: [],
         }),
       });
       const session = hostDaemonSessionOpenResponseSchema.parse(
@@ -513,10 +532,10 @@ describe("daemon session connect shares", () => {
         hostId: "host-1",
         sessionId: session.sessionId,
         socket: daemonSocket,
-        raw: JSON.stringify({
+        message: {
           type: "connect-tunnel.identity",
           identity: { label: "sawyer-air", baseDomain: "getbb.app" },
-        }),
+        },
       });
       expect(harness.deps.sharedPorts.getTunnelIdentity("host-1")).toEqual({
         label: "sawyer-air",
@@ -548,6 +567,7 @@ describe("daemon session connect shares", () => {
           localApiPort: null,
           protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
           activeThreads: [],
+          openThreadWork: [],
         }),
       });
       expect(response.status).toBe(201);
@@ -575,6 +595,46 @@ describe("daemon session connect shares", () => {
       expect(
         harness.deps.sharedPorts.reconcileSharedPortsForHost("host-1"),
       ).toEqual({ generation: 0, ports: [] });
+    });
+  });
+});
+
+function openDaemonSession(harness: TestAppHarness, protocolVersion: number) {
+  return harness.app.request("/internal/session/open", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${createTestDaemonHostKey({ hostId: "host-1" })}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      hostId: "host-1",
+      instanceId: `instance-${protocolVersion}`,
+      hostName: "Host",
+      hasMachineCredential: true,
+      platform: "linux",
+      dataDir: "/tmp/host-data",
+      localApiPort: null,
+      protocolVersion,
+      activeThreads: [],
+      openThreadWork: [],
+    }),
+  });
+}
+
+describe("daemon protocol window", () => {
+  it("still rejects protocols outside the compatible window", async () => {
+    await withTestHarness(async (harness) => {
+      upsertHost(harness.db, harness.hub, { id: "host-1", name: "Host" });
+      for (const version of [
+        Math.min(...HOST_DAEMON_COMPATIBLE_PROTOCOL_VERSIONS) - 1,
+        HOST_DAEMON_PROTOCOL_VERSION + 1,
+      ]) {
+        const response = await openDaemonSession(harness, version);
+        expect(response.status).toBe(400);
+        await expect(readJson(response)).resolves.toMatchObject({
+          code: "protocol_version_mismatch",
+        });
+      }
     });
   });
 });

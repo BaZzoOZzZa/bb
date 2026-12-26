@@ -1,13 +1,13 @@
 import {
-  createConnection,
   createProject,
   createThread,
   deriveStoredEventItemFields,
   insertEvents,
-  migrate,
   noopNotifier,
   upsertHost,
+  getOwnerUserId,
 } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import type { DbConnection } from "@bb/db";
 import {
   encodeClientTurnRequestIdNumber,
@@ -361,6 +361,7 @@ function pushSyntheticTurn(
     taskType: "local_bash",
     description: `background build ${turn}`,
     skipTranscript: false,
+    foreground: false,
   };
   builder.push({
     type: "item/started",
@@ -441,6 +442,7 @@ function pushSyntheticTurn(
     scope,
     data: { status: "completed" },
   });
+  // oxlint-disable-next-line typescript/no-meaningless-void-operator -- marks an intentionally unused binding
   void threadId;
 }
 
@@ -452,8 +454,7 @@ export interface SyntheticThread {
 }
 
 export function createSyntheticThread(minimumEvents: number): SyntheticThread {
-  const db = createConnection(":memory:");
-  migrate(db);
+  const db = createMigratedConnection();
   const host = upsertHost(db, noopNotifier, {
     name: "synthetic-host",
   });
@@ -462,6 +463,7 @@ export function createSyntheticThread(minimumEvents: number): SyntheticThread {
     source: { type: "local_path", hostId: host.id, path: "/workspace/project" },
   });
   const thread = createThread(db, noopNotifier, {
+    createdByUserId: getOwnerUserId(db),
     projectId: project.id,
     providerId: "codex",
     status: "idle",

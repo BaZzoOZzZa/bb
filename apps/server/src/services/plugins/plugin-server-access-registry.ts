@@ -1,3 +1,4 @@
+import type { ServerAccessOrigin } from "@bb/domain";
 import type { ServerAccessProviderDeclaration } from "@get-bb/plugin-sdk";
 
 export interface ServerAccessProviderRecord {
@@ -7,15 +8,36 @@ export interface ServerAccessProviderRecord {
 
 export interface ServerAccessBridge {
   list(): ServerAccessProviderRecord[];
-  invoke<T>(pluginId: string, run: () => Promise<T>): Promise<T>;
+  invoke<T>(
+    record: ServerAccessProviderRecord,
+    run: () => Promise<T>,
+  ): Promise<T>;
 }
 
 let bridge: ServerAccessBridge | undefined;
+let admittedOrigins: readonly ServerAccessOrigin[] = [];
+let availableOrigins: ReadonlySet<string> = new Set();
 
 export function setServerAccessBridge(
   value: ServerAccessBridge | undefined,
 ): void {
   bridge = value;
+  setAdmittedServerAccessOrigins([]);
+}
+
+export function availableServerAccessOrigins(): ReadonlySet<string> {
+  return availableOrigins;
+}
+
+export function admittedServerAccessOrigins(): readonly ServerAccessOrigin[] {
+  return admittedOrigins;
+}
+
+export function setAdmittedServerAccessOrigins(
+  origins: readonly ServerAccessOrigin[],
+): void {
+  admittedOrigins = origins;
+  availableOrigins = new Set(origins.map((entry) => entry.origin));
 }
 
 export function listServerAccessProviders(): ServerAccessProviderRecord[] {
@@ -27,7 +49,7 @@ export async function invokeServerAccessProvider<T>(
   run: () => Promise<T>,
 ): Promise<T> {
   if (!bridge) throw new Error("Server access provider is unavailable");
-  return bridge.invoke(record.pluginId, run);
+  return bridge.invoke(record, run);
 }
 
 let recheckHandler: ((pluginId: string) => void) | undefined;

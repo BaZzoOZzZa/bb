@@ -9,8 +9,9 @@ import {
   searchThreadsWithPendingInteractionState,
   upsertThreadSearchSegments,
 } from "../../src/data/threads.js";
-import { createMigratedConnection } from "../helpers/migrated-connection.js";
+import { createMigratedConnection } from "../../src/testing.js";
 
+import { getOwnerUserId } from "../../src/data/users.js";
 interface FixtureThread {
   title: string | null;
   titleFallback: string | null;
@@ -105,6 +106,9 @@ const workspace: readonly FixtureThread[] = [
 
 const cases: readonly RankingCase[] = [
   { query: "moss plugins", group: "active", titleMatches: ["Moss plugins"] },
+  { query: "mos p", group: "active", titleMatches: ["Moss plugins"] },
+  { query: "m p", group: "active", titleMatches: ["Moss plugins"] },
+  { query: "plugins absentword", group: "active", titleMatches: [] },
   {
     query: "quick switcher",
     group: "active",
@@ -189,6 +193,7 @@ function seedWorkspace(): ReturnType<typeof createConnection> {
   );
   for (const fixture of workspace) {
     const created = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       providerId: "codex",
       title: fixture.title,

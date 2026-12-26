@@ -6,9 +6,14 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import {
+  createFakePluginHost,
+  makeThreadResponse,
+  startPlugin,
+} from "@get-bb/plugin/testing";
 import plugin from "./server";
 import { installFakeGh } from "./testing/fake-gh";
 
@@ -173,6 +178,23 @@ beforeEach(() => {
     ],
   ]);
 
+  const uncachedIssueDetail = JSON.stringify({
+    number: 99,
+    title: "Uncached issue",
+    state: "OPEN",
+    author: { login: "alice" },
+    url: "https://github.com/acme/widgets/issues/99",
+    body: "Live uncached issue body.",
+  });
+  const uncachedPullDetail = JSON.stringify({
+    number: 99,
+    title: "Uncached pull",
+    state: "OPEN",
+    author: { login: "bob" },
+    url: "https://github.com/acme/widgets/pull/99",
+    body: "Live uncached pull body.",
+  });
+
   restoreEnv = installFakeGh(
     binDir,
     `const callLog = ${JSON.stringify(callLog)};
@@ -191,9 +213,15 @@ const exact = {
 const prefixed = [
   ["api graphql ", ${JSON.stringify(lists)}],
   ["issue view 7 -R acme/widgets --json", ${JSON.stringify(issueDetail)}],
+  ["issue view 99 -R acme/widgets --json", ${JSON.stringify(uncachedIssueDetail)}],
   ["pr view 42 -R acme/widgets --json", ${JSON.stringify(pullDetail)}],
+  ["pr view 99 -R acme/widgets --json", ${JSON.stringify(uncachedPullDetail)}],
   ["issue edit ", "[]"],
 ];
+if (joined.startsWith("issue view 404 ")) {
+  process.stderr.write("not found\\n");
+  process.exit(1);
+}
 const prefixMatch = prefixed.find(([prefix]) => joined.startsWith(prefix));
 out((exact[joined] ?? prefixMatch?.[1] ?? "[]") + "\\n");`,
   );
@@ -209,7 +237,7 @@ async function loadPlugin(extraRepos = "acme/widgets") {
     pluginId: "github",
     settings: { extraRepos },
   });
-  await plugin(host.bb);
+  await startPlugin(plugin, { bb: host.bb });
   return host;
 }
 
@@ -298,6 +326,170 @@ describe("github plugin RPC behavior", () => {
         code: "invalid_input",
       });
     }
+  });
+
+  it("scopes a thread to every repository of its own project", async () => {
+    const checkout = (name: string, remote: string) => {
+      const path = join(binDir, name);
+      execFileSync("git", ["init", "-q", path]);
+      execFileSync("git", ["-C", path, "remote", "add", "origin", remote]);
+      return { type: "local_path", path };
+    };
+    const shared = checkout("shared", "git@github.com:acme/widgets.git");
+    const host = createFakePluginHost({
+      pluginId: "github",
+      settings: { extraRepos: "acme/extra" },
+      sdk: {
+        projects: {
+          list: async () => [
+            { id: "proj-first", sources: [shared] },
+            {
+              id: "proj-second",
+              sources: [
+                shared,
+                checkout("gadgets", "https://github.com/acme/gadgets.git"),
+              ],
+            },
+          ],
+        },
+        threads: {
+          get: async ({ threadId }: { threadId: string }) => ({
+            id: threadId,
+            projectId: threadId === "thr-second" ? "proj-second" : "proj-none",
+          }),
+        },
+      },
+    });
+    await startPlugin(plugin, { bb: host.bb });
+
+    await expect(
+      host.harness.callRpc("threadRepos", { threadId: "thr-second" }),
+    ).resolves.toEqual({ repos: ["acme/widgets", "acme/gadgets"] });
+    await expect(
+      host.harness.callRpc("threadRepos", { threadId: "thr-none" }),
+    ).resolves.toEqual({ repos: [] });
+  });
+
+  it("finds a thread's pull request in the environments it works in when it has none of its own", async () => {
+    const rowsByEnvironment: Record<string, unknown> = {
+      env_absent: { outcome: "absent" },
+      env_made: {
+        outcome: "available",
+        pullRequest: { url: "https://github.com/acme/widgets/pull/42" },
+      },
+      env_own: { outcome: "absent" },
+    };
+    const requestedKeys: string[][] = [];
+    const host = createFakePluginHost({
+      pluginId: "github",
+      settings: { extraRepos: "acme/widgets" },
+      sdk: {
+        threads: {
+          get: async ({ threadId }: { threadId: string }) =>
+            makeThreadResponse({
+              id: threadId,
+              environmentId: threadId === "thr-harness" ? null : "env_own",
+              workEnvironmentIds: ["env_absent", "env_made"],
+            }),
+        },
+        plugins: {
+          async callRpc<TOutput>(args: {
+            input?: unknown;
+            outputSchema: { parse(value: unknown): TOutput };
+          }): Promise<TOutput> {
+            const { keys } = args.input as { keys: string[] };
+            requestedKeys.push(keys);
+            return args.outputSchema.parse(
+              Object.fromEntries(
+                keys.map((key) => [key, rowsByEnvironment[key]]),
+              ),
+            );
+          },
+        },
+      },
+    });
+    await startPlugin(plugin, { bb: host.bb });
+
+    await expect(
+      host.harness.callRpc("pullForThread", { threadId: "thr-harness" }),
+    ).resolves.toEqual({
+      pull: { repo: "acme/widgets", number: 42, environmentId: "env_made" },
+    });
+    await expect(
+      host.harness.callRpc("pullForThread", { threadId: "thr-own" }),
+    ).resolves.toEqual({ pull: null });
+    expect(requestedKeys).toEqual([["env_absent", "env_made"], ["env_own"]]);
+  });
+
+  it("answers the page's remaining calls under their stable RPC names", async () => {
+    const spawned: unknown[] = [];
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "github",
+      settings: { extraRepos: "acme/widgets", defaultProject: "proj-1" },
+      sdk: {
+        threads: {
+          spawn: async (args) => {
+            spawned.push(args);
+            return makeThreadResponse({ id: `thr-${spawned.length}` });
+          },
+        },
+      },
+    });
+    await startPlugin(plugin, { bb });
+    const item = { repo: "acme/widgets", number: 7 };
+
+    await expect(harness.callRpc("viewer")).resolves.toEqual({
+      login: "octocat",
+    });
+    await expect(
+      harness.callRpc("assignableUsers", { repo: item.repo }),
+    ).resolves.toEqual({ users: ["alice", "zoe"] });
+    await expect(
+      harness.callRpc("repositoryLabels", { repo: item.repo }),
+    ).resolves.toEqual({ labels: ["bug", "triage"] });
+    await expect(harness.callRpc("getIssue", item)).resolves.toMatchObject({
+      issue: { title: "Cache mutations", assignees: ["octocat"] },
+    });
+    await expect(
+      harness.callRpc("setIssueState", { ...item, state: "closed" }),
+    ).resolves.toEqual({ ok: true });
+    await expect(
+      harness.callRpc("commentIssue", { ...item, body: "Note" }),
+    ).resolves.toEqual({ ok: true });
+    await expect(
+      harness.callRpc("commentPull", { ...item, number: 42, body: "Note" }),
+    ).resolves.toEqual({ ok: true });
+    await expect(
+      harness.callRpc("createIssue", { repo: item.repo, title: "New" }),
+    ).resolves.toEqual({ number: null, url: "[]" });
+    expect(ghCalls()).toEqual(
+      expect.arrayContaining([
+        "issue close 7 -R acme/widgets",
+        "issue comment 7 -R acme/widgets --body Note",
+        "pr comment 42 -R acme/widgets --body Note",
+      ]),
+    );
+
+    await expect(harness.callRpc("startWork", item)).resolves.toEqual({
+      threadId: "thr-1",
+    });
+    await expect(
+      harness.callRpc("startReview", { ...item, number: 42 }),
+    ).resolves.toEqual({ threadId: "thr-2" });
+    expect(spawned).toMatchObject([
+      { projectId: "proj-1" },
+      { projectId: "proj-1" },
+    ]);
+    await expect(harness.callRpc("listLinks")).resolves.toMatchObject({
+      links: {
+        "issue:acme/widgets#7": [{ threadId: "thr-1" }],
+        "pr:acme/widgets#42": [{ threadId: "thr-2" }],
+      },
+    });
+    expect(harness.realtimeSignals).toContainEqual({
+      channel: "links-changed",
+      payload: { key: "link:issue:acme/widgets#7" },
+    });
   });
 
   it("reports repositories, cached rows, and sync counts as JSON", async () => {
@@ -408,11 +600,12 @@ describe("github plugin RPC behavior", () => {
       throw new Error("GitHub issue mention provider was not registered");
     }
     expect(
-      issueProvider.search({
+      await issueProvider.search({
         query: "cache",
         trigger: "@",
         projectId: "project-1",
         threadId: "thread-1",
+        experimental_signal: new AbortController().signal,
       }),
     ).toEqual([
       {
@@ -421,11 +614,37 @@ describe("github plugin RPC behavior", () => {
         subtitle: "acme/widgets",
       },
     ]);
+    const callsBeforeCachedResolve = ghCalls().length;
     await expect(
       issueProvider.resolve("acme/widgets#7"),
     ).resolves.toMatchObject({
-      context: expect.stringContaining("Live issue body."),
+      context: expect.stringContaining("Keep the cache synchronized."),
     });
+    const prProvider = harness.registrations.mentionProviders.find(
+      (provider) => provider.id === "pr",
+    );
+    if (prProvider === undefined) {
+      throw new Error("GitHub PR mention provider was not registered");
+    }
+    await expect(prProvider.resolve("acme/widgets#42")).resolves.toMatchObject({
+      context: expect.stringContaining("Normalize every GitHub shape."),
+    });
+    expect(ghCalls().slice(callsBeforeCachedResolve)).toEqual([]);
+
+    await expect(
+      issueProvider.resolve("acme/widgets#99"),
+    ).resolves.toMatchObject({
+      context: expect.stringContaining("Live uncached issue body."),
+    });
+    await expect(prProvider.resolve("acme/widgets#99")).resolves.toMatchObject({
+      context: expect.stringContaining("Live uncached pull body."),
+    });
+    await expect(issueProvider.resolve("acme/widgets#404")).rejects.toThrow();
+    expect(ghCalls().slice(callsBeforeCachedResolve)).toEqual([
+      "issue view 99 -R acme/widgets --json number,title,body,state,author,url",
+      "pr view 99 -R acme/widgets --json number,title,body,state,author,url",
+      "issue view 404 -R acme/widgets --json number,title,body,state,author,url",
+    ]);
     expect(
       harness.realtimeSignals.filter(
         (signal) => signal.channel === "data-changed",

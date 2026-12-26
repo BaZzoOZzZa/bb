@@ -1,5 +1,6 @@
-import { providerRawEventSchema } from "@bb/domain";
-import type { ProviderRawEvent } from "@bb/domain";
+import { isDeepStrictEqual } from "node:util";
+import { providerRawEventSchema, threadUsageCostSchema } from "@bb/domain";
+import type { ProviderRawEvent, ThreadUsageCost } from "@bb/domain";
 import {
   COMPACTION_PRESENTATION,
   errorEnvelopeSchema,
@@ -17,6 +18,7 @@ import type {
   ThreadEventTurnStatus,
 } from "@bb/domain";
 import type {
+  DeltaItemKey,
   DeltaItemShape,
   DeltaNoTurnFallback,
   ThreadDelta,
@@ -26,6 +28,7 @@ import {
   ACP_COMPACTION_STARTED_METHOD,
   ACP_FS_WRITE_METHOD,
   ACP_TURN_COMPLETED_METHOD,
+  ACP_PROMPT_INTERRUPTED_METHOD,
   ACP_TURN_STARTED_METHOD,
   ACP_UPDATE_METHOD,
   ACP_WARNING_METHOD,
@@ -51,14 +54,17 @@ import {
   extractAcpStreamedCommandOutput,
   extractAcpToolCallOutputText,
   isInjectedToolCandidate,
+  proxiedBridgeToolCall,
   type AcpClassifiedToolCall,
   type AcpInjectedTool,
 } from "./tool-classification.js";
 import { resolveAcpToolCallPath } from "./tool-call-operation.js";
+import { isJsonObject } from "./session/decode.js";
 import { acpVisibilityMetadata } from "./visibility.js";
 import {
   acpAgentMessageChunkUpdateSchema,
   acpAgentThoughtChunkUpdateSchema,
+  acpCompactionUpdateSchema,
   acpPlanUpdateSchema,
   acpToolCallUpdateEventSchema,
   acpUsageUpdateSchema,
@@ -76,6 +82,7 @@ interface AcpDeltaTranslationContext {
 export interface AcpDeltaTranslatorOptions {
   cwd?: string | undefined;
   dialect?: AcpDialect | undefined;
+  fileCreatedThisTurn?: ((path: string) => boolean | undefined) | undefined;
 }
 
 export interface AcpPermissionToolCallInput {
@@ -94,6 +101,7 @@ export interface AcpBoundPermissionToolCall {
   event: AcpToolCallUpdateEvent | undefined;
 }
 
+export const SYSTEM_INSTRUCTIONS_OPEN_TAG = "<system_instructions>";
 const ASSISTANT_STREAM_KEY = "assistant";
 const THOUGHT_STREAM_KEY = "thought";
 const ACP_PLAN_STEP_STATUS_BY_ENTRY_STATUS = {
@@ -103,6 +111,25 @@ const ACP_PLAN_STEP_STATUS_BY_ENTRY_STATUS = {
 } as const;
 
 const PLAN_STEPS_CHANNEL = "planSteps";
+
+function toolItemRefreshNeeded(
+  previous: AcpClassifiedToolCall,
+  next: AcpClassifiedToolCall,
+): boolean {
+  if (previous.item.type !== next.item.type) {
+    return true;
+  }
+  if (next.item.type === "tool") {
+    return false;
+  }
+  if (!isDeepStrictEqual(previous.presentation, next.presentation)) {
+    return true;
+  }
+  if (previous.item.type === "command" && next.item.type === "command") {
+    return previous.item.command !== next.item.command;
+  }
+  return false;
+}
 
 function isTerminalAcpStatus(
   status: AcpToolCallUpdateEvent["status"],
@@ -157,6 +184,35 @@ function mergeAcpToolCallEvents(
   };
 }
 
+interface AcpBridgeToolCall {
+  tool: AcpInjectedTool;
+  arguments: Record<string, unknown>;
+}
+
+interface AcpInjectedToolBinding {
+  tool: AcpInjectedTool;
+  arguments?: Record<string, unknown>;
+}
+
+function announcementCarries(
+  event: AcpToolCallUpdateEvent,
+  call: AcpBridgeToolCall,
+): boolean {
+  const input = event.rawInput;
+  const fields = isJsonObject(input) ? Object.values(input) : [];
+  const namesTool =
+    event.title?.includes(call.tool.name) === true ||
+    event.name === call.tool.name ||
+    fields.some(
+      (field) => typeof field === "string" && field.includes(call.tool.name),
+    );
+  return (
+    namesTool &&
+    (isDeepStrictEqual(input, call.arguments) ||
+      fields.some((field) => isDeepStrictEqual(field, call.arguments)))
+  );
+}
+
 interface AcpOpenToolCall {
   event: AcpToolCallUpdateEvent;
   clientFileWrites?: Extract<AcpToolCallContent, { type: "diff" }>[];
@@ -171,10 +227,46 @@ export function createAcpDeltaTranslator(
   const dialect = options.dialect ?? GENERIC_ACP_DIALECT;
   const pathOptions = { cwd: options.cwd };
   const mergedToolCalls = new Map<string, AcpOpenToolCall>();
+  const fileExistence = new Map<string, Map<string, boolean | undefined>>();
+  const filesAddedThisTurn = new Set<string>();
+
+  function noteEditedPaths(key: string, event: AcpToolCallUpdateEvent): void {
+    const fileCreatedThisTurn = options.fileCreatedThisTurn;
+    if (fileCreatedThisTurn === undefined || event.kind !== "edit") {
+      return;
+    }
+    const seen =
+      fileExistence.get(key) ?? new Map<string, boolean | undefined>();
+    for (const location of event.locations ?? []) {
+      const resolved = resolveAcpToolCallPath(location.path, pathOptions);
+      if (seen.has(resolved)) {
+        continue;
+      }
+      const created = fileCreatedThisTurn(resolved);
+      if (created === undefined) {
+        seen.set(resolved, undefined);
+        continue;
+      }
+      const added = created && !filesAddedThisTurn.has(resolved);
+      if (added) {
+        filesAddedThisTurn.add(resolved);
+      }
+      seen.set(resolved, !added);
+    }
+    if (seen.size > 0) {
+      fileExistence.set(key, seen);
+    }
+  }
+
+  let lastUsageCost: ThreadUsageCost | undefined;
+  let lastAgentTitle: string | undefined;
+
+  const openAgentCompactions = new Set<string>();
+  const finishedAgentCompactions = new Set<string>();
 
   let injectedToolsByName = new Map<string, AcpInjectedTool>();
-  const injectedToolBindings = new Map<string, AcpInjectedTool>();
-  const pendingInjectedCalls = new Map<string, AcpInjectedTool[]>();
+  const injectedToolBindings = new Map<string, AcpInjectedToolBinding>();
+  const unannouncedBridgeCalls = new Map<string, AcpBridgeToolCall[]>();
 
   function callKey(
     context: AcpDeltaTranslationContext | undefined,
@@ -220,7 +312,13 @@ export function createAcpDeltaTranslator(
       mergedToolCalls.delete(key);
       injectedToolBindings.delete(key);
     }
-    pendingInjectedCalls.delete(context?.threadId ?? "");
+    unannouncedBridgeCalls.delete(context?.threadId ?? "");
+  }
+
+  function hasOpenToolCalls(
+    context: AcpDeltaTranslationContext | undefined,
+  ): boolean {
+    return threadCallEntries(context).length > 0;
   }
 
   function configureInjectedTools(tools: readonly AcpInjectedTool[]): void {
@@ -242,53 +340,92 @@ export function createAcpDeltaTranslator(
     return undefined;
   }
 
-  function bindAnnouncedCall(
-    context: AcpDeltaTranslationContext | undefined,
+  function identifyAnnouncedCall(
     event: AcpToolCallUpdateEvent,
   ): AcpInjectedTool | undefined {
     if (!isInjectedToolCandidate(event)) {
       return undefined;
     }
-    const named = injectedToolNamedBy(event);
-    if (named !== undefined) {
-      return named;
-    }
-    return pendingInjectedCalls.get(context?.threadId ?? "")?.shift();
+    const proxied = proxiedBridgeToolCall(event);
+    const proxiedTool =
+      proxied === undefined ? undefined : injectedToolsByName.get(proxied.name);
+    return proxiedTool ?? injectedToolNamedBy(event);
   }
 
-  function noteInjectedToolCall(threadId: string, toolName: string): void {
-    const tool = injectedToolsByName.get(toolName) ?? { name: toolName };
-    const candidates = threadCallEntries({ threadId }).filter(
-      ([key, open]) =>
-        !injectedToolBindings.has(key) && isInjectedToolCandidate(open.event),
+  function takeUnannouncedBridgeCall(
+    context: AcpDeltaTranslationContext | undefined,
+    matches: (call: AcpBridgeToolCall) => boolean,
+  ): AcpBridgeToolCall | undefined {
+    const queue = unannouncedBridgeCalls.get(context?.threadId ?? "") ?? [];
+    const index = queue.findIndex(matches);
+    return index < 0 ? undefined : queue.splice(index, 1)[0];
+  }
+
+  function bindAnnouncedCall(
+    context: AcpDeltaTranslationContext | undefined,
+    event: AcpToolCallUpdateEvent,
+  ): AcpInjectedToolBinding | undefined {
+    const identified = identifyAnnouncedCall(event);
+    const ran = takeUnannouncedBridgeCall(context, (call) =>
+      identified === undefined
+        ? announcementCarries(event, call)
+        : call.tool.name === identified.name,
     );
-    const chosen =
-      candidates.find(([, open]) => open.event.title?.includes(tool.name)) ??
-      candidates.find(([, open]) => /\bmcp\b/i.test(open.event.title ?? "")) ??
-      candidates[0];
-    if (chosen !== undefined) {
-      injectedToolBindings.set(chosen[0], tool);
+    return ran ?? (identified === undefined ? undefined : { tool: identified });
+  }
+
+  function noteInjectedToolCall(
+    threadId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+  ): void {
+    const call: AcpBridgeToolCall = {
+      tool: injectedToolsByName.get(toolName) ?? { name: toolName },
+      arguments: args,
+    };
+    const calls = threadCallEntries({ threadId });
+    const awaitingRun = calls.filter(([key]) => {
+      const binding = injectedToolBindings.get(key);
+      return binding?.tool.name === toolName && binding.arguments === undefined;
+    });
+    const announced =
+      awaitingRun.find(([, open]) => announcementCarries(open.event, call)) ??
+      awaitingRun[0] ??
+      calls.find(
+        ([key, open]) =>
+          !injectedToolBindings.has(key) &&
+          announcementCarries(open.event, call),
+      );
+    if (announced !== undefined) {
+      injectedToolBindings.set(announced[0], call);
       return;
     }
-    const queue = pendingInjectedCalls.get(threadId) ?? [];
-    queue.push(tool);
-    pendingInjectedCalls.set(threadId, queue);
+    const queue = unannouncedBridgeCalls.get(threadId) ?? [];
+    queue.push(call);
+    unannouncedBridgeCalls.set(threadId, queue);
   }
 
   function classifyCall(
     context: AcpDeltaTranslationContext | undefined,
     event: AcpToolCallUpdateEvent,
   ): AcpClassifiedToolCall {
-    const injected = injectedToolBindings.get(
+    const binding = injectedToolBindings.get(
       callKey(context, event.toolCallId),
     );
-    if (injected === undefined) {
+    if (binding === undefined) {
       const dialectShape = dialect.classifyToolCall?.(event);
       if (dialectShape !== undefined) {
         return dialectShape;
       }
     }
-    return classifyAcpToolCall(event, injected, pathOptions);
+    const ran =
+      binding?.arguments === undefined
+        ? event
+        : { ...event, rawInput: binding.arguments };
+    return classifyAcpToolCall(ran, binding?.tool, {
+      ...pathOptions,
+      existedBefore: fileExistence.get(callKey(context, event.toolCallId)),
+    });
   }
 
   interface AcpFsWriteSnapshot {
@@ -470,6 +607,7 @@ export function createAcpDeltaTranslator(
     status: ThreadEventItemStatus;
     permissionTitle?: string | undefined;
     delegation?: AcpDelegationReport | undefined;
+    openedType?: DeltaItemShape["type"] | undefined;
     noTurnFallback?: DeltaNoTurnFallback;
   }
 
@@ -501,7 +639,7 @@ export function createAcpDeltaTranslator(
       permissionTitle === undefined
         ? undefined
         : presentationTitle(permissionTitle);
-    return title === undefined
+    return title === undefined || classified.presentation === undefined
       ? classified
       : {
           item: classified.item,
@@ -509,7 +647,7 @@ export function createAcpDeltaTranslator(
         };
   }
 
-  function toolCallClose(args: AcpCloseArgs): ThreadDelta {
+  function toolCallClose(args: AcpCloseArgs): ThreadDelta[] {
     const classified = withPermissionTitle(
       withDelegationReport(
         classifyCall(args.context, args.event),
@@ -517,22 +655,43 @@ export function createAcpDeltaTranslator(
       ),
       args.permissionTitle,
     );
-    injectedToolBindings.delete(callKey(args.context, args.event.toolCallId));
+    const callId = callKey(args.context, args.event.toolCallId);
+    const drawnBeforeBound =
+      injectedToolBindings.has(callId) &&
+      args.openedType !== undefined &&
+      args.openedType !== classified.item.type;
+    injectedToolBindings.delete(callId);
+    fileExistence.delete(callId);
     const closeFields =
       classified.item.type === "command"
         ? commandCloseFields(args.event, args.status)
         : genericCloseFields(args.event);
-    return {
+    const key = { providerItemId: args.event.toolCallId };
+    const noTurnFallback = args.noTurnFallback
+      ? { noTurnFallback: args.noTurnFallback }
+      : {};
+    const close: ThreadDelta = {
       kind: "item.close",
-      key: {
-        providerItemId: args.event.toolCallId,
-      },
+      key,
       status: args.status,
       ...closeFields,
       item: classified.item,
       presentation: classified.presentation,
-      ...(args.noTurnFallback ? { noTurnFallback: args.noTurnFallback } : {}),
+      ...noTurnFallback,
     };
+    if (!drawnBeforeBound) {
+      return [close];
+    }
+    return [
+      {
+        kind: "item.open",
+        key,
+        item: classified.item,
+        presentation: classified.presentation,
+        ...noTurnFallback,
+      },
+      close,
+    ];
   }
 
   function commandCloseFields(
@@ -542,7 +701,8 @@ export function createAcpDeltaTranslator(
     Extract<ThreadDelta, { kind: "item.close" }>,
     "aggregatedOutput" | "exitCode" | "resultText"
   > {
-    const normalizedEvent = dialect.normalizeCommandEvent?.(event) ?? event;
+    const normalizedEvent =
+      dialect.normalizeCommandEvent?.(event, event) ?? event;
     const result =
       dialect.commandResult?.(normalizedEvent) ??
       extractAcpCommandResult(normalizedEvent);
@@ -558,7 +718,9 @@ export function createAcpDeltaTranslator(
   function genericCloseFields(
     event: AcpToolCallUpdateEvent,
   ): Pick<Extract<ThreadDelta, { kind: "item.close" }>, "resultText"> {
-    const outputText = extractAcpToolCallOutputText(event);
+    const normalizedEvent =
+      dialect.normalizeToolCallEvent?.(event, event) ?? event;
+    const outputText = extractAcpToolCallOutputText(normalizedEvent);
     return outputText === undefined ? {} : { resultText: outputText };
   }
 
@@ -570,12 +732,13 @@ export function createAcpDeltaTranslator(
     for (const [key, open] of threadCallEntries(context)) {
       mergedToolCalls.delete(key);
       deltas.push(
-        toolCallClose({
+        ...toolCallClose({
           context,
           event: open.event,
           status,
           permissionTitle: open.permissionTitle,
           delegation: open.delegation,
+          openedType: open.openedType,
         }),
       );
     }
@@ -590,6 +753,85 @@ export function createAcpDeltaTranslator(
       closeThoughtStream(),
       closeAssistantStream(),
       ...drainOpenToolCalls(context, status),
+    ];
+  }
+
+  function agentCompactionKey(compactionId: string): DeltaItemKey {
+    return {
+      channel: "compaction",
+      providerItemId: `compaction:${compactionId}`,
+    };
+  }
+
+  function agentCompactionFailure(
+    status: string,
+    error: string | undefined,
+  ): ThreadDelta | undefined {
+    switch (status) {
+      case "failed":
+        return {
+          kind: "provider.error",
+          message: "Context compaction failed",
+          detail: error ?? "The agent reported that context compaction failed",
+        };
+      case "cancelled":
+        return {
+          kind: "provider.error",
+          message: "Context compaction interrupted",
+          detail: error ?? "The agent cancelled context compaction",
+        };
+      default:
+        return undefined;
+    }
+  }
+
+  function translateCompactionUpdate(
+    update: AcpSessionUpdate,
+    context: AcpDeltaTranslationContext | undefined,
+    rawEvent: JsonRpcMessage,
+  ): ThreadDelta[] {
+    const parsed = acpCompactionUpdateSchema.safeParse(update);
+    if (!parsed.success) {
+      return suppressedUnhandled(rawEvent);
+    }
+    const { compactionId, status, error } = parsed.data;
+    const compactionKey = callKey(context, compactionId);
+    if (finishedAgentCompactions.has(compactionKey)) {
+      return [];
+    }
+    const deltas: ThreadDelta[] = [];
+    if (!openAgentCompactions.has(compactionKey)) {
+      openAgentCompactions.add(compactionKey);
+      deltas.push(closeThoughtStream(), closeAssistantStream(), {
+        kind: "item.open",
+        key: agentCompactionKey(compactionId),
+        item: { type: "compaction" },
+        presentation: COMPACTION_PRESENTATION,
+        noTurnFallback: noTurnFallbackFor(rawEvent),
+      });
+    }
+    const failure = agentCompactionFailure(status, error || undefined);
+    if (status !== "completed" && failure === undefined) {
+      return deltas;
+    }
+    openAgentCompactions.delete(compactionKey);
+    finishedAgentCompactions.add(compactionKey);
+    if (failure !== undefined) {
+      return [...deltas, failure];
+    }
+    return [
+      ...deltas,
+      {
+        kind: "item.close",
+        key: agentCompactionKey(compactionId),
+        status: "completed",
+        item: { type: "compaction" },
+        presentation: COMPACTION_PRESENTATION,
+      },
+      {
+        kind: "context.compacted",
+        noTurnFallback: noTurnFallbackFor(rawEvent),
+      },
     ];
   }
 
@@ -651,10 +893,11 @@ export function createAcpDeltaTranslator(
         if (bound !== undefined) {
           injectedToolBindings.set(announcedKey, bound);
         }
+        noteEditedPaths(announcedKey, event);
         if (isTerminalAcpStatus(event.status)) {
           return [
             ...flush,
-            toolCallClose({
+            ...toolCallClose({
               context,
               event,
               status: mapAcpToolCallStatus(event.status),
@@ -693,23 +936,49 @@ export function createAcpDeltaTranslator(
           mergeAcpToolCallEvents(open?.event, event),
           open?.clientFileWrites ?? [],
         );
+        noteEditedPaths(key, merged);
+        if (open !== undefined && !injectedToolBindings.has(key)) {
+          const ran = takeUnannouncedBridgeCall(context, (call) =>
+            announcementCarries(merged, call),
+          );
+          if (ran !== undefined) {
+            injectedToolBindings.set(key, ran);
+          }
+        }
         if (isTerminalAcpStatus(merged.status)) {
           mergedToolCalls.delete(key);
-          return [
-            toolCallClose({
-              context,
-              event: merged,
-              status: mapAcpToolCallStatus(merged.status),
-              permissionTitle: open?.permissionTitle,
-              delegation: open?.delegation,
-              noTurnFallback: noTurnFallbackFor(rawEvent),
-            }),
-          ];
+          return toolCallClose({
+            context,
+            event: merged,
+            status: mapAcpToolCallStatus(merged.status),
+            permissionTitle: open?.permissionTitle,
+            delegation: open?.delegation,
+            openedType: open?.openedType,
+            noTurnFallback: noTurnFallbackFor(rawEvent),
+          });
         }
-        const mergedType = classifyCall(context, merged).item.type;
+        const classified = classifyCall(context, merged);
+        const mergedType = classified.item.type;
+        const previous =
+          open === undefined ? undefined : classifyCall(context, open.event);
+        const refreshed: ThreadDelta[] = [];
+        if (
+          previous !== undefined &&
+          toolItemRefreshNeeded(previous, classified)
+        ) {
+          refreshed.push({
+            kind: "item.open",
+            key: { providerItemId: event.toolCallId },
+            item: classified.item,
+            presentation: classified.presentation,
+            noTurnFallback: noTurnFallbackFor(rawEvent),
+          });
+        }
+        const openedType =
+          refreshed.length > 0 ? mergedType : (open?.openedType ?? mergedType);
         mergedToolCalls.set(key, {
           event: merged,
-          openedType: open?.openedType ?? mergedType,
+          openedType,
           ...(open?.permissionTitle === undefined
             ? {}
             : { permissionTitle: open.permissionTitle }),
@@ -723,27 +992,36 @@ export function createAcpDeltaTranslator(
         if (
           event.status === "in_progress" &&
           mergedType === "command" &&
-          open?.openedType === "command"
+          openedType === "command"
         ) {
           const normalizedEvent =
-            dialect.normalizeCommandEvent?.(event) ?? event;
+            dialect.normalizeCommandEvent?.(event, merged) ?? event;
           const streamed = extractAcpStreamedCommandOutput(normalizedEvent);
-          return streamed === undefined
-            ? suppressedUnhandled(rawEvent)
-            : [
-                {
-                  kind: "command.outputSnapshot",
-                  key: { providerItemId: event.toolCallId },
-                  text: streamed,
-                },
-              ];
+          if (streamed === undefined) {
+            return refreshed.length === 0
+              ? suppressedUnhandled(rawEvent)
+              : refreshed;
+          }
+          return [
+            ...refreshed,
+            {
+              kind: "command.outputSnapshot",
+              key: { providerItemId: event.toolCallId },
+              text: streamed,
+            },
+          ];
         }
-        const progressText = extractAcpToolCallOutputText(event);
+        const progressEvent =
+          dialect.normalizeToolCallEvent?.(event, merged) ?? event;
+        const progressText = extractAcpToolCallOutputText(progressEvent);
         if (progressText === undefined) {
-          return suppressedUnhandled(rawEvent);
+          return refreshed.length === 0
+            ? suppressedUnhandled(rawEvent)
+            : refreshed;
         }
         if (mergedType !== "command" && mergedType !== "fileChange") {
           return [
+            ...refreshed,
             {
               kind: "item.progress",
               key: {
@@ -754,7 +1032,9 @@ export function createAcpDeltaTranslator(
             },
           ];
         }
-        return suppressedUnhandled(rawEvent);
+        return refreshed.length === 0
+          ? suppressedUnhandled(rawEvent)
+          : refreshed;
       }
 
       case "plan": {
@@ -787,6 +1067,10 @@ export function createAcpDeltaTranslator(
         if (!parsed.success) {
           return [];
         }
+        const cost = threadUsageCostSchema.safeParse(parsed.data["cost"]);
+        if (cost.success) {
+          lastUsageCost = cost.data;
+        }
         return [
           {
             kind: "contextWindow",
@@ -794,8 +1078,26 @@ export function createAcpDeltaTranslator(
             size: parsed.data.size,
             estimated: false,
             attach: "open",
+            ...(lastUsageCost === undefined ? {} : { cost: lastUsageCost }),
           },
         ];
+      }
+
+      case "compaction_update":
+        return translateCompactionUpdate(update, context, rawEvent);
+
+      case "session_info_update": {
+        const title = isJsonObject(update) ? update["title"] : undefined;
+        if (
+          typeof title !== "string" ||
+          title.trim() === "" ||
+          title.trimStart().startsWith(SYSTEM_INSTRUCTIONS_OPEN_TAG) ||
+          title === lastAgentTitle
+        ) {
+          return [];
+        }
+        lastAgentTitle = title;
+        return [{ kind: "thread.name", name: title, source: "agent" }];
       }
 
       default:
@@ -806,11 +1108,36 @@ export function createAcpDeltaTranslator(
   function turnStatusForStopReason(
     stopReason: AcpStopReason,
   ): ThreadEventTurnStatus {
-    return stopReason === "end_turn"
-      ? "completed"
-      : stopReason === "cancelled"
-        ? "interrupted"
-        : "failed";
+    return stopReason === "cancelled" ? "interrupted" : "completed";
+  }
+
+  function stopReasonNotice(
+    stopReason: AcpStopReason,
+  ): { summary: string; details?: string } | undefined {
+    switch (stopReason) {
+      case "end_turn":
+      case "cancelled":
+        return undefined;
+      case "max_tokens":
+        return {
+          summary: "The agent stopped at its output limit",
+          details:
+            "The model reached its maximum output length before finishing this turn.",
+        };
+      case "max_turn_requests":
+        return {
+          summary: "The agent stopped at its request limit",
+          details:
+            "The agent reached its limit of model requests for a single turn.",
+        };
+      case "refusal":
+        return { summary: "The agent declined to continue" };
+      default:
+        return {
+          summary: "The agent stopped the turn",
+          details: `Stop reason: ${stopReason}`,
+        };
+    }
   }
 
   function itemStatusForTurnStatus(
@@ -828,16 +1155,22 @@ export function createAcpDeltaTranslator(
     context: AcpDeltaTranslationContext | undefined,
   ): ThreadDelta[] {
     const status = turnStatusForStopReason(stopReason);
+    const notice = stopReasonNotice(stopReason);
     return [
       ...flushOpenTurnWork(context, itemStatusForTurnStatus(status)),
-      {
-        kind: "turn.boundary",
-        status,
-        ...(status === "failed"
-          ? { error: { message: `Agent stopped the turn: ${stopReason}` } }
-          : {}),
-        claimIfIdle: true,
-      },
+      ...(notice === undefined
+        ? []
+        : ([
+            {
+              kind: "provider.warning",
+              summary: notice.summary,
+              ...(notice.details === undefined
+                ? {}
+                : { details: notice.details }),
+              vouchedTurn: true,
+            },
+          ] satisfies ThreadDelta[])),
+      { kind: "turn.boundary", status, claimIfIdle: true },
     ];
   }
 
@@ -847,8 +1180,10 @@ export function createAcpDeltaTranslator(
   ): ThreadDelta[] {
     const errorEnvelope = errorEnvelopeSchema.safeParse(event);
     if (errorEnvelope.success) {
+      const closed = flushOpenTurnWork(context, "failed");
       clearThreadCalls(context);
       return [
+        ...closed,
         {
           kind: "provider.error",
           message: "Provider error",
@@ -871,8 +1206,20 @@ export function createAcpDeltaTranslator(
         if (!params.success) {
           return [];
         }
+        const closed = flushOpenTurnWork(context, "interrupted");
         clearThreadCalls(context);
-        return [{ kind: "turn.open" }];
+        filesAddedThisTurn.clear();
+        return [...closed, { kind: "turn.open" }];
+      }
+
+      case ACP_PROMPT_INTERRUPTED_METHOD: {
+        const params = acpTurnStartedNotificationParamsSchema.safeParse(
+          envelope.data.params,
+        );
+        if (!params.success) {
+          return [];
+        }
+        return flushOpenTurnWork(context, "interrupted");
       }
 
       case ACP_TURN_COMPLETED_METHOD: {
@@ -892,8 +1239,10 @@ export function createAcpDeltaTranslator(
         if (!params.success) {
           return [];
         }
+        const closed = flushOpenTurnWork(context, "interrupted");
         clearThreadCalls(context);
         return [
+          ...closed,
           { kind: "turn.open" },
           {
             kind: "item.open",
@@ -1115,12 +1464,13 @@ export function createAcpDeltaTranslator(
     threadId: string,
     toolCallId: string,
   ): AcpInjectedTool | undefined {
-    return injectedToolBindings.get(callKey({ threadId }, toolCallId));
+    return injectedToolBindings.get(callKey({ threadId }, toolCallId))?.tool;
   }
 
   return {
     configureInjectedTools,
     getInjectedToolBinding,
+    hasOpenToolCalls,
     noteDelegationReport,
     noteInjectedToolCall,
     notePermissionToolCall,

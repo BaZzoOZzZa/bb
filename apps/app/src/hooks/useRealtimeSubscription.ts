@@ -49,6 +49,27 @@ export function useThreadDetailRealtimeSubscription(
   useRealtimeSubscription(target, options);
 }
 
+interface ThreadTimelineRealtimeSubscriptionOptions {
+  deferContent: boolean;
+  enabled: boolean;
+  segmentLimit: number | null;
+}
+
+export function useThreadTimelineRealtimeSubscription(
+  threadId: string,
+  options: ThreadTimelineRealtimeSubscriptionOptions,
+): void {
+  const { deferContent, enabled, segmentLimit } = options;
+  const target = useMemo<RealtimeSubscriptionTarget | null>(
+    () =>
+      threadId
+        ? { kind: "thread-timeline", threadId, segmentLimit, deferContent }
+        : null,
+    [deferContent, segmentLimit, threadId],
+  );
+  useRealtimeSubscription(target, { enabled });
+}
+
 export function useEnvironmentDetailRealtimeSubscription(
   environmentId: string | null | undefined,
   options?: RealtimeSubscriptionOptions,
@@ -59,6 +80,34 @@ export function useEnvironmentDetailRealtimeSubscription(
     [environmentId],
   );
   useRealtimeSubscription(target, options);
+}
+
+export function useEnvironmentDetailRealtimeSubscriptions(
+  environmentIds: readonly string[],
+  options?: RealtimeSubscriptionOptions,
+): void {
+  const enabled = options?.enabled ?? true;
+  const key = environmentIds.join("\n");
+
+  useEffect(() => {
+    if (!enabled || key === "") {
+      return;
+    }
+    const targets = key
+      .split("\n")
+      .map((environmentId): RealtimeSubscriptionTarget => ({
+        kind: "environment-detail",
+        environmentId,
+      }));
+    for (const target of targets) {
+      wsManager.subscribe(target);
+    }
+    return () => {
+      for (const target of targets) {
+        wsManager.unsubscribe(target);
+      }
+    };
+  }, [enabled, key]);
 }
 
 export function useProjectDetailRealtimeSubscription(

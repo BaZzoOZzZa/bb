@@ -2,19 +2,15 @@
 
 import { cleanup, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { NO_COLLAPSED_CHILD_ACTIVITY } from "../model/thread-activity.js";
+import { makeSidebarThread } from "../model/fixtures.js";
 import type {
-  PluginSidebarSplitLayout,
-  PluginSidebarThreadRowStatus,
-} from "@get-bb/plugin-sdk/app";
+  SidebarSplitLayout,
+  SidebarThreadRowStatus,
+} from "@get-bb/plugin/ui";
 import {
   installTestPluginRuntime,
   renderSlot,
-} from "@get-bb/plugin-sdk/testing/app";
-import {
-  SIDEBAR_CONTROL_STATE_CLASS,
-  SIDEBAR_GROUP_TEXT_CLASS,
-} from "../rows/sidebarRowClasses.js";
+} from "@get-bb/plugin/testing/app";
 
 installTestPluginRuntime();
 const { SidebarSectionRow } = await import("./SidebarSectionRow.js");
@@ -24,8 +20,8 @@ type SectionRowProps = Parameters<typeof SidebarSectionRow>[0];
 function renderSectionRow(
   props: Partial<SectionRowProps>,
   options: {
-    splitLayout?: PluginSidebarSplitLayout;
-    rowStatuses?: Record<string, PluginSidebarThreadRowStatus>;
+    splitLayout?: SidebarSplitLayout;
+    rowStatuses?: Record<string, SidebarThreadRowStatus>;
   } = {},
 ) {
   return renderSlot(
@@ -34,7 +30,7 @@ function renderSectionRow(
       name: "Nested work",
       label: "Nested work",
       depth: 1,
-      activity: NO_COLLAPSED_CHILD_ACTIVITY,
+      collapsedThreads: [],
       isCollapsed: false,
       onToggleCollapsed: vi.fn(),
       ...props,
@@ -51,38 +47,15 @@ afterEach(() => {
 });
 
 describe("SidebarSectionRow", () => {
-  it("renders the section name before the disclosure without a sidebar icon", () => {
-    const result = renderSectionRow({});
-
-    const disclosure = screen.getByRole("button", {
-      name: "Collapse Nested work section",
-    });
-    const icon = result.container.querySelector('[data-icon="ListView"]');
-    const label = screen.getByText("Nested work");
-    const row = label.parentElement?.parentElement as HTMLElement | null;
-
-    expect(icon).toBeNull();
-    expect(
-      label.compareDocumentPosition(disclosure) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).not.toBe(0);
-    expect(row?.style.paddingLeft).toBe("32px");
-    expect(row?.classList.contains(SIDEBAR_GROUP_TEXT_CLASS)).toBe(true);
-    for (const token of SIDEBAR_CONTROL_STATE_CLASS.split(" ")) {
-      expect(disclosure.classList.contains(token)).toBe(true);
-    }
-    expect(disclosure.classList.contains("hover:bg-sidebar-accent")).toBe(
-      false,
-    );
-  });
-
   it("rolls hidden split threads up to the collapsed section row", () => {
     renderSectionRow(
       {
         name: "Build",
         label: "Work / Build",
-        activity: { ...NO_COLLAPSED_CHILD_ACTIVITY, pending: true },
-        collapsedThreads: [{ id: "thread-one" }, { id: "thread-two" }],
+        collapsedThreads: [
+          makeSidebarThread({ id: "thread-one", hasPendingInteraction: true }),
+          makeSidebarThread({ id: "thread-two", isUnread: false }),
+        ],
         isCollapsed: true,
       },
       {
@@ -124,7 +97,7 @@ describe("SidebarSectionRow", () => {
     expect(slots[0]?.getAttribute("class")).toContain("fill-muted-foreground");
     expect(slots[1]?.getAttribute("class")).toContain("fill-none");
     expect(slots[2]?.getAttribute("class")).toContain("fill-primary");
-    expect(screen.queryByLabelText("Thread needs user input")).toBeNull();
+    expect(document.querySelector("[data-thread-status-glyph]")).toBeNull();
   });
 
   it("rolls a hidden plugin status up to the collapsed section row", () => {
@@ -132,7 +105,9 @@ describe("SidebarSectionRow", () => {
       {
         name: "Building",
         label: "Work / Building",
-        collapsedThreads: [{ id: "thread-one" }],
+        collapsedThreads: [
+          makeSidebarThread({ id: "thread-one", isUnread: false }),
+        ],
         isCollapsed: true,
       },
       {
@@ -146,9 +121,11 @@ describe("SidebarSectionRow", () => {
       },
     );
 
-    expect(screen.getAllByLabelText("Plugin improving draft")).not.toHaveLength(
-      0,
-    );
+    expect(
+      document
+        .querySelector("[data-thread-status-glyph]")
+        ?.getAttribute("data-row-status"),
+    ).toBe("Plugin improving draft");
   });
 
   it("does not roll a plugin status up while the section is expanded", () => {
@@ -156,7 +133,9 @@ describe("SidebarSectionRow", () => {
       {
         name: "Building",
         label: "Work / Building",
-        collapsedThreads: [{ id: "thread-one" }],
+        collapsedThreads: [
+          makeSidebarThread({ id: "thread-one", isUnread: false }),
+        ],
         isCollapsed: false,
       },
       {
@@ -170,6 +149,6 @@ describe("SidebarSectionRow", () => {
       },
     );
 
-    expect(screen.queryByLabelText("Plugin improving draft")).toBeNull();
+    expect(document.querySelector("[data-thread-status-glyph]")).toBeNull();
   });
 });

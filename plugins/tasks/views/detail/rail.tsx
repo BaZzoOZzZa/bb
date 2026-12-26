@@ -10,7 +10,11 @@ import type {
 import { TASK_PRIORITIES, TASK_STATUSES } from "../../shared/contract.js";
 import type { Preset } from "../../shared/contract.js";
 import { errorMessage } from "../../shared/errors.js";
-import { useTasksQuery, useTasksRpc } from "../../shell/data.js";
+import {
+  selectBbProjects,
+  useTasksQuery,
+  useTasksUi,
+} from "../../shell/data.js";
 import {
   PriorityIcon,
   StatusIcon,
@@ -47,6 +51,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 
@@ -220,7 +225,7 @@ function LabelsMenu({
   onUpdate: (update: TaskPropertyUpdate) => void;
   children: React.ReactNode;
 }) {
-  const rpc = useTasksRpc();
+  const api = useTasksUi();
   const [query, setQuery] = useState("");
   const [creating, setCreating] = useState(false);
 
@@ -235,7 +240,7 @@ function LabelsMenu({
     if (!name || creating) return;
     setCreating(true);
     try {
-      const { label } = await rpc.call("createLabel", {
+      const { label } = await api.createLabel({
         projectId: task.projectId,
         name,
         color: DEFAULT_COLOR,
@@ -401,7 +406,7 @@ function DispatchTargetMenu({
   onError: (message: string) => void;
   triggerClassName: string;
 }) {
-  const rpc = useTasksRpc();
+  const api = useTasksUi();
   const [open, setOpen] = useState(false);
   const [selection, setSelection] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -414,7 +419,7 @@ function DispatchTargetMenu({
     if (saving) return;
     setSaving(true);
     try {
-      await rpc.call("updateProject", {
+      await api.updateProject({
         projectId: project.id,
         linkedBbProjectId: linkedId,
       });
@@ -512,8 +517,8 @@ export function PropertiesRail({
   );
   const active = threads.filter(isActiveThread);
   const bbProjects = useTasksQuery(
-    async (query) => (await query.call("listBbProjects")).bbProjects,
-    ["projects:changed"],
+    (api) => api.listBbProjects(),
+    selectBbProjects,
   );
   return (
     <aside className={cn("w-56 shrink-0 py-10 pl-2 pr-6", className)}>
@@ -599,9 +604,10 @@ export function PropertiesRail({
               key={thread.id}
               className="flex items-center gap-1.5 font-medium text-success"
             >
-              <span
+              <ActivityMotion
+                motion="pulse"
                 aria-hidden
-                className="size-1.5 shrink-0 animate-pulse rounded-full bg-success"
+                className="size-1.5 shrink-0 rounded-full bg-success"
               />
               <span className="truncate">
                 {thread.presetName}{" "}

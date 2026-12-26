@@ -1,5 +1,8 @@
-import type { JsonValue } from "@bb/domain";
-import { threadSchema, type GitSourceInspection } from "@bb/domain";
+import {
+  type JsonValue,
+  threadSchema,
+  type GitSourceInspection,
+} from "@bb/domain";
 import type { HostDaemonRpcCommand } from "@bb/host-daemon-contract";
 import { threadResponseSchema } from "@bb/server-contract";
 import { describe, expect, it, vi } from "vitest";
@@ -30,6 +33,7 @@ function buildCheckout(
     hasUncommittedChanges: false,
     operation: { kind: "none" },
     originDefaultBranch: "origin/main",
+    defaultWorktreeBaseBranch: "origin/main",
   };
 }
 
@@ -42,6 +46,7 @@ function buildDetachedSingleBranchCheckout(): GitSourceInspection {
     hasUncommittedChanges: false,
     operation: { kind: "none" },
     originDefaultBranch: null,
+    defaultWorktreeBaseBranch: null,
   };
 }
 
@@ -49,10 +54,10 @@ async function createNamedBaseBranchThread(
   harness: TestAppHarness,
   args: {
     baseBranch: string;
-    onInspectGitSource?: (
+    onInspectGitCheckout?: (
       command: Extract<
         HostDaemonRpcCommand,
-        { type: "host.inspect_git_source" }
+        { type: "host.inspect_git_checkout" }
       >,
     ) => void;
   },
@@ -64,8 +69,8 @@ async function createNamedBaseBranchThread(
     hostId: host.id,
     sessionId: session.id,
     gitSourceInspectionResult: buildCheckout("local-behind"),
-    ...(args.onInspectGitSource
-      ? { onInspectGitSource: args.onInspectGitSource }
+    ...(args.onInspectGitCheckout
+      ? { onInspectGitCheckout: args.onInspectGitCheckout }
       : {}),
   });
   const { project } = seedProjectWithSource(harness.deps, {
@@ -106,7 +111,9 @@ describe("named managed-worktree base branch", () => {
       registerTestHostRpcCapture(harness, {
         hostId: host.id,
         sessionId: session.id,
-        gitSourceInspectionResult: buildDetachedSingleBranchCheckout(),
+        gitCheckoutInspectionResult: {
+          checkout: buildDetachedSingleBranchCheckout().checkout,
+        },
       });
       const { project } = seedProjectWithSource(harness.deps, {
         hostId: host.id,
@@ -142,34 +149,32 @@ describe("named managed-worktree base branch", () => {
 
   it("checks checkout eligibility before handing the named branch to the worktree provider", async () => {
     await withTestHarness(async (harness) => {
-      const onInspectGitSource = vi.fn();
+      const onInspectGitCheckout = vi.fn();
       const inputs = await createNamedBaseBranchThread(harness, {
         baseBranch: "main",
-        onInspectGitSource,
+        onInspectGitCheckout,
       });
       expect(inputs).toEqual({ branch: { kind: "named", name: "main" } });
-      expect(onInspectGitSource).toHaveBeenCalledWith({
-        type: "host.inspect_git_source",
+      expect(onInspectGitCheckout).toHaveBeenCalledWith({
+        type: "host.inspect_git_checkout",
         path: SOURCE_PATH,
-        remoteRefresh: "background",
       });
     });
   });
 
   it("does not reinterpret an origin-qualified branch", async () => {
     await withTestHarness(async (harness) => {
-      const onInspectGitSource = vi.fn();
+      const onInspectGitCheckout = vi.fn();
       const inputs = await createNamedBaseBranchThread(harness, {
         baseBranch: "origin/main",
-        onInspectGitSource,
+        onInspectGitCheckout,
       });
       expect(inputs).toEqual({
         branch: { kind: "named", name: "origin/main" },
       });
-      expect(onInspectGitSource).toHaveBeenCalledWith({
-        type: "host.inspect_git_source",
+      expect(onInspectGitCheckout).toHaveBeenCalledWith({
+        type: "host.inspect_git_checkout",
         path: SOURCE_PATH,
-        remoteRefresh: "background",
       });
     });
   });

@@ -69,10 +69,7 @@ export function resolveThreadEnvironmentRestore(
     return { restorable: false, refusal: "not_destroyed" };
   }
   const { environmentProviderId, environmentProviderSelection } = environment;
-  if (
-    environmentProviderId === null ||
-    environmentProviderSelection === null
-  ) {
+  if (environmentProviderId === null || environmentProviderSelection === null) {
     return { restorable: false, refusal: "unrecoverable" };
   }
   const record = getEnvironmentProvider(environmentProviderId);
@@ -119,13 +116,13 @@ export function throwThreadEnvironmentRestoreRefusal(
       throw new ApiError(
         409,
         "invalid_request",
-        "Thread workspace is not destroyed, so there is nothing to restore",
+        "Thread environment is not destroyed, so there is nothing to restore",
       );
     case "thread_busy":
       return throwThreadNotWritable(
         thread,
         threadNotWritableReasonForStatus(thread.status),
-        "Thread must be settled to restore its workspace",
+        "Thread must be settled to restore its environment",
       );
     case "unrecoverable":
       return throwThreadEnvironmentUnavailable(

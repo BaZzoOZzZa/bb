@@ -1,3 +1,4 @@
+import type { BbDesktopServerChoice, BbDesktopServerList } from "./servers.js";
 import { z } from "zod";
 import type { BbDesktopBrowserApi } from "./browser.js";
 import type { BbDesktopWindowFindRequest } from "./find.js";
@@ -46,6 +47,29 @@ export type BbDesktopClipboardContent = z.infer<
   typeof bbDesktopClipboardContentSchema
 >;
 
+export const bbDesktopPairServerRequestSchema = z
+  .object({ code: z.string().min(1).max(64) })
+  .strict();
+export type BbDesktopPairServerRequest = z.infer<
+  typeof bbDesktopPairServerRequestSchema
+>;
+
+export const BB_DESKTOP_PAIR_SERVER_NOT_DEVICE_TARGET = "not_device_target";
+
+export const bbDesktopPairServerResultSchema = z.discriminatedUnion("ok", [
+  z.object({ ok: z.literal(true) }).strict(),
+  z
+    .object({
+      ok: z.literal(false),
+      code: z.string(),
+      message: z.string(),
+    })
+    .strict(),
+]);
+export type BbDesktopPairServerResult = z.infer<
+  typeof bbDesktopPairServerResultSchema
+>;
+
 export const bbDesktopZoomCommandSchema = z.enum(["in", "out", "reset"]);
 export type BbDesktopZoomCommand = z.infer<typeof bbDesktopZoomCommandSchema>;
 export const BB_DESKTOP_MIN_ZOOM_PERCENT = 50;
@@ -61,13 +85,33 @@ export type BbDesktopOpenNewTabHandler = () => void;
 export type BbDesktopAppCommandHandler = (command: AppCommandId) => void;
 export type BbDesktopCloseWindowRequestHandler = () => boolean;
 
+export interface BbDesktopAttentionThreads {
+  pendingThreadIds: string[];
+  unreadThreadIds: string[];
+}
+
 export interface BbDesktopApi extends BbDesktopInfo {
   browser: BbDesktopBrowserApi;
+  getServerChoices?(): Promise<BbDesktopServerChoice[]>;
+  listServerChoices?(): Promise<BbDesktopServerChoice[]>;
+  onServerChoicesChange?(
+    listener: (choices: BbDesktopServerChoice[]) => void,
+  ): () => void;
+  getServerList?(): Promise<BbDesktopServerList>;
+  onServerListChange?(
+    listener: (list: BbDesktopServerList) => void,
+  ): () => void;
+  selectServer?(id: string): void;
+  addServer?(): void;
+  signInToConnect?(): void;
   checkForUpdates(): Promise<BbDesktopInfo>;
   getInfo(): Promise<BbDesktopInfo>;
   focusWindow?(): void;
+  setAttentionThreads?(threads: BbDesktopAttentionThreads): void;
   getWindowState?(): Promise<BbDesktopWindowState>;
   installUpdate(): Promise<void>;
+  macosTrafficLightInset?: number;
+  macosTrafficLightTopInset?: number;
   onChange(listener: BbDesktopInfoChangeHandler): BbDesktopInfoUnsubscribe;
   onWindowStateChange?(
     listener: BbDesktopWindowStateChangeHandler,
@@ -82,7 +126,11 @@ export interface BbDesktopApi extends BbDesktopInfo {
   openWindowFind?(request: BbDesktopWindowFindRequest): void;
   openDataDirectory?(): Promise<void>;
   openExternalUrl(url: string): void;
+  openApplicationUrl?(url: string): Promise<void>;
   openServerDaemonLogs?(): Promise<void>;
+  pairServer?(
+    request: BbDesktopPairServerRequest,
+  ): Promise<BbDesktopPairServerResult>;
   reloadWindow?(): void;
   setSplitNavigationEnabled?(
     enabled: boolean,

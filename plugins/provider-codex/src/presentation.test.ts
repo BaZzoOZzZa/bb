@@ -123,6 +123,7 @@ describe("every codex lifecycle delta carries a presentation", () => {
         phase: null,
         memoryCitation: null,
         delivery: null,
+        questions: null,
       },
     },
     {
@@ -215,12 +216,6 @@ describe("every codex lifecycle delta carries a presentation", () => {
         query: "bb",
         action: { type: "search", query: "bb", queries: null },
       },
-    },
-    {
-      threadId: "t1",
-      turnId: "turn-1",
-      startedAtMs: 0,
-      item: { type: "imageView", id: "i1", path: "/tmp/x.png" },
     },
     {
       threadId: "t1",

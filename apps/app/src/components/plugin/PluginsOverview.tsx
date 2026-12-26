@@ -2,6 +2,7 @@ import {
   pluginSourceFilterId,
   pluginSourceFilterOptions,
 } from "./plugin-provenance";
+import { useOpenNewThread } from "@/hooks/useOpenNewThread";
 import { usePluginCollectionParams } from "./management/usePluginCollectionParams";
 import { useMemo, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
@@ -18,25 +19,26 @@ import {
 import { cn } from "@bb/shared-ui/lib/utils";
 import { PluginCreateButton } from "./PluginCreateButton";
 import { CREATE_PLUGIN_PROMPT } from "@bb/client-core";
-import { TOOLS_PAGE_BAND_CLASSES } from "@/components/tools/tools-navigation";
+import { TOOLS_PAGE_BAND_CLASSES } from "@bb/shared-ui/resource-list";
 import {
   AddPluginDialog,
   type AddPluginInitial,
 } from "@/components/plugin/management/AddPluginDialog";
 import { BrowsePluginsTab } from "@/components/plugin/management/BrowsePluginsTab";
+import { PluginAttentionBanner } from "@/components/plugin/management/PluginAttentionBanner";
 import { InstalledPluginsTab } from "@/components/plugin/management/InstalledPluginsTab";
 import { PluginAuthorPage } from "@/components/plugin/management/PluginAuthorPage";
 import {
   usePluginCatalogSearch,
-  usePluginUpdateCheck,
   type PluginCatalogSearchEntry,
 } from "@/hooks/queries/plugin-catalog-queries";
+import { usePluginUpdateCheck } from "@/hooks/queries/plugin-management-queries";
 import {
   usePluginRemoval,
   PluginRemovalDialog,
 } from "./management/usePluginRemoval";
 import { installedPluginCatalogEntry } from "./management/installed-plugin-catalog";
-import { PluginCollectionToolbar } from "./management/PluginBrowseControls";
+import { PluginCollectionToolbar } from "@bb/shared-ui/plugin-browse-controls";
 import {
   pluginCategoryFilterId,
   pluginCategoryFilterOptions,
@@ -45,10 +47,7 @@ import {
 import { PLUGINS_INSTALLED_DESCRIPTION } from "@/components/plugin/plugins-collection-copy";
 import { usePluginList } from "@/hooks/queries/plugin-settings-queries";
 import { pluginDetailLocation } from "@/components/plugin/plugin-detail-key";
-import {
-  getPluginDetailRoutePath,
-  getRootComposeRoutePath,
-} from "@/lib/route-paths";
+import { getPluginDetailRoutePath } from "@/lib/route-paths";
 
 export function PluginsOverview({
   onOpenPlugin,
@@ -58,6 +57,7 @@ export function PluginsOverview({
   onOpenPlugin?: (pluginId: string, trigger: HTMLButtonElement) => void;
 } = {}) {
   const navigate = useNavigate();
+  const openNewThread = useOpenNewThread();
   const removal = usePluginRemoval();
   const {
     searchParams,
@@ -169,10 +169,11 @@ export function PluginsOverview({
           Number(left.publisherLabel === null) -
           Number(right.publisherLabel === null);
         if (publisherResult !== 0) return publisherResult;
-        return (
-          (left.name ?? left.id).localeCompare(right.name ?? right.id) ||
-          left.id.localeCompare(right.id)
+        const nameResult = (left.name ?? left.id).localeCompare(
+          right.name ?? right.id,
         );
+        if (nameResult !== 0) return nameResult;
+        return left.id.localeCompare(right.id);
       });
   }, [
     installedEntries,
@@ -188,12 +189,10 @@ export function PluginsOverview({
   });
 
   const startCreatePlugin = (prompt?: string) => {
-    navigate(getRootComposeRoutePath(), {
-      state: {
-        focusPrompt: true,
-        initialPrompt: prompt ?? CREATE_PLUGIN_PROMPT,
-        replaceInitialPrompt: prompt !== undefined,
-      },
+    openNewThread({
+      focusPrompt: true,
+      initialPrompt: prompt ?? CREATE_PLUGIN_PROMPT,
+      replaceInitialPrompt: prompt !== undefined,
     });
   };
 
@@ -269,6 +268,7 @@ export function PluginsOverview({
         }
       >
         <div className={cn("space-y-3", TOOLS_PAGE_BAND_CLASSES)}>
+          <PluginAttentionBanner plugins={plugins} onOpenPlugin={openPlugin} />
           {listQuery.isError ? (
             <ResourceListState
               state="error"

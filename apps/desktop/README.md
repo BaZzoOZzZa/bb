@@ -46,7 +46,7 @@ Node runtime:
 pnpm exec turbo run start --filter=@bb/desktop
 ```
 
-Electron is pinned to `44.3.0`. macOS builds require macOS 13 (Ventura) or
+Electron is pinned to `44.9.3`. macOS builds require macOS 13 (Ventura) or
 newer. The bundled `bb-app` runtime uses `better-sqlite3@13.0.3`, whose N-API
 binaries work with Electron without an ABI-specific rebuild. The packaging
 hook opens an in-memory database with Electron before accepting the packaged
@@ -73,23 +73,6 @@ The macOS bundle declares macOS 13 as its minimum. The release feed generator
 writes the corresponding Darwin kernel minimum, 22.0.0, into both JSON and YAML
 update feeds. Run it before publishing release artifacts so older Macs reject
 incompatible updates.
-
-## Validation
-
-The built-in browser allows file downloads using Electron's native save dialog.
-Files are saved on the machine running the desktop app, including downloads
-initiated in desktop browser automation tabs.
-
-```bash
-pnpm exec turbo run typecheck --filter=@bb/desktop --filter=bb-app
-pnpm exec turbo run build --filter=@bb/desktop
-pnpm exec turbo run test --filter=@bb/desktop --filter=bb-app --force
-pnpm exec turbo run dev --filter=@bb/desktop
-```
-
-The desktop tests include an Electron startup smoke that opens a real window.
-On Linux it runs only when `DISPLAY` is set; on a headless host, wrap the test
-command in `xvfb-run -a`, as CI does.
 
 ## Packaging
 
@@ -120,9 +103,10 @@ that the collector never selected. The explicit file set enters both ASAR's
 file index and its unpacked resources before signing.
 
 Packaging runs an offline npm smoke check in `afterPack`, before signing or
-publishing. This requires a native target host (macOS arm64 or Linux x64).
-`smoke:packaged` repeats it against the resulting artifact. To run only npm
-verification without opening a desktop window:
+publishing. This requires a native target host (macOS arm64, Linux x64, or
+Windows x64). `smoke:packaged` then verifies the resulting app opens and its
+desktop preload bridge works. To rerun npm verification independently without
+opening a desktop window:
 
 ```bash
 pnpm exec turbo run smoke:packaged-npm --filter=@bb/desktop
@@ -266,7 +250,9 @@ The desktop release tag uses the locked version: `desktop-v<version>` for
 immutable releases and `desktop-latest` for the moving pointer.
 
 `build-desktop.yml` builds macOS, Linux, and Windows in parallel jobs, then
-publishes all three from one job. The moving release resets all of its assets
+publishes all three from one job. `publish-bb-app.yml` calls it for both the
+stable release and the nightly channel; dispatching it directly builds
+artifacts without publishing. The moving release resets all of its assets
 on each publish, so a single publisher is what keeps one platform from deleting
 another's binaries. Each platform has its own update feed file inside the same release
 tag:
@@ -332,27 +318,6 @@ is baked into the Electron main/preload bundles and selects the nightly product
 identity, yellow icon, and update URLs. Omit the variable (or set it to
 `latest`) for stable and local builds.
 
-## About panel
-
-The app menu's About item opens a message box listing the facts a bug report
-needs: version, build type, commit, build date and how old that build is
-("3 days old"), plugin SDK version, Electron version, and OS. Its **Copy**
-button puts that whole block on the clipboard. The age is computed when the
-dialog opens, so a long-running session still reports it correctly.
-
-The native About panel is populated too, minus the age, since Electron takes
-those options once at startup. `scripts/build.mjs` bakes the build-time half of
-the facts into the bundles:
-
-| Variable                | Default when unset                                    |
-| ----------------------- | ----------------------------------------------------- |
-| `BB_DESKTOP_COMMIT`     | `GITHUB_SHA`, else `git rev-parse HEAD`, else unknown |
-| `BB_DESKTOP_BUILD_DATE` | The build's own timestamp, ISO 8601                   |
-
-The plugin SDK version is read from `packages/plugin-sdk/package.json` at build
-time. A checkout with no git metadata reports `Commit: unknown` rather than
-failing the build.
-
 ## macOS signing + notarization
 
 The desktop package is ready for Developer ID signing and Apple notarization.
@@ -400,92 +365,3 @@ To verify a downloaded or unpacked build:
 spctl --assess --verbose /path/to/bb.app
 codesign --verify --deep --strict --verbose=2 /path/to/bb.app
 ```
-
-## Debugging
-
-Use the View menu to toggle DevTools. To open them automatically on launch, set
-`BB_DESKTOP_OPEN_DEVTOOLS=1`:
-
-```bash
-BB_DESKTOP_OPEN_DEVTOOLS=1 apps/desktop/release/mac-arm64/bb.app/Contents/MacOS/bb
-```
-
-When the desktop app spawns `bb-app`, server and daemon logs land under
-`~/.bb/logs/` or `$BB_DATA_DIR/logs/` when `BB_DATA_DIR` is set.
-
-To verify attach-if-found manually, start a compatible bb first, then launch the
-desktop app:
-
-```bash
-npx bb-app@latest
-pnpm exec turbo run dev --filter=@bb/desktop
-```
-
-The desktop supervisor handles normal quits plus `SIGINT` and `SIGTERM`, and it
-writes a PID file so the next launch can reap a stale Electron-owned `bb-app`
-launcher. Hard crashes such as process aborts, segfaults, or kernel-level kills
-cannot run cleanup in the crashing process; the startup PID-file reap is the
-recovery path for those cases.
-
-### Saved servers
-
-Use **bb → Desktop Settings → Server → Add Server…** to save and switch to
-another machine's HTTP(S) bb server URL. **Window → Server** opens the same
-menu. Saved URLs remain in the menu across restarts; adding an existing URL
-selects it without creating a duplicate. **This Mac** on macOS or **This
-Computer** on Linux switches back to the built-in server without removing
-saved entries.
-
-**Set Server URL…** edits the last selected custom server. Clearing its URL removes
-that entry and switches an active custom target to the built-in server. Other
-saved servers and Connect discovery remain available. Existing single-server preferences are
-loaded automatically into the saved list in `<userData>/server-target.json`.
-
-### Server moves
-
-After `bb server move`, the old computer's data dir (`~/.bb` or
-`$BB_DATA_DIR`) contains `server-moved.json`. The desktop app reads it at
-startup, whenever the built-in server target loads, and while that target is active.
-While the target is active, the app watches the data dir. If `fs.watch` fails,
-for example with `ENOSPC`, the app checks the file every 2 seconds instead
-(`src/server-moved.ts`). The server writes the lock before the new machine
-takes over and removes it if the move is rolled back, so the app acts only on a
-committed move. A move is committed when the local server address answers
-`/health` with 410 `code: "server_moved"`, or when nothing listens there and no
-launcher process is alive. The app checks once when it starts or loads the
-built-in server. When a move finishes while the app is open, the app checks every
-second for up to 120 seconds. It stops if the lock disappears. The first time the app
-sees a committed lock for a `moveId`, it switches the server target once:
-
-- `mode: "connect"` selects `connectHandle` with `serverUrl`.
-- `mode: "direct"` sets the custom server URL. When a move finishes while
-  the app is open, the app waits up to 60 seconds for the new `/health`
-  endpoint before it switches the window.
-
-The app shows "Your bb server moved to <toHostName>" once for each `moveId`
-(`<userData>/server-move-notice.json`). It still starts its own `bb-app`
-launcher unless another bb process answers the local server port. The launcher
-runs this computer as a regular machine, and quitting the app stops it. If the
-app has no stored bb Connect credential, it signs in to a connect target with
-the `x-bb-connect-machine` header that the move wrote to the data dir's
-`config.json`. The app logs a warning and ignores an invalid lock.
-
-On startup, a saved built-in server choice also switches to the moved server;
-it never starts the old copy automatically. A different saved remote server
-choice remains selected. Explicitly picking the built-in server while the move
-lock exists shows "bb moved to <toHostName>" with **Open <toHostName>** and
-**Choose server…**. The screen explains whether the old copy is locked or was
-deleted. Selecting the built-in server does not unlock the old copy or remove
-its background machine service.
-
-Startup error screens list their actions as buttons. Any screen where
-retrying can help shows **Try again**. **Choose server…** opens the Server menu,
-where the user can select the built-in server if needed. A bb Connect
-`unauthorized` error has no **Try again**, because the same credential fails
-the same way. **Reconnect** opens account sign-in in a desktop
-window. The app clears its old account sign-in, waits for a new session, then
-retries the selected server. A valid account session can mint and renew the
-desktop session when a machine credential is rejected. Closing the sign-in
-window leaves the error screen available. Fatal errors have no buttons. The renderer sends the chosen
-action on `bb-desktop:startup-action`. The main process accepts only actions
-from the error page that is currently loaded in an app window's main frame.

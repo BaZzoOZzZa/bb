@@ -1,10 +1,8 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { hasExited, waitForExit } from "@bb/test-helpers";
 import { expect, it, onTestFinished } from "vitest";
-import {
-  isProcessRunning,
-  stopVerifiedProcess,
-} from "../src/verified-process-stop.js";
+import { stopVerifiedProcess } from "../src/verified-process-stop.js";
 
 it("verifies a real process's command and start time before stopping it", async () => {
   const token = `bb-process-identity-${crypto.randomUUID()}`;
@@ -33,17 +31,23 @@ it("verifies a real process's command and start time before stopping it", async 
     killTimeoutMs: 2_000,
     verifyTokens: [token],
   };
-  await expect(
-    stopVerifiedProcess({ ...args, verifyTokens: ["wrong-token"] }),
-  ).resolves.toMatchObject({ kind: "unverified", reason: "command" });
-  expect(isProcessRunning(child.pid)).toBe(true);
-  await expect(
-    stopVerifiedProcess({ ...args, startedAt: "2000-01-01T00:00:00Z" }),
-  ).resolves.toMatchObject({ kind: "unverified", reason: "start-time" });
-  expect(isProcessRunning(child.pid)).toBe(true);
+  await Promise.all(
+    [
+      { overrides: { verifyTokens: ["wrong-token"] }, reason: "command" },
+      {
+        overrides: { startedAt: "2000-01-01T00:00:00Z" },
+        reason: "start-time",
+      },
+    ].map(async ({ overrides, reason }) => {
+      await expect(
+        stopVerifiedProcess({ ...args, ...overrides }),
+      ).resolves.toMatchObject({ kind: "unverified", reason });
+      expect(hasExited(child)).toBe(false);
+    }),
+  );
   await expect(stopVerifiedProcess(args)).resolves.toEqual({
     kind: "stopped",
     usedKill: false,
   });
-  expect(isProcessRunning(child.pid)).toBe(false);
+  await expect(waitForExit(child)).resolves.toBeUndefined();
 }, 90_000);

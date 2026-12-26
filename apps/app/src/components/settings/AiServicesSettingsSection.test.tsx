@@ -53,15 +53,8 @@ interface RecordedRequest {
   body: string;
 }
 
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
-}
-
 const TEST_SUCCESS = (): Response =>
-  jsonResponse({
+  Response.json({
     ok: true,
     pluginId: "bb-ai",
     serviceId: "bb",
@@ -86,7 +79,7 @@ function stubFetch(
       requests.push({ url, method: request.method, body: text });
       if (url === "/api/v1/system/ai-services/selection") {
         const body = JSON.parse(text);
-        return jsonResponse({
+        return Response.json({
           ...VIEW,
           selections: { ...VIEW.selections, [body.task]: body.selection },
         });
@@ -94,7 +87,7 @@ function stubFetch(
       if (url === "/api/v1/system/ai-services/test") {
         return testResponse();
       }
-      return jsonResponse(VIEW);
+      return Response.json(VIEW);
     }),
   );
   return requests;
@@ -110,22 +103,6 @@ describe("AiServicesSettingsSection", () => {
   it("resolves Automatic to the first ready compatible service", () => {
     expect(automaticServiceFor(VIEW, "thread-title")?.id).toBe("bb");
     expect(automaticServiceFor(VIEW, "voice")).toBeNull();
-  });
-
-  it("shows each task's choice, including a selection whose plugin is gone", async () => {
-    stubFetch();
-    const { wrapper } = createQueryClientTestHarness();
-    render(<AiServicesSettingsSection />, { wrapper });
-
-    const titles = await screen.findByRole("button", { name: "Thread titles" });
-    await vi.waitFor(() => expect(titles.textContent).toContain("Automatic"));
-    expect(
-      screen.getByRole("button", { name: "Commit messages" }).textContent,
-    ).toContain("OpenRouter");
-    expect(
-      screen.getByRole("button", { name: "Voice input" }).textContent,
-    ).toContain("Unavailable plugin");
-    expect(screen.getByText(/Using bb cloud\./u)).toBeTruthy();
   });
 
   it("offers only services that handle the task and saves the choice", async () => {
@@ -157,24 +134,9 @@ describe("AiServicesSettingsSection", () => {
     await vi.waitFor(() => expect(trigger.textContent).toContain("Off"));
   });
 
-  it("runs a test and shows the reply", async () => {
-    stubFetch();
-    const { wrapper } = createQueryClientTestHarness();
-    render(<AiServicesSettingsSection />, { wrapper });
-
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Test thread titles" }),
-    );
-    expect(
-      await screen.findByText(
-        /Test: “Add a dark mode toggle” from bb cloud in 412 ms\./u,
-      ),
-    ).toBeTruthy();
-  });
-
   it("shows why a test failed when the service could not answer", async () => {
     stubFetch(() =>
-      jsonResponse({
+      Response.json({
         ok: false,
         message: "Codex: Run `codex login` to sign in",
         durationMs: 3,
@@ -195,9 +157,9 @@ describe("AiServicesSettingsSection", () => {
 
   it("shows the error when the test request itself fails", async () => {
     stubFetch(() =>
-      jsonResponse(
+      Response.json(
         { code: "internal_error", message: "The sample prompt is empty" },
-        500,
+        { status: 500 },
       ),
     );
     const { wrapper } = createQueryClientTestHarness();

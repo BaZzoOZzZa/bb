@@ -1,23 +1,31 @@
 import {
+  Composer,
+  Navigate,
+  Shell,
+  ThreadsView,
+  type Observable,
+  type StreamSnapshot,
+} from "@get-bb/plugin";
+import { definePlugin, useObserve, useService } from "@get-bb/plugin/app";
+import {
   useCallback,
   useEffect,
   useId,
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
   type ReactNode,
   type RefObject,
 } from "react";
+import { ActivityRowIcon, ActivityRowText } from "@/components/ui/activity-row";
 import {
-  activityIconClass,
   activityMetaClass,
   activityRowClass,
-  activityTextClass,
   type ActivityRowState,
 } from "@/components/ui/activity-row-styles";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { observeSharedResize } from "@/lib/shared-resize-observer";
 import { cn } from "@/lib/utils";
 import {
   PROMPT_STACK_DISCLOSURE_TRIGGER_CLASS,
@@ -38,21 +46,15 @@ import {
   type WorkflowStatusPillState,
 } from "@/components/ui/workflow-progress";
 import {
-  definePluginApp,
-  useBbNavigate,
-  useComposer,
-  useRealtime,
-  useRealtimeConnectionState,
-  useRpc,
-  type PluginMessageDirectiveProps,
-  type PluginThreadPanelProps,
-} from "@get-bb/plugin-sdk/app";
+  useAppPanel,
+  type ThreadActionTabProps,
+} from "@get-bb/plugin/experimental-ui";
+import { useComposer, type MessageDirectiveProps } from "@get-bb/plugin/ui";
 import {
-  WORKFLOW_RUNS_REALTIME_CHANNEL,
-  workflowRunsSignalThreadId,
-} from "./realtime-channel.js";
-import type { workflowUiRpcContract } from "./ui-contract.js";
-import type { WorkflowCallView, WorkflowRunView } from "./ui-contract.js";
+  Workflows,
+  type WorkflowCallView,
+  type WorkflowRunView,
+} from "../contract.js";
 
 type RunLoadState =
   | { status: "loading" }
@@ -63,20 +65,12 @@ type RunLoadState =
     }
   | { status: "error"; message: string };
 
-type ActiveRunsLoadState =
-  | { status: "loading" }
-  | { status: "ready"; runs: WorkflowRunView[] }
-  | { status: "error" };
-
 interface SharedWorkflowView {
   callsById: ReadonlyMap<string, WorkflowCallView>;
   currentPhaseIndex?: number;
   progress: WorkflowProgressSnapshot;
 }
 
-const ACTIVE_FALLBACK_POLL_INTERVAL_MS = 15_000;
-const FAILED_POLL_RETRY_BASE_MS = 2_000;
-const FAILED_POLL_RETRY_MAX_MS = 60_000;
 const WORKFLOW_PANEL_ACTION_ID = "workflow-run";
 const WORKFLOW_CARD_ROW_HEIGHT = 32;
 const WORKFLOW_HEADER_BUTTON_CLASS =
@@ -187,17 +181,41 @@ function formatDuration(startedAt: number | null, finishedAt: number | null) {
     .join(" ");
 }
 
-function WorkflowDuration({ startedAt }: { startedAt: number }) {
-  const [elapsed, setElapsed] = useState(() => Date.now() - startedAt);
+function useNow(ticking: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    setElapsed(Date.now() - startedAt);
-    const interval = window.setInterval(() => {
-      setElapsed(Date.now() - startedAt);
-    }, 1_000);
+    if (!ticking) return;
+    const interval = window.setInterval(() => setNow(Date.now()), 1_000);
     return () => window.clearInterval(interval);
-  }, [startedAt]);
+  }, [ticking]);
+  return now;
+}
+
+function WorkflowDuration({ startedAt }: { startedAt: number }) {
+  const elapsed = useNow(true) - startedAt;
   if (elapsed <= 1_000) return null;
   return <>{formatDuration(0, elapsed)}</>;
+}
+
+function RunDuration({
+  startedAt,
+  finishedAt,
+}: {
+  startedAt: number;
+  finishedAt: number | null;
+}) {
+  const now = useNow(finishedAt === null);
+  return <>{formatDuration(startedAt, finishedAt ?? now)}</>;
+}
+
+function readScrollOverflow(element: HTMLElement): {
+  above: boolean;
+  below: boolean;
+} {
+  return {
+    above: element.scrollTop > 1,
+    below: element.scrollTop + element.clientHeight < element.scrollHeight - 1,
+  };
 }
 
 function WorkflowDetailScroll({
@@ -212,30 +230,31 @@ function WorkflowDetailScroll({
   const contentKey = progress.agents
     .map((agent) => `${agent.index}:${agent.state}:${agent.lastProgressAt}`)
     .join("|");
+  const applyOverflow = useCallback(
+    (nextOverflow: { above: boolean; below: boolean }) =>
+      setOverflow((currentOverflow) =>
+        currentOverflow.above === nextOverflow.above &&
+        currentOverflow.below === nextOverflow.below
+          ? currentOverflow
+          : nextOverflow,
+      ),
+    [],
+  );
   const updateOverflow = useCallback(() => {
     const element = scrollRef.current;
     if (element === null) return;
-    const nextOverflow = {
-      above: element.scrollTop > 1,
-      below:
-        element.scrollTop + element.clientHeight < element.scrollHeight - 1,
-    };
-    setOverflow((currentOverflow) =>
-      currentOverflow.above === nextOverflow.above &&
-      currentOverflow.below === nextOverflow.below
-        ? currentOverflow
-        : nextOverflow,
-    );
-  }, []);
+    applyOverflow(readScrollOverflow(element));
+  }, [applyOverflow]);
 
   useEffect(() => {
     updateOverflow();
     const element = scrollRef.current;
     if (element === null || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(updateOverflow);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [contentKey, updateOverflow]);
+    return observeSharedResize(element, {
+      read: () => readScrollOverflow(element),
+      write: applyOverflow,
+    });
+  }, [contentKey, updateOverflow, applyOverflow]);
 
   return (
     <div className="relative isolate min-w-0" data-detail-scroll="base">
@@ -354,220 +373,52 @@ function activateWorkflowAgent(
   if (childThreadId !== null) toThread(childThreadId);
 }
 
-function useWorkflowRun(
-  threadId: string,
-  runId: string | null,
-): { state: RunLoadState; refresh: () => Promise<void> } {
-  const rpc = useRpc<typeof workflowUiRpcContract>();
-  const [state, setState] = useState<RunLoadState>({ status: "loading" });
-  const requestSequence = useRef(0);
-
-  const load = useCallback(async () => {
-    const sequence = ++requestSequence.current;
-    try {
-      const result = await rpc.call("workflowRunView", { threadId, runId });
-      if (sequence === requestSequence.current) {
-        setState({ status: "ready", run: result.run, refreshError: null });
-      }
-      return true;
-    } catch (error) {
-      if (sequence === requestSequence.current) {
-        const message = error instanceof Error ? error.message : String(error);
-        setState((current) =>
-          current.status === "ready" && current.run !== null
-            ? { ...current, refreshError: message }
-            : { status: "error", message },
-        );
-      }
-      return false;
-    }
-  }, [rpc, runId, threadId]);
-  const refresh = useCallback(async () => {
-    await load();
-  }, [load]);
-
-  useEffect(() => {
-    setState({ status: "loading" });
-    void load();
-    return () => {
-      requestSequence.current += 1;
-    };
-  }, [load]);
-
-  const refreshOnSignal = useCoalescedLoad(load);
-  useRealtime(WORKFLOW_RUNS_REALTIME_CHANNEL, (payload) => {
-    if (
-      workflowRunsSignalThreadId(payload) === threadId &&
-      readDocumentVisible()
-    ) {
-      refreshOnSignal();
-    }
-  });
-
-  const failing =
-    state.status === "error" ||
-    (state.status === "ready" && state.refreshError !== null);
-  const shouldPoll =
-    failing ||
-    (state.status === "ready" && state.run !== null && isRunActive(state.run));
-  useVisibleActivePolling(load, shouldPoll, failing);
-
-  return { state, refresh };
+function useRunSnapshot<T>(source: Observable<StreamSnapshot<T>>) {
+  const snapshot = useObserve(source);
+  const [previous, setPrevious] = useState<{
+    source: typeof source;
+    data: T;
+  }>();
+  const data =
+    snapshot.status === "ready"
+      ? snapshot.data
+      : previous?.source === source
+        ? previous.data
+        : undefined;
+  if (
+    snapshot.status === "ready" &&
+    (previous?.source !== source || previous.data !== snapshot.data)
+  )
+    setPrevious({ source, data: snapshot.data });
+  else if (previous && previous.source !== source) setPrevious(undefined);
+  return { data, error: snapshot.status === "error" ? snapshot.error : null };
 }
 
-function useCoalescedLoad(load: () => Promise<boolean>): () => void {
-  const latestLoad = useRef(load);
-  useEffect(() => {
-    latestLoad.current = load;
-  }, [load]);
-  const pending = useRef({ running: false, queued: false });
-  return useCallback(() => {
-    const state = pending.current;
-    if (state.running) {
-      state.queued = true;
-      return;
-    }
-    state.running = true;
-    const run = () => {
-      void latestLoad.current().finally(() => {
-        if (state.queued) {
-          state.queued = false;
-          run();
-        } else {
-          state.running = false;
-        }
-      });
-    };
-    run();
-  }, []);
-}
-
-function pollDelayMs(consecutiveFailures: number): number {
-  if (consecutiveFailures === 0) return ACTIVE_FALLBACK_POLL_INTERVAL_MS;
-  return Math.min(
-    FAILED_POLL_RETRY_BASE_MS * 2 ** (consecutiveFailures - 1),
-    FAILED_POLL_RETRY_MAX_MS,
+function useWorkflowRun(threadId: string, runId: string | null): RunLoadState {
+  const workflows = useService(Workflows);
+  const source = useMemo(
+    () => workflows.view(threadId, { runId }),
+    [workflows, threadId, runId],
   );
+  const { data, error } = useRunSnapshot(source);
+  if (data === undefined || (error !== null && data.run === null))
+    return error === null
+      ? { status: "loading" }
+      : { status: "error", message: error.message };
+  return {
+    status: "ready",
+    run: data.run,
+    refreshError: error?.message ?? null,
+  };
 }
 
-function subscribeDocumentVisibility(onChange: () => void): () => void {
-  document.addEventListener("visibilitychange", onChange);
-  return () => document.removeEventListener("visibilitychange", onChange);
-}
-
-function readDocumentVisible(): boolean {
-  return document.visibilityState !== "hidden";
-}
-
-function useDocumentVisible(): boolean {
-  return useSyncExternalStore(
-    subscribeDocumentVisibility,
-    readDocumentVisible,
-    () => true,
+function useActiveWorkflowRuns(threadId: string): WorkflowRunView[] {
+  const workflows = useService(Workflows);
+  const source = useMemo(
+    () => workflows.active(threadId),
+    [workflows, threadId],
   );
-}
-
-function useVisibleActivePolling(
-  load: () => Promise<boolean>,
-  active: boolean,
-  failing: boolean,
-): void {
-  const visible = useDocumentVisible();
-  const connection = useRealtimeConnectionState();
-  const wasHidden = useRef(false);
-  const wasDisconnected = useRef(false);
-
-  useEffect(() => {
-    if (!visible) {
-      wasHidden.current = true;
-      return;
-    }
-    if (!wasHidden.current) return;
-    wasHidden.current = false;
-    void load();
-  }, [load, visible]);
-
-  useEffect(() => {
-    if (connection !== "connected") {
-      wasDisconnected.current = true;
-      return;
-    }
-    if (!wasDisconnected.current) return;
-    wasDisconnected.current = false;
-    void load();
-  }, [connection, load]);
-
-  const failingAtStart = useRef(failing);
-  useEffect(() => {
-    failingAtStart.current = failing;
-  }, [failing]);
-  const enabled = active && visible;
-  useEffect(() => {
-    if (!enabled) return;
-    let cancelled = false;
-    let timeout: number | null = null;
-    let consecutiveFailures = failingAtStart.current ? 1 : 0;
-    const schedule = () => {
-      timeout = window.setTimeout(() => {
-        void load().then((succeeded) => {
-          consecutiveFailures = succeeded ? 0 : consecutiveFailures + 1;
-          if (!cancelled) schedule();
-        });
-      }, pollDelayMs(consecutiveFailures));
-    };
-    schedule();
-    return () => {
-      cancelled = true;
-      if (timeout !== null) window.clearTimeout(timeout);
-    };
-  }, [enabled, load]);
-}
-
-function useActiveWorkflowRuns(threadId: string): ActiveRunsLoadState {
-  const rpc = useRpc<typeof workflowUiRpcContract>();
-  const [state, setState] = useState<ActiveRunsLoadState>({
-    status: "loading",
-  });
-  const requestSequence = useRef(0);
-
-  const load = useCallback(async () => {
-    const sequence = ++requestSequence.current;
-    try {
-      const result = await rpc.call("workflowActiveRuns", { threadId });
-      if (sequence === requestSequence.current) {
-        setState({ status: "ready", runs: result.runs });
-      }
-      return true;
-    } catch {
-      if (sequence === requestSequence.current) setState({ status: "error" });
-      return false;
-    }
-  }, [rpc, threadId]);
-
-  useEffect(() => {
-    setState({ status: "loading" });
-    void load();
-    return () => {
-      requestSequence.current += 1;
-    };
-  }, [load]);
-
-  const refreshOnSignal = useCoalescedLoad(load);
-  useRealtime(WORKFLOW_RUNS_REALTIME_CHANNEL, (payload) => {
-    if (
-      workflowRunsSignalThreadId(payload) === threadId &&
-      readDocumentVisible()
-    ) {
-      refreshOnSignal();
-    }
-  });
-
-  const failing = state.status === "error";
-  const shouldPoll =
-    failing || (state.status === "ready" && state.runs.some(isRunActive));
-  useVisibleActivePolling(load, shouldPoll, failing);
-
-  return state;
+  return useRunSnapshot(source).data?.runs ?? [];
 }
 
 export function EmptyOrError({ children }: { children: ReactNode }) {
@@ -598,7 +449,7 @@ function RefreshWarning({ message }: { message: string }) {
       role="status"
       className="rounded-md border border-warning/20 bg-warning/5 px-2.5 py-1.5 text-xs text-warning-text"
     >
-      Could not refresh: {message}. Retrying…
+      Could not refresh: {message}.
     </div>
   );
 }
@@ -620,10 +471,10 @@ function WorkflowComposerSummary({ run }: { run: WorkflowRunView }) {
   const agentCount = shared.progress.agents.length;
   return (
     <>
-      <Icon
+      <ActivityRowIcon
+        state="active"
         name="Workflow"
-        className={activityIconClass("active", "size-3.5 shrink-0")}
-        aria-hidden
+        className="size-3.5 shrink-0"
       />
       <span className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
         <span
@@ -654,7 +505,7 @@ function WorkflowComposerSummary({ run }: { run: WorkflowRunView }) {
 }
 
 function WorkflowComposerCard({ run }: { run: WorkflowRunView }) {
-  const navigate = useBbNavigate();
+  const panel = useAppPanel();
   const [expanded, setExpanded] = useState(false);
   const bodyId = useId();
   const toggleId = useId();
@@ -694,8 +545,12 @@ function WorkflowComposerCard({ run }: { run: WorkflowRunView }) {
           type="button"
           aria-label={`Open workflow ${run.name} in side panel`}
           onClick={() =>
-            navigate.openThreadPanel({
-              actionId: WORKFLOW_PANEL_ACTION_ID,
+            panel.openTab({
+              tab: {
+                id: WORKFLOW_PANEL_ACTION_ID,
+                context: { kind: "thread" },
+                availability: "action",
+              },
               title: run.name,
               params: { runId: run.id },
             })
@@ -767,7 +622,7 @@ function WorkflowStackFront({
           )}
         >
           <WorkflowComposerSummary run={front} />
-          <PromptStackCountSlot count={runs.length - 1} />
+          <PromptStackCountSlot count={runs.length} />
         </button>
       </section>
     </PromptStackPeekLayers>
@@ -775,19 +630,18 @@ function WorkflowStackFront({
 }
 
 function WorkflowStatusBannerLoaded({ threadId }: { threadId: string }) {
-  const state = useActiveWorkflowRuns(threadId);
+  const runs = useActiveWorkflowRuns(threadId);
   const [stackExpanded, setStackExpanded] = useState(false);
   const listId = useId();
   const focus = useDisclosureFocusHandoff(stackExpanded, () =>
     setStackExpanded((value) => !value),
   );
 
-  if (stackExpanded && state.status === "ready" && state.runs.length < 2) {
+  if (stackExpanded && runs.length < 2) {
     setStackExpanded(false);
   }
-  if (state.status !== "ready" || state.runs.length === 0) return null;
+  if (runs.length === 0) return null;
 
-  const runs = state.runs;
   const collapsed = runs.length > 1 && !stackExpanded;
   return (
     <section aria-label="Active workflows" className="flex flex-col gap-2">
@@ -821,7 +675,7 @@ function WorkflowPreviewDirective({
   attributes,
   source,
   message,
-}: PluginMessageDirectiveProps) {
+}: MessageDirectiveProps) {
   const runId = directiveRunId(attributes);
   if (runId === null) {
     return (
@@ -849,8 +703,9 @@ function WorkflowPreviewLoaded({
   threadId: string;
   source: string;
 }) {
-  const navigate = useBbNavigate();
-  const { state } = useWorkflowRun(threadId, runId);
+  const navigate = useService(Navigate);
+  const panel = useAppPanel();
+  const state = useWorkflowRun(threadId, runId);
   const [expanded, setExpanded] = useState(true);
   const bodyId = useId();
   const toggleId = useId();
@@ -865,7 +720,6 @@ function WorkflowPreviewLoaded({
   const shared = buildSharedWorkflowView(run);
   const activityState = runActivityState(run);
   const pillState = runPillState(run.status);
-  const duration = formatDuration(run.startedAt, run.finishedAt);
   const settledAgents = settledAgentCount(shared.progress.agents);
   return (
     <section
@@ -885,21 +739,19 @@ function WorkflowPreviewLoaded({
           "flex min-h-8 w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-none px-3 py-1.5 text-xs text-foreground transition-colors hover:bg-background/80",
         )}
       >
-        <Icon
+        <ActivityRowIcon
+          state={activityState}
           name="Workflow"
-          className={activityIconClass(activityState, "size-3.5 shrink-0")}
-          aria-hidden
+          className="size-3.5 shrink-0"
         />
         <span className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
-          <span
-            className={activityTextClass(
-              activityState,
-              "min-w-0 truncate no-underline",
-            )}
+          <ActivityRowText
+            state={activityState}
+            className="min-w-0 truncate no-underline"
             title={run.name}
           >
             {run.name}
-          </span>
+          </ActivityRowText>
           {shared.progress.agents.length > 0 ? (
             <span
               className={activityMetaClass(
@@ -910,26 +762,28 @@ function WorkflowPreviewLoaded({
               {settledAgents}/{shared.progress.agents.length} agents
             </span>
           ) : null}
-          {duration === null ? null : (
+          {run.startedAt === null ? null : (
             <span
               className={activityMetaClass(
                 activityState,
                 "shrink-0 text-2xs tabular-nums",
               )}
             >
-              {duration}
+              <RunDuration
+                startedAt={run.startedAt}
+                finishedAt={run.finishedAt}
+              />
             </span>
           )}
         </span>
         {pillState === null ? null : <WorkflowStatusPill state={pillState} />}
-        <Icon
+        <ActivityRowIcon
+          state={activityState}
           name="ChevronDown"
           className={cn(
-            activityIconClass(activityState),
             "size-3.5 shrink-0 transition-transform duration-200",
             expanded && "rotate-180",
           )}
-          aria-hidden
         />
       </button>
       <WorkflowPhaseStrip
@@ -985,8 +839,12 @@ function WorkflowPreviewLoaded({
           size="sm"
           className="h-7 px-2 text-xs"
           onClick={() =>
-            navigate.openThreadPanel({
-              actionId: WORKFLOW_PANEL_ACTION_ID,
+            panel.openTab({
+              tab: {
+                id: WORKFLOW_PANEL_ACTION_ID,
+                context: { kind: "thread" },
+                availability: "action",
+              },
               title: run.name,
               params: { runId: run.id },
             })
@@ -1000,7 +858,7 @@ function WorkflowPreviewLoaded({
   );
 }
 
-function WorkflowRunPanel({ threadId, params }: PluginThreadPanelProps) {
+function WorkflowRunPanel({ threadId, params }: ThreadActionTabProps) {
   const runId = panelRunId(params);
   return (
     <div className="h-full min-h-0 flex-1 bg-border">
@@ -1011,7 +869,11 @@ function WorkflowRunPanel({ threadId, params }: PluginThreadPanelProps) {
           </EmptyOrError>
         </WorkflowRunPanelState>
       ) : (
-        <WorkflowRunPanelLoaded threadId={threadId} runId={runId} />
+        <WorkflowRunPanelLoaded
+          key={JSON.stringify([threadId, runId])}
+          threadId={threadId}
+          runId={runId}
+        />
       )}
     </div>
   );
@@ -1024,12 +886,17 @@ function WorkflowRunPanelLoaded({
   threadId: string;
   runId: string | null;
 }) {
-  const navigate = useBbNavigate();
-  const rpc = useRpc<typeof workflowUiRpcContract>();
-  const { state, refresh } = useWorkflowRun(threadId, runId);
+  const navigate = useService(Navigate);
+  const workflows = useService(Workflows);
+  const state = useWorkflowRun(threadId, runId);
+  const [stopped, setStopped] = useState<WorkflowRunView | null>(null);
   const [stopping, setStopping] = useState(false);
   const [stopError, setStopError] = useState<string | null>(null);
-  const run = state.status === "ready" ? state.run : null;
+  const latest = state.status === "ready" ? state.run : null;
+  const run =
+    latest && latest.id === stopped?.id && isRunActive(latest)
+      ? stopped
+      : latest;
   const shared = useMemo(
     () => (run === null ? null : buildSharedWorkflowView(run)),
     [run],
@@ -1058,7 +925,6 @@ function WorkflowRunPanelLoaded({
     );
   }
   const pillState = runPillState(run.status);
-  const duration = formatDuration(run.startedAt, run.finishedAt);
   const settledAgents = settledAgentCount(shared.progress.agents);
   const completedCalls = shared.progress.agents.filter(
     (agent) => agent.state === "done",
@@ -1070,8 +936,8 @@ function WorkflowRunPanelLoaded({
     setStopping(true);
     setStopError(null);
     try {
-      await rpc.call("workflowStopRun", { threadId, runId: run.id });
-      await refresh();
+      const result = await workflows.stop(threadId, { runId: run.id });
+      setStopped(result.run);
     } catch (error) {
       setStopError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -1100,9 +966,17 @@ function WorkflowRunPanelLoaded({
             {shared.progress.agents.length > 0
               ? `${settledAgents}/${shared.progress.agents.length} agents · `
               : ""}
-            {duration === null
-              ? "Not started"
-              : `${duration} ${isRunActive(run) ? "elapsed" : "total"}`}
+            {run.startedAt === null ? (
+              "Not started"
+            ) : (
+              <>
+                <RunDuration
+                  startedAt={run.startedAt}
+                  finishedAt={run.finishedAt}
+                />{" "}
+                {isRunActive(run) ? "elapsed" : "total"}
+              </>
+            )}
           </span>
           <span className="ml-auto font-mono">{run.id.slice(-8)}</span>
         </div>
@@ -1185,23 +1059,28 @@ function WorkflowRunPanelLoaded({
   );
 }
 
-export default definePluginApp((app) => {
-  app.composer.customize({
-    id: "workflow-status",
-    scopes: ["thread"],
-    banners: [
-      { id: "active-runs", chrome: "bare", component: WorkflowStatusBanner },
-    ],
-  });
-  app.slots.messageDirective({
-    id: "workflow-preview",
-    component: WorkflowPreviewDirective,
-  });
-  app.slots.threadPanelAction({
-    id: WORKFLOW_PANEL_ACTION_ID,
-    title: "Workflow run",
-    icon: "Workflow",
-    component: WorkflowRunPanel,
-    layout: "flush",
-  });
+export default definePlugin({
+  inject: [Composer, Navigate, Shell, ThreadsView, Workflows],
+  apply(ctx) {
+    ctx.composer.customization.add({
+      id: "workflow-status",
+      scopes: ["thread"],
+      banners: [
+        { id: "active-runs", chrome: "bare", component: WorkflowStatusBanner },
+      ],
+    });
+    ctx.threadsView.messageDirective.add({
+      id: "workflow-preview",
+      component: WorkflowPreviewDirective,
+    });
+    ctx.shell.tab.add({
+      context: { kind: "thread" },
+      availability: "action",
+      id: WORKFLOW_PANEL_ACTION_ID,
+      title: "Workflow run",
+      icon: "Workflow",
+      component: WorkflowRunPanel,
+      layout: "flush",
+    });
+  },
 });

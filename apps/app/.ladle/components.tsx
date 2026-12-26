@@ -15,8 +15,12 @@ import {
   getDiffWorkerPoolSize,
 } from "../src/lib/diff-worker-pool";
 import { createAppQueryClient } from "../src/lib/query-client";
+import { applyAppFrameGeometry } from "../src/lib/bb-desktop";
 import { ModelPickerStoryQueryProvider } from "./model-picker-query-provider";
+import "./plugin-runtime";
 import "./ladle.css";
+
+applyAppFrameGeometry(document.documentElement, null);
 
 const storyModelPickerMetaSchema = z.object({
   modelPickerCatalog: z.object({
@@ -85,10 +89,10 @@ export const Provider: GlobalProvider = ({
   );
 
   return (
-    <MemoryRouter initialEntries={["/"]}>
-      <RouteNavigationProvider>
-        <JotaiProvider store={store}>
-          <QueryClientProvider client={queryClient}>
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={["/"]}>
+        <RouteNavigationProvider>
+          <JotaiProvider store={store}>
             <WorkerPoolContextProvider
               poolOptions={{
                 workerFactory: createDiffWorker,
@@ -105,9 +109,9 @@ export const Provider: GlobalProvider = ({
                 </div>
               </TooltipProvider>
             </WorkerPoolContextProvider>
-          </QueryClientProvider>
-        </JotaiProvider>
-      </RouteNavigationProvider>
-    </MemoryRouter>
+          </JotaiProvider>
+        </RouteNavigationProvider>
+      </MemoryRouter>
+    </QueryClientProvider>
   );
 };

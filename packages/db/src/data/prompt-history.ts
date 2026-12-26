@@ -1,12 +1,12 @@
 import { acquireProjectAttachmentOwnership } from "./project-attachments.js";
 import { projectAttachmentPaths } from "@bb/domain";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, placeholder, sql } from "drizzle-orm";
 import {
   PROMPT_HISTORY_ENTRY_LIMIT,
   type PromptHistoryScope,
   type PromptInput,
 } from "@bb/domain";
-import type { DbQueryConnection } from "../connection.js";
+import { prepareCachedQuery, type DbQueryConnection } from "../connection.js";
 import { promptHistoryEntries, threads } from "../schema.js";
 import { createPromptHistoryEntryId } from "../ids.js";
 
@@ -62,6 +62,10 @@ export interface ListPromptHistoryPageArgs {
   limit: number;
 }
 
+export const PROMPT_HISTORY_ENTRY_MAX_BYTES = 256 * 1024;
+
+const promptHistoryEntryWithinSizeLimit = sql`octet_length(${promptHistoryEntries.input}) <= ${PROMPT_HISTORY_ENTRY_MAX_BYTES}`;
+
 function rawPromptHistoryRowLimit(limit: number): number {
   return Math.min(
     PROMPT_HISTORY_ENTRY_LIMIT * 2,
@@ -99,19 +103,17 @@ export function createPromptHistoryEntry(
   );
 }
 
-export function listStoredProjectPromptHistoryRows(
-  db: DbQueryConnection,
-  args: ListStoredProjectPromptHistoryArgs,
-): StoredPromptHistoryEntryRow[] {
-  return db
+const prepareStoredProjectPromptHistoryRows = (db: DbQueryConnection) =>
+  db
     .select(storedPromptHistoryEntryColumns)
     .from(promptHistoryEntries)
     .innerJoin(threads, eq(threads.id, promptHistoryEntries.threadId))
     .where(
       and(
-        eq(promptHistoryEntries.projectId, args.projectId),
+        eq(promptHistoryEntries.projectId, placeholder("projectId")),
         eq(promptHistoryEntries.scope, "project"),
         isNull(threads.deletedAt),
+        promptHistoryEntryWithinSizeLimit,
       ),
     )
     .orderBy(
@@ -119,21 +121,69 @@ export function listStoredProjectPromptHistoryRows(
       desc(promptHistoryEntries.requestSequence),
       desc(promptHistoryEntries.id),
     )
-    .limit(rawPromptHistoryRowLimit(args.limit))
-    .all();
+    .limit(placeholder("limit"))
+    .prepare();
+
+export function listStoredProjectPromptHistoryRows(
+  db: DbQueryConnection,
+  args: ListStoredProjectPromptHistoryArgs,
+): StoredPromptHistoryEntryRow[] {
+  return prepareCachedQuery(db, prepareStoredProjectPromptHistoryRows).all({
+    limit: rawPromptHistoryRowLimit(args.limit),
+    projectId: args.projectId,
+  });
 }
+
+const prepareStoredThreadPromptHistoryRows = (db: DbQueryConnection) =>
+  db
+    .select(storedPromptHistoryEntryColumns)
+    .from(promptHistoryEntries)
+    .where(
+      and(
+        eq(promptHistoryEntries.threadId, placeholder("threadId")),
+        eq(promptHistoryEntries.scope, "thread"),
+        promptHistoryEntryWithinSizeLimit,
+      ),
+    )
+    .orderBy(
+      desc(promptHistoryEntries.createdAt),
+      desc(promptHistoryEntries.requestSequence),
+      desc(promptHistoryEntries.id),
+    )
+    .limit(placeholder("limit"))
+    .prepare();
 
 export function listStoredThreadPromptHistoryRows(
   db: DbQueryConnection,
   args: ListStoredThreadPromptHistoryArgs,
 ): StoredPromptHistoryEntryRow[] {
-  return db
+  return prepareCachedQuery(db, prepareStoredThreadPromptHistoryRows).all({
+    limit: rawPromptHistoryRowLimit(args.limit),
+    threadId: args.threadId,
+  });
+}
+
+const preparePromptHistoryFirstPage = (db: DbQueryConnection) =>
+  db
+    .select(storedPromptHistoryEntryColumns)
+    .from(promptHistoryEntries)
+    .where(promptHistoryEntryWithinSizeLimit)
+    .orderBy(
+      desc(promptHistoryEntries.createdAt),
+      desc(promptHistoryEntries.requestSequence),
+      desc(promptHistoryEntries.id),
+    )
+    .limit(placeholder("limit"))
+    .prepare();
+
+const preparePromptHistoryNextPage = (db: DbQueryConnection) =>
+  db
     .select(storedPromptHistoryEntryColumns)
     .from(promptHistoryEntries)
     .where(
       and(
-        eq(promptHistoryEntries.threadId, args.threadId),
-        eq(promptHistoryEntries.scope, "thread"),
+        promptHistoryEntryWithinSizeLimit,
+        sql`(${promptHistoryEntries.createdAt}, ${promptHistoryEntries.requestSequence}, ${promptHistoryEntries.id}) < (${placeholder("createdAt")}, ${placeholder("requestSequence")}, ${placeholder("id")})`,
       ),
     )
     .orderBy(
@@ -141,28 +191,23 @@ export function listStoredThreadPromptHistoryRows(
       desc(promptHistoryEntries.requestSequence),
       desc(promptHistoryEntries.id),
     )
-    .limit(rawPromptHistoryRowLimit(args.limit))
-    .all();
-}
+    .limit(placeholder("limit"))
+    .prepare();
 
 export function listPromptHistoryPage(
   db: DbQueryConnection,
   args: ListPromptHistoryPageArgs,
 ): StoredPromptHistoryEntryRow[] {
   const before = args.before;
-  return db
-    .select(storedPromptHistoryEntryColumns)
-    .from(promptHistoryEntries)
-    .where(
-      before === null
-        ? undefined
-        : sql`(${promptHistoryEntries.createdAt}, ${promptHistoryEntries.requestSequence}, ${promptHistoryEntries.id}) < (${before.createdAt}, ${before.requestSequence}, ${before.id})`,
-    )
-    .orderBy(
-      desc(promptHistoryEntries.createdAt),
-      desc(promptHistoryEntries.requestSequence),
-      desc(promptHistoryEntries.id),
-    )
-    .limit(args.limit)
-    .all();
+  if (before === null) {
+    return prepareCachedQuery(db, preparePromptHistoryFirstPage).all({
+      limit: args.limit,
+    });
+  }
+  return prepareCachedQuery(db, preparePromptHistoryNextPage).all({
+    createdAt: before.createdAt,
+    id: before.id,
+    limit: args.limit,
+    requestSequence: before.requestSequence,
+  });
 }

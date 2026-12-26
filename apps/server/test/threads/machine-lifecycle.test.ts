@@ -1,6 +1,5 @@
 import { reportEnvironmentHookProgress } from "../../src/services/environments/environment-hooks.js";
 import {
-  listEvents,
   getEnvironment,
   getHost,
   getLatestSessionForHost,
@@ -8,6 +7,7 @@ import {
   getThread,
   listQueuedThreadMessages,
   setProjectGitRemoteUrlIfMissing,
+  getOwnerUserId,
 } from "@bb/db";
 import {
   systemThreadProvisioningEventDataSchema,
@@ -38,6 +38,7 @@ import {
   seedSession,
 } from "../helpers/seed.js";
 import { withTestHarness } from "../helpers/test-app.js";
+import { listEvents } from "@bb/db/testing";
 
 afterEach(() => {
   clearAllThreadProvisionSchedules();
@@ -138,6 +139,7 @@ describe("composed machine thread lifecycle", () => {
         });
 
         const thread = await createThreadFromRequest(harness.deps, {
+          createdByUserId: getOwnerUserId(harness.db),
           projectId: project.id,
           environment: {
             type: "provider",
@@ -186,6 +188,9 @@ describe("composed machine thread lifecycle", () => {
           operationId: clone.command.operationId,
           entry: {
             type: "output",
+            key: "fixture",
+            startedAt: null,
+            metadata: null,
             text: "Receiving objects: 42%",
             status: null,
           },
@@ -340,7 +345,9 @@ describe("composed machine thread lifecycle", () => {
           ({ command }) => command.type === "turn.submit",
         );
         expect(followup.row.hostId).toBe(hostId);
-        await reportQueuedCommandSuccess(harness, followup, {});
+        await reportQueuedCommandSuccess(harness, followup, {
+          trace: { spans: [] },
+        });
         await reportEvents([
           {
             type: "turn/started",

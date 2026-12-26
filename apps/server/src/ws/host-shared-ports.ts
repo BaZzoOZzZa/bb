@@ -9,7 +9,7 @@ import type { NotificationHub } from "./hub.js";
 
 interface HostSharedPortCoordinatorDeps {
   db: DbConnection;
-  hub: Pick<NotificationHub, "sendDaemonMessage">;
+  hub: Pick<NotificationHub, "getDaemonSessionIdForHost" | "sendDaemonMessage">;
 }
 
 interface SharedPortDeclaration {
@@ -23,7 +23,7 @@ interface HostConnectCapability {
 
 interface HostConnectCapabilityState {
   capability: HostConnectCapability;
-  leaseExpiresAt: number;
+  protocolVersion: number;
 }
 
 function normalizePorts(ports: readonly number[]): number[] {
@@ -269,7 +269,10 @@ export class HostSharedPortCoordinator {
     ) {
       return null;
     }
-    return { capability, leaseExpiresAt: session.leaseExpiresAt };
+    return {
+      capability,
+      protocolVersion: session.protocolVersion,
+    };
   }
 
   private canReceiveSharedPorts(hostId: string): boolean {
@@ -284,7 +287,11 @@ export class HostSharedPortCoordinator {
   private requireConnectedEnrolledHost(hostId: string) {
     const host = this.requireDurablyEnrolledHost(hostId);
     const state = this.connectCapabilityState(hostId);
-    if (state === null || state.leaseExpiresAt <= Date.now()) {
+    if (
+      state === null ||
+      this.deps.hub.getDaemonSessionIdForHost(hostId) !==
+        state.capability.sessionId
+    ) {
       throw new ApiError(
         503,
         "connect_host_offline",

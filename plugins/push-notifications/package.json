@@ -6,13 +6,17 @@
   "description": "Notifications for threads that need attention on mobile, web, and desktop",
   "engines": {
     "bb": ">=0.0",
-    "bbPluginSdk": ">=0.4.102"
+    "bbPluginSdk": ">=0.6.330"
   },
   "bb": {
     "name": "Push notifications",
     "description": "Notifications for threads that need attention on mobile, web, and desktop",
     "branding": {
-      "icon": "BellDot"
+      "icon": "BellDot",
+      "experimental_icons": {
+        "ringing": "./icons/ringing.svg",
+        "off": "./icons/off.svg"
+      }
     },
     "server": "./server.ts",
     "app": "./app.tsx"
@@ -22,30 +26,35 @@
   ],
   "scripts": {
     "test": "vitest run --config vitest.config.ts",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsrs --noEmit",
+    "lint:type-aware": "oxlint -c ../../.oxlintrc.type-aware.json",
     "lint": "oxlint --ignore-pattern node_modules --ignore-pattern dist .",
     "prepare:bundled": "bb-plugin-build prepare-bundled"
   },
   "dependencies": {
-    "undici": "^7.28.0",
-    "zod": "^4.3.6"
+    "@get-bb/plugin-sdk": "workspace:*",
+    "undici": "^7.30.2",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@bb/plugin-build": "workspace:*",
-    "@get-bb/plugin-sdk": "workspace:*",
-    "@testing-library/dom": "^10.4.1",
-    "@testing-library/react": "^16.3.2",
-    "@types/better-sqlite3": "^7.6.12",
-    "@types/node": "^22.0.0",
-    "@types/react": "^19.0.0",
-    "@types/react-dom": "^19.0.0",
-    "better-sqlite3": "12.10.0",
-    "cron-parser": "^5.5.0",
-    "hono": "4.11.9",
-    "jsdom": "^29.0.1",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0",
+    "@get-bb/plugin": "workspace:*",
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^22.20.5",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "better-sqlite3": "13.0.3",
+    "cron-parser": "^5.10.7",
+    "hono": "4.13.23",
+    "jsdom": "^29.1.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "sonner": "^2.0.8",
+    "tsrs": "0.18.0-ts7.1.0-dev.20260929",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "vitest": "^4.1.1"
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
   }
 }

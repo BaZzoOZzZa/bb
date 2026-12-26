@@ -69,7 +69,7 @@ describe("paginateTimelineRows", () => {
     const user = userRow({ id: "user", seq: 1, text: "Request" });
     const assistant = assistantRow(2);
     const page = paginateTimelineRows({
-      knownHasOlderSegments: false,
+      hasOlderSegments: false,
       maxLeaves: 1_000,
       maxBytes: 1_000_000,
       ownedSequenceStart: 0,
@@ -79,7 +79,6 @@ describe("paginateTimelineRows", () => {
     });
     expect(page.rows).toEqual([user, assistant]);
     expect(page.olderCursor).toBeNull();
-    expect(page.hasOlderRows).toBe(false);
   });
 
   it("keeps grouped user rows from one request in the same segment", () => {
@@ -91,7 +90,7 @@ describe("paginateTimelineRows", () => {
     ];
 
     const page = paginateTimelineRows({
-      knownHasOlderSegments: null,
+      hasOlderSegments: false,
       maxLeaves: 1_000,
       maxBytes: 1_000_000,
       ownedSequenceStart: 0,
@@ -135,7 +134,7 @@ describe("paginateTimelineRows", () => {
     ];
 
     const page = paginateTimelineRows({
-      knownHasOlderSegments: true,
+      hasOlderSegments: true,
       maxLeaves: 1_000,
       maxBytes: 1_000_000,
       ownedSequenceStart: 13,
@@ -171,7 +170,7 @@ describe("paginateTimelineRows", () => {
     });
 
     const page = paginateTimelineRows({
-      knownHasOlderSegments: true,
+      hasOlderSegments: true,
       maxLeaves: 1_000,
       maxBytes: 1_000_000,
       ownedSequenceStart: 20,
@@ -195,7 +194,7 @@ describe("paginateTimelineRows", () => {
       };
       const latest = userRow({ id: "latest", seq: 20, text: "b".repeat(500) });
       const page = paginateTimelineRows({
-        knownHasOlderSegments: true,
+        hasOlderSegments: true,
         maxLeaves: 1_000,
         maxBytes,
         ownedSequenceStart: 20,
@@ -260,7 +259,7 @@ describe("paginateTimelineRows", () => {
     };
 
     const page = paginateTimelineRows({
-      knownHasOlderSegments: true,
+      hasOlderSegments: true,
       maxLeaves: 1_000,
       maxBytes: 1_000_000,
       ownedSequenceStart: 20,
@@ -284,7 +283,7 @@ describe("paginateTimelineRows", () => {
     ]);
   });
 
-  it("does not invalidate history for content-cut rows included in older updates", () => {
+  it("reports only content-cut rows that reach into the returned content", () => {
     const output = (
       id: string,
       seq: number,
@@ -296,7 +295,7 @@ describe("paginateTimelineRows", () => {
     });
 
     const page = paginateTimelineRows({
-      knownHasOlderSegments: null,
+      hasOlderSegments: false,
       maxLeaves: 2,
       maxBytes: 1_000_000,
       ownedSequenceStart: 1,
@@ -305,35 +304,31 @@ describe("paginateTimelineRows", () => {
       rows: [
         userRow({ id: "thread-1:user-seed:1", seq: 1, text: "prompt" }),
         output("thread-1:running-item", 2, 30),
-        output("thread-1:item-3", 3, 3),
-        output("thread-1:item-4", 4, 4),
+        output("thread-1:settled-item", 3, 4),
+        output("thread-1:item-5", 5, 5),
+        output("thread-1:item-6", 6, 6),
       ],
     });
 
     expect(page.rows.map((row) => row.id)).toEqual([
-      "thread-1:item-3",
-      "thread-1:item-4",
+      "thread-1:item-5",
+      "thread-1:item-6",
     ]);
-    expect(page.contentPage).toMatchObject({
-      anchorSeq: 1,
-      start: 2,
-      total: 4,
-    });
-    expect(page.olderRowsSourceSeqEnd).toBeNull();
+    expect(page.contentCursor).toMatchObject({ beforeLeaf: 3 });
+    expect(page.olderRowsSourceSeqEnd).toBe(4);
     expect(page.olderRowUpdates?.map((row) => row.id)).toEqual([
-      "thread-1:user-seed:1",
       "thread-1:running-item",
     ]);
     expect(page.olderCursor).toEqual({
       anchorId: "timeline-window:1",
       anchorSeq: 1,
     });
-    expect(page.contentCursor).toEqual({ beforeLeaf: 2, beforeSequence: 31 });
+    expect(page.contentCursor).toEqual({ beforeLeaf: 3, beforeSequence: 31 });
   });
 
   it("continues a content cut at the next window bound, not a projected row", () => {
     const page = paginateTimelineRows({
-      knownHasOlderSegments: null,
+      hasOlderSegments: false,
       maxLeaves: 1,
       maxBytes: 1_000_000,
       ownedSequenceStart: 10,
@@ -353,7 +348,8 @@ describe("paginateTimelineRows", () => {
       anchorId: "timeline-window:10",
       anchorSeq: 10,
     });
-    expect(page.olderRowsSourceSeqEnd).toBeNull();
+    expect(page.olderRowsSourceSeqEnd).toBe(33);
+    expect(page.olderRowUpdates).toBeUndefined();
   });
 
   it.each([
@@ -382,7 +378,7 @@ describe("paginateTimelineRows", () => {
       };
       const tail = assistantRow(5);
       const page = paginateTimelineRows({
-        knownHasOlderSegments: false,
+        hasOlderSegments: false,
         maxLeaves,
         maxBytes,
         ownedSequenceStart: 1,
@@ -409,7 +405,7 @@ describe("paginateTimelineRows", () => {
 
   it("reports owned groups a budget cut left out of the page", () => {
     const page = paginateTimelineRows({
-      knownHasOlderSegments: null,
+      hasOlderSegments: false,
       maxLeaves: 1,
       maxBytes: 300,
       ownedSequenceStart: 1,
@@ -452,7 +448,7 @@ describe("paginateTimelineRows", () => {
     };
 
     const page = paginateTimelineRows({
-      knownHasOlderSegments: null,
+      hasOlderSegments: false,
       maxLeaves: 1_000,
       maxBytes: 1_000_000,
       ownedSequenceStart: 0,
@@ -471,7 +467,7 @@ describe("paginateTimelineRows", () => {
     });
 
     const older = paginateTimelineRows({
-      knownHasOlderSegments: null,
+      hasOlderSegments: false,
       maxLeaves: 1_000,
       maxBytes: 1_000_000,
       ownedSequenceStart: 0,
@@ -485,13 +481,12 @@ describe("paginateTimelineRows", () => {
     expect(older.rows.map((row) => row.id)).toEqual([
       "thread-1:op:thread-provisioning:1",
     ]);
-    expect(older.hasOlderRows).toBe(false);
     expect(older.olderCursor).toBeNull();
   });
 
   it("owns rows by the selected window, whatever row shape they project to", () => {
     const page = paginateTimelineRows({
-      knownHasOlderSegments: true,
+      hasOlderSegments: true,
       maxLeaves: 1_000,
       maxBytes: 1_000_000,
       ownedSequenceStart: 15,
@@ -519,7 +514,7 @@ describe("paginateTimelineRows", () => {
   it("keeps an in-window row that displays before an accepted steer projected at its acceptance", () => {
     const notice = assistantRow(13093);
     const page = paginateTimelineRows({
-      knownHasOlderSegments: true,
+      hasOlderSegments: true,
       maxLeaves: 1_000,
       maxBytes: 1_000_000,
       ownedSequenceStart: 12545,
@@ -555,7 +550,7 @@ describe("paginateTimelineRows", () => {
 
   it("selects the newest groups when the window holds more than the limit", () => {
     const page = paginateTimelineRows({
-      knownHasOlderSegments: null,
+      hasOlderSegments: false,
       maxLeaves: 1_000,
       maxBytes: 1_000_000,
       ownedSequenceStart: 1,
@@ -572,7 +567,7 @@ describe("paginateTimelineRows", () => {
       "thread-1:user-seed:20",
       "thread-1:assistant:21",
     ]);
-    expect(page.hasOlderRows).toBe(true);
+    expect(page.olderCursor).not.toBeNull();
     expect(page.olderCursor).toEqual({
       anchorId: "timeline-window:20",
       anchorSeq: 20,
@@ -581,7 +576,7 @@ describe("paginateTimelineRows", () => {
 
   it("hands back the window start when the window projects no owned rows", () => {
     const page = paginateTimelineRows({
-      knownHasOlderSegments: true,
+      hasOlderSegments: true,
       maxLeaves: 1_000,
       maxBytes: 1_000_000,
       ownedSequenceStart: 100,
@@ -591,7 +586,7 @@ describe("paginateTimelineRows", () => {
     });
 
     expect(page.rows).toEqual([]);
-    expect(page.hasOlderRows).toBe(true);
+    expect(page.olderCursor).not.toBeNull();
     expect(page.olderCursor).toEqual({
       anchorId: "timeline-window:100",
       anchorSeq: 100,
@@ -599,7 +594,7 @@ describe("paginateTimelineRows", () => {
     expect(page.olderRowsSourceSeqEnd).toBe(5);
 
     const last = paginateTimelineRows({
-      knownHasOlderSegments: null,
+      hasOlderSegments: false,
       maxLeaves: 1_000,
       maxBytes: 1_000_000,
       ownedSequenceStart: 0,
@@ -607,7 +602,6 @@ describe("paginateTimelineRows", () => {
       page: { kind: "older", beforeCursor: page.olderCursor!, segmentLimit: 8 },
       rows: [],
     });
-    expect(last.hasOlderRows).toBe(false);
     expect(last.olderCursor).toBeNull();
   });
 });

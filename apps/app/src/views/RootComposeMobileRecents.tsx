@@ -1,28 +1,28 @@
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAtom } from "jotai";
 import type { ProviderInfo, ThreadListEntry } from "@bb/domain";
 import { RouteAnchor } from "@/components/ui/app-route-anchor";
 import { ThreadStatusGlyph } from "@/components/thread/ThreadStatusGlyph";
-import { ThreadActionsLongPressMenu } from "@/components/thread/ThreadActionsMenu";
-import { getSidebarThreadRowPaddingLeft } from "@/components/sidebar/sidebarRowClasses";
-import { SIDEBAR_WORKING_STATUS_COLOR_CLASS } from "@/components/sidebar/sidebarRowClasses";
+import { ThreadActionsContextMenu } from "@/components/thread/ThreadActionsMenu";
+import { getSidebarThreadRowPaddingLeft } from "@bb/shared-ui/sidebar-row-classes";
+import { SIDEBAR_WORKING_STATUS_COLOR_CLASS } from "@bb/shared-ui/sidebar-row-classes";
 import { CHROME_SECTION_LABEL_CLASS } from "@bb/shared-ui/chrome-style-tokens";
 import {
   COARSE_POINTER_ICON_SIZE_CLASS,
   COARSE_POINTER_TEXT_BASE_CLASS,
   COARSE_POINTER_TEXT_SM_CLASS,
 } from "@bb/shared-ui/coarse-pointer-sizing";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
 import { Icon } from "@bb/shared-ui/icon";
-import { OverflowFade } from "@/components/ui/overflow-fade";
-import { getThreadRoutePath, isProjectlessProjectId } from "@/lib/route-paths";
+import { OverflowFade } from "@bb/shared-ui/overflow-fade";
 import {
-  getThreadListIndicatorLabel,
-  resolveThreadListIndicator,
-  threadListIndicatorStateForThread,
+  getThreadLocationPath,
+  isProjectlessProjectId,
+} from "@/lib/route-paths";
+import {
   buildChronologicalThreadList,
-  type CollapsedChildActivity,
+  getProjectThreadItemDescendants,
   type ProjectThreadItem,
-  type ThreadListIndicatorState,
 } from "@bb/client-core";
 import { getThreadDisplayTitle } from "@/lib/thread-title";
 import {
@@ -30,10 +30,7 @@ import {
   useThreadTitleDisplayText,
 } from "@/components/thread/ThreadTitleMentions";
 import { formatRelativeTime } from "@/lib/relative-time";
-import {
-  findEnvironmentDisplayProvider,
-  getEnvironmentDisplayIconName,
-} from "@/lib/environment-workspace-display";
+import { getEnvironmentDisplayIconName } from "@/lib/environment-workspace-display";
 import { useSystemEnvironmentProviders } from "@/hooks/queries/environment-provider-queries";
 import {
   resolveEnvironmentDisplayName,
@@ -43,12 +40,20 @@ import { getProviderIconInfo } from "@/lib/provider-icon";
 import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
 import { cn } from "@bb/shared-ui/lib/utils";
 import { usePromptDraftInputThreadIds } from "@/hooks/usePromptDraftStorage";
-import { collapsedThreadIdsAtom } from "@/components/sidebar/sidebarCollapsedAtoms";
+import { useThreadListEntryStatus } from "@/hooks/useThreadListEntryStatus";
+import { mobileRecentsCollapsedThreadIdsAtom } from "./mobile-recents-collapse";
 
 export const MOBILE_RECENT_ROW_HEIGHT_PX = 60;
 export const MOBILE_RECENT_LABEL_HEIGHT_PX = 24;
 
 const MOBILE_RECENT_ROW_HEIGHT_CLASS = "h-15";
+const MOBILE_RECENT_INITIAL_MIN_ROWS = 30;
+const MOBILE_RECENT_PAGE_SIZE = 40;
+const LOADING_ENVIRONMENT_PROVIDER = { status: "loading" } as const;
+const MISSING_ENVIRONMENT_PROVIDER = {
+  status: "loaded",
+  provider: null,
+} as const;
 
 type ThreadListEntryComparator = (
   left: ThreadListEntry,
@@ -62,6 +67,7 @@ interface GetMobileRecentThreadsArgs {
 }
 
 interface MobileRecentThreadRowProps {
+  environmentProviderLookup: EnvironmentDisplayProviderLookup;
   highlighted: boolean;
   onToggleCollapsed: (threadId: string) => void;
   projectName: string | null;
@@ -117,6 +123,12 @@ interface RootComposeMobileRecentsProps {
   projectNamesById: ReadonlyMap<string, string>;
   providersById: ReadonlyMap<string, ProviderInfo>;
   showCreatingRow: boolean;
+  page?: {
+    hasNextPage: boolean;
+    isFetchingNextPage: boolean;
+    isFetchNextPageError: boolean;
+    fetchNextPage(): Promise<void>;
+  };
   threads: readonly ThreadListEntry[];
 }
 
@@ -138,11 +150,13 @@ const compareMobileRecentThreads: ThreadListEntryComparator = (left, right) => {
 export interface MobileRecentThreadRow {
   thread: ThreadListEntry;
   depth: number;
-  childActivity: CollapsedChildActivity;
-  hasUnsubmittedDraft: boolean;
+  hiddenThreads: readonly ThreadListEntry[];
+  hiddenThreadsHaveDraft: boolean;
   hasChildren: boolean;
   isCollapsed: boolean;
 }
+
+const NO_HIDDEN_THREADS: readonly ThreadListEntry[] = [];
 
 function flattenMobileRecentNodes({
   collapsedThreadIds,
@@ -158,11 +172,16 @@ function flattenMobileRecentNodes({
   for (const { node } of items) {
     const hasChildren = node.children.length > 0;
     const isCollapsed = hasChildren && collapsedThreadIds.has(node.thread.id);
+    const hiddenThreads = isCollapsed
+      ? getProjectThreadItemDescendants(node.children)
+      : NO_HIDDEN_THREADS;
     rows.push({
       thread: node.thread,
       depth: node.depth,
-      childActivity: node.stats.childActivity,
-      hasUnsubmittedDraft: draftThreadIds.has(node.thread.id),
+      hiddenThreads,
+      hiddenThreadsHaveDraft: hiddenThreads.some((thread) =>
+        draftThreadIds.has(thread.id),
+      ),
       hasChildren,
       isCollapsed,
     });
@@ -205,6 +224,17 @@ export function getMobileRecentAncestorIds({
   return ancestorIds;
 }
 
+function getFirstPaintMobileRecentRowCount(): number {
+  return Math.ceil(window.innerHeight / MOBILE_RECENT_ROW_HEIGHT_PX) + 1;
+}
+
+function getInitialVisibleRowCount(): number {
+  return Math.max(
+    MOBILE_RECENT_INITIAL_MIN_ROWS,
+    getFirstPaintMobileRecentRowCount() + 15,
+  );
+}
+
 export function getMobileRecentThreads({
   collapsedThreadIds,
   draftThreadIds,
@@ -214,17 +244,14 @@ export function getMobileRecentThreads({
   flattenMobileRecentNodes({
     collapsedThreadIds,
     draftThreadIds,
-    items: buildChronologicalThreadList(
-      threads,
-      compareMobileRecentThreads,
-      draftThreadIds,
-    ),
+    items: buildChronologicalThreadList(threads, compareMobileRecentThreads),
     rows,
   });
   return rows;
 }
 
-function MobileRecentThreadRow({
+const MobileRecentThreadRow = memo(function MobileRecentThreadRow({
+  environmentProviderLookup,
   highlighted,
   onToggleCollapsed,
   projectName,
@@ -234,51 +261,21 @@ function MobileRecentThreadRow({
   const {
     thread,
     depth,
-    childActivity,
-    hasUnsubmittedDraft,
+    hiddenThreads,
+    hiddenThreadsHaveDraft,
     hasChildren,
     isCollapsed,
   } = row;
   const touchStartedBeforeLink = useRef(false);
-  const { providers: environmentProviders } = useSystemEnvironmentProviders();
   const threadTitle = useThreadTitleDisplayText(getThreadDisplayTitle(thread));
-  const indicatorState: ThreadListIndicatorState =
-    threadListIndicatorStateForThread(thread, hasUnsubmittedDraft);
-  const hasHiddenChildren = hasChildren && isCollapsed;
-  const trailingIndicatorState: ThreadListIndicatorState = hasHiddenChildren
-    ? {
-        hasPendingInteraction:
-          indicatorState.hasPendingInteraction || childActivity.pending,
-        hasUnsubmittedDraft:
-          indicatorState.hasUnsubmittedDraft ||
-          childActivity.hasUnsubmittedDraft,
-        hasUnreadError:
-          indicatorState.hasUnreadError || childActivity.unreadError,
-        hasUnreadSuccess:
-          indicatorState.hasUnreadSuccess ||
-          (childActivity.unread && !childActivity.unreadError),
-        isBackgroundAgentActive:
-          indicatorState.isBackgroundAgentActive ||
-          childActivity.backgroundAgent,
-        isBackgroundCommandActive:
-          indicatorState.isBackgroundCommandActive ||
-          childActivity.backgroundCommand,
-        isGoalActive: indicatorState.isGoalActive || childActivity.goal,
-        queuedWork: indicatorState.queuedWork,
-        isPlanModeActive:
-          indicatorState.isPlanModeActive || childActivity.planMode,
-        isRuntimeActive:
-          indicatorState.isRuntimeActive || childActivity.runtimeWorking,
-        isWorkflowActive:
-          indicatorState.isWorkflowActive || childActivity.workflow,
-      }
-    : indicatorState;
-  const indicatorKind = resolveThreadListIndicator(trailingIndicatorState);
-  const indicatorLabel = getThreadListIndicatorLabel(indicatorKind);
-  const environmentProviderLookup = findEnvironmentDisplayProvider(
-    environmentProviders,
-    thread.environmentProviderId,
-  );
+  const {
+    indicator,
+    rowStatus,
+    label: indicatorLabel,
+  } = useThreadListEntryStatus(thread, {
+    threads: hiddenThreads,
+    haveDraft: hiddenThreadsHaveDraft,
+  });
   const metadataText = getMobileRecentThreadMetadata({
     environmentProviderLookup,
     projectName,
@@ -312,7 +309,7 @@ function MobileRecentThreadRow({
     </span>
   );
   return (
-    <ThreadActionsLongPressMenu thread={thread}>
+    <ThreadActionsContextMenu thread={thread}>
       <li
         onTouchStart={(event) => {
           const touch = event.touches[0];
@@ -361,7 +358,7 @@ function MobileRecentThreadRow({
           providerTile
         )}
         <RouteAnchor
-          href={getThreadRoutePath({
+          href={getThreadLocationPath({
             projectId: thread.projectId,
             threadId: thread.id,
           })}
@@ -402,26 +399,41 @@ function MobileRecentThreadRow({
               <span className="min-w-0 truncate">{metadataText}</span>
             </span>
           </span>
-          {indicatorKind !== "none" ? (
+          {indicator !== "none" || rowStatus !== null ? (
             <span className="flex size-6 shrink-0 items-center justify-center">
-              <ThreadStatusGlyph {...trailingIndicatorState} />
+              <ThreadStatusGlyph indicator={indicator} rowStatus={rowStatus} />
             </span>
           ) : null}
         </RouteAnchor>
       </li>
-    </ThreadActionsLongPressMenu>
+    </ThreadActionsContextMenu>
   );
-}
+});
 
 export function RootComposeMobileRecents({
   highlightedThreadId,
   projectNamesById,
   providersById,
   showCreatingRow,
+  page,
   threads,
 }: RootComposeMobileRecentsProps) {
+  const [visibleRowCount, setVisibleRowCount] = useState(
+    getInitialVisibleRowCount,
+  );
+  const loadMoreRef = useRef<HTMLLIElement>(null);
+  const { providers: environmentProviders } = useSystemEnvironmentProviders();
+  const environmentProviderLookup = useMemo(() => {
+    if (environmentProviders === undefined) return undefined;
+    return new Map<string, EnvironmentDisplayProviderLookup>(
+      environmentProviders.map((provider) => [
+        provider.id,
+        { status: "loaded", provider },
+      ]),
+    );
+  }, [environmentProviders]);
   const [collapsedThreadIdList, setCollapsedThreadIdList] = useAtom(
-    collapsedThreadIdsAtom,
+    mobileRecentsCollapsedThreadIdsAtom,
   );
   const collapsedThreadIds = useMemo(
     () => new Set(collapsedThreadIdList),
@@ -459,6 +471,40 @@ export function RootComposeMobileRecents({
       }),
     [collapsedThreadIds, draftThreadIds, threads],
   );
+  const highlightedRowIndex =
+    highlightedThreadId === null
+      ? -1
+      : recentThreads.findIndex(
+          ({ thread }) => thread.id === highlightedThreadId,
+        );
+  const effectiveVisibleRowCount = Math.max(
+    visibleRowCount,
+    highlightedRowIndex + 1,
+  );
+  const renderedThreads = recentThreads.slice(0, effectiveVisibleRowCount);
+  const hasMoreRows = effectiveVisibleRowCount < recentThreads.length;
+
+  useEffect(() => {
+    const sentinel = loadMoreRef.current;
+    if (!hasMoreRows || sentinel === null) {
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisibleRowCount((count) =>
+            Math.max(count, effectiveVisibleRowCount + MOBILE_RECENT_PAGE_SIZE),
+          );
+        }
+      },
+      {
+        root: sentinel.closest("[data-page-scroll-viewport]"),
+        rootMargin: "300px 0px",
+      },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [effectiveVisibleRowCount, hasMoreRows]);
 
   if (!showCreatingRow && recentThreads.length === 0) {
     return null;
@@ -489,23 +535,33 @@ export function RootComposeMobileRecents({
         >
           <span className="min-w-0 flex-1 truncate">Creating thread</span>
           <span className="flex size-6 shrink-0 items-center justify-center">
-            <Icon
-              name="Loading"
-              className={cn(
-                "shrink-0 animate-spin",
+            <ActivityMotion
+              motion="spin"
+              icon="Loading"
+              iconClassName={cn(
+                "shrink-0",
                 SIDEBAR_WORKING_STATUS_COLOR_CLASS,
                 COARSE_POINTER_ICON_SIZE_CLASS,
               )}
-              aria-hidden="true"
+              aria-hidden
             />
           </span>
         </div>
       ) : null}
       {recentThreads.length > 0 ? (
         <ul className="space-y-px">
-          {recentThreads.map((row) => (
+          {renderedThreads.map((row) => (
             <MobileRecentThreadRow
               key={row.thread.id}
+              environmentProviderLookup={
+                row.thread.environmentProviderId === null
+                  ? MISSING_ENVIRONMENT_PROVIDER
+                  : environmentProviderLookup === undefined
+                    ? LOADING_ENVIRONMENT_PROVIDER
+                    : (environmentProviderLookup.get(
+                        row.thread.environmentProviderId,
+                      ) ?? MISSING_ENVIRONMENT_PROVIDER)
+              }
               highlighted={row.thread.id === highlightedThreadId}
               onToggleCollapsed={toggleCollapsed}
               provider={providersById.get(row.thread.providerId) ?? null}
@@ -517,8 +573,30 @@ export function RootComposeMobileRecents({
               row={row}
             />
           ))}
+          {hasMoreRows ? (
+            <li
+              ref={loadMoreRef}
+              data-mobile-recents-sentinel=""
+              aria-hidden="true"
+              className="h-px"
+            />
+          ) : null}
         </ul>
       ) : null}
+      {!hasMoreRows && page?.hasNextPage && (
+        <button
+          type="button"
+          className="px-2 py-2 text-sm text-muted-foreground"
+          disabled={page.isFetchingNextPage}
+          onClick={() => void page.fetchNextPage()}
+        >
+          {page.isFetchingNextPage
+            ? "Loading…"
+            : page.isFetchNextPageError
+              ? "Retry loading"
+              : "Load more threads"}
+        </button>
+      )}
     </section>
   );
 }

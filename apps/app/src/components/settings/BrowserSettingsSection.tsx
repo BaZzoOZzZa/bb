@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { ExpandableText } from "@bb/shared-ui/expandable-text";
+import { useEffect, useState } from "react";
 import type { BbDesktopBrowserApi } from "@bb/desktop-contract";
 import {
   DESKTOP_BROWSER_IMPORT_FAILURE_COPY,
@@ -13,7 +14,7 @@ import {
   SettingsRow,
   SettingsRowList,
   SettingsSection,
-} from "@/components/ui/settings-section";
+} from "@bb/shared-ui/settings-section";
 import { getDesktopBrowserApi } from "@/lib/bb-desktop";
 import { formatRelativeTime } from "@/lib/relative-time";
 import { BrowserImportDialog } from "./BrowserImportDialog";
@@ -47,6 +48,44 @@ function localStorageOrNull(): Storage | null {
     return typeof window === "undefined" ? null : window.localStorage;
   } catch {
     return null;
+  }
+}
+
+function markSourcesLoading(current: SourcesState): SourcesState {
+  return current.status === "ready" ? current : { status: "loading" };
+}
+
+function loadImportSources(
+  desktopBrowser: BbDesktopBrowserApi | null,
+  setState: (state: SourcesState) => void,
+  setNow: (now: number) => void,
+): void {
+  if (!desktopBrowser?.listImportSources) return;
+  desktopBrowser
+    .listImportSources()
+    .then((result) => {
+      setNow(Date.now());
+      setState({ status: "ready", sources: result.sources });
+    })
+    .catch((error: unknown) =>
+      setState({
+        status: "error",
+        message:
+          error instanceof Error
+            ? error.message
+            : "Could not check installed browsers.",
+      }),
+    );
+}
+
+function writeBrowserImportRecords(records: BrowserImportRecords): void {
+  const storage = localStorageOrNull();
+  if (storage === null) return;
+  const serialized = JSON.stringify(records);
+  try {
+    storage.setItem(BROWSER_IMPORT_RECORDS_STORAGE_KEY, serialized);
+  } catch {
+    return;
   }
 }
 
@@ -101,9 +140,13 @@ function BrowserRow({
               {presentation.status}
             </span>
             {presentation.details.map((detail) => (
-              <span key={detail} className="min-w-0 truncate">
+              <ExpandableText
+                key={detail}
+                expandLabel="Show details"
+                className="min-w-0"
+              >
                 {detail}
-              </span>
+              </ExpandableText>
             ))}
           </div>
         </div>
@@ -139,47 +182,35 @@ export function BrowserSettingsSectionContent({
   const [pendingSourceIds, setPendingSourceIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
+  const [now, setNow] = useState(() => Date.now());
   const anyPending = pendingSourceIds.size > 0;
+  const [sourcesFor, setSourcesFor] = useState(desktopBrowser);
+  if (sourcesFor !== desktopBrowser) {
+    setSourcesFor(desktopBrowser);
+    if (desktopBrowser?.listImportSources) setState(markSourcesLoading);
+  }
 
-  const refresh = useCallback(() => {
+  const refresh = () => {
     if (!desktopBrowser?.listImportSources) return;
-    setState((current) =>
-      current.status === "ready" ? current : { status: "loading" },
-    );
-    desktopBrowser
-      .listImportSources()
-      .then((result) => setState({ status: "ready", sources: result.sources }))
-      .catch((error: unknown) =>
-        setState({
-          status: "error",
-          message:
-            error instanceof Error
-              ? error.message
-              : "Could not check installed browsers.",
-        }),
-      );
-  }, [desktopBrowser]);
+    setState(markSourcesLoading);
+    loadImportSources(desktopBrowser, setState, setNow);
+  };
 
   useEffect(() => {
-    refresh();
-  }, [refresh]);
+    loadImportSources(desktopBrowser, setState, setNow);
+  }, [desktopBrowser]);
 
   const recordImport = (
     source: DesktopBrowserImportSource,
     profileName: string,
     outcome: DesktopBrowserImportOutcome & { ok: true },
   ) => {
-    const record = recordFromOutcome(outcome, profileName, Date.now());
+    const importedAt = Date.now();
+    const record = recordFromOutcome(outcome, profileName, importedAt);
+    setNow(importedAt);
     setRecords((current) => {
       const next: BrowserImportRecords = { ...current, [source.id]: record };
-      try {
-        localStorageOrNull()?.setItem(
-          BROWSER_IMPORT_RECORDS_STORAGE_KEY,
-          JSON.stringify(next),
-        );
-      } catch {
-        return next;
-      }
+      writeBrowserImportRecords(next);
       return next;
     });
     appToast.success(
@@ -227,13 +258,12 @@ export function BrowserSettingsSectionContent({
   };
 
   const listed = state.status === "ready" ? listedSources(state.sources) : [];
-  const now = Date.now();
 
   return (
     <>
       <SettingsSection
-        title="Browsers"
-        description="Bring signed-in sessions from a browser on this machine into the BB browser, so previews and agent tabs open already logged in."
+        title="Browsers on this machine"
+        description="Bring their signed-in sessions into the bb browser so previews and agent tabs open logged in."
         action={
           supported ? (
             <Button
@@ -249,7 +279,7 @@ export function BrowserSettingsSectionContent({
       >
         {!supported ? (
           <p className="text-sm text-subtle-foreground">
-            Only available in the BB desktop app.
+            Only available in the bb desktop app.
           </p>
         ) : state.status === "loading" ? (
           <p className="text-sm text-muted-foreground">Loading…</p>

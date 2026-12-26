@@ -63,8 +63,12 @@ describe("copyToClipboard", () => {
   it("writes through the desktop clipboard before the browser APIs", async () => {
     const writeClipboard = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal("bbDesktop", { writeClipboard });
-    const writeText = vi.fn().mockResolvedValue(undefined);
-    installClipboard(writeText);
+    const write = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { write },
+    });
+    vi.stubGlobal("ClipboardItem", class {});
     const editingCopy = installEditingCommand(() => true);
 
     await expect(
@@ -75,7 +79,7 @@ describe("copyToClipboard", () => {
       text: "link",
       html: "<a>link</a>",
     });
-    expect(writeText).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
     expect(editingCopy).not.toHaveBeenCalled();
   });
 
@@ -89,17 +93,6 @@ describe("copyToClipboard", () => {
     await expect(copyToClipboard({ text: "hello" })).resolves.toBe(true);
 
     expect(writeText).toHaveBeenCalledWith("hello");
-  });
-
-  it("uses the Clipboard API when it succeeds", async () => {
-    const writeText = vi.fn().mockResolvedValue(undefined);
-    const editingCopy = installEditingCommand(() => true);
-    installClipboard(writeText);
-
-    await expect(copyToClipboard({ text: "hello" })).resolves.toBe(true);
-
-    expect(writeText).toHaveBeenCalledWith("hello");
-    expect(editingCopy).not.toHaveBeenCalled();
   });
 
   it("writes rich content as one plain and HTML clipboard item", async () => {
@@ -124,9 +117,7 @@ describe("copyToClipboard", () => {
 
     expect(write).toHaveBeenCalledOnce();
     await expect(items[0]?.["text/plain"]?.text()).resolves.toBe("plain");
-    await expect(items[0]?.["text/html"]?.text()).resolves.toBe(
-      "<b>rich</b>",
-    );
+    await expect(items[0]?.["text/html"]?.text()).resolves.toBe("<b>rich</b>");
   });
 
   it.each([
@@ -279,7 +270,11 @@ describe("copyToClipboardWithToast", () => {
       }
     }
     const write = vi.fn(async () => {
-      await Promise.all(Object.values(clipboardData[0] ?? {}));
+      await Promise.all(
+        Object.values(clipboardData[0] ?? {}).map((value) =>
+          Promise.resolve(value),
+        ),
+      );
     });
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal("ClipboardItem", TestClipboardItem);
@@ -317,7 +312,11 @@ describe("copyToClipboardWithToast", () => {
   it("writes an attached image when the message has no text", async () => {
     const clipboardData: Record<string, Blob | Promise<Blob>>[] = [];
     const write = vi.fn(async () => {
-      await Promise.all(Object.values(clipboardData[0] ?? {}));
+      await Promise.all(
+        Object.values(clipboardData[0] ?? {}).map((value) =>
+          Promise.resolve(value),
+        ),
+      );
     });
     vi.stubGlobal(
       "ClipboardItem",

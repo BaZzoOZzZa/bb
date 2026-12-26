@@ -1,0 +1,70 @@
+{
+  "name": "bb-plugin-bb--composer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "bb's composer: the prompt box with rich text, @-mentions, slash commands, voice and attachments.",
+  "engines": {
+    "bb": ">=0.0",
+    "bbPluginSdk": ">=0.6.330"
+  },
+  "bb": {
+    "name": "Composer",
+    "description": "bb's composer: the prompt box with rich text, @-mentions, slash commands, voice and attachments.",
+    "branding": {
+      "icon": "MessageSquare"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx"
+  },
+  "keywords": [
+    "bb-plugin"
+  ],
+  "scripts": {
+    "test": "vitest run --config vitest.config.ts",
+    "bench": "cross-env PROMPTBOX_PERF=1 vitest run --config vitest.config.ts src/editor/prompt-paste-performance.test.ts",
+    "typecheck": "tsrs --noEmit",
+    "lint:type-aware": "oxlint -c ../../.oxlintrc.type-aware.json",
+    "lint": "oxlint --ignore-pattern node_modules --ignore-pattern dist .",
+    "prepare:bundled": "bb-plugin-build prepare-bundled"
+  },
+  "dependencies": {
+    "@bb/shared-ui": "workspace:*",
+    "@tiptap/core": "^3.35.1",
+    "@tiptap/extension-blockquote": "^3.35.1",
+    "@tiptap/extension-document": "^3.35.1",
+    "@tiptap/extension-hard-break": "^3.35.1",
+    "@tiptap/extension-mention": "^3.35.1",
+    "@tiptap/extension-paragraph": "^3.35.1",
+    "@tiptap/extension-text": "^3.35.1",
+    "@tiptap/extensions": "^3.35.1",
+    "@tiptap/pm": "^3.35.1",
+    "@tiptap/react": "^3.35.1",
+    "@tiptap/suggestion": "^3.35.1",
+    "nanoid": "^6.0.2",
+    "remark-parse": "^11.0.0",
+    "unified": "^11.0.5",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@bb/plugin-build": "workspace:*",
+    "@get-bb/plugin": "workspace:*",
+    "@get-bb/plugin-sdk": "workspace:*",
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
+    "@types/mdast": "^4.0.4",
+    "@types/node": "^22.20.5",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "cron-parser": "^5.10.7",
+    "cross-env": "^10.1.0",
+    "hono": "4.13.23",
+    "jsdom": "^29.1.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tsrs": "0.18.0-ts7.1.0-dev.20260929",
+    "typescript": "npm:@typescript/typescript6@^6.0.2",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
+  }
+}

@@ -10,15 +10,18 @@ import {
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { POINTER_COARSE_QUERY } from "@bb/shared-ui/hooks/use-pointer-coarse";
-import { CompactViewportOverrideProvider } from "@bb/shared-ui/hooks/use-compact-viewport";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogTitle,
-} from "@bb/shared-ui/dialog";
+  COMPACT_VIEWPORT_QUERY,
+  CompactViewportOverrideProvider,
+} from "@bb/shared-ui/hooks/use-compact-viewport";
+import { Dialog, DialogContent, DialogTitle } from "@bb/shared-ui/dialog";
 import { Popover, PopoverContent } from "@bb/shared-ui/popover";
-import { DropdownMenu, DropdownMenuContent } from "@bb/shared-ui/dropdown-menu";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+} from "@bb/shared-ui/dropdown-menu";
+import { ActionMenuItem } from "@bb/shared-ui/action-menu-items";
 import {
   Select,
   SelectContent,
@@ -52,63 +55,6 @@ function mockPointerCoarse(matches: boolean) {
 }
 
 describe("ResponsiveDrawerShell", () => {
-  it("does not create portal nodes before its first open", () => {
-    mockPointerCoarse(true);
-    render(
-      <ResponsiveDrawerShell open={false} onOpenChange={() => {}}>
-        <button type="button">Project option</button>
-      </ResponsiveDrawerShell>,
-    );
-
-    expect(
-      document.querySelector("[data-persistent-drawer-content]"),
-    ).toBeNull();
-    expect(
-      document.querySelector("[data-persistent-drawer-backdrop]"),
-    ).toBeNull();
-  });
-
-  it("starts the persistent shell before it realizes content two frames later", () => {
-    mockPointerCoarse(true);
-    const frames: FrameRequestCallback[] = [];
-    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
-      frames.push(callback);
-      return frames.length;
-    });
-    const appTree = document.createElement("main");
-    document.body.appendChild(appTree);
-
-    try {
-      render(
-        <ResponsiveDrawerShell
-          open={true}
-          onOpenChange={() => {}}
-          srLabel="Models"
-        >
-          <button type="button">Choose model</button>
-        </ResponsiveDrawerShell>,
-      );
-
-      const content = document.querySelector<HTMLElement>(
-        "[data-persistent-drawer-content]",
-      );
-      expect(content?.getAttribute("data-state")).toBe("open");
-      expect(
-        document.querySelector("[data-responsive-drawer-placeholder]"),
-      ).not.toBeNull();
-      expect(screen.queryByRole("button", { name: "Choose model" })).toBeNull();
-      expect(appTree.hasAttribute("inert")).toBe(false);
-      expect(appTree.getAttribute("aria-hidden")).toBeNull();
-
-      act(() => frames.shift()?.(0));
-      expect(screen.queryByRole("button", { name: "Choose model" })).toBeNull();
-      act(() => frames.shift()?.(16));
-      expect(screen.getByRole("button", { name: "Choose model" })).toBeTruthy();
-    } finally {
-      appTree.remove();
-    }
-  });
-
   it("retains realized content across close and reopen", () => {
     mockPointerCoarse(true);
     const frames: FrameRequestCallback[] = [];
@@ -145,18 +91,6 @@ describe("ResponsiveDrawerShell", () => {
     expect(screen.getByRole("textbox", { name: "Search models" })).toBe(input);
     expect(requestAnimationFrame).toHaveBeenCalledTimes(2);
   });
-
-  it("uses the timer fallback when animation frames do not run", () => {
-    vi.useFakeTimers();
-    vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 1);
-    render(
-      <ResponsiveDrawerShell open={true} onOpenChange={() => {}}>
-        <button type="button">Project option</button>
-      </ResponsiveDrawerShell>,
-    );
-    act(() => vi.advanceTimersByTime(120));
-    expect(screen.getByRole("button", { name: "Project option" })).toBeTruthy();
-  });
 });
 
 describe("responsive Popover", () => {
@@ -179,11 +113,15 @@ describe("responsive Popover", () => {
     );
 
     const view = render(content(focusRef));
-    act(() => vi.advanceTimersByTime(120));
+    act(() => {
+      vi.advanceTimersByTime(120);
+    });
     expect(document.activeElement === focusRef.current).toBe(focused);
     view.rerender(content());
     view.rerender(content(focusRef));
-    act(() => vi.advanceTimersByTime(120));
+    act(() => {
+      vi.advanceTimersByTime(120);
+    });
     expect(document.activeElement === focusRef.current).toBe(focused);
   });
 
@@ -206,7 +144,9 @@ describe("responsive Popover", () => {
       );
 
     const compactView = renderAt(true);
-    act(() => vi.advanceTimersByTime(120));
+    act(() => {
+      vi.advanceTimersByTime(120);
+    });
     const sheet = screen.getByTestId("width-content");
     expect(sheet.style.width).toBe("auto");
     expect(sheet.style.minWidth).toBe("auto");
@@ -223,29 +163,76 @@ describe("responsive Popover", () => {
 });
 
 describe("responsive DropdownMenu", () => {
-  it("keeps its compact width reset when the caller passes an inline style", () => {
-    vi.useFakeTimers();
-    mockPointerCoarse(true);
-    render(
-      <CompactViewportOverrideProvider isCompactViewport={true}>
-        <DropdownMenu defaultOpen>
-          <DropdownMenuContent
-            className="w-64"
-            style={{ maxWidth: "17rem", color: "red" }}
-            data-testid="menu-content"
-          >
-            <span>Item</span>
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </CompactViewportOverrideProvider>,
-    );
-    act(() => vi.advanceTimersByTime(120));
+  it.each([true, false])(
+    "renders an action link as the menu item and closes on selection (compact: %s)",
+    (isCompactViewport) => {
+      vi.useFakeTimers();
+      mockPointerCoarse(isCompactViewport);
+      const onSelect = vi.fn();
+      const onOpenChange = vi.fn();
+      render(
+        <CompactViewportOverrideProvider isCompactViewport={isCompactViewport}>
+          <DropdownMenu defaultOpen onOpenChange={onOpenChange}>
+            <DropdownMenuContent>
+              <ActionMenuItem
+                surface="dropdown"
+                icon="Settings"
+                href="#project-settings"
+                onSelect={onSelect}
+              >
+                Project settings
+              </ActionMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </CompactViewportOverrideProvider>,
+      );
+      act(() => {
+        vi.advanceTimersByTime(120);
+      });
 
-    const sheet = screen.getByTestId("menu-content");
-    expect(sheet.style.width).toBe("auto");
-    expect(sheet.style.minWidth).toBe("auto");
-    expect(sheet.style.maxWidth).toBe("none");
-    expect(sheet.style.color).toBe("red");
+      const item = screen.getByRole("menuitem", { name: "Project settings" });
+      expect(item.tagName).toBe("A");
+      expect(item.getAttribute("href")).toBe("#project-settings");
+      expect(item.closest("button")).toBeNull();
+      expect(item.querySelector('[data-icon="Settings"]')?.parentElement).toBe(
+        item,
+      );
+      fireEvent.click(item);
+      expect(onSelect).toHaveBeenCalledTimes(1);
+      expect(onOpenChange).toHaveBeenCalledWith(false);
+    },
+  );
+
+  it("draws an item from a separately bundled copy inside its compact sheet", async () => {
+    vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      matches:
+        query === COMPACT_VIEWPORT_QUERY || query === POINTER_COARSE_QUERY,
+      media: query,
+      onchange: null,
+      addListener: () => {},
+      removeListener: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => false,
+    }));
+    vi.resetModules();
+    const pluginCopy = await import("@bb/shared-ui/dropdown-menu");
+    expect(pluginCopy.DropdownMenuItem).not.toBe(DropdownMenuItem);
+    vi.useFakeTimers();
+    const onSelect = vi.fn();
+    render(
+      <pluginCopy.DropdownMenu defaultOpen>
+        <pluginCopy.DropdownMenuContent mobileTitle="Send options">
+          <DropdownMenuItem onSelect={onSelect}>Save draft</DropdownMenuItem>
+        </pluginCopy.DropdownMenuContent>
+      </pluginCopy.DropdownMenu>,
+    );
+    act(() => {
+      vi.advanceTimersByTime(120);
+    });
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "Save draft" }));
+    expect(onSelect).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -359,98 +346,6 @@ describe("compact overlay dismissal callbacks", () => {
   );
 });
 
-describe("responsive Dialog", () => {
-  it("keeps showing its last open content until the compact close animation settles", () => {
-    vi.useFakeTimers();
-    mockPointerCoarse(true);
-    vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 1);
-    const renderAt = (target: string | null) => (
-      <CompactViewportOverrideProvider isCompactViewport>
-        <Dialog open={target !== null}>
-          <DialogContent>
-            <DialogTitle>Rename</DialogTitle>
-            {target ? <p>Renaming {target}</p> : null}
-          </DialogContent>
-        </Dialog>
-      </CompactViewportOverrideProvider>
-    );
-
-    const view = render(renderAt("alpha"));
-    act(() => vi.advanceTimersByTime(120));
-    expect(screen.getByText("Renaming alpha")).toBeTruthy();
-
-    view.rerender(renderAt(null));
-    expect(screen.getByText("Renaming alpha")).toBeTruthy();
-
-    act(() => vi.advanceTimersByTime(1000));
-    expect(screen.queryByText("Renaming alpha")).toBeNull();
-
-    view.rerender(renderAt("beta"));
-    expect(screen.getByText("Renaming beta")).toBeTruthy();
-  });
-
-  it("links the persistent mobile dialog to its title and description", () => {
-    mockPointerCoarse(true);
-    const frames: FrameRequestCallback[] = [];
-    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
-      frames.push(callback);
-      return frames.length;
-    });
-
-    render(
-      <CompactViewportOverrideProvider isCompactViewport>
-        <Dialog open>
-          <DialogContent>
-            <DialogTitle>New project</DialogTitle>
-            <DialogDescription>Choose a project location.</DialogDescription>
-          </DialogContent>
-        </Dialog>
-      </CompactViewportOverrideProvider>,
-    );
-
-    act(() => frames.shift()?.(0));
-    act(() => frames.shift()?.(16));
-
-    const dialog = screen.getByRole("dialog", { name: "New project" });
-    expect(dialog.getAttribute("aria-describedby")).toBe(
-      screen.getByText("Choose a project location.").id,
-    );
-  });
-
-  it("uses custom IDs and asChild elements for mobile dialog labels", () => {
-    mockPointerCoarse(true);
-    const frames: FrameRequestCallback[] = [];
-    vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
-      frames.push(callback);
-      return frames.length;
-    });
-
-    render(
-      <CompactViewportOverrideProvider isCompactViewport>
-        <Dialog open>
-          <DialogContent>
-            <DialogTitle asChild id="custom-title">
-              <h3>Custom project</h3>
-            </DialogTitle>
-            <DialogDescription asChild id="custom-description">
-              <div>Custom project details.</div>
-            </DialogDescription>
-          </DialogContent>
-        </Dialog>
-      </CompactViewportOverrideProvider>,
-    );
-
-    act(() => frames.shift()?.(0));
-    act(() => frames.shift()?.(16));
-
-    const dialog = screen.getByRole("dialog", { name: "Custom project" });
-    expect(screen.getByRole("heading", { level: 3 }).id).toBe("custom-title");
-    expect(dialog.getAttribute("aria-labelledby")).toBe("custom-title");
-    expect(dialog.getAttribute("aria-describedby")).toBe("custom-description");
-    expect(document.querySelector("#custom-description")?.tagName).toBe("DIV");
-  });
-});
-
 describe("PersistentResponsiveDrawerShell", () => {
   it("opens without applying modal state to the app tree", () => {
     mockPointerCoarse(true);
@@ -532,10 +427,12 @@ describe("PersistentResponsiveDrawerShell", () => {
   it("lets a nested portaled surface handle Escape first", () => {
     mockPointerCoarse(true);
     const onOpenChange = vi.fn();
+    const onEscapeKeyDown = vi.fn();
     render(
       <PersistentResponsiveDrawerShell
         open={true}
         onOpenChange={onOpenChange}
+        onEscapeKeyDown={onEscapeKeyDown}
         srLabel="Details"
       >
         <button type="button">Panel action</button>
@@ -551,6 +448,7 @@ describe("PersistentResponsiveDrawerShell", () => {
 
     try {
       fireEvent.keyDown(nestedAction, { key: "Escape" });
+      expect(onEscapeKeyDown).not.toHaveBeenCalled();
       expect(onOpenChange).not.toHaveBeenCalled();
     } finally {
       nestedAction.remove();

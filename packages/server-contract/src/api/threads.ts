@@ -10,6 +10,7 @@ import {
   pluginMetadataSchema,
   pendingInteractionResolutionSchema,
   pendingInteractionSchema,
+  threadTimelineSubscriptionTargetSchema,
   permissionModeInputSchema,
   promptInputSchema,
   clientTurnRequestIdSchema,
@@ -17,6 +18,8 @@ import {
   queuedMessageWaitingOnSchema,
   queuedMessageWaitReasonSchema,
   reasoningLevelSchema,
+  sessionOptionSelectionsSchema,
+  sessionOptionValueSchema,
   rawThreadIdSchema,
   serviceTierSchema,
   startedOnBehalfOfSchema,
@@ -27,19 +30,21 @@ import {
   threadSearchSourceKindSchema,
   threadStatusSchema,
   threadTimelineActivePromptModeSchema,
-  threadTimelineGoalSchema,
   threadTimelineModelFallbackSchema,
   threadTimelinePendingTodosSchema,
   threadEventTypeValues,
+  threadParentNotificationsSchema,
   threadVisibilitySchema,
   threadWithRuntimeSchema,
+  threadWorkEnvironmentIdsSchema,
 } from "@bb/domain";
 import type { CallerExecutionInputSource } from "@bb/domain";
 import { THREAD_EVENT_LIST_PAGE_SIZE } from "../common.js";
+import { providerCommandSchema } from "./projects.js";
 import {
   timelineConversationRowSchema,
-  timelineDeltaSchema,
   timelineRowSchema,
+  timelineUserConversationRowSchema,
   timelineWorkflowWorkRowSchema,
 } from "../thread-timeline.js";
 import {
@@ -51,10 +56,48 @@ import {
   workspaceFileListResponseSchema,
   workspacePathListResponseSchema,
 } from "./shared.js";
-
+import {
+  DEFAULT_TURN_RETRY_REASON,
+  THREAD_MENTION_RESOLVE_MAX_IDS,
+  PLUGIN_THREAD_METADATA_LIST_MAX_IDS,
+  THREAD_ANCESTORS_LIST_MAX_IDS,
+  THREAD_DESCENDANTS_LIST_MAX_IDS,
+  THREAD_CASCADE_LIST_MAX_IDS,
+  THREAD_LIST_MAX_IDS,
+  parseThreadListThreadIds,
+  THREAD_MESSAGE_CONTEXT_LIMIT,
+} from "./thread-client-constants.js";
+import {
+  panelFileSourceSchema,
+  threadOpenSplitSchema,
+  threadPaneActionSchema,
+} from "./thread-signals.js";
+export {
+  panelFileSourceSchema,
+  threadOpenSplitSchema,
+  threadOpenSignalLenientSchema,
+  threadPaneActionSchema,
+  threadPaneActionSignalLenientSchema,
+  threadTimelineSignalLenientSchema,
+  type ReceivedThreadTimelineSignal,
+} from "./thread-signals.js";
+export {
+  DEFAULT_TURN_RETRY_REASON,
+  IDEMPOTENCY_KEY_HEADER,
+  THREAD_MENTION_RESOLVE_MAX_IDS,
+  PLUGIN_THREAD_METADATA_LIST_MAX_IDS,
+  THREAD_ANCESTORS_LIST_MAX_IDS,
+  THREAD_DESCENDANTS_LIST_MAX_IDS,
+  THREAD_CASCADE_LIST_MAX_IDS,
+  THREAD_LIST_MAX_IDS,
+  parseThreadListThreadIds,
+  THREAD_COUNT_ROOT_PARENT,
+  THREAD_MESSAGE_CONTEXT_LIMIT,
+} from "./thread-client-constants.js";
 export const sendMessageModeSchema = z.enum([
   "queue-if-active",
   "steer-if-active",
+  "steer-if-supported",
   "auto",
   "start",
   "steer",
@@ -102,10 +145,24 @@ export const createThreadRequestSchema = z
     model: z.string().min(1).optional(),
     serviceTier: serviceTierSchema.optional(),
     reasoningLevel: reasoningLevelSchema.optional(),
+    sessionOptions: sessionOptionSelectionsSchema.optional(),
     permissionMode: permissionModeInputSchema.optional(),
     executionInputSources: createExecutionInputSourcesSchema.optional(),
+    /**
+     * Where the thread works. For a provider that runs in the bb server
+     * (`placement: "server"`) the thread has no environment, so this is not
+     * made or reused: anything but `project-default` is a hint the agent is
+     * told once, with the first message, and `project-default` leaves the
+     * agent to decide.
+     */
     environment: createThreadEnvironmentArgsSchema,
     parentThreadId: z.string().min(1).optional(),
+    senderThreadId: z.string().min(1).optional(),
+    /**
+     * Which turn outcomes wake the parent: `auto` (all, the default), `stuck`
+     * (failed, interrupted, or blocked on an approval or question), or `off`.
+     */
+    parentNotifications: threadParentNotificationsSchema.optional(),
     sectionId: z.string().min(1).nullable().optional(),
     pinned: z.boolean().optional(),
     sourceThreadId: z.string().min(1).optional(),
@@ -241,6 +298,7 @@ const sendMessageRequestFieldsSchema = z.object({
   executionInputSources: existingThreadExecutionInputSourcesSchema.optional(),
   mode: sendMessageModeSchema,
   senderThreadId: z.string().min(1).optional(),
+  originPluginId: pluginIdSchema.optional(),
   pluginSubmission: z
     .object({ pluginId: pluginIdSchema, data: jsonValueSchema })
     .optional(),
@@ -250,6 +308,14 @@ const sendMessageRequestFieldsSchema = z.object({
    * sweep re-attempts it then. Absent ⇒ attempt the dispatch now.
    */
   sendAt: z.number().int().nonnegative().optional(),
+  /**
+   * Compact the thread's context with the provider's manual compaction, then
+   * deliver this message once compaction finishes; the response reports
+   * `delivery: "queued"`. Needs an idle or errored thread whose provider
+   * supports manual compaction, and cannot be combined with `sendAt` or
+   * `mode: "steer"`. Absent ⇒ send without compacting.
+   */
+  compactFirst: z.literal(true).optional(),
 });
 
 export const sendMessageRequestSchema = sendMessageRequestFieldsSchema;
@@ -273,7 +339,17 @@ export type SendMessageDelivery = z.infer<typeof sendMessageDeliverySchema>;
  * for now" would invite every caller to check fields that cannot exist.
  */
 export const sendMessageResponseSchema = z.discriminatedUnion("delivery", [
-  z.object({ ok: z.literal(true), delivery: z.literal("sent") }),
+  z.object({
+    ok: z.literal(true),
+    delivery: z.literal("sent"),
+    /**
+     * Thread event sequence of the delivered message, comparable with a
+     * timeline's `maxSeq`: a timeline whose `maxSeq` is at least this value
+     * already contains the message. Null when the send recorded no message,
+     * such as `/clear`.
+     */
+    messageSequence: z.number().int().nonnegative().nullable(),
+  }),
   z.object({
     ok: z.literal(true),
     delivery: z.literal("queued"),
@@ -285,7 +361,12 @@ export type SendMessageResponse = z.infer<typeof sendMessageResponseSchema>;
 // `sendAt` is deliberately dropped: an edit rewrites a message that has
 // already been dispatched, so there is nothing left to schedule.
 export const editMessageRequestSchema = sendMessageRequestFieldsSchema
-  .omit({ mode: true, sendAt: true, pluginSubmission: true })
+  .omit({
+    mode: true,
+    sendAt: true,
+    pluginSubmission: true,
+    compactFirst: true,
+  })
   .extend({
     operationId: z.string().min(1),
     expectedRequestSequence: z.number().int().nonnegative().optional(),
@@ -307,7 +388,6 @@ export type EditMessageResponse = z.infer<typeof editMessageResponseSchema>;
  * boundary so the queued row, its card and `bb thread queue list` all read the
  * same word whether the retry came from a plugin, the CLI or the app.
  */
-export const DEFAULT_TURN_RETRY_REASON = "Retry";
 
 export const retryTurnRequestSchema = z
   .object({
@@ -359,6 +439,29 @@ export const retryTurnResponseSchema = z.discriminatedUnion("delivery", [
 ]);
 export type RetryTurnResponse = z.infer<typeof retryTurnResponseSchema>;
 
+/**
+ * The failed turn `POST /threads/:id/retry` would re-submit, reported on the
+ * thread so a surface can offer Retry without guessing from the timeline.
+ */
+export const threadFailedTurnSchema = z
+  .object({
+    /** The failed request itself: what `retry --turn` asserts. */
+    turnRequestId: clientTurnRequestIdSchema,
+    /**
+     * Whether the provider accepted the turn's input before it failed. False
+     * means the provider never saw the message, so a retry re-sends it and a
+     * new message would not; true means a retry asks the agent to continue.
+     */
+    inputAccepted: z.boolean(),
+    /**
+     * Whether a retry of this turn is already queued or being sent. A retry
+     * call refuses with `retry_already_queued` while this is true.
+     */
+    retryQueued: z.boolean(),
+  })
+  .strict();
+export type ThreadFailedTurn = z.infer<typeof threadFailedTurnSchema>;
+
 export const sendQueuedMessageModeSchema = z.enum(["auto", "steer"]);
 export type SendQueuedMessageMode = z.infer<typeof sendQueuedMessageModeSchema>;
 
@@ -375,10 +478,24 @@ export type CreateQueuedMessageRequest = z.infer<
   typeof createQueuedMessageRequestSchema
 >;
 
-export const updateQueuedMessageRequestSchema = z.object({
-  expectedUpdatedAt: z.number().int().nonnegative(),
-  input: z.array(promptInputSchema).min(1),
-});
+export const updateQueuedMessageRequestSchema = z
+  .object({
+    expectedUpdatedAt: z.number().int().nonnegative(),
+    input: z.array(promptInputSchema).min(1).optional(),
+    sendAt: z.number().int().nonnegative().nullable().optional(),
+    model: z.string().min(1).optional(),
+    reasoningLevel: reasoningLevelSchema.optional(),
+    permissionMode: permissionModeInputSchema.optional(),
+    serviceTier: serviceTierSchema.optional(),
+  })
+  .refine(
+    ({ expectedUpdatedAt: _expectedUpdatedAt, ...changes }) =>
+      Object.values(changes).some((value) => value !== undefined),
+    {
+      message:
+        "Provide at least one of input, sendAt, model, reasoningLevel, permissionMode, or serviceTier",
+    },
+  );
 export type UpdateQueuedMessageRequest = z.infer<
   typeof updateQueuedMessageRequestSchema
 >;
@@ -414,7 +531,17 @@ export type SetQueuedMessageGroupBoundaryRequest = z.infer<
   typeof setQueuedMessageGroupBoundaryRequestSchema
 >;
 
-export const sendQueuedMessageResponseSchema = sendMessageResponseSchema;
+export const sendQueuedMessageResponseSchema = z.discriminatedUnion(
+  "delivery",
+  [
+    z.object({ ok: z.literal(true), delivery: z.literal("sent") }),
+    z.object({
+      ok: z.literal(true),
+      delivery: z.literal("queued"),
+      queuedMessage: threadQueuedMessageSchema,
+    }),
+  ],
+);
 export type SendQueuedMessageResponse = z.infer<
   typeof sendQueuedMessageResponseSchema
 >;
@@ -422,7 +549,27 @@ export type SendQueuedMessageResponse = z.infer<
 export const threadListResponseSchema = z.array(threadListEntrySchema);
 export type ThreadListResponse = z.infer<typeof threadListResponseSchema>;
 
-export const THREAD_MENTION_RESOLVE_MAX_IDS = 32;
+export const sidebarThreadPageQuerySchema = z.object({
+  cursor: z
+    .string()
+    .max(512)
+    .regex(/^[A-Za-z0-9_-]+$/)
+    .optional(),
+  sectionId: z.string().min(1).optional(),
+  unsectioned: z.literal("true").optional(),
+  limit: z.string().regex(/^\d+$/).optional(),
+});
+export type SidebarThreadPageQuery = z.infer<
+  typeof sidebarThreadPageQuerySchema
+>;
+
+export const sidebarThreadPageResponseSchema = z.object({
+  threads: threadListResponseSchema,
+  nextCursor: z.string().nullable(),
+});
+export type SidebarThreadPageResponse = z.infer<
+  typeof sidebarThreadPageResponseSchema
+>;
 
 export const resolveThreadMentionsRequestSchema = z
   .object({
@@ -478,6 +625,7 @@ export const threadSearchResultSchema = z
 export const threadSearchResultGroupSchema = z
   .object({
     total: z.number().int().nonnegative(),
+    totalCapped: z.boolean(),
     results: z.array(threadSearchResultSchema),
   })
   .strict();
@@ -501,13 +649,21 @@ export const threadResponseSchema = threadWithRuntimeSchema.extend({
    * the call.
    */
   canRestoreEnvironment: z.boolean(),
+  canEditMessages: z.boolean(),
   canSpawnChild: z.boolean(),
+  /**
+   * The turn whose failure put this thread in `error`, when a retry can
+   * re-submit it. Null for a thread that is not in error, is archived, failed
+   * while setting up its environment, or failed before dispatching any turn.
+   */
+  failedTurn: threadFailedTurnSchema.nullable(),
   // How many messages are waiting on this thread's queue right now — waiting on
   // the clock, on the running turn, on provisioning, on an interaction, or on
   // a plugin. The count alone drives the pending-region and thread-row badges;
   // `GET /threads/:id/queued-messages` supplies the reasons once a surface
   // actually renders them.
   queuedMessageCount: z.number().int().nonnegative(),
+  workEnvironmentIds: threadWorkEnvironmentIdsSchema,
 });
 export type ThreadResponse = z.infer<typeof threadResponseSchema>;
 
@@ -536,6 +692,107 @@ export const threadPluginMetadataQuerySchema = z
   .strict();
 export type ThreadPluginMetadataQuery = z.infer<
   typeof threadPluginMetadataQuerySchema
+>;
+
+function threadIdListSchema(maxIds: number) {
+  return z
+    .array(z.string().min(1), {
+      error: (issue) =>
+        issue.input === undefined
+          ? `threadIds is required: an array of 1 to ${maxIds} thread IDs, [id] for one thread`
+          : undefined,
+    })
+    .min(1)
+    .max(maxIds);
+}
+
+export const pluginThreadMetadataListRequestSchema = z
+  .object({
+    pluginId: pluginIdSchema,
+    threadIds: threadIdListSchema(PLUGIN_THREAD_METADATA_LIST_MAX_IDS),
+  })
+  .strict();
+export type PluginThreadMetadataListRequest = z.infer<
+  typeof pluginThreadMetadataListRequestSchema
+>;
+export const pluginThreadMetadataListResponseSchema = z
+  .object({
+    threads: z.array(
+      z
+        .object({ threadId: z.string(), metadata: pluginMetadataSchema })
+        .strict(),
+    ),
+  })
+  .strict();
+export type PluginThreadMetadataListResponse = z.infer<
+  typeof pluginThreadMetadataListResponseSchema
+>;
+
+export const threadAncestorsListRequestSchema = z
+  .object({
+    threadIds: threadIdListSchema(THREAD_ANCESTORS_LIST_MAX_IDS),
+  })
+  .strict();
+export type ThreadAncestorsListRequest = z.infer<
+  typeof threadAncestorsListRequestSchema
+>;
+export const threadAncestorsListResponseSchema = z
+  .object({
+    threads: z.array(
+      z
+        .object({ threadId: z.string(), ancestorIds: z.array(z.string()) })
+        .strict(),
+    ),
+  })
+  .strict();
+export type ThreadAncestorsListResponse = z.infer<
+  typeof threadAncestorsListResponseSchema
+>;
+
+export const threadDescendantsListRequestSchema = z
+  .object({
+    threadIds: threadIdListSchema(THREAD_DESCENDANTS_LIST_MAX_IDS),
+    includeArchived: z.boolean().optional(),
+    includeHidden: z.boolean().optional(),
+  })
+  .strict();
+export type ThreadDescendantsListRequest = z.infer<
+  typeof threadDescendantsListRequestSchema
+>;
+export const threadDescendantsListResponseSchema = z
+  .object({
+    threads: z.array(
+      z
+        .object({ threadId: z.string(), descendantIds: z.array(z.string()) })
+        .strict(),
+    ),
+  })
+  .strict();
+export type ThreadDescendantsListResponse = z.infer<
+  typeof threadDescendantsListResponseSchema
+>;
+export const threadCascadeActionSchema = z.enum(["archive", "delete"]);
+export type ThreadCascadeAction = z.infer<typeof threadCascadeActionSchema>;
+export const threadCascadeListRequestSchema = z
+  .object({
+    threadIds: threadIdListSchema(THREAD_CASCADE_LIST_MAX_IDS),
+    action: threadCascadeActionSchema,
+  })
+  .strict();
+export type ThreadCascadeListRequest = z.infer<
+  typeof threadCascadeListRequestSchema
+>;
+export const threadCascadeListResponseSchema = z
+  .object({
+    threads: z.array(
+      z
+        .object({ threadId: z.string(), cascadeThreadIds: z.array(z.string()) })
+        .strict(),
+    ),
+  })
+  .strict();
+export type ThreadCascadeListResponse = z.infer<
+  typeof threadCascadeListResponseSchema
 >;
 export const updateThreadPluginMetadataRequestSchema = z
   .object({
@@ -639,16 +896,23 @@ export const updateThreadRequestSchema = z
     parentThreadId: z.string().min(1).nullable(),
     model: z.string().min(1).nullable(),
     reasoningLevel: reasoningLevelSchema.nullable(),
+    sessionOptions: z.record(
+      z.string().min(1),
+      sessionOptionValueSchema.nullable(),
+    ),
     visibility: threadVisibilitySchema,
+    parentNotifications: threadParentNotificationsSchema,
   })
   .partial()
   .refine(
     (value) =>
+      value.parentNotifications !== undefined ||
       value.title !== undefined ||
       value.sectionId !== undefined ||
       value.parentThreadId !== undefined ||
       value.model !== undefined ||
       value.reasoningLevel !== undefined ||
+      value.sessionOptions !== undefined ||
       value.visibility !== undefined,
     "At least one field must be provided",
   );
@@ -662,16 +926,8 @@ export type ReorderPinnedThreadRequest = z.infer<
   typeof reorderPinnedThreadRequestSchema
 >;
 
-export const panelFileSourceSchema = z.enum(["workspace", "thread-storage"]);
 export type PanelFileSource = z.infer<typeof panelFileSourceSchema>;
 
-export const threadOpenSplitSchema = z.enum([
-  "right",
-  "down",
-  "left",
-  "top",
-  "replace",
-]);
 export type ThreadOpenSplit = z.infer<typeof threadOpenSplitSchema>;
 
 export const threadOpenFileSchema = z
@@ -683,12 +939,6 @@ export const threadOpenFileSchema = z
   .strict();
 export type ThreadOpenFile = z.infer<typeof threadOpenFileSchema>;
 
-const threadOpenFileLenientSchema = z.object({
-  source: panelFileSourceSchema,
-  path: z.string().min(1),
-  lineNumber: z.number().int().positive().nullable(),
-});
-
 export const threadOpenSignalSchema = z
   .object({
     type: z.literal("thread-open"),
@@ -699,14 +949,6 @@ export const threadOpenSignalSchema = z
   })
   .strict();
 export type ThreadOpenSignal = z.infer<typeof threadOpenSignalSchema>;
-
-export const threadOpenSignalLenientSchema = z.object({
-  type: z.literal("thread-open"),
-  projectId: z.string(),
-  threadId: z.string(),
-  split: threadOpenSplitSchema,
-  file: threadOpenFileLenientSchema.nullable(),
-});
 
 export const threadOpenRequestSchema = z
   .object({
@@ -721,13 +963,6 @@ export const threadOpenResponseSchema = z.object({
 });
 export type ThreadOpenResponse = z.infer<typeof threadOpenResponseSchema>;
 
-export const threadPaneActionSchema = z.enum([
-  "maximize",
-  "restore",
-  "toggle",
-  "spotlight",
-  "clear-spotlight",
-]);
 export type ThreadPaneAction = z.infer<typeof threadPaneActionSchema>;
 
 export const threadPaneActionRequestSchema = z
@@ -749,13 +984,6 @@ export type ThreadPaneActionSignal = z.infer<
   typeof threadPaneActionSignalSchema
 >;
 
-export const threadPaneActionSignalLenientSchema = z.object({
-  type: z.literal("thread-pane-action"),
-  projectId: z.string(),
-  threadId: z.string(),
-  action: threadPaneActionSchema,
-});
-
 export const threadPaneActionResponseSchema = z.object({
   delivered: z.number().int().nonnegative(),
 });
@@ -771,6 +999,11 @@ export type ThreadArchiveAllResponse = z.infer<
   typeof threadArchiveAllResponseSchema
 >;
 
+/**
+ * Reads the `threadIds` list filter. The empty string is the empty set, so a
+ * caller with no IDs gets no threads instead of every thread.
+ */
+
 export const threadListQuerySchema = z.object({
   projectId: z.string().min(1).optional(),
   environmentId: z.string().min(1).optional(),
@@ -784,6 +1017,20 @@ export const threadListQuerySchema = z.object({
   originKind: threadOriginKindSchema.optional(),
   originPluginId: z.string().min(1).optional(),
   includeHidden: z.enum(["true", "false"]).optional(),
+  threadIds: z
+    .string()
+    .refine(
+      (value) => {
+        const ids = parseThreadListThreadIds(value);
+        return (
+          ids.length <= THREAD_LIST_MAX_IDS && ids.every((id) => id.length > 0)
+        );
+      },
+      {
+        message: `threadIds must be at most ${THREAD_LIST_MAX_IDS} comma-separated thread IDs`,
+      },
+    )
+    .optional(),
   limit: z.string().regex(/^\d+$/).optional(),
   offset: z.string().regex(/^\d+$/).optional(),
 });
@@ -807,7 +1054,6 @@ export type ThreadCountGroupBy = z.infer<typeof threadCountGroupBySchema>;
  * empty string would have been ambiguous with an omitted parameter, and a
  * thread id can never be `"none"` (ids are prefixed `thr_`).
  */
-export const THREAD_COUNT_ROOT_PARENT = "none";
 
 export const threadCountQuerySchema = z.object({
   status: threadStatusSchema.optional(),
@@ -891,24 +1137,17 @@ export type TimelinePaginationCursor = z.infer<
 
 export const timelinePageMetadataSchema = z
   .object({
-    kind: z.enum(["latest", "older"]),
-    segmentLimit: z.number().int().positive(),
     returnedSegmentCount: z.number().int().nonnegative(),
-    hasOlderRows: z.boolean(),
     olderCursor: timelinePaginationCursorSchema.nullable(),
-    historySnapshot: z.string().optional(),
-    olderRowsSourceSeqEnd: z.number().int().nonnegative().nullable().optional(),
+    historySnapshot: z.string(),
+    olderRowsSourceSeqEnd: z.number().int().nonnegative().nullable(),
     olderRowUpdates: z.array(timelineRowSchema).optional(),
-    contentPage: z
-      .object({
-        anchorSeq: z.number().int().nonnegative(),
-        start: z.number().int().nonnegative(),
-        end: z.number().int().nonnegative(),
-        total: z.number().int().nonnegative(),
-      })
-      .optional(),
   })
   .strict();
+export type TimelinePageMetadata = z.infer<typeof timelinePageMetadataSchema>;
+
+export const THREAD_TIMELINE_ANCHOR_PAIR_MESSAGE =
+  "beforeAnchorSeq and beforeAnchorId must be provided together: they are the anchorSeq and anchorId of the timelinePage.olderCursor of the page read before. Leave both out for the latest page";
 
 export const threadTimelineQuerySchema = z
   .object({
@@ -916,8 +1155,7 @@ export const threadTimelineQuerySchema = z
     segmentLimit: z.string().regex(/^\d+$/),
     beforeAnchorSeq: z.string().regex(/^(0|[1-9]\d*)$/),
     beforeAnchorId: z.string().min(1),
-    summaryOnly: z.enum(["true", "false"]),
-    afterSequence: z.string().regex(/^\d+$/),
+    afterTag: z.string().min(1),
     deferContent: z.enum(["true", "false"]),
   })
   .partial()
@@ -931,7 +1169,7 @@ export const threadTimelineQuerySchema = z
 
     context.addIssue({
       code: "custom",
-      message: "beforeAnchorSeq and beforeAnchorId must be provided together",
+      message: THREAD_TIMELINE_ANCHOR_PAIR_MESSAGE,
       path: hasBeforeAnchorSeq ? ["beforeAnchorId"] : ["beforeAnchorSeq"],
     });
   });
@@ -958,7 +1196,7 @@ export const threadEventsQuerySchema = z
       .regex(/^\d+$/)
       .refine(
         (value) => Number(value) <= THREAD_EVENT_LIST_PAGE_SIZE,
-        `Thread event limit cannot exceed ${THREAD_EVENT_LIST_PAGE_SIZE}`,
+        `limit cannot exceed ${THREAD_EVENT_LIST_PAGE_SIZE} events per request: read further pages with afterSeq or beforeSeq`,
       ),
     order: z.enum(["asc", "desc"]),
     types: z.string().refine(
@@ -980,7 +1218,11 @@ export const threadEventWaitQuerySchema = z.object({
 });
 export type ThreadEventWaitQuery = z.infer<typeof threadEventWaitQuerySchema>;
 
-export const THREAD_MESSAGE_CONTEXT_LIMIT = 20;
+export const threadStatusWaitQuerySchema = z.object({
+  notStatus: threadStatusSchema,
+  waitMs: z.string().regex(/^\d+$/),
+});
+export type ThreadStatusWaitQuery = z.infer<typeof threadStatusWaitQuerySchema>;
 
 const threadMessageContextCountSchema = z
   .string()
@@ -1043,25 +1285,181 @@ export type TimelineTurnSummaryDetailsResponse = z.infer<
   typeof timelineTurnSummaryDetailsResponseSchema
 >;
 
-export const threadTimelineResponseSchema = z.object({
-  rows: z.array(timelineRowSchema),
+const threadTimelineSessionOptionBaseShape = {
+  id: z.string().min(1),
+  label: z.string().min(1),
+  description: z.string().nullable(),
+  category: z.string().nullable(),
+};
+
+export const threadTimelineSessionOptionSchema = z.discriminatedUnion("type", [
+  z.object({
+    ...threadTimelineSessionOptionBaseShape,
+    type: z.literal("select"),
+    value: z.string(),
+    pendingValue: z.string().nullable(),
+    values: z.array(
+      z.object({
+        id: z.string().min(1),
+        label: z.string().min(1),
+        description: z.string().nullable(),
+        group: z.string().nullable(),
+      }),
+    ),
+  }),
+  z.object({
+    ...threadTimelineSessionOptionBaseShape,
+    type: z.literal("boolean"),
+    value: z.boolean(),
+    pendingValue: z.boolean().nullable(),
+  }),
+]);
+export type ThreadTimelineSessionOption = z.infer<
+  typeof threadTimelineSessionOptionSchema
+>;
+
+const threadTimelineWindowFieldsShape = {
   contextBoundarySeq: z.number().int().nonnegative().nullable(),
   completedTurnDisplay: completedTurnDisplaySchema,
   activePromptMode: threadTimelineActivePromptModeSchema.nullable(),
   activeThinking: activeThinkingSchema.nullable(),
   activeWorkflows: z.array(timelineWorkflowWorkRowSchema),
   activeBackgroundCommands: z.array(timelineWorkflowWorkRowSchema),
+  pendingSteers: z.array(timelineUserConversationRowSchema),
   pendingTodos: threadTimelinePendingTodosSchema.nullable(),
-  goal: threadTimelineGoalSchema.nullable(),
+  extensionStates: z.record(z.string(), jsonValueSchema),
+  providerCommands: z
+    .array(providerCommandSchema.omit({ pluginId: true }))
+    .nullable(),
+  sessionOptions: z.array(threadTimelineSessionOptionSchema).nullable(),
   modelFallback: threadTimelineModelFallbackSchema.nullable(),
-  contextWindowUsage: threadContextWindowUsageSchema.optional(),
   timelinePage: timelinePageMetadataSchema,
+};
+
+export const THREAD_TIMELINE_WINDOW_FIELD_KEYS = [
+  "contextBoundarySeq",
+  "completedTurnDisplay",
+  "activePromptMode",
+  "activeThinking",
+  "activeWorkflows",
+  "activeBackgroundCommands",
+  "pendingSteers",
+  "pendingTodos",
+  "extensionStates",
+  "providerCommands",
+  "sessionOptions",
+  "modelFallback",
+] as const satisfies readonly (keyof typeof threadTimelineWindowFieldsShape)[];
+
+const threadTimelineTagSchema = z.string().min(1);
+
+export const threadTimelineResponseSchema = z.object({
+  rows: z.array(timelineRowSchema),
+  ...threadTimelineWindowFieldsShape,
+  contextWindowUsage: threadContextWindowUsageSchema.optional(),
   maxSeq: z.number().int().nonnegative(),
-  delta: timelineDeltaSchema.optional(),
+  tag: threadTimelineTagSchema,
 });
 export type ThreadTimelineResponse = z.infer<
   typeof threadTimelineResponseSchema
 >;
+
+export const timelineRowOrderSchema = z.array(
+  z.union([
+    z.string().min(1),
+    z.tuple([z.number().int().nonnegative(), z.number().int().positive()]),
+  ]),
+);
+export type TimelineRowOrder = z.infer<typeof timelineRowOrderSchema>;
+
+export const TIMELINE_PAGE_FIELD_KEYS = [
+  "returnedSegmentCount",
+  "olderCursor",
+  "historySnapshot",
+  "olderRowsSourceSeqEnd",
+] as const satisfies readonly (keyof TimelinePageMetadata)[];
+
+export const timelinePagePatchSchema = timelinePageMetadataSchema
+  .extend({ olderRowUpdates: z.array(timelineRowSchema).nullable() })
+  .partial();
+export type TimelinePagePatch = z.infer<typeof timelinePagePatchSchema>;
+
+export const timelineDeltaFieldsSchema = z
+  .object({
+    ...threadTimelineWindowFieldsShape,
+    contextWindowUsage: threadContextWindowUsageSchema.nullable(),
+    timelinePage: timelinePagePatchSchema,
+  })
+  .partial();
+export type TimelineDeltaFields = z.infer<typeof timelineDeltaFieldsSchema>;
+
+const timelineRowPatchPathSchema = z
+  .array(z.union([z.string(), z.number().int().nonnegative()]))
+  .min(1);
+
+export const timelineRowPatchOperationSchema = z.union([
+  z.tuple([z.literal("append"), timelineRowPatchPathSchema, z.string()]),
+  z.tuple([z.literal("set"), timelineRowPatchPathSchema, z.unknown()]),
+  z.tuple([z.literal("delete"), timelineRowPatchPathSchema]),
+]);
+export type TimelineRowPatchOperation = z.infer<
+  typeof timelineRowPatchOperationSchema
+>;
+
+export const timelineRowPatchSchema = z.object({
+  id: z.string().min(1),
+  ops: z.array(timelineRowPatchOperationSchema).min(1),
+});
+export type TimelineRowPatch = z.infer<typeof timelineRowPatchSchema>;
+
+export const timelineDeltaSchema = z.object({
+  afterTag: threadTimelineTagSchema,
+  upsertRows: z.array(timelineRowSchema),
+  patchRows: z.array(timelineRowPatchSchema).optional(),
+  rowOrder: timelineRowOrderSchema.optional(),
+  fields: timelineDeltaFieldsSchema,
+});
+export type TimelineDelta = z.infer<typeof timelineDeltaSchema>;
+
+export const threadTimelineDeltaResponseSchema = z.object({
+  maxSeq: z.number().int().nonnegative(),
+  tag: threadTimelineTagSchema,
+  delta: timelineDeltaSchema,
+});
+export type ThreadTimelineDeltaResponse = z.infer<
+  typeof threadTimelineDeltaResponseSchema
+>;
+
+export const threadTimelineReadResponseSchema = z.union([
+  threadTimelineDeltaResponseSchema,
+  threadTimelineResponseSchema,
+]);
+export type ThreadTimelineReadResponse = z.infer<
+  typeof threadTimelineReadResponseSchema
+>;
+
+export const threadHeadStateResponseSchema = z.object({
+  activePromptMode: threadTimelineWindowFieldsShape.activePromptMode,
+  contextWindowUsage: threadContextWindowUsageSchema.nullable(),
+  extensionStates: threadTimelineWindowFieldsShape.extensionStates,
+  modelFallback: threadTimelineWindowFieldsShape.modelFallback,
+  pendingTodos: threadTimelineWindowFieldsShape.pendingTodos,
+  providerCommands: threadTimelineWindowFieldsShape.providerCommands,
+  sessionOptions: threadTimelineWindowFieldsShape.sessionOptions,
+});
+export type ThreadHeadStateResponse = z.infer<
+  typeof threadHeadStateResponseSchema
+>;
+
+export const threadTimelineSignalSchema = z
+  .object({
+    type: z.literal("thread-timeline"),
+    target: threadTimelineSubscriptionTargetSchema,
+    afterSequence: z.null(),
+    timeline: threadTimelineReadResponseSchema,
+  })
+  .strict();
+export type ThreadTimelineSignal = z.infer<typeof threadTimelineSignalSchema>;
 
 export const threadConversationOutlineAttachmentSummarySchema = z
   .object({
@@ -1076,6 +1474,7 @@ export type ThreadConversationOutlineAttachmentSummary = z.infer<
 export const threadConversationOutlineItemSchema = z
   .object({
     id: z.string().min(1),
+    messageSeq: z.number().int(),
     role: z.enum(["user", "assistant"]),
     preview: z.string(),
     attachmentSummary:

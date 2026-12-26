@@ -3,14 +3,17 @@ import { QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { useLocation, useNavigate } from "react-router-dom";
 import { PERSONAL_PROJECT_ID } from "@bb/domain";
 import type { SidebarBootstrapResponse } from "@bb/server-contract";
-import { installTestPluginRuntime } from "@get-bb/plugin-sdk/testing/app";
 import { ThreadActionsProvider } from "@/components/thread/ThreadActionsProvider";
-import { SidebarContent, SidebarProvider } from "@/components/ui/sidebar";
+import { SidebarProvider } from "@/components/ui/sidebar";
 import {
   hostsQueryKey,
   sidebarNavigationQueryKey,
+  systemConfigQueryKey,
 } from "@/hooks/queries/query-keys";
-import { collectPluginAppRegistrations } from "@/lib/plugin-app-definition";
+import {
+  collectSidebarPlugin,
+  defaultPreferences,
+} from "@/test/fixtures/sidebar-plugin";
 import {
   removePluginSlotRegistrations,
   setPluginSlotRegistrations,
@@ -23,10 +26,10 @@ import {
   makeProject,
   makeThreadListEntry,
 } from "../../../.ladle/story-fixtures";
-import { PluginThreadList } from "./PluginThreadList";
+import { SidebarThreadListContent } from "./PluginThreadList";
 import { useThreadListReplacement } from "./threadListProvider";
+import { makeSystemConfig } from "@/test/fixtures/system-config";
 
-installTestPluginRuntime();
 const threadListApp = await loadPluginAppDefinition(
   import.meta.glob<unknown>("../../../../../plugins/thread-list/app.tsx"),
 );
@@ -110,53 +113,37 @@ function createThreadListQueryClient() {
   return queryClient;
 }
 
-function useThreadListPreferenceRpc(initial: Record<string, unknown>) {
-  const [ready, setReady] = useState(false);
+function useThreadListPlugin(initial: Record<string, unknown>) {
   useEffect(() => {
-    const preferences = { ...initial };
-    const prefix = `/api/v1/plugins/${THREAD_LIST_PLUGIN_ID}/rpc/`;
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = async (input, init) => {
-      const url =
-        typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.href
-            : input.url;
-      const method = url.includes(prefix) ? url.split(prefix)[1] : null;
-      const reply = (result: unknown) =>
-        new Response(JSON.stringify({ ok: true, result }), {
-          headers: { "content-type": "application/json" },
-        });
-      if (method === "listPreferences") return reply({ preferences });
-      if (method === "setPreference" && typeof init?.body === "string") {
-        const { key, value } = JSON.parse(init.body) as {
-          key: string;
-          value: unknown;
-        };
-        preferences[key] = value;
-        return reply({ key, value });
-      }
-      return originalFetch(input, init);
+    const owner = new AbortController();
+    const preferences: Record<string, unknown> = {
+      ...defaultPreferences(),
+      ...initial,
     };
-    setReady(true);
-    return () => {
-      globalThis.fetch = originalFetch;
-    };
-  }, [initial]);
-  return ready;
-}
-
-function useThreadListPlugin() {
-  useEffect(() => {
+    const { appContext, threadLists } = collectSidebarPlugin(
+      THREAD_LIST_PLUGIN_ID,
+      threadListApp,
+      owner.signal,
+      async (_id, method, input) => {
+        if (method === "listPreferences")
+          return { preferences: { ...preferences } };
+        if (method === "setPreference") {
+          const { key, value } = input as { key: string; value: unknown };
+          preferences[key] = value;
+          return { key, value };
+        }
+        throw Error("Unexpected sidebar method: " + method);
+      },
+    );
     setPluginSlotRegistrations(
       THREAD_LIST_PLUGIN_ID,
-      makePluginRegistrationSet({
-        threadLists: collectPluginAppRegistrations(threadListApp).threadLists,
-      }),
+      makePluginRegistrationSet({ appContext, threadLists }),
     );
-    return () => removePluginSlotRegistrations(THREAD_LIST_PLUGIN_ID);
-  }, []);
+    return () => {
+      owner.abort();
+      removePluginSlotRegistrations(THREAD_LIST_PLUGIN_ID);
+    };
+  }, [initial]);
 }
 
 function ThreadListSidebar() {
@@ -164,9 +151,10 @@ function ThreadListSidebar() {
   return (
     <SidebarProvider defaultOpen className="min-h-0 w-auto">
       <div className="flex h-[560px] w-72 shrink-0 flex-col overflow-hidden rounded-lg border border-sidebar-border bg-sidebar text-sidebar-foreground">
-        <SidebarContent>
-          <PluginThreadList replacement={replacement} onNavigate={() => {}} />
-        </SidebarContent>
+        <SidebarThreadListContent
+          replacement={replacement}
+          onNavigate={() => {}}
+        />
       </div>
     </SidebarProvider>
   );
@@ -232,7 +220,7 @@ function OpenThreadControls() {
               sidebarNavigationQueryKey(),
               sidebarNavigation(INBOX_THREADS),
             );
-            navigate("/");
+            void navigate("/");
           }}
         >
           Reset
@@ -249,9 +237,7 @@ const READ_STATUS_PREFERENCES = {
 
 export function InboxReadStatus() {
   const [queryClient] = useState(createThreadListQueryClient);
-  const rpcReady = useThreadListPreferenceRpc(READ_STATUS_PREFERENCES);
-  useThreadListPlugin();
-  if (!rpcReady) return null;
+  useThreadListPlugin(READ_STATUS_PREFERENCES);
   return (
     <QueryClientProvider client={queryClient}>
       <ThreadActionsProvider>
@@ -259,6 +245,69 @@ export function InboxReadStatus() {
           <ThreadListSidebar />
           <OpenThreadControls />
         </main>
+      </ThreadActionsProvider>
+    </QueryClientProvider>
+  );
+}
+
+const ACTION_TITLES = [
+  ["short", "Plan"],
+  ["long", "Migrate billing to webhooks and improve retry handling"],
+];
+const ACTION_THREADS = ACTION_TITLES.flatMap(([length, title]) => [
+  inboxEntry(`thr_actions_leaf_${length}`, title, 900, true),
+  ...["collapsed", "expanded"].flatMap((state) => {
+    const id = `thr_actions_${length}_${state}`;
+    return [
+      inboxEntry(id, title, 800, true),
+      inboxEntry(`${id}_child`, "Check retry handling", 700, false, {
+        parentThreadId: id,
+      }),
+    ];
+  }),
+]);
+const ACTION_PREFERENCES = {
+  organizationMode: "chronological",
+  groupByReadStatus: false,
+  collapsedThreads: [
+    "thr_actions_short_collapsed",
+    "thr_actions_long_collapsed",
+  ],
+};
+
+function ActionSidebar() {
+  const replacement = useThreadListReplacement();
+  return (
+    <SidebarProvider defaultOpen className="min-h-0 w-auto">
+      <main
+        data-thread-row-fixture
+        className="bg-sidebar text-sidebar-foreground"
+        style={{ width: 288 }}
+      >
+        <SidebarThreadListContent
+          replacement={replacement}
+          onNavigate={() => {}}
+        />
+      </main>
+    </SidebarProvider>
+  );
+}
+
+export function ActionAlignment() {
+  const [queryClient] = useState(() => {
+    const client = createThreadListQueryClient();
+    client.setQueryData(systemConfigQueryKey(), makeSystemConfig());
+    client.setQueryData(
+      sidebarNavigationQueryKey(),
+      sidebarNavigation(ACTION_THREADS),
+    );
+    return client;
+  });
+  useThreadListPlugin(ACTION_PREFERENCES);
+  return (
+    <QueryClientProvider client={queryClient}>
+      <ThreadActionsProvider>
+        <ActionSidebar />
       </ThreadActionsProvider>
     </QueryClientProvider>
   );

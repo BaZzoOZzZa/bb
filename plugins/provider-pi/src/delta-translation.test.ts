@@ -188,6 +188,93 @@ function agentMessageDeltaId(events: ThreadEvent[]): string | undefined {
 }
 
 describe("pi delta translation equivalence", () => {
+  it.each([false, true])(
+    "drops system prompt boundaries with an active turn: %s",
+    (activeTurn) => {
+      const harness = createHarness();
+      if (activeTurn) {
+        harness.translate(sdkMessage(loadFixture("agent-start.json")));
+      }
+      const message = {
+        role: "system",
+        content: "",
+        sections: { instructions: "Synthetic prompt section. ".repeat(2048) },
+        timestamp: 0,
+      };
+
+      const events = ["message_start", "message_end"].flatMap((type) =>
+        harness.translate(sdkMessage({ type, message })),
+      );
+
+      expect(events).toEqual([]);
+    },
+  );
+
+  it.each(["message_start", "message_end"])(
+    "preserves diagnostics for an unknown role at %s",
+    (type) => {
+      const harness = createHarness();
+      const envelope = sdkMessage({
+        type,
+        message: { role: "unrecognized-role", content: "diagnostic payload" },
+      });
+
+      expect(harness.translate(envelope)).toEqual([
+        expect.objectContaining({
+          type: "provider/unhandled",
+          rawType: `sdk/${type}`,
+          rawEvent: envelope,
+        }),
+      ]);
+    },
+  );
+
+  const undisplayedSessionEvents: AgentSessionEvent[] = [
+    {
+      type: "entry_appended",
+      entry: {
+        type: "custom",
+        id: "entry-2",
+        parentId: "entry-1",
+        timestamp: "2026-12-03T22:34:51.833Z",
+        customType: "agent-session-bridge-state",
+        data: { mirrorSessionId: "session-1" },
+      },
+    },
+    { type: "thinking_level_changed", level: "medium" },
+    { type: "queue_update", steering: ["steer"], followUp: [] },
+    { type: "session_info_changed", name: "Renamed" },
+    {
+      type: "summarization_retry_scheduled",
+      attempt: 1,
+      maxAttempts: 3,
+      delayMs: 1000,
+      errorMessage: "overloaded",
+    },
+    {
+      type: "summarization_retry_attempt_start",
+      source: "compaction",
+      reason: "threshold",
+    },
+    { type: "summarization_retry_finished" },
+  ];
+
+  it.each(
+    undisplayedSessionEvents.flatMap((event) =>
+      [false, true].map((activeTurn) => ({ event, activeTurn })),
+    ),
+  )(
+    "drops $event.type as internal noise (active turn: $activeTurn)",
+    ({ event, activeTurn }) => {
+      const harness = createHarness();
+      if (activeTurn) {
+        harness.translate(sdkMessage(loadFixture("agent-start.json")));
+      }
+
+      expect(harness.translate(sdkMessage(event))).toEqual([]);
+    },
+  );
+
   it("keeps turn_start as internal noise while agent_start owns the bb turn", () => {
     const harness = createHarness();
     harness.translate(loadFixture("agent-start.json"));
@@ -238,6 +325,175 @@ describe("pi delta translation equivalence", () => {
     );
     expect(events.some((event) => event.type === "provider/error")).toBe(false);
   });
+
+  it("completes each assistant message at its own message_end, once", () => {
+    const harness = createHarness();
+    harness.translate(loadFixture("agent-start.json"));
+    const assistant = (text: string) => {
+      const message = {
+        role: "assistant",
+        content: [{ type: "text", text }],
+        stopReason: "stop",
+      };
+      const events = [
+        ...harness.translate({ type: "message_start", message }),
+        ...harness.translate({
+          type: "message_update",
+          message,
+          assistantMessageEvent: {
+            type: "text_delta",
+            contentIndex: 0,
+            delta: text,
+          },
+        }),
+        ...harness.translate({ type: "message_end", message }),
+      ];
+      return { message, events };
+    };
+    const completedMessages = (events: ThreadEvent[]) =>
+      events.flatMap((event) =>
+        event.type === "item/completed" && event.item.type === "agentMessage"
+          ? [event.item]
+          : [],
+      );
+
+    const first = assistant("Checking the workspace.");
+    expect(completedMessages(first.events)).toEqual([
+      expect.objectContaining({
+        id: agentMessageDeltaId(first.events),
+        text: "Checking the workspace.",
+      }),
+    ]);
+
+    harness.translate(
+      createPiBashStartEvent({ command: "pwd", toolCallId: "tool-1" }),
+    );
+    harness.translate(loadFixture("tool-execution-end-bash.json"));
+    const last = assistant("The workspace is ready.");
+    const end = harness.translate({
+      type: "agent_end",
+      messages: [first.message, last.message],
+    });
+
+    expect(completedMessages(last.events)).toEqual([
+      expect.objectContaining({
+        id: agentMessageDeltaId(last.events),
+        text: "The workspace is ready.",
+      }),
+    ]);
+    expect(agentMessageDeltaId(last.events)).not.toBe(
+      agentMessageDeltaId(first.events),
+    );
+    expect(completedMessages(end)).toEqual([]);
+    expect(end).toContainEqual(
+      expect.objectContaining({ type: "turn/completed", status: "completed" }),
+    );
+  });
+
+  it.each([
+    {
+      name: "the stream ends with an error",
+      failureContent: [
+        { type: "thinking", thinking: "Planning the report." },
+        { type: "text", text: "Full report text." },
+      ],
+    },
+    {
+      name: "the stream throws before message_end",
+      failureContent: [{ type: "text", text: "" }],
+    },
+  ])(
+    "keeps a failed message when a retried message answers a queued steer after $name",
+    ({ failureContent }) => {
+      const harness = createHarness();
+      const events: ThreadEvent[] = [];
+      const send = (event: unknown) => {
+        events.push(...harness.translate(event));
+      };
+      const update = (assistantMessageEvent: Record<string, unknown>) => {
+        send({ type: "message_update", assistantMessageEvent });
+      };
+      const failure = {
+        role: "assistant",
+        content: failureContent,
+        stopReason: "error",
+        errorMessage: "terminated",
+      };
+      const steer = {
+        role: "user",
+        content: [{ type: "text", text: "Reply with one sentence." }],
+      };
+      const reply = {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "Reading the steer." },
+          { type: "text", text: "Steer received." },
+        ],
+        stopReason: "stop",
+      };
+
+      send(loadFixture("agent-start.json"));
+      send({
+        type: "message_start",
+        message: { role: "assistant", content: [] },
+      });
+      update({
+        type: "thinking_delta",
+        contentIndex: 0,
+        delta: "Planning the report.",
+      });
+      update({
+        type: "text_delta",
+        contentIndex: 1,
+        delta: "Full report text.",
+      });
+      if (failureContent.length === 1) {
+        send({ type: "message_start", message: failure });
+      }
+      send({ type: "message_end", message: failure });
+      send({ type: "agent_end", messages: [failure], willRetry: true });
+      send(loadFixture("agent-start.json"));
+      send({ type: "message_start", message: steer });
+      send({ type: "message_end", message: steer });
+      send({ type: "message_start", message: reply });
+      update({
+        type: "thinking_delta",
+        contentIndex: 0,
+        delta: "Reading the steer.",
+      });
+      update({
+        type: "thinking_end",
+        contentIndex: 0,
+        content: "Reading the steer.",
+      });
+      update({ type: "text_delta", contentIndex: 1, delta: "Steer received." });
+      send({ type: "message_end", message: reply });
+      send({ type: "agent_end", messages: [steer, reply] });
+
+      const completed = events.flatMap((event) =>
+        event.type === "item/completed" ? [event.item] : [],
+      );
+      expect(completed).toEqual([
+        expect.objectContaining({
+          type: "reasoning",
+          content: ["Planning the report."],
+        }),
+        expect.objectContaining({
+          type: "agentMessage",
+          text: "Full report text.",
+        }),
+        expect.objectContaining({
+          type: "reasoning",
+          content: ["Reading the steer."],
+        }),
+        expect.objectContaining({
+          type: "agentMessage",
+          text: "Steer received.",
+        }),
+      ]);
+      expect(new Set(completed.map((item) => item.id)).size).toBe(4);
+    },
+  );
 
   it("completes extension-triggered turns when agent_end includes string custom content", () => {
     const harness = createHarness();
@@ -413,6 +669,11 @@ describe("pi delta translation equivalence", () => {
         scope: turnScope(turnId),
         message: "Provider error",
         detail: quotaMessage,
+        errorInfo: {
+          category: "bad-request",
+          providerCode: null,
+          httpStatusCode: 400,
+        },
       },
       {
         type: "turn/completed",
@@ -1134,7 +1395,10 @@ describe("pi delta translation equivalence", () => {
       type: "tool_execution_start",
       toolCallId: "tool-edit-unknown-batch",
       toolName: "edit",
-      args: { path: "src/app.ts", edits: [{ old: "before", replacement: "after" }] },
+      args: {
+        path: "src/app.ts",
+        edits: [{ old: "before", replacement: "after" }],
+      },
     } as AgentSessionEvent);
 
     const started = events.find(
@@ -1570,6 +1834,69 @@ describe("pi delta translation equivalence", () => {
     expect(harness.openTurnId()).toBe("");
   });
 
+  it("omits noTurnFallback on tool_execution_update deltas while keeping it on tool_execution_start", () => {
+    const translator = createPiDeltaTranslator({
+      resolveModelContextWindow: builtinCatalogResolver,
+    });
+    const context = { threadId: THREAD_ID };
+
+    const startDeltas = translator.translate(
+      {
+        type: "tool_execution_start",
+        toolCallId: "tool-bash-1",
+        toolName: "bash",
+        args: { command: "echo hi" },
+      },
+      context,
+    );
+    expect(startDeltas).toEqual([
+      expect.objectContaining({
+        kind: "item.open",
+        noTurnFallback: expect.objectContaining({
+          rawType: "sdk/tool_execution_start",
+        }),
+      }),
+    ]);
+
+    const bashUpdateDeltas = translator.translate(
+      {
+        type: "tool_execution_update",
+        toolCallId: "tool-bash-1",
+        toolName: "bash",
+        partialResult: {
+          content: [{ type: "text", text: "hi\n" }],
+        },
+      },
+      context,
+    );
+    expect(bashUpdateDeltas).toEqual([
+      {
+        kind: "command.outputSnapshot",
+        key: { providerItemId: "tool-bash-1" },
+        text: "hi\n",
+      },
+    ]);
+
+    const readUpdateDeltas = translator.translate(
+      {
+        type: "tool_execution_update",
+        toolCallId: "tool-read-1",
+        toolName: "read",
+        partialResult: {
+          content: [{ type: "text", text: "partial output" }],
+        },
+      },
+      context,
+    );
+    expect(readUpdateDeltas).toEqual([
+      {
+        kind: "item.progress",
+        key: { providerItemId: "tool-read-1" },
+        message: "partial output",
+      },
+    ]);
+  });
+
   it("ignores auto retry notifications for now", () => {
     const harness = createHarness();
 
@@ -1626,6 +1953,37 @@ describe("pi delta translation equivalence", () => {
       ).toEqual(Object.keys(expected).sort());
     },
   );
+
+  it("reports the prompt cache TTL of the latest cache write across turns", () => {
+    const harness = createHarness();
+    const turns: [Record<string, unknown>, number | undefined][] = [
+      [{ cacheWrite: 9 }, undefined],
+      [{ cacheWrite: 9, cacheWrite1h: 9 }, 3_600_000],
+      [{ cacheWrite: 0, cacheWrite1h: 0 }, 3_600_000],
+      [{ cacheWrite: 9, cacheWrite1h: 0 }, 300_000],
+      [{ cacheWrite: 9, cacheWrite1h: "invalid" }, 300_000],
+    ];
+
+    const reported = turns.map(([cache]) => {
+      harness.translate(loadFixture("agent-start.json"));
+      const event = harness
+        .translate({
+          type: "agent_end",
+          messages: [
+            {
+              role: "assistant",
+              content: [],
+              usage: { input: 80, output: 20, ...cache },
+            },
+          ],
+        })
+        .find((event) => event.type === "thread/tokenUsage/updated");
+      expect(event?.tokenUsage.last.inputTokens).toBe(80);
+      return event?.tokenUsage.promptCacheTtlMs;
+    });
+
+    expect(reported).toEqual(turns.map(([, ttl]) => ttl));
+  });
 
   it.each(["cacheRead", "cacheWrite"])(
     "invalid %s cannot discard Pi completion or valid usage",
@@ -1855,6 +2213,185 @@ describe("pi delta translation equivalence", () => {
       "turn/completed",
     ]);
   });
+
+  it.each(["aborted", "error"])(
+    "structured %s without errorMessage cannot complete successfully",
+    (stopReason) => {
+      const harness = createHarness();
+      harness.translate(loadFixture("agent-start.json"));
+      const events = harness.translate(
+        sdkMessage({
+          type: "agent_end",
+          messages: [
+            { role: "assistant", stopReason, content: [] },
+            { role: "toolResult", content: [] },
+          ],
+        }),
+      );
+      expect(events).toContainEqual(
+        expect.objectContaining({ type: "turn/completed", status: "failed" }),
+      );
+      expect(events).toContainEqual(
+        expect.objectContaining({
+          type: "provider/error",
+          detail: expect.any(String),
+        }),
+      );
+      expect(
+        events.some(
+          (event) =>
+            event.type === "turn/completed" && event.status === "completed",
+        ),
+      ).toBe(false);
+    },
+  );
+
+  it("defers finality across native recovery and does not double-count text or usage at settlement", () => {
+    const translator = createPiDeltaTranslator({
+      resolveModelContextWindow: builtinCatalogResolver,
+    });
+    const initial = translator.translate(
+      sdkMessage({
+        type: "agent_end",
+        deferSettlement: true,
+        messages: [
+          {
+            role: "assistant",
+            stopReason: "length",
+            content: [{ type: "text", text: "partial" }],
+            usage: { input: 2, output: 3 },
+          },
+        ],
+      }),
+    );
+    expect(initial.some((delta) => delta.kind === "turn.boundary")).toBe(false);
+    expect(initial.filter((delta) => delta.kind === "usage")).toHaveLength(1);
+    const settled = translator.translate(
+      sdkMessage({
+        type: "agent_end",
+        settlementOnly: true,
+        providerCheckpointId: "settled-checkpoint",
+        messages: [
+          {
+            role: "assistant",
+            stopReason: "stop",
+            content: [{ type: "text", text: "partial" }],
+            usage: { input: 2, output: 3 },
+          },
+        ],
+      }),
+    );
+    expect(settled).toEqual([
+      expect.objectContaining({
+        kind: "turn.boundary",
+        status: "completed",
+        providerCheckpointId: "settled-checkpoint",
+      }),
+    ]);
+  });
+
+  it("reports a failed run that queued work superseded without ending the turn", () => {
+    const translator = createPiDeltaTranslator({
+      resolveModelContextWindow: builtinCatalogResolver,
+    });
+    const failedAttempt = translator.translate(
+      sdkMessage({
+        type: "agent_end",
+        deferSettlement: true,
+        messages: [
+          {
+            role: "assistant",
+            stopReason: "error",
+            errorMessage: "original prompt failed",
+            content: [],
+            usage: { input: 0, output: 0 },
+          },
+        ],
+      }),
+    );
+    expect(failedAttempt).toEqual([]);
+    expect(
+      translator.translate(
+        sdkMessage({
+          type: "agent_end",
+          deferSettlement: true,
+          settlementSuperseded: true,
+          settlementError: "original prompt failed",
+          messages: [],
+        }),
+      ),
+    ).toEqual([
+      {
+        kind: "provider.error",
+        message: "Provider error",
+        detail: "original prompt failed",
+        errorInfo: {
+          category: "unknown",
+          providerCode: null,
+          httpStatusCode: null,
+        },
+      },
+    ]);
+  });
+
+  it("does not repeat a recovery failure that compaction already reported", () => {
+    const translator = createPiDeltaTranslator({
+      resolveModelContextWindow: builtinCatalogResolver,
+    });
+    const compaction = translator.translate(
+      sdkMessage({
+        type: "compaction_end",
+        reason: "overflow",
+        aborted: false,
+        willRetry: false,
+        errorMessage: "overflow recovery exhausted",
+      }),
+    );
+    expect(
+      compaction.filter((delta) => delta.kind === "provider.error"),
+    ).toEqual([
+      expect.objectContaining({ detail: "overflow recovery exhausted" }),
+    ]);
+    expect(
+      translator.translate(
+        sdkMessage({
+          type: "agent_end",
+          settlementOnly: true,
+          settlementError: "overflow recovery exhausted",
+          settlementErrorReported: true,
+          providerCheckpointId: "settled-checkpoint",
+          messages: [],
+        }),
+      ),
+    ).toEqual([
+      {
+        kind: "turn.boundary",
+        status: "failed",
+        providerCheckpointId: "settled-checkpoint",
+      },
+    ]);
+  });
+
+  it.each([true, "false", null, 0])(
+    "reports explicit or malformed settlement abort %s as failed",
+    (aborted) => {
+      const translator = createPiDeltaTranslator({
+        resolveModelContextWindow: builtinCatalogResolver,
+      });
+      const deltas = translator.translate(
+        sdkMessage({ type: "agent_end", aborted, messages: [] }),
+      );
+      expect(deltas).toContainEqual(
+        expect.objectContaining({ kind: "turn.boundary", status: "failed" }),
+      );
+      expect(
+        deltas.some(
+          (delta) =>
+            delta.kind === "turn.boundary" && delta.status === "completed",
+        ),
+      ).toBe(false);
+    },
+  );
 
   it("session error envelopes settle the open turn as failed", () => {
     const harness = createHarness();

@@ -7,9 +7,6 @@
 // Inputs:
 // - registry.json — the item list (uiItems).
 // - packages/shared-ui/src/components/ui/*.tsx — component source, verbatim.
-//   @bb/shared-ui is itself the plugin/registry flavor: its portal-scope and
-//   useBrowserDimmingModal leaves are already the no-op/plugin variants (the
-//   app injects its own flavors at build time).
 //
 // Every file in an item's transitive @/-import closure becomes its own
 // registry item (named from its basename), referenced via
@@ -39,6 +36,7 @@ const config = JSON.parse(
   await readFile(path.join(packageRoot, "registry.json"), "utf8"),
 );
 const pluginFlavors = config.pluginFlavors ?? {};
+const dependencyRanges = config.dependencyRanges ?? {};
 /** Resolve an import specifier from `importerRel` to an app-src-relative path. */
 function resolveLocal(specifier, importerRel) {
   let base;
@@ -202,7 +200,15 @@ for (const [itemName, relPath] of [...fileByItem.entries()].sort()) {
         ? `BB ${type.replace("registry:", "")} "${itemName}" — vendored from the BB app's own source (version-matched to this BB release).`
         : `BB ${type.replace("registry:", "")} "${itemName}" — the plugin version of the BB app's ${itemName}, drawing on the host app at runtime (version-matched to this BB release).`,
     ...(dependencies.size > 0
-      ? { dependencies: [...dependencies].sort() }
+      ? {
+          dependencies: [...dependencies]
+            .sort()
+            .map((name) =>
+              dependencyRanges[name] === undefined
+                ? name
+                : `${name}@${dependencyRanges[name]}`,
+            ),
+        }
       : {}),
     ...(registryDependencies.size > 0
       ? {

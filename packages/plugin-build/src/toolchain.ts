@@ -1,15 +1,17 @@
-import { execFile } from "node:child_process";
+import { withFileLock } from "@bb/config/file-lock";
+import {
+  execHostFile,
+  omitNpmScriptPolicyEnv,
+  hostToolchain,
+} from "@bb/process-utils";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { promisify } from "node:util";
-import { omitNpmScriptPolicyEnv } from "@bb/process-utils";
-import { resolveBundledNpmCli } from "./npm-cli.js";
 
-const run = promisify(execFile);
+const run = execHostFile;
 
 export const NODE_ESM_REQUIRE_BANNER = [
   'import { createRequire as __createRequire } from "node:module";',
@@ -21,7 +23,7 @@ export const NODE_ESM_REQUIRE_BANNER = [
 ].join("\n");
 
 export const PLUGIN_TOOLCHAIN_PINS = {
-  esbuild: "0.28.1",
+  esbuild: "0.28.2",
   "@tailwindcss/node": "4.3.0",
   "@tailwindcss/oxide": "4.3.0",
   tailwindcss: "4.3.0",
@@ -32,6 +34,31 @@ export interface PluginBuildToolchain {
   tailwindNode: string;
   tailwindOxide: string;
   tailwindCssDir: string;
+}
+
+interface NpmCli {
+  node: string;
+  cli: string;
+}
+
+function resolveNpmCli(): NpmCli {
+  try {
+    return { node: process.execPath, cli: hostToolchain.bundledNpmCli() };
+  } catch (error) {
+    if (!(
+      error instanceof Error &&
+      "code" in error &&
+      error.code === "MODULE_NOT_FOUND"
+    ))
+      throw error;
+  }
+  const installed = hostToolchain.npmCli();
+  if (installed === null) {
+    throw new Error(
+      "could not find npm to install the plugin build toolchain; put npm on PATH",
+    );
+  }
+  return installed;
 }
 
 function pinKey(): string {
@@ -115,7 +142,25 @@ function resolveLocalToolchain(): PluginBuildToolchain | null {
   return toolchainFrom(createRequire(import.meta.url));
 }
 
-async function isInstalled(dir: string): Promise<boolean> {
+function downloadedToolchain(dir: string): PluginBuildToolchain | null {
+  const require = createRequire(join(dir, "noop.js"));
+  const esbuildDir = packageDir(require, "esbuild");
+  if (esbuildDir === null) return null;
+  const binary = join(
+    "@esbuild",
+    `${process.platform}-${process.arch}`,
+    process.platform === "win32" ? "esbuild.exe" : "bin/esbuild",
+  );
+  if (
+    !existsSync(join(esbuildDir, "node_modules", binary)) &&
+    !existsSync(join(dirname(esbuildDir), binary))
+  ) {
+    return null;
+  }
+  return toolchainFrom(require);
+}
+
+async function hasMatchingPins(dir: string): Promise<boolean> {
   try {
     const raw = await readFile(join(dir, ".bb-toolchain.json"), "utf8");
     const parsed: unknown = JSON.parse(raw);
@@ -129,7 +174,7 @@ async function isInstalled(dir: string): Promise<boolean> {
   } catch {
     return false;
   }
-  return toolchainFrom(createRequire(join(dir, "noop.js"))) !== null;
+  return true;
 }
 
 export async function resolvePluginBuildToolchain(
@@ -146,11 +191,12 @@ export async function resolvePluginBuildToolchain(
   }
 
   const dir = toolchainCacheDir(baseDir);
-  if (await isInstalled(dir)) {
-    const cached = toolchainFrom(createRequire(join(dir, "noop.js")));
+  if (await hasMatchingPins(dir)) {
+    const cached = downloadedToolchain(dir);
     if (cached !== null) return cached;
   }
 
+  const npm = resolveNpmCli();
   options?.onFetchStart?.();
   const startedAt = Date.now();
   const staging = `${dir}.staging-${randomUUID()}`;
@@ -161,9 +207,9 @@ export async function resolvePluginBuildToolchain(
       `${JSON.stringify({ name: "bb-plugin-toolchain", private: true, version: "0.0.0" }, null, 2)}\n`,
     );
     await run(
-      process.execPath,
+      npm.node,
       [
-        resolveBundledNpmCli(),
+        npm.cli,
         "install",
         "--prefix",
         staging,
@@ -180,7 +226,7 @@ export async function resolvePluginBuildToolchain(
         env: omitNpmScriptPolicyEnv(process.env),
       },
     );
-    const staged = toolchainFrom(createRequire(join(staging, "noop.js")));
+    const staged = downloadedToolchain(staging);
     if (staged === null) {
       throw new Error(
         "the downloaded plugin build toolchain is incomplete or misversioned",
@@ -190,17 +236,23 @@ export async function resolvePluginBuildToolchain(
       join(staging, ".bb-toolchain.json"),
       `${JSON.stringify({ pins: pinKey() }, null, 2)}\n`,
     );
-    await mkdir(dirname(dir), { recursive: true });
-    try {
-      await rename(staging, dir);
-    } catch {
-      if (!(await isInstalled(dir))) throw new Error(errorPromoting(dir));
-    }
+    await withFileLock({
+      path: `${dir}.lock`,
+      timeoutMs: 60_000,
+      work: async () => {
+        if (await hasMatchingPins(dir)) {
+          if (downloadedToolchain(dir) !== null) return;
+          await rename(dir, `${staging}.invalid`);
+        }
+        await rename(staging, dir);
+      },
+    });
   } finally {
     await rm(staging, { recursive: true, force: true });
+    await rm(`${staging}.invalid`, { recursive: true, force: true });
   }
 
-  const promoted = toolchainFrom(createRequire(join(dir, "noop.js")));
+  const promoted = downloadedToolchain(dir);
   if (promoted === null) throw new Error(errorPromoting(dir));
   options?.onFetchDone?.(Date.now() - startedAt);
   return promoted;

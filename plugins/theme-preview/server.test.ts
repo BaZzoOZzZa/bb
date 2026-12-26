@@ -3,7 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { describe, expect, it, vi } from "vitest";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import {
+  createFakePluginHost,
+  startPlugin,
+  type FakeSdkOverrides,
+} from "@get-bb/plugin/testing";
 import plugin, {
   buildCatalog,
   classifySelector,
@@ -79,6 +83,23 @@ describe("parseThemeSwatches", () => {
   });
 });
 
+function themeHost(sdk: FakeSdkOverrides) {
+  return createFakePluginHost({
+    pluginId: "theme-preview",
+    sdk: { plugins: { list: async () => ({ plugins: [] }) }, ...sdk },
+  });
+}
+
+function catalogContext({ log, sdk }: ReturnType<typeof themeHost>["bb"]) {
+  return { log, plugins: sdk.plugins, theme: sdk.theme };
+}
+
+function warnings(harness: ReturnType<typeof themeHost>["harness"]): string[] {
+  return harness.logEntries
+    .filter((entry) => entry.level === "warn")
+    .map((entry) => entry.message);
+}
+
 describe("createCatalogLoader", () => {
   it("shares one catalog refresh across overlapping callers", async () => {
     let catalogCalls = 0;
@@ -86,21 +107,18 @@ describe("createCatalogLoader", () => {
     const catalogBlocked = new Promise<void>((resolve) => {
       releaseCatalog = resolve;
     });
-    const bb = {
-      sdk: {
-        theme: {
-          catalog: async () => {
-            catalogCalls += 1;
-            await catalogBlocked;
-            return { active: { themeId: "default" }, custom: [], dir: null };
-          },
+    const { bb } = themeHost({
+      theme: {
+        catalog: async () => {
+          catalogCalls += 1;
+          await catalogBlocked;
+          return { active: { themeId: "default" }, custom: [], dir: null };
         },
-        plugins: { list: async () => ({ plugins: [] }) },
       },
-      log: { info() {}, warn() {} },
-    } as unknown as BbPluginApi;
+      plugins: { list: async () => ({ plugins: [] }) },
+    });
 
-    const catalogLoader = createCatalogLoader(bb);
+    const catalogLoader = createCatalogLoader(catalogContext(bb));
     const first = catalogLoader.catalog();
     const second = catalogLoader.catalog();
 
@@ -114,33 +132,29 @@ describe("createCatalogLoader", () => {
     try {
       let catalogCalls = 0;
       let firstSignal: AbortSignal | undefined;
-      const warn = vi.fn();
-      const bb = {
-        sdk: {
-          theme: {
-            catalog: ({ signal }: { signal?: AbortSignal } = {}) => {
-              catalogCalls += 1;
-              if (catalogCalls === 1) {
-                firstSignal = signal;
-                return new Promise(() => undefined);
-              }
-              return Promise.resolve({
-                active: { themeId: "default" },
-                custom: [],
-                dir: null,
-              });
-            },
+      const { bb, harness } = themeHost({
+        theme: {
+          catalog: ({ signal }: { signal?: AbortSignal } = {}) => {
+            catalogCalls += 1;
+            if (catalogCalls === 1) {
+              firstSignal = signal;
+              return new Promise(() => undefined);
+            }
+            return Promise.resolve({
+              active: { themeId: "default" },
+              custom: [],
+              dir: null,
+            });
           },
-          plugins: { list: async () => ({ plugins: [] }) },
         },
-        log: { info() {}, warn },
-      } as unknown as BbPluginApi;
+        plugins: { list: async () => ({ plugins: [] }) },
+      });
 
-      const catalogLoader = createCatalogLoader(bb);
+      const catalogLoader = createCatalogLoader(catalogContext(bb));
       const failed = catalogLoader.catalog().catch((error: unknown) => error);
       await vi.advanceTimersByTimeAsync(5_000);
 
-      expect(warn).toHaveBeenCalledWith(
+      expect(warnings(harness)).toContain(
         "theme-preview: theme catalog still pending after 5000ms",
       );
       await vi.advanceTimersByTimeAsync(10_000);
@@ -165,34 +179,30 @@ describe("createCatalogLoader", () => {
     try {
       let pluginListCalls = 0;
       let firstSignal: AbortSignal | undefined;
-      const warn = vi.fn();
-      const bb = {
-        sdk: {
-          theme: {
-            catalog: async () => ({
-              active: { themeId: "default" },
-              custom: [],
-              dir: null,
-            }),
-          },
-          plugins: {
-            list: ({ signal }: { signal?: AbortSignal } = {}) => {
-              pluginListCalls += 1;
-              if (pluginListCalls === 1) {
-                firstSignal = signal;
-                return new Promise(() => undefined);
-              }
-              return Promise.resolve({ plugins: [] });
-            },
+      const { bb, harness } = themeHost({
+        theme: {
+          catalog: async () => ({
+            active: { themeId: "default" },
+            custom: [],
+            dir: null,
+          }),
+        },
+        plugins: {
+          list: ({ signal }: { signal?: AbortSignal } = {}) => {
+            pluginListCalls += 1;
+            if (pluginListCalls === 1) {
+              firstSignal = signal;
+              return new Promise(() => undefined);
+            }
+            return Promise.resolve({ plugins: [] });
           },
         },
-        log: { info() {}, warn },
-      } as unknown as BbPluginApi;
+      });
 
-      const catalogLoader = createCatalogLoader(bb);
+      const catalogLoader = createCatalogLoader(catalogContext(bb));
       const degraded = catalogLoader.catalog();
       await vi.advanceTimersByTimeAsync(5_000);
-      expect(warn).toHaveBeenCalledWith(
+      expect(warnings(harness)).toContain(
         "theme-preview: plugin list still pending after 5000ms",
       );
       await vi.advanceTimersByTimeAsync(10_000);
@@ -201,7 +211,7 @@ describe("createCatalogLoader", () => {
         expect.objectContaining({ activeThemeId: "default" }),
       );
       expect(firstSignal?.aborted).toBe(true);
-      expect(warn).toHaveBeenCalledWith(
+      expect(warnings(harness)).toContain(
         "theme-preview: plugin list unavailable: Error: theme-preview: plugin list timed out after 15000ms",
       );
       await expect(catalogLoader.catalog()).resolves.toEqual(
@@ -220,29 +230,26 @@ describe("createCatalogLoader", () => {
     const pluginListBlocked = new Promise<void>((resolve) => {
       releasePluginList = resolve;
     });
-    const bb = {
-      sdk: {
-        theme: {
-          catalog: async () => ({
-            active: { themeId: activeThemeId },
-            custom: ["theme-a", "theme-b"],
-            dir: null,
-          }),
-          set: async (themeId: string) => {
-            activeThemeId = themeId;
-          },
-        },
-        plugins: {
-          list: async () => {
-            if (blockPluginList) await pluginListBlocked;
-            return { plugins: [] };
-          },
+    const { bb } = themeHost({
+      theme: {
+        catalog: async () => ({
+          active: { themeId: activeThemeId },
+          custom: ["theme-a", "theme-b"],
+          dir: null,
+        }),
+        set: async (themeId: string) => {
+          activeThemeId = themeId;
         },
       },
-      log: { info() {}, warn() {} },
-    } as unknown as BbPluginApi;
+      plugins: {
+        list: async () => {
+          if (blockPluginList) await pluginListBlocked;
+          return { plugins: [] };
+        },
+      },
+    });
 
-    const catalogLoader = createCatalogLoader(bb);
+    const catalogLoader = createCatalogLoader(catalogContext(bb));
     await catalogLoader.catalog();
     blockPluginList = true;
 
@@ -272,29 +279,26 @@ describe("createCatalogLoader", () => {
     const firstStarted = new Promise<void>((resolve) => {
       markFirstStarted = resolve;
     });
-    const bb = {
-      sdk: {
-        theme: {
-          catalog: async () => ({
-            active: { themeId: activeThemeId },
-            custom: [],
-            dir: null,
-          }),
-          set: async (themeId: string) => {
-            setCalls.push(themeId);
-            if (themeId === "theme-a") {
-              markFirstStarted();
-              await firstBlocked;
-            }
-            activeThemeId = themeId;
-          },
+    const { bb } = themeHost({
+      theme: {
+        catalog: async () => ({
+          active: { themeId: activeThemeId },
+          custom: [],
+          dir: null,
+        }),
+        set: async (themeId: string) => {
+          setCalls.push(themeId);
+          if (themeId === "theme-a") {
+            markFirstStarted();
+            await firstBlocked;
+          }
+          activeThemeId = themeId;
         },
-        plugins: { list: async () => ({ plugins: [] }) },
       },
-      log: { info() {}, warn() {} },
-    } as unknown as BbPluginApi;
+      plugins: { list: async () => ({ plugins: [] }) },
+    });
 
-    const catalogLoader = createCatalogLoader(bb);
+    const catalogLoader = createCatalogLoader(catalogContext(bb));
     const first = catalogLoader.setTheme("theme-a");
     await firstStarted;
     const second = catalogLoader.setTheme("theme-b");
@@ -324,31 +328,28 @@ describe("createCatalogLoader", () => {
       resumeFirstPluginList = resolve;
     });
     const setCalls: string[] = [];
-    const bb = {
-      sdk: {
-        theme: {
-          catalog: async () => ({
-            active: { themeId: activeThemeId },
-            custom: ["theme-a", "theme-b"],
-            dir: directory,
-          }),
-          set: async (themeId: string) => {
-            setCalls.push(themeId);
-            activeThemeId = themeId;
-          },
-        },
-        plugins: {
-          list: async () => {
-            pluginListCalls += 1;
-            if (pluginListCalls === 1) await firstPluginList;
-            return { plugins: [] };
-          },
+    const { bb } = themeHost({
+      theme: {
+        catalog: async () => ({
+          active: { themeId: activeThemeId },
+          custom: ["theme-a", "theme-b"],
+          dir: directory,
+        }),
+        set: async (themeId: string) => {
+          setCalls.push(themeId);
+          activeThemeId = themeId;
         },
       },
-      log: { info() {}, warn() {} },
-    } as unknown as BbPluginApi;
+      plugins: {
+        list: async () => {
+          pluginListCalls += 1;
+          if (pluginListCalls === 1) await firstPluginList;
+          return { plugins: [] };
+        },
+      },
+    });
 
-    const catalogLoader = createCatalogLoader(bb);
+    const catalogLoader = createCatalogLoader(catalogContext(bb));
     const stale = catalogLoader.catalog();
     const latest = await catalogLoader.setTheme("theme-b");
     expect(latest.activeThemeId).toBe("theme-b");
@@ -368,25 +369,22 @@ describe("createCatalogLoader", () => {
     await mkdir(themeDirectory);
     await writeFile(filePath, ":root { --canvas: #ffffff; }");
     const setCalls: string[] = [];
-    const bb = {
-      sdk: {
-        theme: {
-          catalog: async () => ({
-            active: { themeId: "theme-a" },
-            custom: ["theme-a"],
-            dir: directory,
-          }),
-          set: async (themeId: string) => {
-            setCalls.push(themeId);
-          },
+    const { bb } = themeHost({
+      theme: {
+        catalog: async () => ({
+          active: { themeId: "theme-a" },
+          custom: ["theme-a"],
+          dir: directory,
+        }),
+        set: async (themeId: string) => {
+          setCalls.push(themeId);
         },
-        plugins: { list: async () => ({ plugins: [] }) },
       },
-      log: { info() {}, warn() {} },
-    } as unknown as BbPluginApi;
+      plugins: { list: async () => ({ plugins: [] }) },
+    });
 
     try {
-      const loader = createCatalogLoader(bb);
+      const loader = createCatalogLoader(catalogContext(bb));
       expect((await loader.catalog()).revision).toBe(0);
 
       await writeFile(
@@ -403,46 +401,56 @@ describe("createCatalogLoader", () => {
 
 describe("theme watcher", () => {
   it("stops promptly when aborted during the initial catalog request", async () => {
-    let start!: (signal: AbortSignal) => Promise<void>;
     let markCatalogStarted!: () => void;
     const catalogStarted = new Promise<void>((resolve) => {
       markCatalogStarted = resolve;
     });
     let catalogSignal: AbortSignal | undefined;
-    const bb = {
-      background: {
-        service(
-          _name: string,
-          options: { start(signal: AbortSignal): Promise<void> },
-        ) {
-          start = options.start;
-        },
-      },
-      sdk: {
-        theme: {
-          catalog: ({ signal }: { signal?: AbortSignal } = {}) => {
-            catalogSignal = signal;
-            markCatalogStarted();
-            return new Promise((_resolve, reject) => {
-              signal?.addEventListener("abort", () => reject(signal.reason), {
-                once: true,
-              });
+    const { bb, harness } = themeHost({
+      theme: {
+        catalog: ({ signal }: { signal?: AbortSignal } = {}) => {
+          catalogSignal = signal;
+          markCatalogStarted();
+          return new Promise((_resolve, reject) => {
+            signal?.addEventListener("abort", () => reject(signal.reason), {
+              once: true,
             });
-          },
+          });
         },
       },
-      rpc: { register() {} },
-      log: { info() {}, warn() {} },
-    } as unknown as BbPluginApi;
+    });
 
-    await plugin(bb);
+    await startPlugin(plugin, { bb });
+    const [service] = harness.registrations.services;
     const controller = new AbortController();
-    const running = start(controller.signal);
+    const running = service!.start(controller.signal);
     await catalogStarted;
     controller.abort();
 
     await expect(running).resolves.toBeUndefined();
-    expect(catalogSignal).toBe(controller.signal);
+    expect(catalogSignal?.aborted).toBe(true);
+  });
+});
+
+describe("older clients", () => {
+  it("answers the published catalog and selection methods", async () => {
+    const { bb, harness } = themeHost({
+      theme: {
+        catalog: async () => ({
+          active: { themeId: "default" },
+          custom: [],
+          dir: null,
+        }),
+        set: async () => ({}),
+      },
+    });
+    await startPlugin(plugin, { bb });
+    await expect(harness.callRpc("themeCatalog", {})).resolves.toMatchObject({
+      activeThemeId: "default",
+    });
+    await expect(
+      harness.callRpc("setTheme", { themeId: "nord" }),
+    ).resolves.toMatchObject({ activeThemeId: "nord" });
   });
 });
 

@@ -9,6 +9,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PLUGIN_API_MINIMUM_SDK, PLUGIN_API_VERSION } from "@bb/domain";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   migratePluginToPackageLayout,
@@ -100,6 +101,7 @@ describe("migratePluginToPackageLayout", () => {
     const result = await migratePluginToPackageLayout({
       rootDir,
       sdkVersion: SDK_VERSION,
+      sdkInDependencies: false,
     });
 
     expect(result.changed).toBe(true);
@@ -131,6 +133,7 @@ describe("migratePluginToPackageLayout", () => {
     const raised = await migratePluginToPackageLayout({
       rootDir,
       sdkVersion: SDK_VERSION,
+      sdkInDependencies: false,
     });
     expect(raised.enginesFloor).toEqual({ from: ">=0.2.0", to: ">=0.4.3" });
     expect(
@@ -153,6 +156,7 @@ describe("migratePluginToPackageLayout", () => {
       const result = await migratePluginToPackageLayout({
         rootDir: newer,
         sdkVersion: SDK_VERSION,
+        sdkInDependencies: false,
       });
       expect(result.enginesFloor).toBeNull();
       expect(
@@ -192,6 +196,7 @@ describe("migratePluginToPackageLayout", () => {
       const result = await migratePluginToPackageLayout({
         rootDir,
         sdkVersion,
+        sdkInDependencies: false,
       });
       expect(result.enginesFloor).toEqual(
         raises ? { from: range, to: `>=${sdkVersion}` } : null,
@@ -205,7 +210,11 @@ describe("migratePluginToPackageLayout", () => {
 
   it("is a no-op the second time", async () => {
     await writeVendoredPlugin(rootDir);
-    await migratePluginToPackageLayout({ rootDir, sdkVersion: SDK_VERSION });
+    await migratePluginToPackageLayout({
+      rootDir,
+      sdkVersion: SDK_VERSION,
+      sdkInDependencies: false,
+    });
     const manifestAfterFirst = await readFile(
       join(rootDir, "package.json"),
       "utf8",
@@ -218,12 +227,14 @@ describe("migratePluginToPackageLayout", () => {
     const second = await migratePluginToPackageLayout({
       rootDir,
       sdkVersion: SDK_VERSION,
+      sdkInDependencies: false,
     });
 
     expect(second).toEqual({
       changed: false,
       pin: null,
-      movedFromDependencies: false,
+      sdkField: "devDependencies",
+      sdkRelocation: "none",
       enginesFloor: null,
       removedPathMaps: [],
       removedIncludes: [],
@@ -252,6 +263,7 @@ describe("migratePluginToPackageLayout", () => {
     const result = await migratePluginToPackageLayout({
       rootDir,
       sdkVersion: SDK_VERSION,
+      sdkInDependencies: false,
     });
 
     expect(result.changed).toBe(true);
@@ -272,6 +284,7 @@ describe("migratePluginToPackageLayout", () => {
     const result = await migratePluginToPackageLayout({
       rootDir,
       sdkVersion: SDK_VERSION,
+      sdkInDependencies: false,
     });
 
     expect(result.removedTypesDir).toBe(false);
@@ -301,6 +314,7 @@ describe("migratePluginToPackageLayout", () => {
     const result = await migratePluginToPackageLayout({
       rootDir,
       sdkVersion: SDK_VERSION,
+      sdkInDependencies: false,
     });
 
     expect(result.removedPathMaps).toEqual([
@@ -330,10 +344,11 @@ describe("migratePluginToPackageLayout", () => {
     const result = await migratePluginToPackageLayout({
       rootDir,
       sdkVersion: SDK_VERSION,
+      sdkInDependencies: false,
     });
 
     expect(result.changed).toBe(true);
-    expect(result.movedFromDependencies).toBe(true);
+    expect(result.sdkRelocation).toBe("deduplicated");
     const manifest = await readJson(join(rootDir, "package.json"));
     expect(manifest.dependencies).toEqual({ zod: "^4.3.6" });
     expect(manifest.devDependencies).toEqual({
@@ -355,6 +370,7 @@ describe("migratePluginToPackageLayout", () => {
     const result = await migratePluginToPackageLayout({
       rootDir,
       sdkVersion: SDK_VERSION,
+      sdkInDependencies: false,
     });
 
     expect(result.changed).toBe(true);
@@ -403,6 +419,7 @@ describe("migratePluginToPackageLayout", () => {
     const result = await migratePluginToPackageLayout({
       rootDir,
       sdkVersion: SDK_VERSION,
+      sdkInDependencies: false,
     });
 
     expect(result.rewrittenImports).toEqual([
@@ -433,6 +450,7 @@ describe("migratePluginToPackageLayout", () => {
     const second = await migratePluginToPackageLayout({
       rootDir,
       sdkVersion: SDK_VERSION,
+      sdkInDependencies: false,
     });
     expect(second.rewrittenImports).toEqual([]);
     expect(second.changed).toBe(false);
@@ -446,6 +464,7 @@ describe("migratePluginToPackageLayout", () => {
     const plan = await migratePluginToPackageLayout({
       rootDir,
       sdkVersion: SDK_VERSION,
+      sdkInDependencies: false,
       dryRun: true,
     });
 
@@ -469,6 +488,7 @@ describe("migratePluginToPackageLayout", () => {
     const result = await migratePluginToPackageLayout({
       rootDir,
       sdkVersion: SDK_VERSION,
+      sdkInDependencies: false,
     });
 
     expect(result.changed).toBe(true);
@@ -487,6 +507,7 @@ describe("migratePluginToPackageLayout", () => {
     const plan = await migratePluginToPackageLayout({
       rootDir,
       sdkVersion: SDK_VERSION,
+      sdkInDependencies: false,
       dryRun: true,
     });
 
@@ -510,7 +531,11 @@ describe("migratePluginToPackageLayout", () => {
       );
 
       await expect(
-        migratePluginToPackageLayout({ rootDir, sdkVersion: SDK_VERSION }),
+        migratePluginToPackageLayout({
+          rootDir,
+          sdkVersion: SDK_VERSION,
+          sdkInDependencies: false,
+        }),
       ).rejects.toThrow(/symbolic link/);
 
       expect(await readFile(join(outside, "bb-plugin-sdk.d.ts"), "utf8")).toBe(
@@ -536,7 +561,11 @@ describe("migratePluginToPackageLayout", () => {
     );
 
     await expect(
-      migratePluginToPackageLayout({ rootDir, sdkVersion: SDK_VERSION }),
+      migratePluginToPackageLayout({
+        rootDir,
+        sdkVersion: SDK_VERSION,
+        sdkInDependencies: false,
+      }),
     ).rejects.toThrow(/tsconfig\.json is not valid JSON/);
 
     expect(await readFile(join(rootDir, "package.json"), "utf8")).toBe(
@@ -580,11 +609,15 @@ describe("setPluginSdkPin", () => {
     const result = await setPluginSdkPin({
       rootDir,
       sdkVersion: SDK_VERSION,
+      sdkInDependencies: false,
     });
 
     expect(result).toEqual({
+      pluginPin: null,
       pin: { from: "0.2.0", to: SDK_VERSION },
-      movedFromDependencies: false,
+      sdkField: "devDependencies",
+      sdkRelocation: "none",
+      enginesFloor: null,
       shimmedTypePins: [],
     });
     const manifest = await readJson(join(rootDir, "package.json"));
@@ -597,7 +630,11 @@ describe("setPluginSdkPin", () => {
       ">=0.2.0",
     );
     expect(
-      await setPluginSdkPin({ rootDir, sdkVersion: SDK_VERSION }),
+      await setPluginSdkPin({
+        rootDir,
+        sdkVersion: SDK_VERSION,
+        sdkInDependencies: false,
+      }),
     ).toBeNull();
   });
 
@@ -618,11 +655,15 @@ describe("setPluginSdkPin", () => {
     const result = await setPluginSdkPin({
       rootDir,
       sdkVersion: SDK_VERSION,
+      sdkInDependencies: false,
     });
 
     expect(result).toEqual({
+      pluginPin: null,
       pin: null,
-      movedFromDependencies: true,
+      sdkField: "devDependencies",
+      sdkRelocation: "moved",
+      enginesFloor: null,
       shimmedTypePins: [],
     });
     const manifest = await readJson(join(rootDir, "package.json"));
@@ -631,7 +672,58 @@ describe("setPluginSdkPin", () => {
       "@get-bb/plugin-sdk": SDK_VERSION,
     });
     expect(
-      await setPluginSdkPin({ rootDir, sdkVersion: SDK_VERSION }),
+      await setPluginSdkPin({
+        rootDir,
+        sdkVersion: SDK_VERSION,
+        sdkInDependencies: false,
+      }),
+    ).toBeNull();
+  });
+
+  it("keeps the pin in dependencies when an entry needs the SDK install, dropping a devDependencies duplicate", async () => {
+    await writeFile(
+      join(rootDir, "package.json"),
+      `${JSON.stringify(
+        {
+          name: "bb-plugin-provider",
+          bb: { server: "./server.ts", host: "./host.ts" },
+          dependencies: { "@get-bb/plugin-sdk": SDK_VERSION, zod: "^4.3.6" },
+          devDependencies: {
+            "@get-bb/plugin-sdk": "0.2.0",
+            typescript: "^5.7.0",
+          },
+        },
+        null,
+        2,
+      )}\n`,
+    );
+
+    const result = await setPluginSdkPin({
+      rootDir,
+      sdkVersion: SDK_VERSION,
+      sdkInDependencies: true,
+    });
+
+    expect(result).toEqual({
+      pluginPin: null,
+      pin: null,
+      sdkField: "dependencies",
+      sdkRelocation: "deduplicated",
+      enginesFloor: null,
+      shimmedTypePins: [],
+    });
+    const manifest = await readJson(join(rootDir, "package.json"));
+    expect(manifest.dependencies).toEqual({
+      "@get-bb/plugin-sdk": SDK_VERSION,
+      zod: "^4.3.6",
+    });
+    expect(manifest.devDependencies).toEqual({ typescript: "^5.7.0" });
+    expect(
+      await setPluginSdkPin({
+        rootDir,
+        sdkVersion: SDK_VERSION,
+        sdkInDependencies: true,
+      }),
     ).toBeNull();
   });
 
@@ -660,6 +752,7 @@ describe("setPluginSdkPin", () => {
     const pending = await setPluginSdkPin({
       rootDir,
       sdkVersion: SDK_VERSION,
+      sdkInDependencies: false,
       dryRun: true,
     });
     expect(await readFile(join(rootDir, "package.json"), "utf8")).toBe(
@@ -669,6 +762,7 @@ describe("setPluginSdkPin", () => {
     const result = await setPluginSdkPin({
       rootDir,
       sdkVersion: SDK_VERSION,
+      sdkInDependencies: false,
     });
 
     expect(result).toEqual(pending);
@@ -695,7 +789,11 @@ describe("setPluginSdkPin", () => {
       typescript: "^5.7.0",
     });
     expect(
-      await setPluginSdkPin({ rootDir, sdkVersion: SDK_VERSION }),
+      await setPluginSdkPin({
+        rootDir,
+        sdkVersion: SDK_VERSION,
+        sdkInDependencies: false,
+      }),
     ).toBeNull();
   });
 
@@ -713,6 +811,7 @@ describe("setPluginSdkPin", () => {
         await setPluginSdkPin({
           rootDir,
           sdkVersion: SDK_VERSION,
+          sdkInDependencies: false,
           dryRun,
         }),
       ).toBeNull();
@@ -742,6 +841,7 @@ describe("setPluginSdkPin", () => {
     const result = await setPluginSdkPin({
       rootDir,
       sdkVersion: SDK_VERSION,
+      sdkInDependencies: false,
     });
 
     expect(result?.shimmedTypePins).toEqual([
@@ -757,5 +857,48 @@ describe("setPluginSdkPin", () => {
       "@get-bb/plugin-sdk": SDK_VERSION,
       clsx: PLUGIN_SHIMMED_TYPE_DEPENDENCIES.clsx,
     });
+  });
+
+  it("adds @get-bb/plugin, moves it out of devDependencies and raises an old range", async () => {
+    const read = async (): Promise<{
+      dependencies?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+      engines?: Record<string, string>;
+    }> => JSON.parse(await readFile(join(rootDir, "package.json"), "utf8"));
+    const pin = (addPluginPackage?: boolean) =>
+      setPluginSdkPin({
+        rootDir,
+        sdkVersion: "0.6.330",
+        sdkInDependencies: false,
+        addPluginPackage,
+      });
+    const range = `^${PLUGIN_API_VERSION}`;
+
+    await writeFile(join(rootDir, "package.json"), "{}");
+    expect((await pin(true))?.pluginPin).toEqual({ from: null, to: range });
+    expect((await read()).dependencies).toEqual({ "@get-bb/plugin": range });
+    expect((await read()).engines).toEqual({
+      bbPluginSdk: `>=${PLUGIN_API_MINIMUM_SDK}`,
+    });
+    expect(await pin()).toBeNull();
+
+    await writeFile(
+      join(rootDir, "package.json"),
+      JSON.stringify({
+        devDependencies: { "@get-bb/plugin": "^0.9.0", vitest: "^5.0.0" },
+      }),
+    );
+    expect((await pin())?.pluginPin).toEqual({ from: "^0.9.0", to: range });
+    expect((await read()).dependencies).toEqual({ "@get-bb/plugin": range });
+    expect((await read()).devDependencies).toEqual({ vitest: "^5.0.0" });
+
+    await writeFile(
+      join(rootDir, "package.json"),
+      JSON.stringify({
+        dependencies: { "@get-bb/plugin": "workspace:*" },
+        engines: { bbPluginSdk: ">=99.0.0" },
+      }),
+    );
+    expect(await pin()).toBeNull();
   });
 });

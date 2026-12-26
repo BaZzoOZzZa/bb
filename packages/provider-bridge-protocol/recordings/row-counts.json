@@ -1,66 +1,60 @@
 {
-  "acp-cursor/approval-allow": {
-    "events": 31,
+  "acp-grok/approval-allow": {
+    "events": 77,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
   },
-  "acp-cursor/approval-deny": {
-    "events": 29,
-    "rows": 2,
+  "acp-grok/approval-deny": {
+    "events": 40,
+    "rows": 3,
     "unhandled": 0,
     "grammarDrops": 0
   },
-  "acp-cursor/fork": {
+  "acp-grok/model-list": {
     "events": 0,
     "rows": 0,
     "unhandled": 0,
     "grammarDrops": 0
   },
-  "acp-cursor/model-list": {
-    "events": 0,
-    "rows": 0,
-    "unhandled": 0,
-    "grammarDrops": 0
-  },
-  "acp-cursor/resume": {
-    "events": 21,
+  "acp-grok/resume": {
+    "events": 34,
     "rows": 4,
     "unhandled": 0,
     "grammarDrops": 0
   },
-  "acp-cursor/steer": {
-    "events": 68,
+  "acp-grok/steer": {
+    "events": 229,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
   },
-  "acp-cursor/stop-interrupt": {
-    "events": 39,
+  "acp-grok/stop-interrupt": {
+    "events": 87,
     "rows": 5,
     "unhandled": 0,
     "grammarDrops": 0
   },
-  "acp-cursor/subagent": {
-    "events": 50,
+  "acp-grok/subagent": {
+    "events": 105,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
   },
-  "acp-cursor/turn-tools": {
-    "events": 98,
+  "acp-grok/turn-tools": {
+    "events": 69,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
   },
-  "acp-cursor/user-question": {
-    "events": 26,
+  "acp-grok/user-question": {
+    "events": 58,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
   },
-  "acp-cursor/web-search": {
-    "events": 51,
+  "acp-grok/web-search": {
+    "events": 82,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
@@ -108,7 +102,7 @@
     "grammarDrops": 0
   },
   "claude-code/resume": {
-    "events": 22,
+    "events": 21,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
@@ -120,7 +114,7 @@
     "grammarDrops": 0
   },
   "claude-code/stop-interrupt": {
-    "events": 56,
+    "events": 55,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
@@ -169,7 +163,7 @@
   },
   "codex/auth-failure": {
     "events": 16,
-    "rows": 3,
+    "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0
   },
@@ -252,9 +246,9 @@
     "grammarDrops": 0
   },
   "pi/compaction": {
-    "events": 38,
+    "events": 37,
     "rows": 3,
-    "unhandled": 2,
+    "unhandled": 0,
     "grammarDrops": 0
   },
   "pi/fork": {
@@ -276,9 +270,9 @@
     "grammarDrops": 0
   },
   "pi/steer": {
-    "events": 38,
+    "events": 37,
     "rows": 3,
-    "unhandled": 2,
+    "unhandled": 0,
     "grammarDrops": 0
   },
   "pi/stop-interrupt": {
@@ -288,7 +282,7 @@
     "grammarDrops": 0
   },
   "pi/subagent": {
-    "events": 39,
+    "events": 40,
     "rows": 2,
     "unhandled": 0,
     "grammarDrops": 0

@@ -1,8 +1,8 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import {
   claimAutomationScheduledRun,
   closeAutomationRun,
+  listAutomationRuns,
   listDueAutomations,
   parseAutomationExecution,
   parseAutomationTrigger,
@@ -10,13 +10,22 @@ import {
   type AutomationRunRow,
   type Db,
 } from "./data.js";
+import {
+  readRetryHandoff,
+  RETRY_DECISION_WAIT_MS,
+  type RetryHandoff,
+  type ReadDecision,
+  type RetryHandoffApi,
+} from "./retry-handoff.js";
 import { publishAutomationChange } from "./realtime.js";
+import type { ScriptRunScope } from "./script-runner.js";
 import { computeNextScheduledTime } from "./schedule-helpers.js";
 import {
   errorMessage,
   executeAgentRun,
   executeScriptRun,
   type AgentRunApi,
+  type AgentThreads,
   type ScriptRunApi,
 } from "./run.js";
 import {
@@ -31,8 +40,9 @@ const hostListSchema = z.array(
   z.object({ status: z.enum(["connected", "disconnected"]) }).passthrough(),
 );
 type SweepApi = AgentRunApi &
-  ScriptRunApi & {
-    sdk: { hosts: { list(): Promise<unknown> } };
+  ScriptRunApi &
+  RetryHandoffApi & {
+    hosts: { list(): Promise<unknown> };
   };
 
 function buildScheduleFailureHandler(
@@ -51,16 +61,65 @@ function buildScheduleFailureHandler(
   };
 }
 
+async function readFailedRunHandoff(
+  bb: RetryHandoffApi & Pick<AgentRunApi, "logger">,
+  db: Db,
+  args: {
+    automation: AutomationRow;
+    now: number;
+    readDecision: ReadDecision;
+  },
+): Promise<RetryHandoff> {
+  const [latestRun] = listAutomationRuns(db, {
+    automationId: args.automation.id,
+    limit: 1,
+  });
+  if (
+    latestRun === undefined ||
+    latestRun.status !== "failed" ||
+    latestRun.trigger !== "schedule" ||
+    latestRun.threadId === null ||
+    latestRun.finishedAt === null
+  ) {
+    return { kind: "re-run" };
+  }
+  let handoff: RetryHandoff;
+  try {
+    handoff = await readRetryHandoff(bb, {
+      threadId: latestRun.threadId,
+      failedAt: latestRun.finishedAt,
+      readDecision: args.readDecision,
+      now: args.now,
+    });
+  } catch (error) {
+    bb.logger.warn(
+      `Could not read the retry state of failed automation run ${latestRun.id} in thread ${latestRun.threadId}: ${errorMessage(error)}`,
+    );
+    handoff =
+      args.now - latestRun.finishedAt < RETRY_DECISION_WAIT_MS
+        ? { kind: "wait" }
+        : { kind: "re-run" };
+  }
+  return handoff.kind === "stand-down"
+    ? {
+        kind: "stand-down",
+        reason: `failed run ${latestRun.id} is not re-run: ${handoff.reason}`,
+      }
+    : handoff;
+}
+
 async function processDueAutomation(
   bb: SweepApi,
   db: Db,
   args: {
+    threads: AgentThreads;
     pluginDataDir: string;
     automation: AutomationRow;
     now: number;
     agentHostsAvailable: boolean;
-    serverUrl: string;
     resolveWorkingDirectory: ScriptWorkingDirectoryResolver;
+    scriptRuns: ScriptRunScope;
+    readDecision: ReadDecision;
   },
 ): Promise<void> {
   if (args.automation.nextRunAt === null) return;
@@ -79,7 +138,7 @@ async function processDueAutomation(
             timezone: trigger.timezone,
           });
   } catch (error) {
-    bb.log.error(
+    bb.logger.error(
       `Skipping due automation ${args.automation.id} with invalid stored configuration: ${errorMessage(error)}`,
     );
     return;
@@ -89,22 +148,34 @@ async function processDueAutomation(
     return;
   }
 
+  const handoff: RetryHandoff =
+    execution.mode === "agent"
+      ? await readFailedRunHandoff(bb, db, {
+          readDecision: args.readDecision,
+          automation: args.automation,
+          now: args.now,
+        })
+      : { kind: "re-run" };
+  if (handoff.kind === "wait") return;
   const claim = claimAutomationScheduledRun(db, {
     automationId: args.automation.id,
     expectedNextRunAt,
     newNextRunAt,
     now: args.now,
+    skipReason: handoff.kind === "stand-down" ? handoff.reason : null,
   });
   if (!claim.advanced) return;
   publishAutomationChange(bb, args.automation.projectId, [
     "automations-changed",
     "automation-runs-changed",
   ]);
+  if (claim.run.status === "skipped") return;
   const onFailure = buildScheduleFailureHandler(db, {
     run: claim.run,
   });
   if (execution.mode === "agent") {
     await executeAgentRun(bb, db, {
+      threads: args.threads,
       automation: args.automation,
       run: claim.run,
       execution,
@@ -117,10 +188,10 @@ async function processDueAutomation(
       run: claim.run,
       execution,
       onFailure,
-      serverUrl: args.serverUrl,
       resolveWorkingDirectory: args.resolveWorkingDirectory,
+      scriptRuns: args.scriptRuns,
     }).catch((error: unknown) => {
-      bb.log.error(
+      bb.logger.error(
         `Detached script automation ${args.automation.id} failed unexpectedly: ${errorMessage(error)}`,
       );
     });
@@ -128,16 +199,16 @@ async function processDueAutomation(
 }
 
 async function hasConnectedHost(
-  bb: Pick<BbPluginApi, "log"> & {
-    sdk: { hosts: { list(): Promise<unknown> } };
+  bb: Pick<AgentRunApi, "logger"> & {
+    hosts: { list(): Promise<unknown> };
   },
 ): Promise<boolean> {
   try {
     return hostListSchema
-      .parse(await bb.sdk.hosts.list())
+      .parse(await bb.hosts.list())
       .some((host) => host.status === "connected");
   } catch (error) {
-    bb.log.warn(
+    bb.logger.warn(
       `Failed to list hosts for automation sweep: ${errorMessage(error)}`,
     );
     return false;
@@ -148,9 +219,11 @@ export async function sweepDueAutomations(
   bb: SweepApi,
   db: Db,
   args: {
+    threads: AgentThreads;
     pluginDataDir: string;
-    serverUrl: string;
     serverHostId: string | null;
+    scriptRuns: ScriptRunScope;
+    readDecision: ReadDecision;
     now?: number;
   },
 ): Promise<void> {
@@ -159,40 +232,26 @@ export async function sweepDueAutomations(
   if (due.length === 0) return;
   const agentHostsAvailable = await hasConnectedHost(bb);
   const resolveWorkingDirectory = createScriptWorkingDirectoryResolver({
-    sdk: bb.sdk,
+    projects: bb.projects,
     pluginDataDir: args.pluginDataDir,
     serverHostId: args.serverHostId,
   });
   for (const automation of due) {
     try {
       await processDueAutomation(bb, db, {
+        threads: args.threads,
+        readDecision: args.readDecision,
         pluginDataDir: args.pluginDataDir,
         automation,
         now,
         agentHostsAvailable,
-        serverUrl: args.serverUrl,
         resolveWorkingDirectory,
+        scriptRuns: args.scriptRuns,
       });
     } catch (error) {
-      bb.log.error(
+      bb.logger.error(
         `Failed to process due automation ${automation.id}: ${errorMessage(error)}`,
       );
     }
   }
-}
-
-export function sleep(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    if (signal.aborted) {
-      resolve();
-      return;
-    }
-    const settle = () => {
-      clearTimeout(timeout);
-      signal.removeEventListener("abort", settle);
-      resolve();
-    };
-    const timeout = setTimeout(settle, ms);
-    signal.addEventListener("abort", settle, { once: true });
-  });
 }

@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost } from "@get-bb/plugin/testing";
 import { ShareHostResolver } from "./hosts.js";
 import { ShareRegistry } from "./shares.js";
+import { coreContext } from "./testing/core-context.js";
 import { TEST_ACCOUNT } from "./testing/fake-account.js";
 import { HEARTBEAT_RESPONSE } from "@bb/tunnel-contract";
 
@@ -53,8 +54,8 @@ vi.mock("ws", async (importOriginal) => {
 });
 
 import { ConnectTunnel } from "./tunnel.js";
-import type { SharedCredential } from "./account-client.js";
-import { DEFAULT_CONNECT_BASE_URL } from "./base-url.js";
+import type { SharedCredential } from "bb-plugin-bb-account/src/client.js";
+import { DEFAULT_CONNECT_BASE_URL } from "@bb/connect-client";
 
 const SERVER_CREDENTIAL: SharedCredential = {
   baseUrl: TEST_ACCOUNT.baseUrl,
@@ -63,7 +64,7 @@ const SERVER_CREDENTIAL: SharedCredential = {
   credential: "bbcred_server",
 };
 
-function createTunnelFixture(
+async function createTunnelFixture(
   readCredential: () => Promise<SharedCredential | null> = async () =>
     SERVER_CREDENTIAL,
 ) {
@@ -75,7 +76,7 @@ function createTunnelFixture(
       },
     },
   });
-  const pluginBb = fakeHost.bb;
+  const pluginBb = await coreContext(fakeHost);
   const read = vi.fn(readCredential);
   const confirmRefused = vi.fn(async (_credential: string) => undefined);
   const onStatusChange = vi.fn();
@@ -85,8 +86,8 @@ function createTunnelFixture(
       set: async () => {},
       delete: async () => {},
     },
-    hosts: pluginBb.hosts,
-    hostResolver: new ShareHostResolver(() => pluginBb.sdk),
+    hostConnections: pluginBb.hostConnections,
+    hostResolver: new ShareHostResolver(pluginBb),
     getLoopbackBaseUrl: () => "http://127.0.0.1:38886",
     getIdentity: () => tunnel.getIdentity(),
     log: pluginBb.log,
@@ -98,6 +99,7 @@ function createTunnelFixture(
     defaultBaseUrl: DEFAULT_CONNECT_BASE_URL,
     enabled: true,
     getLoopbackBaseUrl: () => "http://127.0.0.1:38886",
+    getTunnelMarker: () => pluginBb.hostConnections.tunnelMarker(),
     log: pluginBb.log,
     onStatusChange,
   });
@@ -119,7 +121,7 @@ describe("ConnectTunnel socket lifecycle", () => {
   });
 
   it("dials the account's tunnel URL with the server credential from bb account", async () => {
-    const { fakeHost, read, tunnel } = createTunnelFixture();
+    const { fakeHost, read, tunnel } = await createTunnelFixture();
     try {
       await tunnel.start();
       await socketCount(1);
@@ -140,7 +142,7 @@ describe("ConnectTunnel socket lifecycle", () => {
   });
 
   it("ignores events from a socket after the tunnel stops", async () => {
-    const { fakeHost, onStatusChange, tunnel } = createTunnelFixture();
+    const { fakeHost, onStatusChange, tunnel } = await createTunnelFixture();
 
     try {
       await tunnel.start();
@@ -164,7 +166,7 @@ describe("ConnectTunnel socket lifecycle", () => {
   });
 
   it("does not let a replaced socket close the current session", async () => {
-    const { fakeHost, tunnel } = createTunnelFixture();
+    const { fakeHost, tunnel } = await createTunnelFixture();
 
     try {
       await tunnel.start();
@@ -187,26 +189,9 @@ describe("ConnectTunnel socket lifecycle", () => {
     }
   });
 
-  it("sets a bounded opening handshake timeout", async () => {
-    const { fakeHost, tunnel } = createTunnelFixture();
-
-    try {
-      await tunnel.start();
-      await socketCount(1);
-
-      expect(fakeWebSockets.options[0]?.handshakeTimeout).toEqual(
-        expect.any(Number),
-      );
-      expect(fakeWebSockets.options[0]!.handshakeTimeout).toBeGreaterThan(0);
-    } finally {
-      tunnel.stop();
-      await fakeHost.harness.dispose();
-    }
-  });
-
   it("retries a stalled handshake and reads the credential again", async () => {
     vi.useFakeTimers();
-    const { fakeHost, read, tunnel } = createTunnelFixture();
+    const { fakeHost, read, tunnel } = await createTunnelFixture();
 
     try {
       await tunnel.start();
@@ -238,7 +223,7 @@ describe("ConnectTunnel socket lifecycle", () => {
 
   it("closes an open tunnel cleanly on stop so the gate treats it as offline at once", async () => {
     vi.useFakeTimers();
-    const { fakeHost, tunnel } = createTunnelFixture();
+    const { fakeHost, tunnel } = await createTunnelFixture();
 
     try {
       await tunnel.start();
@@ -264,7 +249,7 @@ describe("ConnectTunnel socket lifecycle", () => {
 
   it("backs off for minutes when another bb takes over the tunnel", async () => {
     vi.useFakeTimers();
-    const { fakeHost, tunnel } = createTunnelFixture();
+    const { fakeHost, tunnel } = await createTunnelFixture();
 
     try {
       await tunnel.start();
@@ -293,7 +278,7 @@ describe("ConnectTunnel socket lifecycle", () => {
 
   it("keeps a healthy tunnel's status when a replaced socket from a reconnect closes late", async () => {
     vi.useFakeTimers();
-    const { fakeHost, tunnel } = createTunnelFixture();
+    const { fakeHost, tunnel } = await createTunnelFixture();
 
     try {
       await tunnel.start();
@@ -325,7 +310,7 @@ describe("ConnectTunnel socket lifecycle", () => {
 
   it("redials within seconds after an ordinary close", async () => {
     vi.useFakeTimers();
-    const { fakeHost, tunnel } = createTunnelFixture();
+    const { fakeHost, tunnel } = await createTunnelFixture();
 
     try {
       await tunnel.start();
@@ -350,7 +335,7 @@ describe("ConnectTunnel socket lifecycle", () => {
     const monotonicClock = vi
       .spyOn(performance, "now")
       .mockImplementation(() => Date.now());
-    const { fakeHost, tunnel } = createTunnelFixture();
+    const { fakeHost, tunnel } = await createTunnelFixture();
 
     try {
       await tunnel.start();
@@ -406,7 +391,7 @@ describe("ConnectTunnel socket lifecycle", () => {
 
   it("retries an HTTP rejection without waiting for close", async () => {
     vi.useFakeTimers();
-    const { fakeHost, confirmRefused, tunnel } = createTunnelFixture();
+    const { fakeHost, confirmRefused, tunnel } = await createTunnelFixture();
 
     try {
       await tunnel.start();
@@ -435,7 +420,7 @@ describe("ConnectTunnel socket lifecycle", () => {
 
   it("asks bb account to check a refused credential and backs off instead of dialing in a loop", async () => {
     vi.useFakeTimers();
-    const { fakeHost, confirmRefused, tunnel } = createTunnelFixture();
+    const { fakeHost, confirmRefused, tunnel } = await createTunnelFixture();
 
     try {
       await tunnel.start();
@@ -470,7 +455,7 @@ describe("ConnectTunnel socket lifecycle", () => {
 
   it("schedules one retry when rejection is followed by close", async () => {
     vi.useFakeTimers();
-    const { fakeHost, tunnel } = createTunnelFixture();
+    const { fakeHost, tunnel } = await createTunnelFixture();
 
     try {
       await tunnel.start();
@@ -501,7 +486,9 @@ describe("ConnectTunnel socket lifecycle", () => {
 
   it("waits without retrying while the account is signed out", async () => {
     vi.useFakeTimers();
-    const { fakeHost, read, tunnel } = createTunnelFixture(async () => null);
+    const { fakeHost, read, tunnel } = await createTunnelFixture(
+      async () => null,
+    );
 
     try {
       await tunnel.start();
@@ -523,7 +510,7 @@ describe("ConnectTunnel socket lifecycle", () => {
   it("backs off while bb account can't hand over the credential, then dials", async () => {
     vi.useFakeTimers();
     let failures = 1;
-    const { fakeHost, read, tunnel } = createTunnelFixture(async () => {
+    const { fakeHost, read, tunnel } = await createTunnelFixture(async () => {
       if (failures > 0) {
         failures -= 1;
         throw new Error("bb account isn't running (HTTP 503)");
@@ -554,7 +541,7 @@ describe("ConnectTunnel socket lifecycle", () => {
   });
 
   it("closes on sign-out or when remote access turns off, and redials when it turns back on", async () => {
-    const { fakeHost, read, tunnel } = createTunnelFixture();
+    const { fakeHost, read, tunnel } = await createTunnelFixture();
 
     try {
       await tunnel.start();

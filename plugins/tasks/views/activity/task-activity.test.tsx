@@ -9,29 +9,30 @@ import {
 import {
   createFakePluginHost,
   makeThreadResponse,
-} from "@get-bb/plugin-sdk/testing";
+} from "@get-bb/plugin/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createComment, createStore } from "../../api/index.js";
+import { withServices } from "../../test-services.js";
 import type { Attachment, DisplayComment } from "../../shared/contract.js";
 import {
   activityFeedEntries,
-  AgentNotificationControl,
-  AttachmentTracks,
   agentNotificationTarget,
   CommentComposer,
 } from "./task-activity.js";
 
-const { rpcCall } = vi.hoisted(() => ({ rpcCall: vi.fn() }));
+const { createCommentCall } = vi.hoisted(() => ({
+  createCommentCall: vi.fn(),
+}));
 
 vi.mock("../../shell/data.js", () => ({
   useMentionItems: () => [],
   useTasksQuery: () => ({ data: [] }),
-  useTasksRpc: () => ({ call: rpcCall }),
+  useTasksUi: () => ({ createComment: createCommentCall }),
 }));
 
-vi.mock("@get-bb/plugin-sdk/app", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@get-bb/plugin-sdk/app")>()),
-  useBbNavigate: () => ({ toThread: vi.fn() }),
+vi.mock("@get-bb/plugin/app", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@get-bb/plugin/app")>()),
+  useService: () => ({ toThread: vi.fn() }),
 }));
 
 vi.mock("../../editor/tasks-editor.js", () => ({
@@ -55,7 +56,7 @@ vi.mock("../../editor/tasks-editor.js", () => ({
 
 afterEach(() => {
   cleanup();
-  rpcCall.mockReset();
+  createCommentCall.mockReset();
 });
 
 function comment(
@@ -77,55 +78,6 @@ function comment(
     provider: null,
   };
 }
-
-describe("AttachmentTracks", () => {
-  const attachment = (
-    id: string,
-    fileName: string,
-    isImage: boolean,
-  ): Attachment => ({
-    id,
-    taskId: "01HZZZZZZZZZZZZZZZZZZZZZT1",
-    commentId: "01HZZZZZZZZZZZZZZZZZZZZZC1",
-    fileName,
-    mime: isImage ? "image/png" : "text/plain",
-    sizeBytes: 1024,
-    isImage,
-    createdAt: "2026-07-15T00:00:00.000Z",
-  });
-
-  it("renders file cards before images regardless of input order", () => {
-    const screen = render(
-      <AttachmentTracks
-        attachments={[
-          attachment("01HZZZZZZZZZZZZZZZZZZZZ1I1", "shot-a.png", true),
-          attachment("01HZZZZZZZZZZZZZZZZZZZZ1F1", "notes.md", false),
-          attachment("01HZZZZZZZZZZZZZZZZZZZZ1I2", "shot-b.png", true),
-        ]}
-        onOpenImage={() => {}}
-      />,
-    );
-    const file = screen.getByText("notes.md");
-    const image = screen.getByAltText("shot-a.png");
-    expect(
-      file.compareDocumentPosition(image) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-  });
-
-  it("keeps each caption inside its own image figure", () => {
-    const screen = render(
-      <AttachmentTracks
-        attachments={[
-          attachment("01HZZZZZZZZZZZZZZZZZZZZ1I1", "shot.png", true),
-        ]}
-        onOpenImage={() => {}}
-      />,
-    );
-    const figure = screen.getByRole("figure");
-    expect(figure.contains(screen.getByAltText("shot.png"))).toBe(true);
-    expect(figure.contains(screen.getByText("shot.png"))).toBe(true);
-  });
-});
 
 describe("activity feed entries", () => {
   it("groups one task-wide attachment listing under the comments that own each file", () => {
@@ -186,99 +138,6 @@ describe("agent notification target", () => {
   });
 });
 
-describe("AgentNotificationControl", () => {
-  it("exposes an enabled, on-by-default switch named for the latest responder", () => {
-    const onCheckedChange = vi.fn();
-    render(
-      <AgentNotificationControl
-        target={{ kind: "ready", title: "Fix the login bug" }}
-        checked
-        onCheckedChange={onCheckedChange}
-      />,
-    );
-
-    const toggle = screen.getByRole("switch", {
-      name: "Notify Fix the login bug",
-    });
-    expect(toggle.getAttribute("aria-disabled")).toBe("false");
-    expect(toggle.getAttribute("aria-checked")).toBe("true");
-    fireEvent.click(toggle);
-    expect(onCheckedChange).toHaveBeenCalledWith(false);
-  });
-
-  it("reads as off and toggles on when the opt-in is unchecked", () => {
-    const onCheckedChange = vi.fn();
-    render(
-      <AgentNotificationControl
-        target={{ kind: "ready", title: "Fix the login bug" }}
-        checked={false}
-        onCheckedChange={onCheckedChange}
-      />,
-    );
-
-    const toggle = screen.getByRole("switch", {
-      name: "Notify Fix the login bug",
-    });
-    expect(toggle.getAttribute("aria-disabled")).toBe("false");
-    expect(toggle.getAttribute("aria-checked")).toBe("false");
-    fireEvent.click(toggle);
-    expect(onCheckedChange).toHaveBeenCalledWith(true);
-  });
-
-  it("names the full destination even for a long thread title", () => {
-    const title =
-      "Make all of the filters in the task list remembered across reloads";
-    render(
-      <AgentNotificationControl
-        target={{ kind: "ready", title }}
-        checked
-        onCheckedChange={vi.fn()}
-      />,
-    );
-
-    expect(
-      screen.getByRole("switch", { name: `Notify ${title}` }),
-    ).toBeTruthy();
-  });
-
-  it("never reads as on and cannot be toggled while unavailable", () => {
-    const onCheckedChange = vi.fn();
-    render(
-      <AgentNotificationControl
-        target={{ kind: "unavailable" }}
-        checked
-        onCheckedChange={onCheckedChange}
-      />,
-    );
-
-    const toggle = screen.getByRole("switch", {
-      name: "Latest responding agent can’t be notified",
-    });
-    expect(toggle.getAttribute("aria-disabled")).toBe("true");
-    expect(toggle.getAttribute("aria-checked")).toBe("false");
-    fireEvent.click(toggle);
-    expect(onCheckedChange).not.toHaveBeenCalled();
-  });
-
-  it("disables and explains the control when no agent has replied", () => {
-    const onCheckedChange = vi.fn();
-    render(
-      <AgentNotificationControl
-        target={{ kind: "none" }}
-        checked
-        onCheckedChange={onCheckedChange}
-      />,
-    );
-
-    const toggle = screen.getByRole("switch", {
-      name: "No prior agent reply to notify",
-    });
-    expect(toggle.getAttribute("aria-disabled")).toBe("true");
-    fireEvent.click(toggle);
-    expect(onCheckedChange).not.toHaveBeenCalled();
-  });
-});
-
 async function renderComposerWithTask(options?: {
   body?: string;
   holdSend?: boolean;
@@ -302,7 +161,8 @@ async function renderComposerWithTask(options?: {
       },
     },
   });
-  const store = createStore(bb);
+  const store = createStore(bb.storage.database());
+  const services = await withServices(bb);
   const project = store.tasks.createProject({
     name: "Composer",
     prefix: "CMP",
@@ -319,17 +179,14 @@ async function renderComposerWithTask(options?: {
     threadId: "thr_worker",
     body: "Ready for input",
   });
-  rpcCall.mockImplementation(async (method, input) => {
-    if (method !== "createComment") {
-      throw new Error(`Unexpected RPC method: ${String(method)}`);
-    }
+  createCommentCall.mockImplementation(async (input) => {
     const request = input as {
       taskId: string;
       body: string;
       notify: boolean;
     };
     return {
-      comment: await createComment(bb, store, {
+      comment: await createComment(services, store, {
         taskId: request.taskId,
         kind: "user",
         authorName: "You",
@@ -367,7 +224,7 @@ describe("CommentComposer", () => {
       fireEvent.click(submit);
       fireEvent.click(submit);
 
-      await waitFor(() => expect(rpcCall).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(createCommentCall).toHaveBeenCalledTimes(1));
       await waitFor(() =>
         expect(harness.sdk.callsTo("threads.send")).toHaveLength(1),
       );
@@ -401,7 +258,7 @@ describe("CommentComposer", () => {
       fireEvent.keyDown(body, { key: "Enter" });
       fireEvent.keyDown(body, { key: "Enter" });
 
-      await waitFor(() => expect(rpcCall).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(createCommentCall).toHaveBeenCalledTimes(1));
       expect(
         store.tasks
           .listComments(task.id)
@@ -420,7 +277,7 @@ describe("CommentComposer", () => {
       fireEvent.keyDown(screen.getByRole("textbox", { name: "Comment body" }), {
         key: "Enter",
       });
-      expect(rpcCall).not.toHaveBeenCalled();
+      expect(createCommentCall).not.toHaveBeenCalled();
       expect(
         (screen.getByRole("button", { name: "Comment" }) as HTMLButtonElement)
           .disabled,

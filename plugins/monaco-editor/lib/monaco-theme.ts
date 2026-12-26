@@ -1,15 +1,34 @@
 import type * as MonacoNs from "monaco-editor";
-import type { PluginCodeThemeData } from "@get-bb/plugin-sdk/app";
+import type { CodeThemeData } from "@get-bb/plugin/ui";
 
 const TOKEN_COLOR = /^#?([0-9A-Fa-f]{6})([0-9A-Fa-f]{2})?$/;
 const WORKBENCH_COLOR = /^#([0-9A-Fa-f]{3,4}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$/;
+const YAML_NUMBER_TOKENS = [
+  "number",
+  "number.float",
+  "number.octal",
+  "number.hex",
+  "number.infinity",
+  "number.nan",
+];
+const MONARCH_TEXTMATE_SCOPES: ReadonlyArray<[string, string]> = [
+  ["type.yaml", "entity.name.tag.yaml"],
+  ["keyword.yaml", "constant.language.boolean.yaml"],
+  ...YAML_NUMBER_TOKENS.map((token): [string, string] => [
+    `${token}.yaml`,
+    "constant.numeric.yaml",
+  ]),
+];
 
 export function monacoThemeName(name: string): string {
   const safe = name.replace(/[^a-zA-Z0-9-]/g, "-");
   return `bb-${safe}`;
 }
 
-function tokenColor(value: string | undefined): string | undefined {
+function tokenColor(
+  value: string | undefined,
+  background: string,
+): string | undefined {
   if (value === undefined) return undefined;
   const hex = value.startsWith("#") ? value.slice(1) : value;
   const expanded =
@@ -19,18 +38,36 @@ function tokenColor(value: string | undefined): string | undefined {
           .map((digit) => digit + digit)
           .join("")
       : hex;
-  return TOKEN_COLOR.test(expanded) ? expanded : undefined;
+  if (!TOKEN_COLOR.test(expanded)) return undefined;
+  if (expanded.length === 6) return expanded;
+  const alpha = Number.parseInt(expanded.slice(6), 16) / 255;
+  return [0, 2, 4]
+    .map((offset) => {
+      const foreground = Number.parseInt(
+        expanded.slice(offset, offset + 2),
+        16,
+      );
+      const behind = Number.parseInt(background.slice(offset, offset + 2), 16);
+      return Math.round(foreground * alpha + behind * (1 - alpha))
+        .toString(16)
+        .padStart(2, "0");
+    })
+    .join("");
 }
 
-function tokenRules(
-  theme: PluginCodeThemeData,
-): MonacoNs.editor.ITokenThemeRule[] {
+function tokenRules(theme: CodeThemeData): MonacoNs.editor.ITokenThemeRule[] {
   const rules: MonacoNs.editor.ITokenThemeRule[] = [];
-  const base = tokenColor(theme.fg);
+  const defaultBackground = theme.type === "light" ? "ffffff" : "1e1e1e";
+  const themeBackground =
+    tokenColor(theme.bg, defaultBackground) ?? defaultBackground;
+  const editorBackground =
+    tokenColor(workbenchColors(theme)["editor.background"], themeBackground) ??
+    themeBackground;
+  const base = tokenColor(theme.fg, editorBackground);
   if (base !== undefined) rules.push({ token: "", foreground: base });
   for (const rule of theme.tokenColors) {
-    const foreground = tokenColor(rule.settings.foreground);
-    const background = tokenColor(rule.settings.background);
+    const foreground = tokenColor(rule.settings.foreground, editorBackground);
+    const background = tokenColor(rule.settings.background, editorBackground);
     const fontStyle = fontStyleFor(rule.settings.fontStyle);
     if (
       foreground === undefined &&
@@ -56,7 +93,26 @@ function tokenRules(
       });
     }
   }
-  return rules;
+  const aliases = MONARCH_TEXTMATE_SCOPES.flatMap(([token, scope]) => {
+    const rule = mostSpecificRule(rules, scope);
+    return rule === undefined ? [] : [{ ...rule, token }];
+  });
+  return [...aliases, ...rules];
+}
+
+function mostSpecificRule(
+  rules: MonacoNs.editor.ITokenThemeRule[],
+  scope: string,
+): MonacoNs.editor.ITokenThemeRule | undefined {
+  let best: MonacoNs.editor.ITokenThemeRule | undefined;
+  for (const rule of rules) {
+    if (rule.token === "") continue;
+    if (rule.token !== scope && !scope.startsWith(`${rule.token}.`)) continue;
+    if (best === undefined || rule.token.length >= best.token.length) {
+      best = rule;
+    }
+  }
+  return best;
 }
 
 function fontStyleFor(value: string | undefined): string | undefined {
@@ -70,7 +126,7 @@ function fontStyleFor(value: string | undefined): string | undefined {
   return styles.join(" ");
 }
 
-function workbenchColors(theme: PluginCodeThemeData): Record<string, string> {
+function workbenchColors(theme: CodeThemeData): Record<string, string> {
   const colors: Record<string, string> = {};
   for (const [id, value] of Object.entries(theme.colors)) {
     if (typeof value === "string" && WORKBENCH_COLOR.test(value)) {
@@ -92,15 +148,13 @@ function workbenchColors(theme: PluginCodeThemeData): Record<string, string> {
   return colors;
 }
 
-export function editorBackground(
-  theme: PluginCodeThemeData | null,
-): string | null {
+export function editorBackground(theme: CodeThemeData | null): string | null {
   if (theme === null) return null;
   return workbenchColors(theme)["editor.background"] ?? null;
 }
 
 export function toMonacoTheme(
-  theme: PluginCodeThemeData,
+  theme: CodeThemeData,
 ): MonacoNs.editor.IStandaloneThemeData {
   return {
     base: theme.type === "light" ? "vs" : "vs-dark",
@@ -112,7 +166,7 @@ export function toMonacoTheme(
 
 export function defineMonacoTheme(
   monaco: typeof MonacoNs,
-  theme: PluginCodeThemeData,
+  theme: CodeThemeData,
 ): string {
   const name = monacoThemeName(theme.name);
   monaco.editor.defineTheme(name, toMonacoTheme(theme));
@@ -126,7 +180,7 @@ export interface AppliedMonacoTheme {
 
 export function applyCodeTheme(
   monaco: typeof MonacoNs,
-  state: { mode: "light" | "dark"; theme: PluginCodeThemeData | null },
+  state: { mode: "light" | "dark"; theme: CodeThemeData | null },
 ): AppliedMonacoTheme {
   if (state.theme === null) {
     const base = state.mode === "dark" ? "vs-dark" : "vs";

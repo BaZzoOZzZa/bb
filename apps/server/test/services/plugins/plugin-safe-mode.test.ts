@@ -3,9 +3,10 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createConnection, migrate, type DbConnection } from "@bb/db";
+import { setInstalledPluginEnabled, type DbConnection } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import type { Logger } from "@bb/logger";
-import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
+import { createAiServices } from "../../../src/services/ai/ai-services.js";
 import {
   createPluginService,
   type PluginService,
@@ -59,13 +60,19 @@ describe("plugin safe mode", () => {
   let workDir: string;
   let service: PluginService;
 
-  function createService(autoInstall = true): PluginService {
+  function createService(
+    autoInstall = true,
+    pluginId = "builtin-fixture",
+    rootDir = fixtureRoot,
+  ): PluginService {
     return createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: () => {},
       },
@@ -75,10 +82,10 @@ describe("plugin safe mode", () => {
       bundledPlugins: [
         {
           name: "fixture",
-          pluginId: "builtin-fixture",
+          pluginId,
           autoInstall,
           defaultEnabled: true,
-          rootDir: fixtureRoot,
+          rootDir,
         },
       ],
       loadTimeoutMs: 2000,
@@ -90,8 +97,7 @@ describe("plugin safe mode", () => {
   }
 
   beforeEach(async () => {
-    db = createConnection(":memory:");
-    migrate(db);
+    db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-plugin-safe-mode-"));
     service = createService();
     await service.start();
@@ -148,7 +154,7 @@ describe("plugin safe mode", () => {
     await service.setEnabled("alpha", false);
     await service.setSafeMode(true);
 
-    await expect(service.setEnabled("alpha", true)).resolves.toMatchObject({
+    expect((await service.setEnabled("alpha", true))?.plugin).toMatchObject({
       enabled: true,
       status: "disabled",
       statusDetail: "safe mode is on",
@@ -161,6 +167,31 @@ describe("plugin safe mode", () => {
 
     await service.setSafeMode(false);
     expect(entry("alpha")).toMatchObject({ status: "running" });
+  });
+
+  it("keeps a plugin that bb can't work without turned on", async () => {
+    await service.stop();
+    service = createService(
+      true,
+      "thread-list",
+      await writePathPlugin(workDir, "thread-list"),
+    );
+    await service.start();
+
+    await expect(service.setEnabled("thread-list", false)).resolves.toEqual({
+      ok: false,
+      error: expect.stringContaining("bb needs its thread list"),
+      plugin: expect.objectContaining({ enabled: true, status: "running" }),
+    });
+    expect(service.getApi("thread-list")).toBeDefined();
+
+    setInstalledPluginEnabled(db, "thread-list", false);
+    await expect(
+      service.setEnabled("thread-list", true),
+    ).resolves.toMatchObject({
+      ok: true,
+      plugin: { enabled: true, status: "running" },
+    });
   });
 
   it("reports plugins that fail to start when safe mode ends", async () => {
@@ -200,8 +231,7 @@ describe("plugin safe mode", () => {
   it("keeps an included plugin running when its row kept catalog provenance", async () => {
     await service.stop();
     db.$client.close();
-    db = createConnection(":memory:");
-    migrate(db);
+    db = createMigratedConnection();
     service = createService(false);
     await service.start();
     await service.installOfficialPlugin("fixture");

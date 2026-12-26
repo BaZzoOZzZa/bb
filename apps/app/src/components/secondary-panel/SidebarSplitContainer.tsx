@@ -61,9 +61,11 @@ import {
   type SidebarTabPlacement,
   type SidebarTabGroup,
 } from "./sidebarSplitLayout";
-import type { SecondaryPanelTabReorderRequest } from "./secondaryPanelTab";
+import {
+  PANEL_TAB_DRAG_DISTANCE_PX,
+  type SecondaryPanelTabReorderRequest,
+} from "./secondaryPanelTab";
 
-const PANE_DRAG_ENGAGE_DISTANCE_PX = 7;
 const PANE_EDGE_EPSILON = 1e-9;
 type SidebarSplitResizeCursor = "col-resize" | "row-resize";
 
@@ -107,6 +109,7 @@ interface SidebarSplitContainerProps {
   hasNewTabButton?: boolean;
   onTabNavigated?: (paneId: string, isNewTabButton: boolean) => void;
   isFullScreen: boolean;
+  isTabListReady: boolean;
   onActivateTab: (tabId: string) => void;
   onGlobalTabReorder: (request: SecondaryPanelTabReorderRequest) => void;
   onToggleFullScreen: () => void;
@@ -122,6 +125,7 @@ export function SidebarSplitContainer({
   hasNewTabButton = false,
   onTabNavigated,
   isFullScreen,
+  isTabListReady,
   onActivateTab,
   onGlobalTabReorder,
   onToggleFullScreen,
@@ -149,6 +153,9 @@ export function SidebarSplitContainer({
       isFullScreen ? restored.layout.focusedPaneId : null,
     );
   });
+  const [isRestorePending, setIsRestorePending] = useState(
+    () => !isTabListReady && initialStorageValue !== null,
+  );
   const stateRef = useRef(state);
   const lastPersistedValueRef = useRef({
     storageKey,
@@ -171,14 +178,33 @@ export function SidebarSplitContainer({
   }, [state]);
 
   useEffect(() => {
-    const previousExternalActiveTabId = previousActiveTabId.current;
-    const previousAvailableTabs = previousTabs.current;
+    const restoresSavedLayout = isRestorePending && isTabListReady;
+    const previousExternalActiveTabId = restoresSavedLayout
+      ? activeTabId
+      : previousActiveTabId.current;
+    const previousAvailableTabs = restoresSavedLayout
+      ? tabs
+      : previousTabs.current;
     const previousAvailable = previousAvailableTabs.map((tab) => tab.id);
     const shouldFollowExternalSelection =
       previousExternalActiveTabId !== activeTabId;
     previousActiveTabId.current = activeTabId;
     previousTabs.current = tabs;
-    const current = stateRef.current;
+    if (restoresSavedLayout) removedTabPlacements.current.clear();
+    const stored = restoresSavedLayout
+      ? parseSidebarSplitState(
+          initialStorageValue,
+          availableTabIds,
+          activeTabId,
+        )
+      : null;
+    const current =
+      stored === null
+        ? stateRef.current
+        : setSidebarPaneMaximized(
+            stored,
+            isFullScreen ? stored.layout.focusedPaneId : null,
+          );
     const availableTabIdSet = new Set(availableTabIds);
     for (const tab of previousAvailableTabs) {
       if (availableTabIdSet.has(tab.id)) continue;
@@ -224,11 +250,20 @@ export function SidebarSplitContainer({
       activePane === undefined
         ? reconciled
         : selectSidebarTab(reconciled, activePane.paneId, activeTabId);
-    if (next !== current) {
+    if (next !== stateRef.current) {
       stateRef.current = next;
       setState(next);
     }
-  }, [activeTabId, availableTabIds, tabs]);
+    if (restoresSavedLayout) setIsRestorePending(false);
+  }, [
+    activeTabId,
+    availableTabIds,
+    initialStorageValue,
+    isFullScreen,
+    isRestorePending,
+    isTabListReady,
+    tabs,
+  ]);
 
   useEffect(() => {
     withLocalStorage(
@@ -246,6 +281,7 @@ export function SidebarSplitContainer({
   }, [storageKey]);
 
   useEffect(() => {
+    if (isRestorePending) return;
     const persistedValue = isCanonicalSidebarSplitState(
       state,
       availableTabIds,
@@ -273,7 +309,14 @@ export function SidebarSplitContainer({
         error,
       );
     }
-  }, [activeTabId, availableTabIds, panelStateId, state, storageKey]);
+  }, [
+    activeTabId,
+    availableTabIds,
+    isRestorePending,
+    panelStateId,
+    state,
+    storageKey,
+  ]);
 
   const commitState = useCallback(
     (
@@ -313,9 +356,9 @@ export function SidebarSplitContainer({
   const selectTab = useCallback(
     (paneId: string, tabId: string) => {
       commitState((current) => selectSidebarTab(current, paneId, tabId));
-      if (tabId !== activeTabId) onActivateTab(tabId);
+      onActivateTab(tabId);
     },
-    [activeTabId, commitState, onActivateTab],
+    [commitState, onActivateTab],
   );
 
   const navigateTab = (direction: -1 | 1, origin: EventTarget | null) => {
@@ -373,7 +416,9 @@ export function SidebarSplitContainer({
     next?.scrollIntoView({ block: "nearest" });
     return true;
   };
-  useAppCommandHandler("panel.previousNewTabItem", () => navigateNewTabItem(-1));
+  useAppCommandHandler("panel.previousNewTabItem", () =>
+    navigateNewTabItem(-1),
+  );
   useAppCommandHandler("panel.nextNewTabItem", () => navigateNewTabItem(1));
 
   const focusPane = useCallback(
@@ -499,12 +544,9 @@ export function SidebarSplitContainer({
         shouldEngage: (x, y) => {
           const dx = x - startX;
           const dy = y - startY;
-          if (Math.hypot(dx, dy) <= PANE_DRAG_ENGAGE_DISTANCE_PX) return false;
+          if (Math.hypot(dx, dy) <= PANEL_TAB_DRAG_DISTANCE_PX) return false;
           return (
-            Math.abs(dy) > Math.abs(dx) ||
-            chromeRect === null ||
-            y < chromeRect.top ||
-            y > chromeRect.bottom
+            chromeRect === null || y < chromeRect.top || y > chromeRect.bottom
           );
         },
         decide: (targetPaneId, zone) => {
@@ -579,23 +621,26 @@ export function SidebarSplitContainer({
     if (group === null) return null;
     return (
       <div ref={containerRef} className="flex min-h-0 flex-1 flex-col">
-        {renderPane({
-          group,
-          isFocused: true,
-          isLeftEdge: true,
-          isMaximized: isFullScreen,
-          isTopRow: true,
-          onBeginTabDrag: (tabId, event) =>
-            beginTabDrag(firstPane.paneId, tabId, event),
-          onReorderTab: (request) => reorderTab(firstPane.paneId, request),
-          onFocusPane: () => focusPane(firstPane.paneId),
-          onRemoveSplit: undefined,
-          onMoveActiveTabToSide: moveActiveTabHandler(firstPane.paneId),
-          onSelectTab: (tabId) => selectTab(firstPane.paneId, tabId),
-          onToggleMaximize: onToggleFullScreen,
-          paneId: firstPane.paneId,
-          showOuterControls: true,
-        })}
+        <SidebarSplitSinglePane
+          renderPane={renderPane}
+          args={{
+            group,
+            isFocused: true,
+            isLeftEdge: true,
+            isMaximized: isFullScreen,
+            isTopRow: true,
+            onBeginTabDrag: (tabId, event) =>
+              beginTabDrag(firstPane.paneId, tabId, event),
+            onReorderTab: (request) => reorderTab(firstPane.paneId, request),
+            onFocusPane: () => focusPane(firstPane.paneId),
+            onRemoveSplit: undefined,
+            onMoveActiveTabToSide: moveActiveTabHandler(firstPane.paneId),
+            onSelectTab: (tabId) => selectTab(firstPane.paneId, tabId),
+            onToggleMaximize: onToggleFullScreen,
+            paneId: firstPane.paneId,
+            showOuterControls: true,
+          }}
+        />
       </div>
     );
   }
@@ -738,6 +783,18 @@ interface SidebarSplitLeafProps {
   rect: { h: number; w: number; x: number; y: number };
   renderPane: (args: SidebarSplitPaneRenderArgs) => ReactNode;
   state: SidebarSplitState;
+}
+
+interface SidebarSplitSinglePaneProps {
+  args: SidebarSplitPaneRenderArgs;
+  renderPane: (args: SidebarSplitPaneRenderArgs) => ReactNode;
+}
+
+function SidebarSplitSinglePane({
+  args,
+  renderPane,
+}: SidebarSplitSinglePaneProps) {
+  return renderPane(args);
 }
 
 function SidebarSplitLeaf(props: SidebarSplitLeafProps) {

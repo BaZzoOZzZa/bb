@@ -1,15 +1,10 @@
 import {
+  mutationOptions,
   type QueryClient,
   useMutation,
   useQueryClient,
 } from "@tanstack/react-query";
-import {
-  type AppKeybindingOverrides,
-  type AppSettings,
-  type AppThemeSelection,
-  type ExperimentUpdates,
-} from "@bb/domain";
-import type { SystemInstallCliSkillsRequest } from "@bb/server-contract";
+import { type AppSettings } from "@bb/domain";
 import { sdk } from "@/lib/sdk";
 import {
   invalidateGeneralSettingsDependencies,
@@ -18,65 +13,25 @@ import {
   resetModelCatalogsAfterStreamerModeChange,
 } from "../cache-owners/system-cache-effects";
 import {
-  beginExperimentsCacheTransaction,
   beginGeneralSettingsCacheTransaction,
-  beginKeyboardSettingsCacheTransaction,
   readCachedGeneralSettings,
-  rollbackExperimentsCacheTransaction,
   rollbackGeneralSettingsCacheTransaction,
-  rollbackKeyboardSettingsCacheTransaction,
 } from "../cache-owners/system-config-cache-owner";
 
-const optimisticSettingsMutationKey = ["system", "settings"] as const;
+export const optimisticSettingsMutationKey = ["system", "settings"] as const;
 const generalSettingsMutationKey = [
   ...optimisticSettingsMutationKey,
   "general",
 ] as const;
-const experimentsMutationKey = [
-  ...optimisticSettingsMutationKey,
-  "experiments",
-] as const;
 
-function isLastPendingSettingsWrite(queryClient: QueryClient): boolean {
+export function isLastPendingSettingsWrite(queryClient: QueryClient): boolean {
   return (
     queryClient.isMutating({ mutationKey: optimisticSettingsMutationKey }) === 1
   );
 }
 
-export function useUpdateExperiments() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
-    mutationKey: experimentsMutationKey,
-    meta: {
-      errorMessage: "Failed to update experiments.",
-    },
-    mutationFn: (updates: ExperimentUpdates) =>
-      sdk.system.updateExperiments(updates),
-    onMutate: (updates) =>
-      beginExperimentsCacheTransaction({ queryClient, updates }),
-    onError: (_error, updates, transaction) => {
-      rollbackExperimentsCacheTransaction({
-        queryClient,
-        transaction,
-        updates,
-      });
-      if (isLastPendingSettingsWrite(queryClient)) {
-        invalidateSystemConfig({ queryClient });
-      }
-    },
-    onSuccess: () => {
-      if (isLastPendingSettingsWrite(queryClient)) {
-        invalidateSystemConfig({ queryClient });
-      }
-    },
-  });
-}
-
-export function useUpdateGeneralSettings() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
+export function generalSettingsMutationOptions(queryClient: QueryClient) {
+  return mutationOptions({
     mutationKey: generalSettingsMutationKey,
     scope: { id: generalSettingsMutationKey.join(":") },
     meta: {
@@ -128,49 +83,7 @@ export function useUpdateGeneralSettings() {
   });
 }
 
-export function useUpdateKeyboardSettings() {
+export function useUpdateGeneralSettings() {
   const queryClient = useQueryClient();
-
-  return useMutation({
-    meta: {
-      errorMessage: "Failed to update keyboard shortcuts.",
-    },
-    mutationFn: (overrides: AppKeybindingOverrides) =>
-      sdk.system.updateKeyboardSettings(overrides),
-    onMutate: (overrides) =>
-      beginKeyboardSettingsCacheTransaction({ overrides, queryClient }),
-    onError: (_error, _overrides, context) => {
-      rollbackKeyboardSettingsCacheTransaction({
-        queryClient,
-        transaction: context,
-      });
-    },
-    onSuccess: () => {
-      invalidateSystemConfig({ queryClient });
-    },
-  });
-}
-
-export function useInstallCliSkills() {
-  return useMutation({
-    meta: {
-      errorMessage: "Failed to install the bb CLI skills.",
-    },
-    mutationFn: (args: SystemInstallCliSkillsRequest) =>
-      sdk.system.installCliSkills(args),
-  });
-}
-
-export function useUpdateAppearance() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
-    meta: {
-      errorMessage: "Failed to update appearance.",
-    },
-    mutationFn: (selection: AppThemeSelection) => sdk.theme.set(selection),
-    onSuccess: () => {
-      invalidateSystemConfig({ queryClient });
-    },
-  });
+  return useMutation(generalSettingsMutationOptions(queryClient));
 }

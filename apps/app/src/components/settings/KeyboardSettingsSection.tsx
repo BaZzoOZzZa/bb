@@ -25,6 +25,7 @@ import { APP_COMMAND_GROUPS } from "@/lib/app-command-metadata";
 import {
   areAppShortcutsEqual,
   appShortcutFromInput,
+  allowsBareKeyShortcut,
   canAssignAppShortcut,
   getCommandShortcut,
   getShortcutConflicts,
@@ -37,10 +38,8 @@ import {
   presentAppShortcut,
   appShortcutMatchesQuery,
 } from "@/lib/app-keybindings";
-import {
-  useUpdateGeneralSettings,
-  useUpdateKeyboardSettings,
-} from "@/hooks/mutations/settings-mutations";
+import { useUpdateGeneralSettings } from "@/hooks/mutations/settings-mutations";
+import { useUpdateKeyboardSettings } from "@/hooks/mutations/settings-page-mutations";
 import { pluginCommandId } from "@bb/domain";
 import { usePluginCommandBindings } from "@/hooks/usePluginCommandBindings";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
@@ -48,9 +47,11 @@ import {
   SettingsBadge,
   SettingsSection,
   SettingsWithControl,
-} from "@/components/ui/settings-section";
-import { AppCommandShortcutPill } from "@/components/commands/AppCommandShortcutHint";
+} from "@bb/shared-ui/settings-section";
+import { ShortcutPill } from "@bb/shared-ui/shortcut-pill";
+import { PageHeaderActions } from "@/components/layout/page-header-actions";
 import { getBbDesktopInfo } from "@/lib/bb-desktop";
+import { isNonImeKey } from "@bb/shared-ui/lib/ime-keyboard";
 
 const EMPTY_OVERRIDES: AppKeybindingOverrides = [];
 const SETTINGS_SHORTCUT_PILL_CLASS =
@@ -71,6 +72,7 @@ function areNullableAppShortcutsEqual(
 }
 
 interface ShortcutRecorderProps {
+  allowsBareKey: boolean;
   label: string;
   command: KeyboardCommandId;
   disabled: boolean;
@@ -82,6 +84,7 @@ interface ShortcutRecorderProps {
 
 const ShortcutRecorder = memo(
   function ShortcutRecorder({
+    allowsBareKey,
     label,
     command,
     disabled,
@@ -100,7 +103,7 @@ const ShortcutRecorder = memo(
       if (!recording) return;
       event.preventDefault();
       event.stopPropagation();
-      if (event.key === "Escape") {
+      if (isNonImeKey(event, "Escape")) {
         setError(null);
         onRecordingChange(null);
         return;
@@ -110,7 +113,7 @@ const ShortcutRecorder = memo(
         setError("Press a non-modifier key.");
         return;
       }
-      if (!canAssignAppShortcut(command, next)) {
+      if (!canAssignAppShortcut(next, allowsBareKey)) {
         setError("Use Command, Control, or Alt with a key.");
         return;
       }
@@ -152,7 +155,7 @@ const ShortcutRecorder = memo(
           ) : shortcutPresentation === null ? (
             "Unassigned"
           ) : (
-            <AppCommandShortcutPill
+            <ShortcutPill
               className={SETTINGS_SHORTCUT_PILL_CLASS}
               shortcut={shortcutPresentation}
             />
@@ -168,6 +171,7 @@ const ShortcutRecorder = memo(
   },
   function areShortcutRecorderPropsEqual(left, right) {
     return (
+      left.allowsBareKey === right.allowsBareKey &&
       left.label === right.label &&
       left.command === right.command &&
       left.disabled === right.disabled &&
@@ -190,6 +194,7 @@ interface KeyboardCommandRowProps {
 }
 
 interface KeyboardCommandRowModel {
+  allowsBareKey: boolean;
   availableOnClient: boolean;
   command: KeyboardCommandId;
   conflicts: readonly string[];
@@ -270,6 +275,7 @@ function buildKeyboardCommandRowModel({
     : [];
 
   return {
+    allowsBareKey: allowsBareKeyShortcut(defaults, command),
     availableOnClient,
     command,
     conflicts: conflicts.map((id) => labels.get(id) ?? id),
@@ -303,6 +309,7 @@ function areKeyboardCommandRowModelsEqual(
     left.label === right.label &&
     left.description === right.description &&
     areCommandListsEqual(left.defaultConflicts, right.defaultConflicts) &&
+    left.allowsBareKey === right.allowsBareKey &&
     left.availableOnClient === right.availableOnClient &&
     left.customized === right.customized &&
     left.desktopOnly === right.desktopOnly &&
@@ -380,7 +387,7 @@ const KeyboardCommandRow = memo(
                 {splitDefaults === null ? "Default:" : "Defaults:"}
               </span>
               {sharedDefaultShortcut !== null ? (
-                <AppCommandShortcutPill
+                <ShortcutPill
                   ariaHidden={false}
                   className={SETTINGS_DEFAULT_SHORTCUT_CLASS}
                   shortcut={presentAppShortcut(sharedDefaultShortcut, platform)}
@@ -394,7 +401,7 @@ const KeyboardCommandRow = memo(
                     <span className="inline-flex items-center bg-muted/40 px-1.5 text-2xs leading-none text-subtle-foreground">
                       {entry.label}
                     </span>
-                    <AppCommandShortcutPill
+                    <ShortcutPill
                       ariaHidden={false}
                       className={SETTINGS_SEGMENTED_DEFAULT_SHORTCUT_CLASS}
                       shortcut={presentAppShortcut(entry.shortcut, platform)}
@@ -419,6 +426,7 @@ const KeyboardCommandRow = memo(
         </div>
         <div className="flex shrink-0 items-start justify-end gap-1">
           <ShortcutRecorder
+            allowsBareKey={model.allowsBareKey}
             label={metadata.label}
             command={command}
             disabled={!availableOnClient}
@@ -524,7 +532,8 @@ export function KeyboardSettingsSection() {
   const [recordingCommand, setRecordingCommand] =
     useState<KeyboardCommandId | null>(null);
   const [search, setSearch] = useState("");
-  const pendingCommandRef = useRef<KeyboardCommandId | null>(null);
+  const [lastAppliedCommand, setLastAppliedCommand] =
+    useState<KeyboardCommandId | null>(null);
 
   const commandRowModels = useMemo(
     () =>
@@ -623,7 +632,7 @@ export function KeyboardSettingsSection() {
       previous: AppKeybindingOverrides,
       sourceKey: string,
     ) => {
-      pendingCommandRef.current = pending;
+      setLastAppliedCommand(pending);
       setDraft({ sourceKey, value: next });
       mutateKeyboardSettings(next, {
         onError: () => setDraft({ sourceKey, value: previous }),
@@ -700,9 +709,7 @@ export function KeyboardSettingsSection() {
     [applyOverrides],
   );
 
-  const pendingCommand = isKeyboardSettingsPending
-    ? pendingCommandRef.current
-    : null;
+  const pendingCommand = isKeyboardSettingsPending ? lastAppliedCommand : null;
   const disabled = systemConfig.data === undefined || isKeyboardSettingsPending;
   const customizedCommands = [...commandRowModels.values()].filter(
     (row) => row.availableOnClient && row.customized,
@@ -710,9 +717,8 @@ export function KeyboardSettingsSection() {
   const hasOverrides = customizedCommands.length > 0;
 
   return (
-    <SettingsSection
-      actionPlacement="inline"
-      action={
+    <SettingsSection>
+      <PageHeaderActions>
         <Button
           disabled={disabled || !hasOverrides}
           onClick={() =>
@@ -733,10 +739,7 @@ export function KeyboardSettingsSection() {
         >
           Reset all
         </Button>
-      }
-      description="Click a shortcut, then press its new keys. Changes sync to every bb window."
-      title="Keyboard shortcuts"
-    >
+      </PageHeaderActions>
       <div className="space-y-5">
         <SettingsWithControl
           description="Show shortcut badges after holding Command or Control."

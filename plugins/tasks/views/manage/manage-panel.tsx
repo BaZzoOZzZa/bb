@@ -2,12 +2,13 @@ import { useMemo, useState } from "react";
 import type { Folder, Label, Preset } from "../../shared/contract.js";
 import { errorMessage } from "../../shared/errors.js";
 import {
-  listAllTasks,
+  selectLabels,
+  selectMachines,
   useFolders,
   usePresets,
   useProjects,
   useTasksQuery,
-  useTasksRpc,
+  useTasksUi,
 } from "../../shell/data.js";
 import {
   Select,
@@ -22,7 +23,10 @@ import { Input } from "@/components/ui/input";
 import { Icon } from "@/components/ui/icon";
 import { HOVER_REVEAL_NO_HOVER_VISIBLE_CLASS } from "@/components/ui/hover-reveal";
 import { cn } from "@/lib/utils";
-import { ConfirmDialog } from "../../components/confirm-dialog.js";
+import {
+  ConfirmDeleteDialog,
+  ConfirmDeleteDialogContent,
+} from "@/components/ui/confirm-delete-dialog";
 import {
   PERMISSION_LABELS,
   PresetDialog,
@@ -31,6 +35,7 @@ import {
   type PresetDraft,
 } from "./preset-dialog.js";
 import { ColorSwatchPicker, DEFAULT_COLOR } from "./shared.js";
+import { isNonImeKey } from "@/lib/ime-keyboard";
 
 function useActionError() {
   const [error, setError] = useState<string | null>(null);
@@ -75,7 +80,7 @@ function LabelEditorRow({
         placeholder="Label name"
         onChange={(event) => setName(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key === "Enter" && name.trim() !== "") {
+          if (isNonImeKey(event, "Enter") && name.trim() !== "") {
             event.preventDefault();
             submit();
           }
@@ -102,7 +107,7 @@ function LabelEditorRow({
 }
 
 function LabelsSection() {
-  const rpc = useTasksRpc();
+  const api = useTasksUi();
   const projects = useProjects();
   const projectList = projects.data ?? [];
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(
@@ -110,12 +115,11 @@ function LabelsSection() {
   );
   const projectId = selectedProjectId ?? projectList[0]?.id ?? null;
   const labels = useTasksQuery(
-    async (rpc) =>
-      projectId
-        ? (await rpc.call("listLabels", { projectId })).labels
-        : ([] as Label[]),
-    ["projects:changed"],
-    [projectId],
+    (api) =>
+      projectId !== null
+        ? api.listLabels({ projectId: projectId ?? "" })
+        : undefined,
+    selectLabels,
   );
   const [editingId, setEditingId] = useState<string | null>(null);
   const { error, run } = useActionError();
@@ -126,7 +130,9 @@ function LabelsSection() {
 
   const askDelete = (label: Label) =>
     run(async () => {
-      const tasks = await listAllTasks(rpc, { labelIds: [label.id] });
+      const { tasks } = await api.listAllTasks({
+        labelIds: [label.id],
+      });
       setConfirmDelete({ label, usedBy: tasks.length });
     });
 
@@ -176,7 +182,7 @@ function LabelsSection() {
                 onCancel={() => setEditingId(null)}
                 onSubmit={(name, color) =>
                   run(async () => {
-                    await rpc.call("updateLabel", {
+                    await api.updateLabel({
                       labelId: label.id,
                       name,
                       color,
@@ -234,7 +240,7 @@ function LabelsSection() {
         onSubmit={(name, color) =>
           run(async () => {
             if (!projectId) return;
-            await rpc.call("createLabel", { projectId, name, color });
+            await api.createLabel({ projectId, name, color });
           })
         }
       />
@@ -243,38 +249,42 @@ function LabelsSection() {
           {error}
         </p>
       ) : null}
-      <ConfirmDialog
+      <ConfirmDeleteDialog
+        className="max-w-sm"
         open={confirmDelete !== null}
         onOpenChange={(open) => {
           if (!open) setConfirmDelete(null);
         }}
-        title={`Delete label “${confirmDelete?.label.name ?? ""}”?`}
-        description={
-          confirmDelete && confirmDelete.usedBy > 0
-            ? `Used by ${confirmDelete.usedBy} task${confirmDelete.usedBy > 1 ? "s" : ""} — removing it detaches them.`
-            : "This label isn't used by any tasks."
-        }
-        confirmLabel="Delete label"
-        onConfirm={() => {
-          const target = confirmDelete;
-          if (target) {
-            void run(() =>
-              rpc.call("deleteLabel", { labelId: target.label.id }),
-            );
-          }
-        }}
-      />
+      >
+        {confirmDelete ? (
+          <ConfirmDeleteDialogContent
+            title={`Delete label “${confirmDelete.label.name}”?`}
+            description={
+              confirmDelete.usedBy > 0
+                ? `Used by ${confirmDelete.usedBy} task${confirmDelete.usedBy > 1 ? "s" : ""} — removing it detaches them.`
+                : "This label isn't used by any tasks."
+            }
+            confirmLabel="Delete label"
+            pending={false}
+            size="sm"
+            onCancel={() => setConfirmDelete(null)}
+            onConfirm={() => {
+              setConfirmDelete(null);
+              void run(() =>
+                api.deleteLabel({ labelId: confirmDelete.label.id }),
+              );
+            }}
+          />
+        ) : null}
+      </ConfirmDeleteDialog>
     </div>
   );
 }
 
 function PresetsSection() {
-  const rpc = useTasksRpc();
+  const api = useTasksUi();
   const presets = usePresets();
-  const machines = useTasksQuery(
-    async (rpc) => (await rpc.call("listMachines", {})).machines,
-    [],
-  );
+  const machines = useTasksQuery((api) => api.listMachines({}), selectMachines);
   const [dialog, setDialog] = useState<{
     key: number;
     editing: Preset | null;
@@ -282,8 +292,7 @@ function PresetsSection() {
   const [error, setError] = useState<string | null>(null);
 
   const save = async (editing: Preset | null, draft: PresetDraft) => {
-    await savePresetDraft(rpc, editing, draft);
-    presets.refresh();
+    await savePresetDraft(api, editing, draft);
   };
 
   return (
@@ -377,9 +386,8 @@ function PresetsSection() {
                       aria-label={`Delete preset ${preset.name}`}
                       onClick={() => {
                         setError(null);
-                        rpc
-                          .call("deletePreset", { presetId: preset.id })
-                          .then(() => presets.refresh())
+                        api
+                          .deletePreset({ presetId: preset.id })
                           .catch((deleteError: unknown) =>
                             setError(errorMessage(deleteError)),
                           );
@@ -456,11 +464,11 @@ function FolderRow({
             value={draftName}
             onChange={(event) => setDraftName(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && draftName.trim() !== "") {
+              if (isNonImeKey(event, "Enter") && draftName.trim() !== "") {
                 event.preventDefault();
                 rename();
               }
-              if (event.key === "Escape") setRenaming(false);
+              if (isNonImeKey(event, "Escape")) setRenaming(false);
             }}
             className="h-7 w-44 text-xs"
           />
@@ -534,7 +542,7 @@ function FolderRow({
 }
 
 function FoldersSection() {
-  const rpc = useTasksRpc();
+  const api = useTasksUi();
   const folders = useFolders();
   const projects = useProjects();
   const { error, setError, run } = useActionError();
@@ -592,13 +600,11 @@ function FoldersSection() {
               folder={folder}
               rootFolders={rootFolders}
               onRename={(name) =>
-                run(() =>
-                  rpc.call("renameFolder", { folderId: folder.id, name }),
-                )
+                run(() => api.renameFolder({ folderId: folder.id, name }))
               }
               onMove={(parentFolderId) =>
                 run(() =>
-                  rpc.call("moveFolder", {
+                  api.moveFolder({
                     folderId: folder.id,
                     parentFolderId,
                   }),
@@ -617,31 +623,40 @@ function FoldersSection() {
           {error}
         </p>
       ) : null}
-      <ConfirmDialog
+      <ConfirmDeleteDialog
+        className="max-w-sm"
         open={confirmDelete !== null}
         onOpenChange={(open) => {
           if (!open) setConfirmDelete(null);
         }}
-        title={`Delete folder “${confirmDelete?.name ?? ""}”?`}
-        description={confirmDelete ? describeDeleteImpact(confirmDelete) : ""}
-        confirmLabel="Delete folder"
-        confirmDisabled={!impactReady}
-        onConfirm={() => {
-          const target = confirmDelete;
-          if (target) {
-            void run(async () => {
-              const result = await rpc.call("deleteFolder", {
-                folderId: target.id,
+      >
+        {confirmDelete ? (
+          <ConfirmDeleteDialogContent
+            title={`Delete folder “${confirmDelete.name}”?`}
+            description={describeDeleteImpact(confirmDelete)}
+            confirmLabel="Delete folder"
+            pending={false}
+            confirmDisabled={!impactReady}
+            size="sm"
+            onCancel={() => setConfirmDelete(null)}
+            onConfirm={() => {
+              setConfirmDelete(null);
+              void run(async () => {
+                const result = await api.deleteFolder({
+                  folderId: confirmDelete.id,
+                });
+                if (!result.deleted) {
+                  folders.refresh();
+                  projects.refresh();
+                  throw new Error(
+                    `Folder “${confirmDelete.name}” was already deleted.`,
+                  );
+                }
               });
-              if (!result.deleted) {
-                folders.refresh();
-                projects.refresh();
-                throw new Error(`Folder “${target.name}” was already deleted.`);
-              }
-            });
-          }
-        }}
-      />
+            }}
+          />
+        ) : null}
+      </ConfirmDeleteDialog>
     </div>
   );
 }

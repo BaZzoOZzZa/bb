@@ -1,5 +1,9 @@
 import { atom } from "jotai";
-import { defaultAppSettings, defaultAppTheme } from "@bb/domain";
+import {
+  defaultAppSettings,
+  defaultAppTheme,
+  defaultExperiments,
+} from "@bb/domain";
 import type { WorkspaceOpenTarget } from "@bb/host-daemon-contract";
 import type { HostDaemonStatusSnapshot } from "./api-host-daemon";
 import type { SystemConfigResponse } from "@bb/server-contract";
@@ -14,29 +18,37 @@ import {
   resolveLocalHostDaemonProbePorts,
   type LocalHostDaemonAccessState,
 } from "./local-host-daemon-access";
+import { setStreamTraceEnabled } from "./stream-trace";
 import { wsManager } from "./ws";
 
 const unavailableSystemConfig: SystemConfigResponse = {
+  serverId: "",
+  routes: [],
   serverAccess: {
     providers: [],
-    defaultProviderId: "direct",
     effectiveUrl: null,
     urlSource: null,
+    localNetwork: {
+      bindHost: "127.0.0.1",
+      addresses: [],
+      listenerError: null,
+    },
   },
   generalSettings: defaultAppSettings,
   keybindings: [],
   defaultKeybindings: [],
   keybindingOverrides: [],
   performanceDiagnosticsAvailable: false,
-  experiments: {
-    changelogPreview: false,
-    serverMove: false,
-    performanceDiagnostics: false,
-  },
+  experiments: defaultExperiments,
+  requireSignIn: false,
   appearance: defaultAppTheme,
   customThemes: [],
   pluginThemes: [],
-  featureFlags: { placeholder: false, timelineWindowEventBudget: 1_500 },
+  featureFlags: {
+    placeholder: false,
+    initiatorTelemetry: true,
+    timelineWindowEventBudget: 1_500,
+  },
   hostDaemonPort: null,
   localHelperPorts: [],
   serverUrl: "",
@@ -82,6 +94,10 @@ async function loadSystemConfig(): Promise<SystemConfigResponse> {
   try {
     const config = await appQueryClient.fetchQuery(systemConfigQueryOptions());
     markSystemConfigLoadSucceeded();
+    setStreamTraceEnabled(
+      config.performanceDiagnosticsAvailable &&
+        config.experiments.performanceDiagnostics,
+    );
     return config;
   } catch {
     markSystemConfigLoadFailed();

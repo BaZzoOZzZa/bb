@@ -1,21 +1,27 @@
+import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import {
   encodeClientTurnRequestIdNumber,
+  THREAD_PROVIDER_COMMANDS_STATE_KIND,
+  THREAD_SESSION_OPTIONS_STATE_KIND,
+  THREAD_SESSION_OPTION_SELECTIONS_STATE_KIND,
   threadScope,
   turnScope,
 } from "@bb/domain";
 import type { ClientTurnRequestId, Thread } from "@bb/domain";
 import {
-  createConnection,
   createProject,
   createThread,
+  getLatestThreadSequence,
   insertEvents,
-  migrate,
   noopNotifier,
   upsertHost,
+  getOwnerUserId,
 } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import type { DbConnection } from "@bb/db";
 import { buildThreadTimelineWithProfile } from "../../../src/services/threads/timeline.js";
+import { readThreadHeadState } from "../../../src/services/threads/thread-head-state.js";
 
 const providerThreadId = "provider-root";
 const execution = {
@@ -30,8 +36,7 @@ const requestId = (value: number): ClientTurnRequestId =>
   encodeClientTurnRequestIdNumber({ value });
 
 function setup(): { db: DbConnection; thread: Thread } {
-  const db = createConnection(":memory:");
-  migrate(db);
+  const db = createMigratedConnection();
   const host = upsertHost(db, noopNotifier, {
     name: "test-host",
   });
@@ -40,6 +45,7 @@ function setup(): { db: DbConnection; thread: Thread } {
     source: { type: "local_path", hostId: host.id, path: "/tmp/test" },
   });
   const thread = createThread(db, noopNotifier, {
+    createdByUserId: getOwnerUserId(db),
     projectId: project.id,
     providerId: "claude-code",
     status: "active",
@@ -187,6 +193,7 @@ function seedThreadWithEarlyHeadState(
               status: "pending",
               taskStatus: "running",
               skipTranscript: false,
+              foreground: false,
               workflowName: "fixture-mini",
               usage: { totalTokens: 100, toolUses: 2, durationMs: 1500 },
             },
@@ -217,9 +224,14 @@ function seedThreadWithEarlyHeadState(
   insertEvents(db, noopNotifier, events);
 }
 
+const CODEX_GOAL_KIND = "provider-codex/goal";
+
 const baseOptions = {
+  extensionStateKinds: [CODEX_GOAL_KIND],
   includeClearedContextHistory: false,
   includeDiagnosticOperations: false,
+  compactionOfferEnabled: false,
+  summarizeShellCommands: true,
   includeNestedRows: true,
   maxInlineOutputChars: null,
   maxSeq: 0,
@@ -253,8 +265,8 @@ describe("timeline head state under a budgeted window", () => {
       "Shipping the thing",
     );
 
-    expect(unbudgeted.goal).not.toBeNull();
-    expect(budgeted.goal).toEqual(unbudgeted.goal);
+    expect(unbudgeted.extensionStates[CODEX_GOAL_KIND]).toBeDefined();
+    expect(budgeted.extensionStates).toEqual(unbudgeted.extensionStates);
 
     expect(unbudgeted.activeWorkflows).toHaveLength(1);
     expect(budgeted.activeWorkflows).toHaveLength(1);
@@ -272,7 +284,9 @@ describe("timeline head state under a budgeted window", () => {
     expect(
       latest.response.pendingTodos?.items.map((item) => item.text),
     ).toEqual(["Shipping the thing", "Write the docs"]);
-    expect(latest.response.goal?.objective).toBe("Land the timeline fix");
+    expect(latest.response.extensionStates[CODEX_GOAL_KIND]).toMatchObject({
+      objective: "Land the timeline fix",
+    });
     expect(latest.response.rows.some((row) => row.sourceSeqStart < 390)).toBe(
       false,
     );
@@ -320,7 +334,7 @@ describe("timeline head state under a budgeted window", () => {
       after.timelinePage.olderRowUpdates?.map((row) => row.sourceSeqEnd),
     ).toContain(before.maxSeq + 1);
     expect(after.pendingTodos).toEqual(before.pendingTodos);
-    expect(after.goal).toEqual(before.goal);
+    expect(after.extensionStates).toEqual(before.extensionStates);
     db.$client.close();
   });
 
@@ -355,7 +369,247 @@ describe("timeline head state under a budgeted window", () => {
       eventBudget: 100,
     }).response;
     expect(budgeted.pendingTodos).toBeNull();
-    expect(budgeted.goal).toBeNull();
+    expect(budgeted.extensionStates).toEqual({});
     expect(budgeted.activeWorkflows).toHaveLength(0);
+  });
+});
+
+function insertExtensionState(
+  db: DbConnection,
+  thread: Thread,
+  kind: string,
+  payload: unknown,
+): void {
+  insertEvents(db, noopNotifier, [
+    {
+      threadId: thread.id,
+      sequence: getLatestThreadSequence(db, { threadId: thread.id }) + 1,
+      type: "thread/extensionState/updated",
+      scope: threadScope(),
+      providerThreadId,
+      itemId: null,
+      itemKind: null,
+      parentToolCallId: null,
+      data: JSON.stringify({ kind, payload }),
+    },
+  ]);
+}
+
+function insertAgentMessages(
+  db: DbConnection,
+  thread: Thread,
+  count: number,
+): void {
+  const start = getLatestThreadSequence(db, { threadId: thread.id });
+  insertEvents(
+    db,
+    noopNotifier,
+    Array.from({ length: count }, (_, index) => ({
+      threadId: thread.id,
+      sequence: start + index + 1,
+      type: "item/completed" as const,
+      scope: turnScope("turn-1"),
+      providerThreadId,
+      itemId: `late-item-${index}`,
+      itemKind: "agentMessage" as const,
+      parentToolCallId: null,
+      data: JSON.stringify({
+        item: {
+          type: "agentMessage",
+          id: `late-item-${index}`,
+          text: `Late item ${index}`,
+        },
+      }),
+    })),
+  );
+}
+
+const headStateOptions = {
+  compactionOfferEnabled: false,
+  extensionStateKinds: [CODEX_GOAL_KIND],
+  planCommand: null,
+} as const;
+
+function insertThreadEvent(
+  db: DbConnection,
+  thread: Thread,
+  type: "client/turn/requested" | "provider/modelFallback",
+  data: Record<string, unknown>,
+): void {
+  insertEvents(db, noopNotifier, [
+    {
+      threadId: thread.id,
+      sequence: getLatestThreadSequence(db, { threadId: thread.id }) + 1,
+      type,
+      scope:
+        type === "provider/modelFallback" ? turnScope("turn-1") : threadScope(),
+      providerThreadId,
+      itemId: null,
+      itemKind: null,
+      parentToolCallId: null,
+      data: JSON.stringify(data),
+    },
+  ]);
+}
+
+describe("readThreadHeadState", () => {
+  function seedHeadState(db: DbConnection, thread: Thread): void {
+    seedThreadWithEarlyHeadState(db, thread, 1, 0, false);
+    insertExtensionState(db, thread, THREAD_PROVIDER_COMMANDS_STATE_KIND, {
+      commands: [{ name: "stale", description: "Replaced later" }],
+    });
+    insertExtensionState(db, thread, THREAD_SESSION_OPTIONS_STATE_KIND, {
+      options: [
+        {
+          id: "effort",
+          label: "Effort",
+          type: "select",
+          value: "medium",
+          values: [
+            { id: "medium", label: "Medium" },
+            { id: "high", label: "High" },
+          ],
+        },
+      ],
+    });
+    insertExtensionState(
+      db,
+      thread,
+      THREAD_SESSION_OPTION_SELECTIONS_STATE_KIND,
+      { selections: { effort: "high" } },
+    );
+    insertExtensionState(db, thread, THREAD_PROVIDER_COMMANDS_STATE_KIND, {
+      commands: [
+        { name: "review", description: "Review changes", inputHint: "[path]" },
+      ],
+    });
+    insertAgentMessages(db, thread, 800);
+  }
+
+  it("inspects unrelated extension history once across head-state kinds", () => {
+    const { db, thread } = setup();
+    const sqlite = new Database(":memory:");
+    try {
+      insertExtensionState(db, thread, THREAD_PROVIDER_COMMANDS_STATE_KIND, {
+        commands: [{ name: "review", description: "Review changes" }],
+      });
+      const unrelatedKind = "sample/snapshot";
+      for (let index = 0; index < 64; index++) {
+        insertExtensionState(db, thread, unrelatedKind, { index });
+      }
+
+      const extract = sqlite.prepare("SELECT json_extract(?, ?)").pluck();
+      let inspected = 0;
+      db.$client.function(
+        "json_extract",
+        { deterministic: true },
+        (data, path) => {
+          const value = extract.get(data, path);
+          if (path === "$.kind" && value === unrelatedKind) inspected++;
+          return value;
+        },
+      );
+      const read = () =>
+        readThreadHeadState(db, thread, headStateOptions).providerCommands?.map(
+          (command) => command.name,
+        );
+      expect(read()).toEqual(["review"]);
+      expect(inspected).toBe(64);
+      inspected = 0;
+      expect(read()).toEqual(["review"]);
+      expect(inspected).toBe(0);
+      insertExtensionState(db, thread, unrelatedKind, { index: 64 });
+      expect(read()).toEqual(["review"]);
+      expect(inspected).toBe(1);
+
+      inspected = 0;
+      insertExtensionState(db, thread, "sample/widget", { value: 1 });
+      const mixed = readThreadHeadState(db, thread, {
+        ...headStateOptions,
+        extensionStateKinds: [CODEX_GOAL_KIND, "sample/widget"],
+      });
+      expect(mixed.extensionStates).toEqual({ "sample/widget": { value: 1 } });
+      expect(inspected).toBeLessThanOrEqual(1);
+    } finally {
+      sqlite.close();
+      db.$client.close();
+    }
+  });
+
+  it("reads the latest state far behind a long turn", () => {
+    const { db, thread } = setup();
+    seedHeadState(db, thread);
+
+    const headState = readThreadHeadState(db, thread, headStateOptions);
+
+    expect(headState.pendingTodos?.items.map((item) => item.text)).toEqual([
+      "Shipping the thing",
+      "Write the docs",
+    ]);
+    expect(headState.providerCommands?.map((command) => command.name)).toEqual([
+      "review",
+    ]);
+    expect(headState.sessionOptions).toMatchObject([
+      { id: "effort", value: "medium", pendingValue: "high" },
+    ]);
+    expect(headState.extensionStates[CODEX_GOAL_KIND]).toMatchObject({
+      objective: "Land the timeline fix",
+    });
+    expect(
+      readThreadHeadState(db, thread, {
+        ...headStateOptions,
+        extensionStateKinds: [],
+      }).extensionStates,
+    ).toEqual({});
+    db.$client.close();
+  });
+
+  it("reports a model fallback until the next turn is requested", () => {
+    const { db, thread } = setup();
+    seedThreadWithEarlyHeadState(db, thread, 1, 0, false);
+    insertThreadEvent(db, thread, "provider/modelFallback", {
+      threadId: thread.id,
+      providerThreadId,
+      originalModel: "opus",
+      fallbackModel: "sonnet",
+      reason: "provider",
+      message: "Switched to sonnet.",
+    });
+    insertAgentMessages(db, thread, 50);
+
+    expect(
+      readThreadHeadState(db, thread, headStateOptions).modelFallback,
+    ).toMatchObject({ originalModel: "opus", fallbackModel: "sonnet" });
+
+    insertThreadEvent(db, thread, "client/turn/requested", {
+      direction: "outbound",
+      source: "tell",
+      initiator: "user",
+      request: { method: "turn/start", params: {} },
+      requestId: requestId(2),
+      senderThreadId: null,
+      input: [{ type: "text", text: "Next", mentions: [] }],
+      target: { kind: "new-turn" },
+      execution,
+    });
+
+    expect(
+      readThreadHeadState(db, thread, headStateOptions).modelFallback,
+    ).toBeNull();
+    db.$client.close();
+  });
+
+  it("reports no todos once the thread is no longer active", () => {
+    const { db, thread } = setup();
+    seedHeadState(db, thread);
+    const headState = readThreadHeadState(
+      db,
+      { ...thread, status: "idle" },
+      headStateOptions,
+    );
+
+    expect(headState.pendingTodos).toBeNull();
+    expect(headState.providerCommands).not.toBeNull();
+    db.$client.close();
   });
 });

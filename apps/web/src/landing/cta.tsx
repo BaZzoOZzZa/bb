@@ -53,11 +53,33 @@ const AppleSolidIcon: IconSvgElement = [
   ],
 ];
 
-function DesktopDownloadIcon({ platform }: { platform: DesktopPlatform }) {
+const WindowsSolidIcon: IconSvgElement = [
+  [
+    "path",
+    {
+      d: "M3 3H11V11H3ZM13 3H21V11H13ZM3 13H11V21H3ZM13 13H21V21H13Z",
+      fill: "currentColor",
+      key: "0",
+    },
+  ],
+];
+
+export function DesktopDownloadIcon({
+  platform,
+}: {
+  platform: DesktopPlatform;
+}) {
   if (platform === "linux") {
     return <LinuxIcon className="btn-ic" />;
   }
-  return <HugeiconsIcon icon={AppleSolidIcon} className="btn-ic" />;
+  if (platform === "windows") {
+    return (
+      <HugeiconsIcon icon={WindowsSolidIcon} className="btn-ic" aria-hidden />
+    );
+  }
+  return (
+    <HugeiconsIcon icon={AppleSolidIcon} className="btn-ic" aria-hidden />
+  );
 }
 
 export function DesktopDownloadButton({
@@ -119,6 +141,27 @@ export function GitHubLink(props: CtaLinkProps & { "aria-label"?: string }) {
       href={GITHUB_URL}
       event="landing_github_clicked"
     />
+  );
+}
+
+export function MarketplaceLink({
+  placement,
+  className,
+  children,
+}: CtaLinkProps) {
+  return (
+    <a
+      className={className}
+      href="/marketplace"
+      onClick={() =>
+        trackLandingEvent({
+          name: "landing_marketplace_clicked",
+          properties: { placement },
+        })
+      }
+    >
+      {children}
+    </a>
   );
 }
 
@@ -203,7 +246,11 @@ export function EmailSignup({ placement }: { placement: CtaPlacement }) {
   }
 
   return (
-    <form className="subscribe-form" onSubmit={submit} noValidate>
+    <form
+      className="subscribe-form"
+      onSubmit={(event) => void submit(event)}
+      noValidate
+    >
       <input
         id={SUBSCRIBE_EMAIL_ID}
         className="subscribe-input"

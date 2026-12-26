@@ -1,16 +1,23 @@
+import { PluginEnabledSwitch } from "@/components/plugin/PluginEnabledSwitch";
 import {
   RESOURCE_GRID_PAGE_SIZE,
   ResourceInfiniteScrollSentinel,
   useResourceInfiniteItems,
 } from "@bb/shared-ui/resource-pagination";
+import { usePluginEnabledMutation } from "@/components/plugin/usePluginEnabledMutation";
 import { PluginCatalogInstallControl } from "./PluginCatalogInstallControl";
 import type { PluginCatalogSearchEntry } from "@/hooks/queries/plugin-catalog-queries";
+import {
+  usePluginList,
+  type PluginListItem,
+} from "@/hooks/queries/plugin-settings-queries";
 import {
   useCancelPluginInstallJob,
   useCatalogEntryInstallJob,
 } from "@/hooks/queries/plugin-install-job-queries";
 import type { AddPluginInitial } from "./AddPluginDialog";
 import { PluginCard, PluginCardGrid, PluginCardAuthor } from "./PluginCard";
+import { PluginMarketplaceBadges } from "./PluginMarketplaceListing";
 import {
   catalogEntryDetailKey,
   catalogEntryInstallBlocker,
@@ -59,6 +66,25 @@ export function PluginCatalogGrid({
   );
 }
 
+function PluginCatalogEnabledSwitch({
+  plugin,
+  displayName,
+}: {
+  plugin: PluginListItem;
+  displayName: string;
+}) {
+  const { toggle, enabled } = usePluginEnabledMutation(plugin);
+  return (
+    <PluginEnabledSwitch
+      plugin={plugin}
+      enabled={enabled}
+      pending={toggle.isPending}
+      onChange={(next) => toggle.mutate(next)}
+      label={displayName}
+    />
+  );
+}
+
 export function PluginCatalogCard({
   entry,
   onInstall,
@@ -74,24 +100,40 @@ export function PluginCatalogCard({
   const installBlocker = catalogEntryInstallBlocker(entry);
   const installJob = useCatalogEntryInstallJob(entry);
   const { mutate: cancelInstall } = useCancelPluginInstallJob();
+  const installedPlugin = usePluginList({
+    enabled: entry.installed,
+  }).data?.plugins.find((plugin) => plugin.id === entry.pluginId);
   return (
     <PluginCard
       leading={<CatalogEntryIconChip entry={entry} compact />}
       title={entry.displayName}
+      titleDetail={
+        entry.listings.length > 1 ? (
+          <PluginMarketplaceBadges entry={entry} />
+        ) : undefined
+      }
       description={entry.description || undefined}
       byline={<PluginCardAuthor entry={entry} />}
       footerAction={
         entry.installed ? (
-          <PluginCatalogInstallControl
-            displayName={entry.displayName}
-            installed
-            subtle
-            included={entry.source.startsWith("builtin:")}
-            count={count}
-            onUninstall={
-              onUninstall === undefined ? undefined : () => onUninstall(entry)
-            }
-          />
+          <span className="flex items-center gap-2">
+            <PluginCatalogInstallControl
+              displayName={entry.displayName}
+              installed
+              subtle
+              included={entry.source.startsWith("builtin:")}
+              count={count}
+              onUninstall={
+                onUninstall === undefined ? undefined : () => onUninstall(entry)
+              }
+            />
+            {installedPlugin === undefined ? null : (
+              <PluginCatalogEnabledSwitch
+                plugin={installedPlugin}
+                displayName={entry.displayName}
+              />
+            )}
+          </span>
         ) : (
           <PluginCatalogInstallControl
             displayName={entry.displayName}

@@ -14,7 +14,7 @@ const acknowledgedIssuesAtom = atomWithStorage<string[]>(
   { getOnInit: true },
 );
 
-function machineIssue(
+export function machineAttentionIssue(
   host: Host,
 ): { key: string; label: string; offline: boolean } | null {
   if (host.type === "ephemeral") return null;
@@ -33,7 +33,11 @@ function machineIssue(
       offline: false,
     };
   }
-  if (host.lifecycle.phase !== "active" || host.status === "connected") {
+  if (
+    host.lifecycle.phase !== "active" ||
+    host.status === "connected" ||
+    !host.warnWhenOffline
+  ) {
     return null;
   }
   return {
@@ -46,7 +50,7 @@ function machineIssue(
 export function useMachineAttention(hosts: Host[], isLoading: boolean) {
   const [acknowledged, setAcknowledged] = useAtom(acknowledgedIssuesAtom);
   const issues = hosts.flatMap((host) => {
-    const issue = machineIssue(host);
+    const issue = machineAttentionIssue(host);
     return issue === null ? [] : [issue];
   });
 
@@ -61,14 +65,13 @@ export function useMachineAttention(hosts: Host[], isLoading: boolean) {
   }, [acknowledged, hosts.length, isLoading, issues, setAcknowledged]);
 
   return {
-    label:
-      issues.every((issue) => acknowledged.includes(issue.key))
-        ? null
-        : issues.length === 1
-          ? issues[0]!.label
-          : issues.every((issue) => issue.offline)
-            ? "Machines offline"
-            : `${issues.length} machines need attention`,
+    label: issues.every((issue) => acknowledged.includes(issue.key))
+      ? null
+      : issues.length === 1
+        ? issues[0]!.label
+        : issues.every((issue) => issue.offline)
+          ? "Machines offline"
+          : `${issues.length} machines need attention`,
     acknowledge: () => setAcknowledged(issues.map((issue) => issue.key)),
   };
 }

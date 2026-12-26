@@ -1,19 +1,24 @@
+import { ProviderRetry, type RetryAvailability } from "./contract.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createFakePluginHost,
   makeQueueEntry,
   makeTurnFailedEvent,
+  startPlugin,
   type CreateFakePluginHostOptions,
-} from "@get-bb/plugin-sdk/testing";
+} from "@get-bb/plugin/testing";
 import type { PluginTurnFailedEvent } from "@get-bb/plugin-sdk";
-import plugin from "./server.js";
+import entry from "./server.js";
 import {
   MAX_RETRY_ATTEMPTS,
   OVERLOAD_RETRY_BASE_MS,
   RESET_BUFFER_MS,
   RESET_JITTER_MS,
+  UNAVAILABLE_RETRY_BASE_MS,
   decideRetry,
 } from "./src/retry-policy.js";
+
+const V1_AVAILABILITY = "provider-retry.v1.availability";
 
 type QueueEntry = ReturnType<typeof makeQueueEntry>;
 
@@ -106,11 +111,17 @@ interface RetryRequest {
   reason?: string;
 }
 
-function createHost(queued: QueueEntry[] = []) {
+function createHost(
+  queued: QueueEntry[] = [],
+  plugins: NonNullable<CreateFakePluginHostOptions["sdk"]>["plugins"] = {
+    experimental_discoverRpc: async () => [],
+  },
+) {
   const deleted: QueuedMessageTarget[] = [];
   const sent: QueuedMessageSend[] = [];
   const retries: RetryRequest[] = [];
   const sdk: CreateFakePluginHostOptions["sdk"] = {
+    plugins,
     threads: {
       queue: { list: async () => queued },
       retry: async (args: RetryRequest) => {
@@ -148,12 +159,14 @@ function createHost(queued: QueueEntry[] = []) {
 describe("provider retry policy", () => {
   it("waits for the reported reset plus a buffer, jittered within its bound", () => {
     const earliest = decideRetry({
+      availability: { kind: "not-routed" },
       failure: failure(),
       maximumWaitMs: null,
       now: NOW_MS,
       random: 0,
     });
     const latest = decideRetry({
+      availability: { kind: "not-routed" },
       failure: failure(),
       maximumWaitMs: null,
       now: NOW_MS,
@@ -174,6 +187,7 @@ describe("provider retry policy", () => {
 
   it("never schedules a retry in the past when the reset has already passed", () => {
     const decision = decideRetry({
+      availability: { kind: "not-routed" },
       failure: failure({
         rateLimits: rateLimits({
           windows: [
@@ -200,6 +214,7 @@ describe("provider retry policy", () => {
   it("waits for the latest blocked window, not the first to open", () => {
     const weekly = RESET_AT_MS + 48 * 60 * 60 * 1_000;
     const decision = decideRetry({
+      availability: { kind: "not-routed" },
       failure: failure({
         rateLimits: rateLimits({
           windows: [
@@ -232,6 +247,7 @@ describe("provider retry policy", () => {
   it("declines a reset beyond the configured maximum wait", () => {
     expect(
       decideRetry({
+        availability: { kind: "not-routed" },
         failure: failure(),
         maximumWaitMs: 60 * 60 * 1_000,
         now: NOW_MS,
@@ -240,6 +256,7 @@ describe("provider retry policy", () => {
     ).toEqual({ kind: "decline", reason: "beyond-maximum-wait" });
     expect(
       decideRetry({
+        availability: { kind: "not-routed" },
         failure: failure(),
         maximumWaitMs: 24 * 60 * 60 * 1_000,
         now: NOW_MS,
@@ -252,6 +269,7 @@ describe("provider retry policy", () => {
     const overloaded = overloadedFailure();
     expect(
       decideRetry({
+        availability: { kind: "not-routed" },
         failure: overloaded,
         maximumWaitMs: null,
         now: NOW_MS,
@@ -263,6 +281,7 @@ describe("provider retry policy", () => {
       reason: "Provider overloaded",
     });
     const fourthAttempt = decideRetry({
+      availability: { kind: "not-routed" },
       failure: { ...overloaded, attemptNumber: 4 },
       maximumWaitMs: null,
       now: NOW_MS,
@@ -275,14 +294,77 @@ describe("provider retry policy", () => {
     expect(fourthAttempt.sendAt).toBeLessThan(NOW_MS + fourthDelay * 2);
   });
 
+  it.each<{ name: string; errorInfo: PluginTurnFailedEvent["errorInfo"] }>([
+    {
+      name: "Claude Code behind an unreachable Account Pooler",
+      errorInfo: {
+        category: "internal",
+        providerCode: null,
+        httpStatusCode: 502,
+      },
+    },
+    {
+      name: "Codex behind an unreachable Account Pooler",
+      errorInfo: {
+        category: "stream-disconnected",
+        providerCode: "responseStreamDisconnected",
+        httpStatusCode: 502,
+      },
+    },
+    {
+      name: "Codex native retry exhaustion on a gateway error",
+      errorInfo: {
+        category: "too-many-failed-attempts",
+        providerCode: "responseTooManyFailedAttempts",
+        httpStatusCode: 503,
+      },
+    },
+    {
+      name: "a provider connection failure",
+      errorInfo: {
+        category: "connection-failed",
+        providerCode: "httpConnectionFailed",
+        httpStatusCode: null,
+      },
+    },
+  ])("retries $name with backoff that starts at a minute", ({ errorInfo }) => {
+    const unavailable = failure({ errorInfo, rateLimits: null });
+    expect(
+      decideRetry({
+        availability: { kind: "not-routed" },
+        failure: unavailable,
+        maximumWaitMs: null,
+        now: NOW_MS,
+        random: 0,
+      }),
+    ).toEqual({
+      kind: "retry",
+      sendAt: NOW_MS + UNAVAILABLE_RETRY_BASE_MS,
+      reason: "Provider unavailable",
+    });
+    const fourthAttempt = decideRetry({
+      availability: { kind: "not-routed" },
+      failure: { ...unavailable, attemptNumber: 4 },
+      maximumWaitMs: null,
+      now: NOW_MS,
+      random: 0.999_999,
+    });
+    expect(fourthAttempt.kind).toBe("retry");
+    if (fourthAttempt.kind !== "retry") return;
+    const fourthDelay = UNAVAILABLE_RETRY_BASE_MS * 2 ** 3;
+    expect(fourthAttempt.sendAt).toBeGreaterThan(NOW_MS + fourthDelay);
+    expect(fourthAttempt.sendAt).toBeLessThan(NOW_MS + fourthDelay * 2);
+  });
+
   it("declines failures that are not retryable, and limits that do not reset", () => {
     expect(
       decideRetry({
+        availability: { kind: "not-routed" },
         failure: failure({
           errorInfo: {
-            category: "internal",
+            category: "unauthorized",
             providerCode: null,
-            httpStatusCode: 500,
+            httpStatusCode: 401,
           },
         }),
         maximumWaitMs: null,
@@ -292,6 +374,7 @@ describe("provider retry policy", () => {
     ).toEqual({ kind: "decline", reason: "not-retryable" });
     expect(
       decideRetry({
+        availability: { kind: "not-routed" },
         failure: failure({ rateLimits: null }),
         maximumWaitMs: null,
         now: NOW_MS,
@@ -300,6 +383,7 @@ describe("provider retry policy", () => {
     ).toEqual({ kind: "decline", reason: "no-rate-limit-state" });
     expect(
       decideRetry({
+        availability: { kind: "not-routed" },
         failure: failure({ rateLimits: rateLimits({ kind: "credits" }) }),
         maximumWaitMs: null,
         now: NOW_MS,
@@ -311,6 +395,7 @@ describe("provider retry policy", () => {
   it("gives up once a turn has been retried its maximum number of times", () => {
     expect(
       decideRetry({
+        availability: { kind: "not-routed" },
         failure: failure({ attemptNumber: MAX_RETRY_ATTEMPTS }),
         maximumWaitMs: null,
         now: NOW_MS,
@@ -319,6 +404,7 @@ describe("provider retry policy", () => {
     ).toEqual({ kind: "decline", reason: "attempts-exhausted" });
     expect(
       decideRetry({
+        availability: { kind: "not-routed" },
         failure: failure({ attemptNumber: MAX_RETRY_ATTEMPTS - 1 }),
         maximumWaitMs: null,
         now: NOW_MS,
@@ -327,6 +413,7 @@ describe("provider retry policy", () => {
     ).toBe("retry");
     expect(
       decideRetry({
+        availability: { kind: "not-routed" },
         failure: overloadedFailure({ attemptNumber: MAX_RETRY_ATTEMPTS }),
         maximumWaitMs: null,
         now: NOW_MS,
@@ -347,7 +434,7 @@ describe("provider retry plugin", () => {
 
   it("listens for one event and answers no hook", async () => {
     const host = createHost();
-    await plugin(host.bb);
+    await startPlugin(entry, host);
 
     expect(host.harness.registrations.settingsDescriptors).toEqual({
       maximumWait: {
@@ -365,13 +452,58 @@ describe("provider retry plugin", () => {
     expect(host.harness.registrations.hooks["message.dispatch"]).toBeNull();
     expect(
       host.harness.registrations.cli?.commands.map((command) => command.name),
-    ).toEqual(["status", "cancel", "retry"]);
+    ).toEqual(["status", "explain", "cancel", "retry"]);
+    await host.harness.dispose();
+  });
+
+  it("publishes a failure's decision only once its retry is queued", async () => {
+    const host = createHost();
+    let releaseRetry = () => {};
+    host.harness.sdk.stub("threads.retry", async (args: RetryRequest) => {
+      await new Promise<void>((resolve) => {
+        releaseRetry = resolve;
+      });
+      host.retries.push(args);
+      return {
+        ok: true,
+        delivery: "queued",
+        turnRequestId: REQUEST_ID,
+        attempt: 2,
+        queuedMessageId: "queued_1",
+        waitingOn: { kind: "time" },
+        sendAt: args.sendAt ?? null,
+      } as never;
+    });
+    await startPlugin(entry, host);
+    expect(
+      host.harness.registrations.experimental_publishedRpcMethods,
+    ).toContainEqual(expect.objectContaining({ method: "decision.get" }));
+
+    const handled = host.harness.behavior.emitThreadEvent(
+      "turn.failed",
+      overloadedFailure(),
+    );
+    await vi.waitFor(() =>
+      expect(host.harness.sdk.callsTo("threads.retry")).toHaveLength(1),
+    );
+    await expect(
+      host.harness.callRpc("decision.get", { threadId: THREAD_ID }),
+    ).resolves.toBeNull();
+    releaseRetry();
+    await handled;
+
+    await expect(
+      host.harness.callRpc("decision.get", { threadId: THREAD_ID }),
+    ).resolves.toMatchObject({
+      requestId: REQUEST_ID,
+      decision: { kind: "retry", reason: "Provider overloaded" },
+    });
     await host.harness.dispose();
   });
 
   it("asks core to retry the failed turn at the reset window", async () => {
     const host = createHost();
-    await plugin(host.bb);
+    await startPlugin(entry, host);
 
     const { errors } = await host.harness.behavior.emitThreadEvent(
       "turn.failed",
@@ -388,9 +520,186 @@ describe("provider retry plugin", () => {
     await host.harness.dispose();
   });
 
-  it("re-reads the maximum wait when the setting changes", async () => {
+  it.each<{
+    availability: RetryAvailability;
+    scheduled: boolean;
+    reason: string;
+  }>([
+    {
+      availability: { kind: "ready" },
+      scheduled: true,
+      reason: "Rate limited",
+    },
+    {
+      availability: { kind: "blocked", retryAt: RESET_AT_MS },
+      scheduled: true,
+      reason: "Rate limited",
+    },
+    {
+      availability: { kind: "blocked", retryAt: NOW_MS + 7 * 3_600_000 },
+      scheduled: false,
+      reason: "beyond-maximum-wait",
+    },
+    {
+      availability: { kind: "unavailable", reason: "reset-unknown" },
+      scheduled: false,
+      reason: "pool-unavailable",
+    },
+  ])(
+    "uses pool availability $availability and records an explainable decision",
+    async ({ availability, scheduled, reason }) => {
+      const host = createHost([], {
+        experimental_discoverRpc: async () => [
+          {
+            pluginId: "account-pool",
+            displayName: "Account Pooler",
+            method: V1_AVAILABILITY,
+          },
+        ],
+        callRpc: async () => availability,
+      });
+      await startPlugin(entry, host);
+      expect(
+        (await host.harness.behavior.emitThreadEvent("turn.failed", failure()))
+          .errors,
+      ).toEqual([]);
+      expect(host.retries).toHaveLength(scheduled ? 1 : 0);
+      const explained = await host.harness.runCli([
+        "explain",
+        THREAD_ID,
+        "--json",
+      ]);
+      expect(explained.exitCode).toBe(0);
+      const expected = {
+        requestId: REQUEST_ID,
+        availability,
+        decision: { kind: scheduled ? "retry" : "decline", reason },
+      };
+      expect(JSON.parse(explained.stdout)).toMatchObject({
+        threadId: THREAD_ID,
+        diagnostic: expected,
+      });
+      expect(
+        await host.harness.behavior.callRpc("decision.get", {
+          threadId: THREAD_ID,
+        }),
+      ).toMatchObject(expected);
+      await host.harness.dispose();
+    },
+  );
+
+  it("asks plugins that listen before sources that only publish the V1 method", async () => {
+    const callRpc = vi.fn(async () => ({ kind: "not-routed" }));
+    const host = createHost([], {
+      experimental_discoverRpc: async () =>
+        ["account-pool", "old-pool"].map((pluginId) => ({
+          pluginId,
+          displayName: pluginId,
+          method: V1_AVAILABILITY,
+        })),
+      callRpc,
+    });
+    const started = await startPlugin(entry, host);
+    const ask = vi.fn(() => ({ kind: "not-routed" as const }));
+    started.listener(ProviderRetry, "account-pool")(
+      "provider-retry/availability",
+      ask,
+    );
+    await host.harness.behavior.emitThreadEvent("turn.failed", failure());
+    expect(ask).toHaveBeenCalledExactlyOnceWith({
+      threadId: THREAD_ID,
+      requestId: REQUEST_ID,
+    });
+    expect(callRpc).toHaveBeenCalledOnce();
+    expect(callRpc.mock.calls[0]).toMatchObject([{ pluginId: "old-pool" }]);
+    expect(
+      await started.service(ProviderRetry).decision(THREAD_ID),
+    ).toMatchObject({ requestId: REQUEST_ID });
+    await host.harness.dispose();
+  });
+
+  it("retries a pooled HTTP 429 wrapped by Codex native retry exhaustion", async () => {
+    const host = createHost([], {
+      experimental_discoverRpc: async () => [
+        {
+          pluginId: "account-pool",
+          displayName: "Account Pooler",
+          method: V1_AVAILABILITY,
+        },
+      ],
+      callRpc: async () => ({ kind: "blocked", retryAt: RESET_AT_MS }),
+    });
+    await startPlugin(entry, host);
+    const result = await host.harness.behavior.emitThreadEvent(
+      "turn.failed",
+      failure({
+        errorInfo: {
+          category: "too-many-failed-attempts",
+          providerCode: "responseTooManyFailedAttempts",
+          httpStatusCode: 429,
+        },
+        rateLimits: null,
+      }),
+    );
+    expect(result.errors).toEqual([]);
+    expect(host.retries).toHaveLength(1);
+    expect(host.retries[0]?.sendAt).toBeGreaterThanOrEqual(
+      RESET_AT_MS + RESET_BUFFER_MS,
+    );
+    await host.harness.dispose();
+  });
+
+  it("retries a turn the Account Pooler failed because it could not reach the provider", async () => {
     const host = createHost();
-    await plugin(host.bb);
+    await startPlugin(entry, host);
+    const result = await host.harness.behavior.emitThreadEvent(
+      "turn.failed",
+      failure({
+        errorInfo: {
+          category: "internal",
+          providerCode: null,
+          httpStatusCode: 502,
+        },
+        rateLimits: null,
+      }),
+    );
+    expect(result.errors).toEqual([]);
+    expect(host.retries).toHaveLength(1);
+    expect(host.retries[0]?.reason).toBe("Provider unavailable");
+    expect(host.retries[0]?.sendAt).toBeGreaterThanOrEqual(
+      NOW_MS + UNAVAILABLE_RETRY_BASE_MS,
+    );
+    await host.harness.dispose();
+  });
+
+  it("reports a broken availability source instead of using a stale provider snapshot", async () => {
+    const host = createHost([], {
+      experimental_discoverRpc: async () => [
+        {
+          pluginId: "account-pool",
+          displayName: "Account Pooler",
+          method: V1_AVAILABILITY,
+        },
+      ],
+      callRpc: async () => {
+        throw new Error("source stopped");
+      },
+    });
+    await startPlugin(entry, host);
+    expect(
+      (await host.harness.behavior.emitThreadEvent("turn.failed", failure()))
+        .errors,
+    ).toEqual([]);
+    expect(host.retries).toEqual([]);
+    expect(
+      (await host.harness.runCli(["explain", THREAD_ID])).stdout,
+    ).toContain("source-unavailable");
+    await host.harness.dispose();
+  });
+
+  it("waits no longer than the setting allows", async () => {
+    const host = createHost();
+    const started = await startPlugin(entry, host);
     const beyondSixHours = failure({
       rateLimits: rateLimits({
         windows: [
@@ -407,15 +716,24 @@ describe("provider retry plugin", () => {
     await host.harness.behavior.emitThreadEvent("turn.failed", beyondSixHours);
     expect(host.retries).toEqual([]);
 
-    await host.harness.setSettings({ maximumWait: "No limit" });
-    await host.harness.behavior.emitThreadEvent("turn.failed", beyondSixHours);
-    expect(host.retries).toHaveLength(1);
+    await started.stop();
     await host.harness.dispose();
+    const patient = createHost();
+    await startPlugin(entry, {
+      ...patient,
+      settings: { maximumWait: "No limit" },
+    });
+    await patient.harness.behavior.emitThreadEvent(
+      "turn.failed",
+      beyondSixHours,
+    );
+    expect(patient.retries).toHaveLength(1);
+    await patient.harness.dispose();
   });
 
   it("reports pending retries from the queue rather than private state", async () => {
     const host = createHost([queuedRetry()]);
-    await plugin(host.bb);
+    await startPlugin(entry, host);
 
     const status = await host.harness.runCli(["status", THREAD_ID, "--json"]);
     expect(status.exitCode).toBe(0);
@@ -430,13 +748,13 @@ describe("provider retry plugin", () => {
     });
     expect(
       host.harness.inspection.sdk.callsTo("threads.queue.list")[0]?.[0],
-    ).toEqual({ threadId: THREAD_ID });
+    ).toEqual({ threadId: THREAD_ID, signal: expect.any(AbortSignal) });
     await host.harness.dispose();
   });
 
   it("cancels by deleting the queued row and retries by sending it now", async () => {
     const host = createHost([queuedRetry()]);
-    await plugin(host.bb);
+    await startPlugin(entry, host);
 
     const cancelled = await host.harness.runCli(["cancel", THREAD_ID]);
     expect(cancelled.exitCode).toBe(0);
@@ -454,7 +772,7 @@ describe("provider retry plugin", () => {
 
   it("reports no pending retry when no row is queued", async () => {
     const host = createHost();
-    await plugin(host.bb);
+    await startPlugin(entry, host);
 
     const status = await host.harness.runCli(["status"]);
     expect(status.stdout).toBe("No provider retries are pending.\n");
@@ -466,7 +784,7 @@ describe("provider retry plugin", () => {
 
   it("acts on the invoking thread and says how to name one outside a thread", async () => {
     const host = createHost([queuedRetry()]);
-    await plugin(host.bb);
+    await startPlugin(entry, host);
 
     const cancelled = await host.harness.runCli(["cancel"], {
       threadId: THREAD_ID,
@@ -486,7 +804,7 @@ describe("provider retry plugin", () => {
 
   it("documents the optional thread id, exits 2 on usage errors, and reports errors as JSON", async () => {
     const host = createHost();
-    await plugin(host.bb);
+    await startPlugin(entry, host);
 
     const help = (await host.harness.runCli(["retry", "--help"])).stdout;
     expect(help).toContain("bb provider-retry retry");

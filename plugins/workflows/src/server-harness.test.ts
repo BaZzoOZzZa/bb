@@ -1,11 +1,25 @@
+import type { PluginThreadSettledEvent } from "@get-bb/plugin-sdk";
 import {
   createFakePluginHost,
+  startPlugin,
   makePluginAgentConfigurationContext,
-} from "@get-bb/plugin-sdk/testing";
-import { afterEach, describe, expect, it } from "vitest";
-import { getCall, getRunRequired, migrations } from "./data.js";
+  makeQueueEntry,
+  makeThreadResponse,
+} from "@get-bb/plugin/testing";
+import Ajv from "ajv";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  createRun,
+  getCall,
+  getCallByChildThread,
+  getRunRequired,
+  migrations,
+  startCall,
+} from "./data.js";
 import plugin from "./server.js";
 import { createWorkflowService } from "./service.js";
+import { DEFAULT_WORKFLOW_SETTINGS } from "./settings.js";
+import { testServices } from "./test-services.js";
 
 async function eventually(
   assertion: () => void | Promise<void>,
@@ -46,18 +60,14 @@ describe("workflows plugin", () => {
     hosts.length = 0;
   });
 
-  it("loads with defaults and needs-configuration when persisted settings are invalid", async () => {
+  it("loads with defaults when persisted settings are invalid", async () => {
     const { bb, harness } = createFakePluginHost({
       pluginId: "workflows",
       agentSkillIds: ["workflows"],
       settings: { maxActiveRuns: 0 },
     });
     hosts.push(harness);
-    await expect(plugin(bb)).resolves.toBeUndefined();
-    expect(harness.needsConfigurationMessages).toHaveLength(1);
-    expect(harness.needsConfigurationMessages[0]).toContain(
-      "defaults are active",
-    );
+    await startPlugin(plugin, { bb });
     expect(
       harness.registrations.services.map((service) => service.name),
     ).toEqual(["workflow-worker"]);
@@ -70,7 +80,7 @@ describe("workflows plugin", () => {
       agentSkillIds: ["workflows"],
     });
     hosts.push(harness);
-    await plugin(bb);
+    await startPlugin(plugin, { bb });
 
     const tools = harness.registrations.agentTools;
     expect(tools.map((tool) => tool.name)).toEqual(
@@ -86,6 +96,92 @@ describe("workflows plugin", () => {
     expect(
       run?.parse({ name: "demo", args: { nested: [1, { deep: null }] } }),
     ).toMatchObject({ ok: true });
+  });
+
+  it("builds run views without compiling stored or source schemas", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "workflows" });
+    hosts.push(harness);
+    await startPlugin(plugin, { bb });
+    const db = bb.storage.database();
+    const schema = {
+      type: "object",
+      required: ["answer"],
+      properties: { answer: { type: "number" } },
+    };
+    const run = createRun(db, {
+      projectId: "project-test",
+      originThreadId: "thread-test",
+      environmentId: "environment-1",
+      originProvider: "codex",
+      originModel: "gpt-test",
+      originReasoningLevel: "medium",
+      originPermissionMode: "full",
+      name: "schema-view",
+      source: `export const meta = {
+      name: "schema-view",
+      description: "Schema view test",
+      phases: [{ title: "Solve" }],
+      outputSchema: ${JSON.stringify(schema)},
+    };
+    phase("Solve");
+    return await agent("Find the answer", {
+      title: "Solve",
+      outputSchema: ${JSON.stringify(schema)},
+    });`,
+      sourceHash: "hash",
+      argsJson: "null",
+      settingsJson: JSON.stringify(DEFAULT_WORKFLOW_SETTINGS),
+      resumedFromRunId: null,
+    });
+    db.prepare("UPDATE workflow_runs SET status = 'running' WHERE id = ?").run(
+      run.id,
+    );
+    for (let callIndex = 0; callIndex < 50; callIndex += 1) {
+      startCall(db, {
+        runId: run.id,
+        callIndex,
+        cacheKey: `cache-${callIndex}`,
+        prompt: "Find the answer",
+        options: {
+          selection: null,
+          outputSchema: schema,
+          title: `Solve ${callIndex}`,
+          phase: "Solve",
+        },
+        selection: {
+          providerId: "codex",
+          model: "gpt-test",
+          reasoningLevel: "medium",
+          permissionMode: "full",
+        },
+        replay: null,
+      });
+    }
+
+    const compile = vi.spyOn(Ajv.prototype, "compile");
+    try {
+      const view = await harness.callRpc("workflowRunView", {
+        threadId: "thread-test",
+        runId: run.id,
+      });
+      const active = await harness.callRpc("workflowActiveRuns", {
+        threadId: "thread-test",
+      });
+      expect(compile).not.toHaveBeenCalled();
+      expect(view).toMatchObject({
+        run: {
+          description: "Schema view test",
+          phases: [{ title: "Solve", detail: null }],
+        },
+      });
+      expect(
+        (view as { run: { phases: Array<{ calls: unknown[] }> } }).run.phases[0]
+          ?.calls,
+      ).toHaveLength(50);
+      expect(active).toMatchObject({ runs: [{ id: run.id }] });
+    } finally {
+      compile.mockRestore();
+    }
   });
 
   it(
@@ -157,7 +253,7 @@ describe("workflows plugin", () => {
         },
       });
       hosts.push(harness);
-      await plugin(bb);
+      await startPlugin(plugin, { bb });
 
       const source = `export const meta = {
       name: "structured-test",
@@ -181,6 +277,15 @@ describe("workflows plugin", () => {
       expect(started.previewDirective).toBe(
         `::workflow-preview{run="${started.runId}"}`,
       );
+      const refreshes = harness.experimental_rpcInvalidations.length;
+      expect(refreshes).toBeGreaterThan(0);
+      await expect(
+        harness.callRpc("workflowStopRun", {
+          threadId: "other-thread",
+          runId: started.runId,
+        }),
+      ).rejects.toThrow(/not available in this thread/i);
+      expect(harness.experimental_rpcInvalidations).toHaveLength(refreshes);
       await expect(
         harness.callRpc("workflowRunView", {
           threadId: "other-thread",
@@ -295,13 +400,16 @@ describe("workflows plugin", () => {
           { threadId: "child-1", projectId: "project-test" },
         ),
       ).resolves.toBe(JSON.stringify({ accepted: true }, null, 2));
-      expect(
-        harness.sdk
-          .callsTo("threads.stop")
-          .some(
-            ([input]) => (input as { threadId: string }).threadId === "child-1",
-          ),
-      ).toBe(true);
+      expect
+        .soft(
+          harness.sdk
+            .callsTo("threads.stop")
+            .some(
+              ([input]) =>
+                (input as { threadId: string }).threadId === "child-1",
+            ),
+        )
+        .toBe(false);
       await expect(
         harness.callAgentTool(
           "bb_workflow_result",
@@ -309,6 +417,9 @@ describe("workflows plugin", () => {
           { threadId: "child-1", projectId: "project-test" },
         ),
       ).resolves.toBe(JSON.stringify({ accepted: true }, null, 2));
+      await new Promise((resolve) => setTimeout(resolve, 1_200));
+      expect.soft(harness.sdk.callsTo("threads.stop")).toHaveLength(0);
+      expect.soft(harness.sdk.callsTo("threads.archive")).toHaveLength(0);
       await expect(
         harness.callAgentTool(
           "bb_workflow_result",
@@ -324,12 +435,14 @@ describe("workflows plugin", () => {
         ],
       });
 
-      await harness.emitThreadEvent("thread.idle", {
+      await harness.emitThreadEvent("experimental_thread.settled", {
+        outcome: "completed",
         thread: { id: "child-1" } as never,
         lastAssistantText: "done",
       });
       await eventually(() => {
         expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
+        expect(harness.sdk.callsTo("threads.archive")).toHaveLength(1);
       });
       expect(harness.sdk.callsTo("threads.send")[0]?.[0]).toMatchObject({
         threadId: "thread-test",
@@ -514,6 +627,14 @@ describe("workflows plugin", () => {
           ),
         ).resolves.toMatchObject({ isError: true });
       }
+      expect(harness.sdk.callsTo("threads.stop")).not.toContainEqual([
+        { threadId: "child-2" },
+      ]);
+      await harness.emitThreadEvent("experimental_thread.settled", {
+        outcome: "completed",
+        thread: { id: "child-2" } as never,
+        lastAssistantText: null,
+      });
       await eventually(() => {
         expect(
           harness.sdk
@@ -547,7 +668,8 @@ describe("workflows plugin", () => {
           { threadId: "child-3", projectId: "project-test" },
         ),
       ).resolves.toMatchObject({ isError: true });
-      await harness.emitThreadEvent("thread.idle", {
+      await harness.emitThreadEvent("experimental_thread.settled", {
+        outcome: "completed",
         thread: { id: "child-3" } as never,
         lastAssistantText: null,
       });
@@ -563,7 +685,8 @@ describe("workflows plugin", () => {
           mode: "auto",
         });
       });
-      await harness.emitThreadEvent("thread.idle", {
+      await harness.emitThreadEvent("experimental_thread.settled", {
+        outcome: "completed",
         thread: { id: "child-3" } as never,
         lastAssistantText: "still not JSON",
       });
@@ -590,7 +713,8 @@ describe("workflows plugin", () => {
         expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(4);
       });
       for (let failure = 1; failure <= 2; failure += 1) {
-        await harness.emitThreadEvent("thread.idle", {
+        await harness.emitThreadEvent("experimental_thread.settled", {
+          outcome: "completed",
           thread: { id: "child-4" } as never,
           lastAssistantText: null,
         });
@@ -605,7 +729,8 @@ describe("workflows plugin", () => {
           ).toHaveLength(failure);
         });
       }
-      await harness.emitThreadEvent("thread.idle", {
+      await harness.emitThreadEvent("experimental_thread.settled", {
+        outcome: "completed",
         thread: { id: "child-4" } as never,
         lastAssistantText: null,
       });
@@ -720,12 +845,187 @@ describe("workflows plugin", () => {
     STRUCTURED_WORKFLOW_TEST_TIMEOUT_MS,
   );
 
+  const SETTLED_CALLS: Record<
+    PluginThreadSettledEvent["outcome"],
+    {
+      event: (
+        thread: PluginThreadSettledEvent["thread"],
+      ) => PluginThreadSettledEvent;
+      call: Record<string, unknown>;
+      run: "succeeded" | "failed";
+    }
+  > = {
+    completed: {
+      event: (thread) => ({
+        outcome: "completed",
+        thread,
+        lastAssistantText: "worker output",
+      }),
+      call: { status: "succeeded", resultJson: '"worker output"' },
+      run: "succeeded",
+    },
+    failed: {
+      event: (thread) => ({
+        outcome: "failed",
+        thread,
+        error: "HTTP 400: stub failure",
+      }),
+      call: { status: "failed", error: "HTTP 400: stub failure" },
+      run: "failed",
+    },
+    cancelled: {
+      event: (thread) => ({
+        outcome: "cancelled",
+        thread,
+        entry: makeQueueEntry({
+          threadId: thread.id,
+          originPluginId: "workflows",
+        }),
+      }),
+      call: {
+        status: "failed",
+        error: "The workflow worker's message was deleted before it ran",
+      },
+      run: "failed",
+    },
+    archived: {
+      event: (thread) => ({ outcome: "archived", thread }),
+      call: { status: "failed", error: "Workflow worker was archived" },
+      run: "failed",
+    },
+    deleted: {
+      event: (thread) => ({ outcome: "deleted", thread }),
+      call: { status: "failed", error: "Workflow worker was deleted" },
+      run: "failed",
+    },
+  };
+
+  it.each(
+    Object.entries(SETTLED_CALLS).flatMap(([outcome, expected]) =>
+      (["before", "after"] as const).map((timing) => ({
+        outcome,
+        timing,
+        expected,
+      })),
+    ),
+  )(
+    "settles a call whose worker settles as $outcome $timing spawn returns",
+    async ({ timing, expected }) => {
+      let worker = makeThreadResponse({ id: "child-settled" });
+      const { bb, harness } = createFakePluginHost({
+        pluginId: "workflows",
+        sdk: {
+          threads: {
+            get: async () =>
+              ({
+                id: "thread-test",
+                environmentId: "environment-1",
+                providerId: "codex",
+              }) as never,
+            defaultExecutionOptions: async () => ({
+              model: "gpt-test",
+              reasoningLevel: "medium",
+              permissionMode: "full",
+              serviceTier: "default",
+              source: "default",
+            }),
+            spawn: async () => {
+              worker = makeThreadResponse({
+                id: "child-settled",
+                createdAt: Date.now(),
+              });
+              if (timing === "before") {
+                void harness.emitThreadEvent(
+                  "experimental_thread.settled",
+                  expected.event(worker),
+                );
+                await new Promise((resolve) => setImmediate(resolve));
+              }
+              return worker;
+            },
+            send: async () => ({ ok: true }),
+            stop: async () => ({ ok: true }),
+            archive: async () => ({ ok: true }),
+          },
+          providers: {
+            list: async () => [
+              {
+                id: "codex",
+                displayName: "Codex",
+                logoUrl: null,
+                available: true,
+                capabilities: {
+                  supportsThreadArchive: true,
+                  supportsThreadRename: true,
+                  supportsServiceTier: true,
+                  supportsNativeUserQuestion: false,
+                  supportsFork: true,
+                  permissionModes: ["full"],
+                },
+                composerActions: [],
+              },
+            ],
+            models: async () => ({
+              providers: [],
+              selectedOnlyModels: [],
+              modelLoadError: null,
+              models: [
+                {
+                  id: "gpt-test",
+                  model: "gpt-test",
+                  displayName: "GPT Test",
+                  description: "test",
+                  supportedReasoningEfforts: [
+                    { reasoningEffort: "medium", description: "test" },
+                  ],
+                  defaultReasoningEffort: "medium",
+                  isDefault: true,
+                },
+              ],
+            }),
+          },
+        },
+      });
+      hosts.push(harness);
+      await startPlugin(plugin, { bb });
+      const started = JSON.parse(
+        (await harness.callAgentTool("bb_workflow_run", {
+          source: `export const meta = { name: "settled-worker", description: "One worker" };
+    return await agent("Finish at once");`,
+        })) as string,
+      ) as { runId: string };
+
+      const service = harness.runService("workflow-worker");
+      try {
+        const db = bb.storage.database();
+        await eventually(() => {
+          expect(getCall(db, started.runId, 0)?.childThreadId).toBe(
+            "child-settled",
+          );
+        });
+        if (timing === "after") {
+          await harness.emitThreadEvent(
+            "experimental_thread.settled",
+            expected.event(worker),
+          );
+        }
+        await eventually(() => {
+          expect(getCall(db, started.runId, 0)).toMatchObject(expected.call);
+          expect(getRunRequired(db, started.runId).status).toBe(expected.run);
+        });
+        expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(1);
+      } finally {
+        service.controller.abort();
+        await service.done;
+      }
+    },
+  );
+
   it("rejects cyclic and unsafe host values before persistence", async () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "workflows" });
     hosts.push(harness);
-    const db = bb.storage.database();
-    bb.storage.migrate(db, migrations);
-    const service = createWorkflowService(bb, db);
+    const { context, db } = await testServices(bb);
+    const service = createWorkflowService(context, db);
     const source = `export const meta = {
       name: "host-value-test",
       description: "Host value test",
@@ -779,7 +1079,7 @@ describe("workflow resume cache integration", () => {
     hosts.length = 0;
   });
 
-  function setup() {
+  async function setup() {
     let childCount = 0;
     const execution = {
       model: "model-a",
@@ -839,9 +1139,8 @@ describe("workflow resume cache integration", () => {
       },
     });
     hosts.push(harness);
-    const db = bb.storage.database();
-    bb.storage.migrate(db, migrations);
-    const service = createWorkflowService(bb, db);
+    const { context, db } = await testServices(bb);
+    const service = createWorkflowService(context, db);
 
     async function start(source: string, resumedFromRunId: string | null) {
       return service.start({
@@ -854,11 +1153,15 @@ describe("workflow resume cache integration", () => {
     }
 
     async function finish(threadId: string, output: string): Promise<void> {
+      await eventually(() =>
+        expect(getCallByChildThread(db, threadId)).not.toBeNull(),
+      );
       service.onThreadIdle(threadId, output);
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
 
     return {
+      context,
       bb,
       db,
       service,
@@ -875,7 +1178,7 @@ describe("workflow resume cache integration", () => {
   }
 
   it("retries a transient provider failure before settling the call", async () => {
-    const test = setup();
+    const test = await setup();
     const controller = new AbortController();
     const worker = test.service.runWorker(controller.signal);
     const run = await test.start(
@@ -913,7 +1216,7 @@ describe("workflow resume cache integration", () => {
   });
 
   it("accepts double-encoded structured results and reports decode-aware errors", async () => {
-    const test = setup();
+    const test = await setup();
     const controller = new AbortController();
     const worker = test.service.runWorker(controller.signal);
     const schema = `{ type: "object", required: ["answer"], properties: { answer: { type: "number" } } }`;
@@ -966,7 +1269,7 @@ describe("workflow resume cache integration", () => {
   });
 
   it("replays exactly the longest unchanged prefix across display edits and insertion", async () => {
-    const test = setup();
+    const test = await setup();
     const controller = new AbortController();
     const worker = test.service.runWorker(controller.signal);
     const base = await test.start(
@@ -1048,7 +1351,7 @@ describe("workflow resume cache integration", () => {
   });
 
   it("replays a reverse-completed parallel suffix in deterministic invocation order", async () => {
-    const test = setup();
+    const test = await setup();
     const controller = new AbortController();
     const worker = test.service.runWorker(controller.signal);
     const source = workflowSource(`
@@ -1120,7 +1423,7 @@ describe("workflow resume cache integration", () => {
   });
 
   it("replays an unchanged call sequence edited from sequential to parallel", async () => {
-    const test = setup();
+    const test = await setup();
     const controller = new AbortController();
     const worker = test.service.runWorker(controller.signal);
     const original = await test.start(
@@ -1171,7 +1474,7 @@ describe("workflow resume cache integration", () => {
   });
 
   it("replays a streaming pipeline until downstream invocation order diverges", async () => {
-    const test = setup();
+    const test = await setup();
     const controller = new AbortController();
     const worker = test.service.runWorker(controller.signal);
     const source = workflowSource(`
@@ -1236,7 +1539,7 @@ describe("workflow resume cache integration", () => {
   });
 
   it("reruns every call from legacy replay metadata", async () => {
-    const test = setup();
+    const test = await setup();
     const controller = new AbortController();
     const worker = test.service.runWorker(controller.signal);
     const source = workflowSource(`return await agent("legacy");`);
@@ -1265,7 +1568,7 @@ describe("workflow resume cache integration", () => {
   });
 
   it("canonicalizes schemas and invalidates inherited selection changes", async () => {
-    const test = setup();
+    const test = await setup();
     const controller = new AbortController();
     const worker = test.service.runWorker(controller.signal);
     const firstSchema = `{ type: "object", required: ["ok"], properties: { ok: { type: "boolean" } } }`;
@@ -1324,8 +1627,8 @@ describe("workflow resume cache integration", () => {
     await worker;
   });
 
-  it("reruns null and failed calls and restricts selected-only models to inherited capture", async () => {
-    const test = setup();
+  it("reruns null and failed calls and accepts selected-only models", async () => {
+    const test = await setup();
     const controller = new AbortController();
     const worker = test.service.runWorker(controller.signal);
     const nullSource = workflowSource(
@@ -1371,21 +1674,24 @@ describe("workflow resume cache integration", () => {
       });`),
       null,
     );
+    await eventually(() => expect(test.childCount()).toBe(5));
+    await test.finish("cache-child-5", "explicit");
     await eventually(() =>
-      expect(getRunRequired(test.db, explicitRetired.id).status).toBe("failed"),
+      expect(getRunRequired(test.db, explicitRetired.id).status).toBe(
+        "succeeded",
+      ),
     );
-    expect(getRunRequired(test.db, explicitRetired.id).error).toContain(
-      "not available",
+    expect(getCall(test.db, explicitRetired.id, 0)?.resolvedModel).toBe(
+      "retired-model",
     );
-    expect(test.childCount()).toBe(4);
 
     test.execution.model = "retired-model";
     const inheritedRetired = await test.start(
       workflowSource(`return await agent("retired");`),
       null,
     );
-    await eventually(() => expect(test.childCount()).toBe(5));
-    await test.finish("cache-child-5", "preserved");
+    await eventually(() => expect(test.childCount()).toBe(6));
+    await test.finish("cache-child-6", "preserved");
     await eventually(() =>
       expect(getRunRequired(test.db, inheritedRetired.id).status).toBe(
         "succeeded",
@@ -1400,7 +1706,7 @@ describe("workflow resume cache integration", () => {
   });
 
   it("reuses only a matching successful same-run prefix after restart", async () => {
-    const test = setup();
+    const test = await setup();
     const source = workflowSource(`
       const first = await agent("first");
       const second = await agent("second");
@@ -1414,7 +1720,7 @@ describe("workflow resume cache integration", () => {
     firstController.abort();
     await firstWorker;
 
-    const restarted = createWorkflowService(test.bb, test.db);
+    const restarted = createWorkflowService(test.context, test.db);
     const secondController = new AbortController();
     const secondWorker = restarted.runWorker(secondController.signal);
     await eventually(() => expect(test.childCount()).toBe(3));
@@ -1437,7 +1743,7 @@ describe("workflow resume cache integration", () => {
   });
 
   it("replays only completed same-run calls after interrupting a concurrent suffix", async () => {
-    const test = setup();
+    const test = await setup();
     const source = workflowSource(`
       const prefix = await agent("restart-prefix");
       const suffix = await parallel([
@@ -1454,7 +1760,7 @@ describe("workflow resume cache integration", () => {
     firstController.abort();
     await firstWorker;
 
-    const restarted = createWorkflowService(test.bb, test.db);
+    const restarted = createWorkflowService(test.context, test.db);
     const secondController = new AbortController();
     const secondWorker = restarted.runWorker(secondController.signal);
     await eventually(() => expect(test.childCount()).toBe(5));

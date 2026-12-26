@@ -4,6 +4,40 @@ type ReleaseMeta = {
 };
 
 export const RELEASE_META: Record<string, ReleaseMeta> = {
+  "0.52.0": {
+    date: "December 10, 2026",
+    headline:
+      "Lower CPU, faster startup, and steadier turns — plus bb harness, MCP connections, device sign-in, and bulk reply",
+  },
+  "0.51.0": {
+    date: "December 2, 2026",
+    headline: "Warm worktrees, multi-folder projects, and new agents",
+  },
+  "0.50.0": {
+    date: "November 18, 2026",
+    headline: "Automatic updates, steadier turns, and a faster app",
+  },
+  "0.49.0": {
+    date: "November 6, 2026",
+    headline: "A more reliable bb",
+  },
+  "0.48.0": {
+    date: "October 28, 2026",
+    headline: "Faster loading, lighter live updates, and a long list of fixes",
+  },
+  "0.47.0": {
+    date: "October 23, 2026",
+    headline:
+      "Customizable navigation, new and improved ACP support, and diff review",
+  },
+  "0.46.1": {
+    date: "October 15, 2026",
+    headline: "MCP server, bb CLI install, and Settings search",
+  },
+  "0.46.0": {
+    date: "October 9, 2026",
+    headline: "Navigation rail, reusable prompts, and notification controls",
+  },
   "0.45.0": {
     date: "October 2, 2026",
     headline: "Native Windows support, service tiers, and faster conversations",

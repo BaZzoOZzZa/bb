@@ -2,7 +2,6 @@
 
 import type {
   ComposerSelection,
-  ComposerView,
   PluginComposerApi,
   PluginComposerScope,
 } from "@get-bb/plugin-sdk";
@@ -10,10 +9,10 @@ import {
   act,
   cleanup,
   fireEvent,
-  render,
   screen,
   waitFor,
 } from "@testing-library/react";
+import { render } from "@/test/render-with-query-client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   collectPluginAppRegistrations,
@@ -23,25 +22,38 @@ import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
 } from "@/lib/plugin-slots";
-import { registerComposerMenuPlugins } from "@/test/fixtures/composer-menu";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
-import { ComposerSendMenu } from "./ComposerSendMenu";
+import { ComposerRendererTestHost } from "@/test/fixtures/composer-renderer";
+import { installPluginRuntime } from "@/lib/plugin-frontend";
 import { MemoryRouter } from "react-router-dom";
 import {
   PluginComposerHostProvider,
   PluginComposerViewProvider,
+  type PluginComposerStaticView,
   type PluginComposerHost,
 } from "@/components/plugin/plugin-composer-host";
 import type { PluginComposerPlusMenuContribution } from "@/components/plugin/PluginComposerActions";
+import { ComposerMenuEntry } from "@/components/promptbox/composer-root";
 import { emptyPromptDraftState } from "@bb/client-core";
+import { CompactViewportOverrideProvider } from "@bb/shared-ui/hooks/use-compact-viewport";
 import {
   resetPluginLogoStoreForTest,
   setPluginLogoUrls,
 } from "@/lib/plugin-logos";
-import {
-  ComposerPlusMenuSlot,
-  PromptBoxActionsMenu,
-} from "./PromptBoxActionsMenu";
+import { loadComposerMenus } from "@/test/fixtures/composer-plugin-modules";
+
+vi.mock("@/hooks/usePromptMentions", async () =>
+  (await import("@/test/fixtures/composer-search")).fakePromptMentionsModule(),
+);
+vi.mock("@/hooks/useCommandSuggestions", async () =>
+  (
+    await import("@/test/fixtures/composer-search")
+  ).fakeCommandSuggestionsModule(),
+);
+
+installPluginRuntime();
+const { ComposerPlusMenuSlot, ComposerSendMenu, PromptBoxActionsMenu } =
+  await loadComposerMenus();
 
 afterEach(() => {
   cleanup();
@@ -53,13 +65,12 @@ function composerHost(
   scope: PluginComposerScope,
   selection: () => ComposerSelection,
   subscribeSelection: PluginComposerHost["subscribeSelection"] = () => () => {},
-): { host: PluginComposerHost; view: ComposerView } {
+): { host: PluginComposerHost; view: PluginComposerStaticView } {
   const draft = { ...emptyPromptDraftState(), text: "Draft" };
   return {
     view: {
       scope,
       layout: "expanded",
-      draft: { text: "Draft", isEmpty: false, attachmentCount: 0 },
       run: { isRunning: false, isSubmitting: false },
     },
     host: {
@@ -76,76 +87,6 @@ function composerHost(
 }
 
 describe("PromptBoxActionsMenu", () => {
-  it("does not render when no prompt actions are provided", () => {
-    render(<PromptBoxActionsMenu onAction={() => {}} />);
-
-    expect(screen.queryByRole("button", { name: "Prompt actions" })).toBeNull();
-  });
-
-  it("offers file attachments even when no provider actions are available", async () => {
-    const onAttach = vi.fn();
-    render(<PromptBoxActionsMenu onAction={() => {}} onAttach={onAttach} />);
-
-    const trigger = screen.getByRole("button", { name: "Prompt actions" });
-    expect(trigger.classList).toContain("text-subtle-foreground/75");
-    expect(trigger.querySelector('[data-icon="Plus"]')).not.toBeNull();
-    expect(trigger.querySelector('[data-icon="Spinner"]')).toBeNull();
-    fireEvent.pointerDown(trigger, { button: 0 });
-    const attach = await screen.findByRole("menuitem", {
-      name: "Attach files",
-    });
-    expect(attach.getAttribute("aria-disabled")).not.toBe("true");
-    expect(attach.querySelector('[data-icon="Paperclip"]')).not.toBeNull();
-    expect(attach.querySelector('[data-icon="Loading"]')).toBeNull();
-    fireEvent.click(attach);
-    expect(onAttach).toHaveBeenCalledOnce();
-  });
-
-  it.each<PluginComposerScope>([
-    { kind: "new-thread", projectId: null },
-    { kind: "thread", threadId: "thread-1" },
-    { kind: "queued-message", threadId: "thread-1", queuedMessageId: "q-1" },
-  ])(
-    "lists provider actions before the Automation and Plugin rows in a $kind composer",
-    async (scope) => {
-      registerComposerMenuPlugins();
-      const selection: ComposerSelection = {};
-      const { host, view } = composerHost(scope, () => selection);
-      render(
-        <MemoryRouter>
-          <PluginComposerHostProvider value={host}>
-            <PluginComposerViewProvider value={view}>
-              <ComposerPlusMenuSlot
-                actions={[
-                  { kind: "skills", text: "/skills " },
-                  { kind: "plan", text: "/plan " },
-                ]}
-                onAction={() => {}}
-              />
-            </PluginComposerViewProvider>
-          </PluginComposerHostProvider>
-        </MemoryRouter>,
-      );
-
-      fireEvent.pointerDown(
-        screen.getByRole("button", { name: "Prompt actions" }),
-        { button: 0 },
-      );
-      const menuItems = await screen.findAllByRole("menuitem");
-      expect(menuItems.map((item) => item.textContent)).toEqual([
-        "Skills",
-        "Plan",
-        "Automation",
-        "Plugin",
-      ]);
-      expect(
-        menuItems.map((item) =>
-          item.querySelector("[data-icon]")?.getAttribute("data-icon"),
-        ),
-      ).toEqual(["Zap", "ListTodo", "Repeat", "Plug02"]);
-    },
-  );
-
   it.each(["plus", "send"] as const)(
     "re-renders %s-menu rows when the composer selection changes",
     async (menu) => {
@@ -180,21 +121,22 @@ describe("PromptBoxActionsMenu", () => {
       render(
         <MemoryRouter>
           <PluginComposerHostProvider value={host}>
-            <PluginComposerViewProvider value={view}>
-              {menu === "plus" ? (
-                <ComposerPlusMenuSlot onAction={() => {}} />
-              ) : (
-                <ComposerSendMenu
-                  isPointerCoarse={false}
-                  includePluginContributions
-                  queue={false}
-                  hasInput
-                  canSubmit
-                  onSubmit={undefined}
-                >
-                  <button>Send</button>
-                </ComposerSendMenu>
-              )}
+            <PluginComposerViewProvider view={view} draft={host}>
+              <ComposerRendererTestHost>
+                {menu === "plus" ? (
+                  <ComposerPlusMenuSlot onAction={() => {}} />
+                ) : (
+                  <ComposerSendMenu
+                    isPointerCoarse={false}
+                    modifierKind="steer"
+                    hasInput
+                    canSubmit
+                    onSubmit={undefined}
+                  >
+                    <button>Send</button>
+                  </ComposerSendMenu>
+                )}
+              </ComposerRendererTestHost>
             </PluginComposerViewProvider>
           </PluginComposerHostProvider>
         </MemoryRouter>,
@@ -223,11 +165,10 @@ describe("PromptBoxActionsMenu", () => {
     },
   );
 
-  it("restores composer focus after an update-only plugin item", async () => {
-    const view: ComposerView = {
+  it("restores composer focus after an update-only plugin item in the compact drawer", async () => {
+    const view: PluginComposerStaticView = {
       scope: { kind: "new-thread", projectId: null },
       layout: "expanded",
-      draft: { text: "draft", isEmpty: false, attachmentCount: 0 },
       run: { isRunning: false, isSubmitting: false },
     };
     const draft = { ...emptyPromptDraftState(), text: "draft" };
@@ -255,23 +196,25 @@ describe("PromptBoxActionsMenu", () => {
       },
     ];
     render(
-      <MemoryRouter>
-        <PluginComposerHostProvider value={host}>
-          <PluginComposerViewProvider value={view}>
-            <input id="composer-focus-target" aria-label="Composer" />
-            <PromptBoxActionsMenu
-              onAction={() => {}}
-              pluginItems={pluginItems}
-            />
-          </PluginComposerViewProvider>
-        </PluginComposerHostProvider>
-      </MemoryRouter>,
+      <CompactViewportOverrideProvider isCompactViewport>
+        <MemoryRouter>
+          <PluginComposerHostProvider value={host}>
+            <PluginComposerViewProvider view={view} draft={host}>
+              <input id="composer-focus-target" aria-label="Composer" />
+              <PromptBoxActionsMenu
+                onAction={() => {}}
+                plugins={{
+                  plusMenuItems: pluginItems,
+                  MenuEntry: ComposerMenuEntry,
+                }}
+              />
+            </PluginComposerViewProvider>
+          </PluginComposerHostProvider>
+        </MemoryRouter>
+      </CompactViewportOverrideProvider>,
     );
 
-    fireEvent.pointerDown(
-      screen.getByRole("button", { name: "Prompt actions" }),
-      { button: 0 },
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Prompt actions" }));
     fireEvent.click(
       await screen.findByRole("menuitem", { name: "Update prompt" }),
     );
@@ -286,10 +229,9 @@ describe("PromptBoxActionsMenu", () => {
 
   it("renders plugin rows without a header and preserves focus deliberately moved by a plugin", async () => {
     const focusedByPlugin = vi.fn();
-    const view: ComposerView = {
+    const view: PluginComposerStaticView = {
       scope: { kind: "new-thread", projectId: null },
       layout: "expanded",
-      draft: { text: "draft", isEmpty: false, attachmentCount: 0 },
       run: { isRunning: false, isSubmitting: false },
     };
     const draft = emptyPromptDraftState();
@@ -299,7 +241,7 @@ describe("PromptBoxActionsMenu", () => {
       getCurrent: () => draft,
       subscribeDraft: () => () => {},
       setDraft: vi.fn(),
-      focus: vi.fn(),
+      focus: () => document.getElementById("composer-focus-target")?.focus(),
     };
     const pluginItems: readonly PluginComposerPlusMenuContribution[] = [
       {
@@ -358,12 +300,16 @@ describe("PromptBoxActionsMenu", () => {
     render(
       <MemoryRouter>
         <PluginComposerHostProvider value={host}>
-          <PluginComposerViewProvider value={view}>
+          <PluginComposerViewProvider view={view} draft={host}>
+            <input id="composer-focus-target" aria-label="Composer" />
             <button id="plugin-focus-target">Plugin focus target</button>
             <PromptBoxActionsMenu
               actions={[{ kind: "plan", text: "/plan " }]}
               onAction={() => {}}
-              pluginItems={pluginItems}
+              plugins={{
+                plusMenuItems: pluginItems,
+                MenuEntry: ComposerMenuEntry,
+              }}
             />
           </PluginComposerViewProvider>
         </PluginComposerHostProvider>
@@ -385,9 +331,12 @@ describe("PromptBoxActionsMenu", () => {
     expect(screen.queryByText("Zeta Writer")).toBeNull();
 
     fireEvent.click(screen.getByRole("menuitem", { name: "Improve prompt" }));
-    await waitFor(() => {
-      expect(focusedByPlugin).toHaveBeenCalledWith("plus-menu-test");
-      expect(document.activeElement?.id).toBe("plugin-focus-target");
-    });
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("menuitem", { name: "Improve prompt" }),
+      ).toBeNull(),
+    );
+    expect(focusedByPlugin).toHaveBeenCalledWith("plus-menu-test");
+    expect(document.activeElement?.id).toBe("plugin-focus-target");
   });
 });

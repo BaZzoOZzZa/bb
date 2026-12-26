@@ -1,21 +1,37 @@
 import { useAtomValue } from "jotai";
-import { resolvePreferredReplacement } from "@/lib/plugin-replacement-preference";
-import { createSyncedPreferenceAtom } from "@/lib/ui-preferences/synced-preference-atom";
-import type { ResolvedReplacement } from "@/lib/plugin-slot-resolvers";
-import { usePluginSlots, type PluginThreadListSlot } from "@/lib/plugin-slots";
+import {
+  createPickPreferenceAtom,
+  createRememberedAutomatic,
+  PLUGIN_ONLY_RULE,
+  useExclusiveResolution,
+  type ExclusiveResolution,
+} from "@/lib/plugin-replacement-preference";
+import {
+  usePluginSlotKind,
+  type PluginThreadListSlot,
+} from "@/lib/plugin-slots";
+import { useRememberSurfaceProvider } from "@/lib/plugin-surface-providers";
 
-export const BUNDLED_THREAD_LIST_PROVIDER = "thread-list/thread-list";
-
-export const threadListProviderAtom = createSyncedPreferenceAtom(
+export const threadListProviderAtom = createPickPreferenceAtom(
   "sidebar.threadListProvider",
 );
 
-export function useThreadListReplacement(): ResolvedReplacement<PluginThreadListSlot> {
-  const { threadLists } = usePluginSlots();
+const rememberedThreadList = createRememberedAutomatic(
+  "bb.thread-list-resolved",
+);
+
+export function useThreadListReplacement(): ExclusiveResolution<PluginThreadListSlot> {
+  const threadLists = usePluginSlotKind("threadLists");
   const preference = useAtomValue(threadListProviderAtom);
-  return resolvePreferredReplacement(
+  const resolved = useExclusiveResolution(
     threadLists,
     preference,
-    BUNDLED_THREAD_LIST_PROVIDER,
+    PLUGIN_ONLY_RULE,
+    rememberedThreadList,
   );
+  useRememberSurfaceProvider(
+    "thread-list",
+    resolved.kind === "plugin" ? resolved.registration.pluginId : null,
+  );
+  return resolved;
 }

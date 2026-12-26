@@ -5,7 +5,9 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type FormEvent,
+  type KeyboardEvent,
   type RefObject,
   type ReactNode,
 } from "react";
@@ -26,8 +28,10 @@ import {
   COARSE_POINTER_COMPACT_ICON_SIZE_SHRINK_CLASS,
   COARSE_POINTER_TEXT_SM_CLASS,
 } from "@bb/shared-ui/coarse-pointer-sizing";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
 import { Icon } from "@bb/shared-ui/icon";
 import { getBbDesktopInfo, getDesktopBrowserApi } from "@/lib/bb-desktop";
+import { observeSharedResize } from "@bb/shared-ui/lib/shared-resize-observer";
 import { cn } from "@bb/shared-ui/lib/utils";
 import {
   getBrowserUrlSecurity,
@@ -44,6 +48,7 @@ import {
   BrowserFindBar,
   type BrowserFindMatches,
 } from "./BrowserFindBar";
+import { BrowserAddressInput } from "./BrowserAddressInput";
 import { BrowserNewTabScreen } from "./BrowserNewTabScreen";
 import {
   registerBrowserView,
@@ -56,9 +61,15 @@ import {
   useAppCommandHandler,
   useAppCommandShortcut,
 } from "@/components/commands/AppCommandProvider";
-import type { AppShortcutPresentation } from "@/lib/app-keybindings";
+import { isMacKeyboardPlatform } from "@bb/domain";
+import {
+  browserPlatform,
+  type AppShortcutPresentation,
+} from "@/lib/app-keybindings";
 import { isLocalOnlyUrl } from "@/lib/loopback-hostname";
 import { PluginBrowserToolbarActions } from "@/components/plugin/PluginBrowserToolbarActions";
+import { isImeComposing, isNonImeKey } from "@bb/shared-ui/lib/ime-keyboard";
+import { sliceUtf16Head } from "@bb/text-utils";
 
 interface BrowserTabContentProps {
   tabId: string;
@@ -74,6 +85,7 @@ interface BrowserTabContentProps {
   environmentId: string | null;
   threadId: string;
   onUpdate: (args: UpdateBrowserTabArgs) => void;
+  onOpenInNewTab: ((url: string) => void) | null;
 }
 
 export interface BrowserAddressFocusRequest {
@@ -90,6 +102,7 @@ interface BrowserChromeProps {
   onAddressChange: (value: string) => void;
   onAddressFocus: () => void;
   onAddressBlur: () => void;
+  onAddressKeyDown: (event: KeyboardEvent<HTMLInputElement>) => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
   onBack: () => void;
   onForward: () => void;
@@ -117,6 +130,51 @@ interface BrowserViewAttachIdentity {
   environmentId: string | null;
   tabId: string;
   threadId: string;
+}
+
+interface BrowserViewAttachStore {
+  subscribe: (listener: () => void) => () => void;
+  get: () => BrowserViewAttachIdentity | null;
+  set: (identity: BrowserViewAttachIdentity) => void;
+}
+
+interface BrowserControlState {
+  tabId: string;
+  threadId: string;
+  control: BbDesktopBrowserControl | null;
+}
+
+interface AddressFocusApplication {
+  request: BrowserAddressFocusRequest;
+  currentUrl: string;
+  tabId: string;
+  isPointerCoarse: boolean;
+}
+
+interface SeenBrowserState {
+  state: BbDesktopBrowserState | null;
+}
+
+function createBrowserViewAttachStore(): BrowserViewAttachStore {
+  let identity: BrowserViewAttachIdentity | null = null;
+  const listeners = new Set<() => void>();
+  return {
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    get() {
+      return identity;
+    },
+    set(next) {
+      identity = next;
+      for (const listener of listeners) {
+        listener();
+      }
+    },
+  };
 }
 
 interface BrowserPageLoadErrorProps {
@@ -158,6 +216,10 @@ function browserViewBoundsFromElement(
   });
 }
 
+function isPanelLayoutTransition(propertyName: string): boolean {
+  return propertyName === "flex-grow" || propertyName === "flex-basis";
+}
+
 function browserViewBoundsEqual(args: BrowserViewBoundsEqualArgs): boolean {
   return (
     args.a.x === args.b.x &&
@@ -189,6 +251,7 @@ function BrowserChrome({
   onAddressChange,
   onAddressFocus,
   onAddressBlur,
+  onAddressKeyDown,
   onSubmit,
   onBack,
   onForward,
@@ -264,22 +327,19 @@ function BrowserChrome({
                 aria-hidden
               />
             )}
-            <input
+            <BrowserAddressInput
               ref={addressInputRef}
-              type="text"
               value={addressValue}
               onChange={(event) => onAddressChange(event.target.value)}
               onFocus={onAddressFocus}
               onBlur={onAddressBlur}
-              placeholder="Enter a URL"
+              onKeyDown={onAddressKeyDown}
               aria-label={
                 locationShortcut
                   ? `Address and search bar (${locationShortcut.label})`
                   : "Address and search bar"
               }
               aria-keyshortcuts={locationShortcut?.ariaKeyshortcuts}
-              autoComplete="off"
-              spellCheck={false}
               className={cn(
                 "min-w-0 flex-1 bg-transparent font-mono text-foreground outline-none placeholder:font-sans placeholder:text-muted-foreground",
                 COARSE_POINTER_TEXT_SM_CLASS,
@@ -296,7 +356,10 @@ function BrowserChrome({
         />
         {isLoading ? (
           <span className="absolute inset-x-0 bottom-0 h-0.5 overflow-hidden">
-            <span className="block h-full w-1/3 animate-pulse bg-ring/70 motion-reduce:animate-none" />
+            <ActivityMotion
+              motion="pulse"
+              className="block h-full w-1/3 bg-ring/70"
+            />
           </span>
         ) : null}
       </div>
@@ -395,6 +458,7 @@ export function BrowserTabContent({
   environmentId,
   threadId,
   onUpdate,
+  onOpenInNewTab,
 }: BrowserTabContentProps) {
   const locationShortcut = useAppCommandShortcut("browser.focusLocation");
   const reloadShortcut = useAppCommandShortcut("browser.reload");
@@ -415,18 +479,26 @@ export function BrowserTabContent({
   } = useBrowserHistory(threadId);
 
   const [state, setState] = useState<BbDesktopBrowserState | null>(null);
-  const [control, setControl] = useState<BbDesktopBrowserControl | null>(null);
+  const [controlState, setControlState] = useState<BrowserControlState>({
+    tabId,
+    threadId,
+    control: null,
+  });
+  let control = controlState.control;
+  if (controlState.tabId !== tabId || controlState.threadId !== threadId) {
+    control = null;
+    setControlState({ tabId, threadId, control: null });
+  }
   useEffect(() => {
     let current = true;
     let receivedEvent = false;
-    setControl(null);
-    const accept = (next: {
-      tabId: string;
-      threadId: string;
-      control: BbDesktopBrowserControl | null;
-    }) => {
+    const accept = (next: BrowserControlState) => {
       if (current && next.tabId === tabId && next.threadId === threadId)
-        setControl(next.control);
+        setControlState({
+          tabId: next.tabId,
+          threadId: next.threadId,
+          control: next.control,
+        });
     };
     const unsubscribe = desktopBrowser?.onControl?.((next) => {
       if (next.tabId !== tabId || next.threadId !== threadId) return;
@@ -447,10 +519,13 @@ export function BrowserTabContent({
   const [currentUrl, setCurrentUrl] = useState(initialUrl);
   const [addressDraft, setAddressDraft] = useState(initialUrl);
   const [isEditing, setIsEditing] = useState(false);
-  const [isPageFocusPending, setIsPageFocusPending] = useState(false);
+  const [pageFocusRequest, setPageFocusRequest] = useState(0);
+  const handledPageFocusRequestRef = useRef(0);
   const [isFindOpen, setIsFindOpen] = useState(false);
   const isFindOpenRef = useRef(false);
-  isFindOpenRef.current = isFindOpen;
+  useLayoutEffect(() => {
+    isFindOpenRef.current = isFindOpen;
+  });
   const [findQuery, setFindQuery] = useState("");
   const [findMatches, setFindMatches] = useState<BrowserFindMatches | null>(
     null,
@@ -461,13 +536,18 @@ export function BrowserTabContent({
 
   const onUpdateRef = useRef(onUpdate);
   const recordVisitRef = useRef(recordVisit);
-  onUpdateRef.current = onUpdate;
-  recordVisitRef.current = recordVisit;
+  useLayoutEffect(() => {
+    onUpdateRef.current = onUpdate;
+    recordVisitRef.current = recordVisit;
+  });
   const initialUrlRef = useRef(initialUrl);
   const existingOnlyRef = useRef(existingOnly);
   const desktopTargetRef = useRef(desktopTarget);
-  const [attachedBrowserViewIdentity, setAttachedBrowserViewIdentity] =
-    useState<BrowserViewAttachIdentity | null>(null);
+  const [browserViewAttachStore] = useState(createBrowserViewAttachStore);
+  const attachedBrowserViewIdentity = useSyncExternalStore(
+    browserViewAttachStore.subscribe,
+    browserViewAttachStore.get,
+  );
   const isBrowserViewAttached =
     attachedBrowserViewIdentity !== null &&
     attachedBrowserViewIdentity.environmentId === environmentId &&
@@ -555,13 +635,14 @@ export function BrowserTabContent({
       bounds: initialBounds,
       visible: false,
     });
-    setAttachedBrowserViewIdentity({ environmentId, tabId, threadId });
+    browserViewAttachStore.set({ environmentId, tabId, threadId });
 
-    let lastSeenState: BbDesktopBrowserState | null = null;
+    const seen: SeenBrowserState = { state: null };
     const unsubscribe = desktopBrowser.onState((nextState) => {
       if (nextState.tabId !== tabId) {
         return;
       }
+      const lastSeenState = seen.state;
       if (
         lastSeenState !== null &&
         (lastSeenState.url !== nextState.url ||
@@ -569,7 +650,7 @@ export function BrowserTabContent({
       ) {
         setFindMatches(null);
       }
-      lastSeenState = nextState;
+      seen.state = nextState;
       setState(nextState);
       setCurrentUrl(nextState.url);
       onUpdateRef.current({
@@ -612,6 +693,7 @@ export function BrowserTabContent({
       visibilityCoordinator?.release(tabId);
     };
   }, [
+    browserViewAttachStore,
     desktopBrowser,
     environmentId,
     syncInitialBounds,
@@ -625,13 +707,10 @@ export function BrowserTabContent({
     if (element === null || desktopBrowser === null) {
       return;
     }
-    const observer = new ResizeObserver(() => {
-      syncBoundsIfChanged();
+    return observeSharedResize(element, {
+      read: () => undefined,
+      write: syncBoundsIfChanged,
     });
-    observer.observe(element);
-    return () => {
-      observer.disconnect();
-    };
   }, [desktopBrowser, syncBoundsIfChanged]);
 
   useEffect(() => {
@@ -639,11 +718,27 @@ export function BrowserTabContent({
       return;
     }
 
+    const syncAfterPanelLayoutTransition = (event: TransitionEvent) => {
+      if (isPanelLayoutTransition(event.propertyName)) {
+        syncBoundsIfChanged();
+      }
+    };
+
     window.addEventListener(
       BROWSER_VIEW_BOUNDS_SYNC_EVENT,
       syncBoundsIfChanged,
     );
     window.addEventListener("resize", syncBoundsIfChanged);
+    document.addEventListener(
+      "transitionend",
+      syncAfterPanelLayoutTransition,
+      true,
+    );
+    document.addEventListener(
+      "transitioncancel",
+      syncAfterPanelLayoutTransition,
+      true,
+    );
 
     return () => {
       window.removeEventListener(
@@ -651,6 +746,16 @@ export function BrowserTabContent({
         syncBoundsIfChanged,
       );
       window.removeEventListener("resize", syncBoundsIfChanged);
+      document.removeEventListener(
+        "transitionend",
+        syncAfterPanelLayoutTransition,
+        true,
+      );
+      document.removeEventListener(
+        "transitioncancel",
+        syncAfterPanelLayoutTransition,
+        true,
+      );
     };
   }, [desktopBrowser, syncBoundsIfChanged]);
 
@@ -677,21 +782,21 @@ export function BrowserTabContent({
   }, [visibilityCoordinator, tabId, isViewVisible, syncBounds]);
 
   useLayoutEffect(() => {
-    if (!isPageFocusPending) return;
+    if (pageFocusRequest === handledPageFocusRequestRef.current) return;
     if (
       !canShowNativeBrowserView ||
       !canHandleBrowserCommands ||
       hasPageLoadError ||
       isBrowserDimmingModalOpen
     ) {
-      setIsPageFocusPending(false);
+      handledPageFocusRequestRef.current = pageFocusRequest;
       return;
     }
     if (!isViewVisible) return;
-    setIsPageFocusPending(false);
+    handledPageFocusRequestRef.current = pageFocusRequest;
     desktopBrowser?.focus?.(tabId);
   }, [
-    isPageFocusPending,
+    pageFocusRequest,
     canShowNativeBrowserView,
     canHandleBrowserCommands,
     hasPageLoadError,
@@ -710,6 +815,28 @@ export function BrowserTabContent({
     });
   }, [desktopBrowser, onNativeFocus, tabId]);
 
+  const [appliedAddressFocus, setAppliedAddressFocus] =
+    useState<AddressFocusApplication | null>(null);
+  if (
+    addressFocusRequest !== null &&
+    addressFocusRequest.tabId === tabId &&
+    !isPointerCoarse &&
+    (appliedAddressFocus === null ||
+      appliedAddressFocus.request !== addressFocusRequest ||
+      appliedAddressFocus.currentUrl !== currentUrl ||
+      appliedAddressFocus.tabId !== tabId ||
+      appliedAddressFocus.isPointerCoarse !== isPointerCoarse)
+  ) {
+    setAppliedAddressFocus({
+      request: addressFocusRequest,
+      currentUrl,
+      tabId,
+      isPointerCoarse,
+    });
+    setAddressDraft(currentUrl);
+    setIsEditing(true);
+  }
+
   useEffect(() => {
     if (addressFocusRequest === null) {
       return;
@@ -722,8 +849,6 @@ export function BrowserTabContent({
       return;
     }
 
-    setAddressDraft(currentUrl);
-    setIsEditing(true);
     addressInputRef.current?.focus({ preventScroll: true });
     const frame = requestAnimationFrame(() => {
       addressInputRef.current?.focus({ preventScroll: true });
@@ -748,7 +873,7 @@ export function BrowserTabContent({
       setIsEditing(false);
       addressInputRef.current?.blur();
       desktopBrowser?.navigate({ tabId, url });
-      setIsPageFocusPending(true);
+      setPageFocusRequest((request) => request + 1);
     },
     [desktopBrowser, tabId],
   );
@@ -759,6 +884,43 @@ export function BrowserTabContent({
       navigateToInput(addressDraft);
     },
     [addressDraft, navigateToInput],
+  );
+
+  const handleAddressKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLInputElement>) => {
+      if (isImeComposing(event)) return;
+      if (isNonImeKey(event, "Escape")) {
+        event.preventDefault();
+        event.stopPropagation();
+        setAddressDraft(currentUrl);
+        const input = event.currentTarget;
+        window.requestAnimationFrame(() => {
+          if (document.activeElement === input) input.select();
+        });
+        return;
+      }
+      if (
+        onOpenInNewTab === null ||
+        !isNonImeKey(event, "Enter") ||
+        event.shiftKey ||
+        event.ctrlKey
+      ) {
+        return;
+      }
+      const isMac = isMacKeyboardPlatform(browserPlatform());
+      const opensNewTab = isMac
+        ? event.metaKey && !event.altKey
+        : event.altKey && !event.metaKey;
+      if (!opensNewTab) return;
+      event.preventDefault();
+      const url = resolveBrowserAddressInput(addressDraft);
+      if (url === null) return;
+      setAddressDraft(currentUrl);
+      setIsEditing(false);
+      addressInputRef.current?.blur();
+      onOpenInNewTab(url);
+    },
+    [addressDraft, currentUrl, onOpenInNewTab],
   );
 
   const handleAddressFocus = useCallback(() => {
@@ -816,7 +978,10 @@ export function BrowserTabContent({
 
   const handleFindQueryChange = useCallback(
     (rawQuery: string) => {
-      const query = rawQuery.slice(0, BB_DESKTOP_BROWSER_MAX_FIND_TEXT_LENGTH);
+      const query = sliceUtf16Head(
+        rawQuery,
+        BB_DESKTOP_BROWSER_MAX_FIND_TEXT_LENGTH,
+      );
       setFindQuery(query);
       if (query.length === 0) {
         clearFind();
@@ -854,12 +1019,18 @@ export function BrowserTabContent({
 
   useAppCommandHandler("browser.find", handleOpenFind, 100);
 
+  const [forcedFindCloseCount, setForcedFindCloseCount] = useState(0);
+  const handledForcedFindCloseCountRef = useRef(0);
+  if (isFindOpen && !canFindInPage) {
+    setIsFindOpen(false);
+    setFindMatches(null);
+    setForcedFindCloseCount((count) => count + 1);
+  }
   useEffect(() => {
-    if (isFindOpen && !canFindInPage) {
-      setIsFindOpen(false);
-      clearFind();
-    }
-  }, [canFindInPage, clearFind, isFindOpen]);
+    if (forcedFindCloseCount === handledForcedFindCloseCountRef.current) return;
+    handledForcedFindCloseCountRef.current = forcedFindCloseCount;
+    desktopBrowser?.stopFindInPage?.({ tabId, action: "clearSelection" });
+  }, [desktopBrowser, forcedFindCloseCount, tabId]);
   useAppCommandHandler(
     "browser.reload",
     () => {
@@ -891,6 +1062,7 @@ export function BrowserTabContent({
         onAddressChange={setAddressDraft}
         onAddressFocus={handleAddressFocus}
         onAddressBlur={() => setIsEditing(false)}
+        onAddressKeyDown={handleAddressKeyDown}
         onSubmit={handleAddressSubmit}
         onBack={() => {
           desktopBrowser.goBack(tabId);

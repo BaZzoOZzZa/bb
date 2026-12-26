@@ -75,12 +75,25 @@ describe("provider declaration target-state fields", () => {
     expect(Object.isFrozen(normalized.serviceTiers)).toBe(true);
   });
 
-  it("omits the fields entirely when a plugin does not declare them", () => {
-    const normalized = validatePluginProviderDeclaration(declaration());
-    expect("strings" in normalized).toBe(false);
-    expect("serviceTiers" in normalized).toBe(false);
-    expect("reasoningLevels" in normalized).toBe(false);
-    expect("extensionKinds" in normalized).toBe(false);
+  it.each([
+    ["Zap", "Zap"],
+    ["provider-codex/ultrafast", "provider-codex/ultrafast"],
+    ["./icons/ultrafast.svg", null],
+    ["icons/ultrafast.svg", null],
+  ])("validates %s as a service tier icon", (icon, expected) => {
+    const validate = () =>
+      validatePluginProviderDeclaration(
+        declaration({
+          serviceTiers: [
+            { id: "fast", label: "Fast", experimental_icon: icon },
+          ],
+        }),
+      );
+    if (expected === null) {
+      expect(validate).toThrow(/experimental_icon must be a host glyph name/u);
+    } else {
+      expect(validate().serviceTiers?.[0]?.experimental_icon).toBe(expected);
+    }
   });
 
   it("rejects incomplete strings, duplicate option ids, and malformed extension kinds", () => {
@@ -299,21 +312,23 @@ describe("provider declaration target-state fields", () => {
     ).toThrow(/models\.scope must be one of host, workspace/u);
   });
 
-  it("defaults the model catalog scope to workspace", () => {
-    expect(validatePluginProviderDeclaration(declaration()).models.scope).toBe(
-      "workspace",
-    );
-  });
-
-  it("defaults the finished turn display to collapse and carries flat", () => {
+  it("defaults the running turn display to rows, carries rollup, and rejects anything else", () => {
     expect(
-      validatePluginProviderDeclaration(declaration()).completedTurnDisplay,
-    ).toBe("collapse");
+      validatePluginProviderDeclaration(declaration())
+        .experimental_activeTurnDisplay,
+    ).toBe("rows");
     expect(
       validatePluginProviderDeclaration(
-        declaration({ completedTurnDisplay: "flat" }),
-      ).completedTurnDisplay,
-    ).toBe("flat");
+        declaration({ experimental_activeTurnDisplay: "rollup" }),
+      ).experimental_activeTurnDisplay,
+    ).toBe("rollup");
+    expect(() =>
+      validatePluginProviderDeclaration(
+        declaration({ experimental_activeTurnDisplay: "single" as never }),
+      ),
+    ).toThrow(
+      /provider "my-agent" experimental_activeTurnDisplay must be one of rows, rollup/u,
+    );
   });
 
   it("rejects a finished turn display outside collapse and flat", () => {
@@ -357,20 +372,6 @@ describe("provider declaration fields renamed in SDK 0.4.16", () => {
     expect(() => validatePluginProviderDeclaration(stale)).toThrow(
       'provider "my-agent": unknown declaration field "experimental_foo"',
     );
-  });
-
-  it("still reads the experimental_ keys that stayed experimental", () => {
-    const normalized = validatePluginProviderDeclaration(
-      declaration({
-        experimental_bridgeOptions: { tier: "fast" },
-        experimental_visibility: "always",
-        experimental_nativeSkillRoots: { project: ["skills"] },
-        experimental_nativeCommandRoots: { project: ["commands"] },
-        experimental_resolvesNativeRoots: true,
-      }),
-    );
-    expect(normalized.experimental_bridgeOptions).toEqual({ tier: "fast" });
-    expect(normalized.experimental_resolvesNativeRoots).toBe(true);
   });
 
   it.each([

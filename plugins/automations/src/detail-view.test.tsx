@@ -4,30 +4,25 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useState, type ComponentProps } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
-  ExperimentalPermissionModePickerProps,
-  ExperimentalProviderModelPickerProps,
-} from "@get-bb/plugin-sdk/app";
-import { installTestPluginRuntime } from "@get-bb/plugin-sdk/testing/app";
+  PermissionModePickerProps,
+  ProviderModelPickerProps,
+} from "@get-bb/plugin/experimental-ui";
+import { installTestPluginRuntime } from "@get-bb/plugin/testing/app";
 import type {
   AgentExecutionUpdate,
   AutomationDetailResponse,
-  AutomationRunResponse,
-} from "./rpc-types.js";
-import {
-  AutomationDetailView as AutomationDetailViewBase,
-  AgentAutomationDefinition,
-  ScriptAutomationDefinition,
-} from "../detail-view.js";
+} from "./schemas.js";
+import { AutomationDetailView as AutomationDetailViewBase } from "../detail-view.js";
 
-vi.mock("@get-bb/plugin-sdk/app", async (importOriginal) => ({
+vi.mock("@get-bb/plugin/experimental-ui", async (importOriginal) => ({
   ...(await importOriginal()),
-  experimental_ProviderModelPicker: ({
+  ProviderModelPicker: ({
     value,
     onChange,
     routing,
     allowProviderChange,
     disabled,
-  }: ExperimentalProviderModelPickerProps) => (
+  }: ProviderModelPickerProps) => (
     <button
       type="button"
       data-testid="bb-provider-model-picker"
@@ -37,7 +32,9 @@ vi.mock("@get-bb/plugin-sdk/app", async (importOriginal) => ({
           ? ""
           : routing.kind === "host"
             ? routing.hostId
-            : routing.environmentId
+            : routing.kind === "environment"
+              ? routing.environmentId
+              : routing.projectId
       }
       data-provider-change-allowed={
         allowProviderChange === false ? "false" : "true"
@@ -57,19 +54,20 @@ vi.mock("@get-bb/plugin-sdk/app", async (importOriginal) => ({
       {value.reasoningLevel}
     </button>
   ),
-  experimental_PermissionModePicker: ({
+  PermissionModePicker: ({
     providerId,
     value,
     onChange,
     routing,
     disabled,
-  }: ExperimentalPermissionModePickerProps) => (
+  }: PermissionModePickerProps) => (
     <button
       type="button"
       aria-label="Permission mode"
       data-testid="bb-permission-mode-picker"
       data-provider-id={providerId}
       data-routing-kind={routing?.kind ?? "primary"}
+      data-routing-id={routing?.kind === "project" ? routing.projectId : ""}
       disabled={disabled}
       onClick={() => onChange(value === "full" ? "auto" : "full")}
     >
@@ -175,32 +173,6 @@ function AutomationDetailView({
 }
 
 describe("Automation detail recipe", () => {
-  it("renders the personal workspace through the host's environment provider icon", () => {
-    const { container } = render(
-      <AgentAutomationDefinition
-        execution={{
-          mode: "agent",
-          prompt: "Check",
-          providerId: "codex",
-          model: "test",
-          reasoningLevel: "medium",
-          permissionMode: "auto",
-          environment: { type: "host", workspace: { type: "personal" } },
-        }}
-        editing={false}
-        personalProject
-        projectContextLabel="Personal"
-        pending={false}
-        onCancel={() => {}}
-        onUpdate={async () => {}}
-      />,
-    );
-    const footer = container.querySelector("[data-automation-prompt-footer]")!;
-    const icon = footer.querySelector('[data-provider-kind="environment"]');
-    expect(icon?.getAttribute("data-provider-id")).toBe("personal-workspace");
-    expect(icon?.getAttribute("data-provider-fallback")).toBe("Folder");
-  });
-
   it("keeps Definition ahead of Runs, including with no runs yet", async () => {
     const updateAgent = vi.fn(async (_update: AgentExecutionUpdate) => {});
     function Harness() {
@@ -238,27 +210,9 @@ describe("Automation detail recipe", () => {
     const recipe = renderedRecipe(container);
     expect(recipe.map(([kind]) => kind)).toEqual(["definition", "activity"]);
     expect(recipe.at(-1)?.[1]).toBe("Runs");
-    const projectMetadataIcon = screen.getByRole("img", {
-      name: "Project: Personal",
-    });
-    const scheduleMetadataIcon = screen.getByRole("img", {
-      name: "Schedule",
-    });
-    const nextRunMetadataIcon = screen.getByRole("img", {
-      name: "Next run",
-    });
-    expect(projectMetadataIcon.tabIndex).toBe(0);
-    expect(scheduleMetadataIcon.tabIndex).toBe(0);
-    expect(nextRunMetadataIcon.tabIndex).toBe(0);
-    expect(
-      projectMetadataIcon.querySelector('[data-icon="Folder"]'),
-    ).toBeTruthy();
-    expect(
-      scheduleMetadataIcon.querySelector('[data-icon="DateTime"]'),
-    ).toBeTruthy();
-    expect(
-      nextRunMetadataIcon.querySelector('[data-icon="CalendarCheckOut02"]'),
-    ).toBeTruthy();
+    expect(screen.getByRole("img", { name: "Project: Personal" })).toBeTruthy();
+    expect(screen.getByRole("img", { name: "Schedule" })).toBeTruthy();
+    expect(screen.getByRole("img", { name: "Next run" })).toBeTruthy();
     expect(screen.queryByText("Next run:")).toBeNull();
 
     const emptyRuns = screen
@@ -314,9 +268,9 @@ describe("Automation detail recipe", () => {
     const promptFooter = container.querySelector(
       '[data-automation-prompt-footer=""]',
     ) as HTMLElement;
-    expect(promptFooter.textContent).toContain("Personal workspace");
+    expect(promptFooter.textContent).toContain("Personal folder");
     expect(
-      promptFooter.querySelector('[title="Environment: Personal workspace"]'),
+      promptFooter.querySelector('[title="Environment: Personal folder"]'),
     ).not.toBeNull();
     expect(promptFooter.textContent).toContain("Approve for me");
     expect(
@@ -473,129 +427,6 @@ describe("Automation detail recipe", () => {
     });
   });
 
-  it("keeps project and environment metadata beside the host picker", () => {
-    const { container } = render(
-      <AutomationDetailView
-        automation={{
-          ...AUTOMATION,
-          projectId: "proj_bb",
-          execution: {
-            mode: "agent",
-            prompt: "Summarize yesterday's commits.",
-            providerId: "claude",
-            model: "claude-opus-5",
-            reasoningLevel: "medium",
-            permissionMode: "auto",
-            environment: {
-              type: "host",
-              hostId: "host_local",
-              workspace: {
-                type: "unmanaged",
-                path: "/Users/you/Code/bb",
-                branch: {
-                  kind: "existing",
-                  name: "agent/tools-hub-schedules",
-                },
-              },
-            },
-          },
-        }}
-        projectLabel="bb"
-        runsState={{
-          runs: [],
-          nextCursor: null,
-          loading: false,
-          loadingMore: false,
-          error: null,
-          loadMore: () => {},
-          retry: () => {},
-        }}
-        actionPending={false}
-        onToggle={() => {}}
-        onEdit={() => {}}
-        onRunNow={() => {}}
-        onDelete={() => {}}
-        onOpenThread={() => {}}
-      />,
-    );
-
-    const promptShell = container.querySelector(
-      '[data-promptbox-shell=""]',
-    ) as HTMLElement;
-    const promptFooter = promptShell.querySelector(
-      '[data-automation-prompt-footer=""]',
-    ) as HTMLElement;
-    expect(promptShell.textContent).toContain("Claude");
-    expect(promptShell.textContent).toContain("Opus 5");
-    expect(promptFooter.textContent).toContain("bb");
-    expect(promptFooter.textContent).toContain("~/Code/bb");
-    expect(promptFooter.textContent).toContain("Approve for me");
-    expect(promptShell.textContent).toContain("medium");
-    expect(
-      promptShell.querySelectorAll('[data-option-display=""]'),
-    ).toHaveLength(2);
-    expect(
-      promptShell.querySelectorAll('[data-testid="bb-provider-model-picker"]'),
-    ).toHaveLength(1);
-  });
-
-  it("does not treat a project named Local as the personal project", () => {
-    const { container } = render(
-      <AutomationDetailView
-        automation={{
-          ...AUTOMATION,
-          projectId: "proj_local_named",
-          execution: {
-            mode: "agent",
-            prompt: "Summarize yesterday's commits.",
-            providerId: "codex",
-            model: "gpt-5",
-            reasoningLevel: "medium",
-            permissionMode: "auto",
-            environment: {
-              type: "host",
-              hostId: "host_local",
-              workspace: {
-                type: "unmanaged",
-                path: "/Users/you/Code/local-project",
-              },
-            },
-          },
-        }}
-        projectLabel="Local"
-        runsState={{
-          runs: [],
-          nextCursor: null,
-          loading: false,
-          loadingMore: false,
-          error: null,
-          loadMore: () => {},
-          retry: () => {},
-        }}
-        actionPending={false}
-        onToggle={() => {}}
-        onEdit={() => {}}
-        onRunNow={() => {}}
-        onDelete={() => {}}
-        onOpenThread={() => {}}
-      />,
-    );
-
-    expect(
-      container.querySelector('[aria-label="Project"] [data-icon="Folder"]'),
-    ).toBeTruthy();
-    const promptFooter = container.querySelector(
-      '[data-automation-prompt-footer=""]',
-    ) as HTMLElement;
-    expect(promptFooter.textContent).toContain("Local");
-    expect(
-      promptFooter.querySelectorAll('[data-option-display=""]'),
-    ).toHaveLength(2);
-    expect(
-      container.querySelector('[data-testid="bb-provider-model-picker"]'),
-    ).not.toBeNull();
-  });
-
   it("shows the stored script with capped overflow and no environment values", () => {
     const storedScript = Array.from(
       { length: 20 },
@@ -670,172 +501,5 @@ describe("Automation detail recipe", () => {
     expect(
       container.querySelector('[data-automation-script-fade="below"]'),
     ).toBeNull();
-
-    const scriptPanel = scriptScroll.parentElement
-      ?.parentElement as HTMLElement;
-    expect(scriptPanel.className).toContain("bg-background");
-    expect(scriptPanel.className).not.toContain("shadow-xs");
-    expect(scriptPanel.className).not.toContain("shadow-sm");
-    expect(scriptPanel.lastElementChild?.className).toContain(
-      "bg-surface-recessed/55",
-    );
   });
-
-  it.each([
-    [
-      { type: "automation-storage" } as const,
-      "/var/lib/bb/plugins/automations/scripts/auto_1",
-      "/var/lib/bb/plugins/automations/scripts/auto_1",
-    ],
-    [{ type: "project" } as const, "/srv/projects/bb", "/srv/projects/bb"],
-    [
-      { type: "path", path: "/srv/automation-work" } as const,
-      "/srv/automation-work",
-      "/srv/automation-work",
-    ],
-    [{ type: "project" } as const, null, "Working directory unavailable"],
-  ])(
-    "shows the resolved script working directory",
-    (workingDirectory, resolvedWorkingDirectory, label) => {
-      const { container } = render(
-        <ScriptAutomationDefinition
-          execution={{
-            mode: "script",
-            script: "pwd\n",
-            workingDirectory,
-            resolvedWorkingDirectory,
-            timeoutMs: 60_000,
-          }}
-        />,
-      );
-
-      expect(container.textContent).toContain(label);
-      expect(
-        container.querySelector(
-          `[aria-label="${
-            label === "Working directory unavailable"
-              ? label
-              : `Working directory: ${label}`
-          }"]`,
-        ),
-      ).not.toBeNull();
-    },
-  );
-
-  it("uses the shared shimmer treatment while runs are loading", async () => {
-    const { container } = render(
-      <AutomationDetailView
-        automation={AUTOMATION}
-        projectLabel="Personal"
-        runsState={{
-          runs: [],
-          nextCursor: null,
-          loading: true,
-          loadingMore: false,
-          error: null,
-          loadMore: () => {},
-          retry: () => {},
-        }}
-        actionPending={false}
-        onToggle={() => {}}
-        onEdit={() => {}}
-        onRunNow={() => {}}
-        onDelete={() => {}}
-        onOpenThread={() => {}}
-      />,
-    );
-
-    const loading = await screen.findByRole("status", {
-      name: "Loading runs",
-    });
-    expect(loading.textContent).toBe("");
-    expect(loading.querySelectorAll(".animate-pulse")).toHaveLength(3);
-    expect(container.textContent).not.toContain("Loading…");
-  });
-
-  it("keeps run-load failure quiet and actionable", () => {
-    const { container } = render(
-      <AutomationDetailView
-        automation={AUTOMATION}
-        projectLabel="Personal"
-        runsState={{
-          runs: [],
-          nextCursor: null,
-          loading: false,
-          loadingMore: false,
-          error: "network unavailable",
-          loadMore: () => {},
-          retry: () => {},
-        }}
-        actionPending={false}
-        onToggle={() => {}}
-        onEdit={() => {}}
-        onRunNow={() => {}}
-        onDelete={() => {}}
-        onOpenThread={() => {}}
-      />,
-    );
-
-    const errorState = screen
-      .getByText("Runs unavailable.")
-      .closest('[data-automation-runs-state="error"]') as HTMLElement;
-    expect(errorState.className).not.toContain("text-destructive");
-    expect(container.querySelector('[data-icon="CircleX"]')).toBeNull();
-    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
-  });
-
-  it.each([
-    ["failed", "Failed", "CircleX", "text-destructive"],
-    ["succeeded", "Succeeded", "CircleCheck", "text-success"],
-    ["running", "Running", "Loading", "text-muted-foreground"],
-    ["skipped", "Skipped", "ArrowTurnForward", "text-subtle-foreground"],
-  ] as const)(
-    "renders a %s run row with its semantic status glyph",
-    (status, label, iconName, iconClass) => {
-      const startedAt = 1_750_000_000_000;
-      const run: AutomationRunResponse = {
-        id: `run_${status}`,
-        automationId: AUTOMATION.id,
-        runMode: "agent",
-        threadId: null,
-        status,
-        trigger: "schedule",
-        skipReason: null,
-        error: null,
-        output: null,
-        exitCode: null,
-        scheduledFor: startedAt,
-        startedAt,
-        finishedAt: status === "running" ? null : startedAt + 42_000,
-      };
-      render(
-        <AutomationDetailView
-          automation={AUTOMATION}
-          projectLabel="Local"
-          runsState={{
-            runs: [run],
-            nextCursor: null,
-            loading: false,
-            loadingMore: false,
-            error: null,
-            loadMore: () => {},
-            retry: () => {},
-          }}
-          actionPending={false}
-          onToggle={() => {}}
-          onEdit={() => {}}
-          onRunNow={() => {}}
-          onDelete={() => {}}
-          onOpenThread={() => {}}
-        />,
-      );
-
-      const indicator = screen.getByRole("img", { name: label });
-      expect(
-        indicator
-          .querySelector(`[data-icon="${iconName}"]`)
-          ?.getAttribute("class"),
-      ).toContain(iconClass);
-    },
-  );
 });

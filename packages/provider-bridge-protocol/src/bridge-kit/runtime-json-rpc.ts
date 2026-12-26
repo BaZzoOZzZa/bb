@@ -1,8 +1,13 @@
 import { isClosedProcessStdinError } from "@bb/process-utils";
+import { toWellFormedUtf16 } from "@bb/text-utils";
 import type { ChildProcess } from "node:child_process";
 import type { Writable } from "node:stream";
 import { z } from "zod";
-import { bridgeErrorDataSchema, type ProviderRecoveryHint } from "../errors.js";
+import {
+  BRIDGE_JSON_RPC_ERRORS,
+  bridgeErrorDataSchema,
+  type ProviderRecoveryHint,
+} from "../errors.js";
 import type { ProviderRequestCommandPlan } from "./contracts.js";
 
 export type JsonRpcObject = Record<string, unknown>;
@@ -58,6 +63,17 @@ export class JsonRpcResponseError extends Error {
   }
 }
 
+export class JsonRpcRequestTimeoutError extends Error {
+  readonly code = BRIDGE_JSON_RPC_ERRORS.PROVIDER_TIMEOUT;
+  readonly method: string;
+
+  constructor(method: string) {
+    super(`JSON-RPC request timed out: ${method}`);
+    this.name = "JsonRpcRequestTimeoutError";
+    this.method = method;
+  }
+}
+
 export interface PendingJsonRpcRequest {
   resolve: (result: unknown) => void;
   reject: (error: Error) => void;
@@ -106,6 +122,7 @@ export interface SendJsonRpcRequestArgs<TResult> {
   pending: Map<string | number, PendingJsonRpcRequest>;
   resultSchema: z.ZodType<TResult>;
   timeoutMs?: number;
+  afterTimeout?: PendingJsonRpcRequest;
 }
 
 interface SendJsonRpcResultArgs {
@@ -188,13 +205,27 @@ function ensureJsonRpcStdinErrorHandler(stdin: Writable): void {
   stdin.on("error", handleJsonRpcStdinError);
 }
 
-function writeJsonRpcLine(child: ChildProcess, line: string): void {
+function wellFormedStrings(_key: string, value: unknown): unknown {
+  return typeof value === "string" ? toWellFormedUtf16(value) : value;
+}
+
+export function serializeJsonRpcLine(message: object): string {
+  const line = JSON.stringify(message);
+  return line.includes("\\ud")
+    ? JSON.stringify(message, wellFormedStrings)
+    : line;
+}
+
+function writeJsonRpcMessage(
+  child: ChildProcess,
+  message: JsonRpcObject,
+): void {
   const stdin = child.stdin;
   if (!stdin || stdin.destroyed || !stdin.writable) {
     return;
   }
   ensureJsonRpcStdinErrorHandler(stdin);
-  stdin.write(line + "\n");
+  stdin.write(`${serializeJsonRpcLine(message)}\n`);
 }
 
 export function parseJsonRpcLine(line: string): ParsedJsonRpcLine {
@@ -293,8 +324,12 @@ export function sendJsonRpcRequest<TResult>(
   const withId: JsonRpcMessage = { ...message, id };
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      args.pending.delete(id);
-      reject(new Error(`JSON-RPC request timed out: ${message.method}`));
+      if (args.afterTimeout === undefined) {
+        args.pending.delete(id);
+      } else {
+        args.pending.set(id, args.afterTimeout);
+      }
+      reject(new JsonRpcRequestTimeoutError(message.method));
     }, args.timeoutMs ?? 30_000);
     args.pending.set(id, {
       resolve: (result) => {
@@ -318,33 +353,27 @@ export function sendJsonRpcRequest<TResult>(
         reject(error);
       },
     });
-    writeJsonRpcLine(args.child, JSON.stringify(withId));
+    writeJsonRpcMessage(args.child, withId);
   });
 }
 
 export function sendJsonRpcResult(args: SendJsonRpcResultArgs): void {
-  writeJsonRpcLine(
-    args.child,
-    JSON.stringify({
-      jsonrpc: "2.0",
-      id: args.id,
-      result: args.result,
-    }),
-  );
+  writeJsonRpcMessage(args.child, {
+    jsonrpc: "2.0",
+    id: args.id,
+    result: args.result,
+  });
 }
 
 export function sendJsonRpcError(args: SendJsonRpcErrorArgs): void {
-  writeJsonRpcLine(
-    args.child,
-    JSON.stringify({
-      jsonrpc: "2.0",
-      id: args.id,
-      error: {
-        code: args.code ?? -32000,
-        message: args.message,
-      },
-    }),
-  );
+  writeJsonRpcMessage(args.child, {
+    jsonrpc: "2.0",
+    id: args.id,
+    error: {
+      code: args.code ?? -32000,
+      message: args.message,
+    },
+  });
 }
 
 export function sendProviderResponseEncodeErrorIfKnown(

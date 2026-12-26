@@ -1,7 +1,10 @@
 import { PROVIDERS } from "../src/fixtures/providers.js";
 import { pluginPackageJsonSchema } from "@bb/domain";
 import {
+  PLUGIN_SHELL_SUMMARY_VERSION,
   pluginListResponseSchema,
+  pluginShellSummaryResponseSchema,
+  toPluginShellSummary,
   type InstalledPlugin,
 } from "@bb/server-contract";
 import { z } from "zod";
@@ -31,8 +34,12 @@ const plugins: InstalledPlugin[] = [];
 const artifactMetaSchema = z.object({
   sdkMajor: z.number().int(),
   sdkVersion: z.string(),
+  runtimeSlots: z.array(z.string()),
+  chunks: z.array(z.string()).default([]),
+  entryChunks: z.array(z.string()).default([]),
+  chunkRuntimeSlots: z.array(z.string()).default([]),
 });
-for (const id of ["thread-list"]) {
+for (const id of ["navigation", "thread-list"]) {
   const source = new URL(
     `../../../plugins/${id}/.bundled-runtime/`,
     import.meta.url,
@@ -47,12 +54,14 @@ for (const id of ["thread-list"]) {
   await mkdir(assetDir, { recursive: true });
   const js = await readFile(new URL("dist/app.js", source));
   const css = await readFile(new URL("dist/app.css", source));
-  const hash = createHash("sha256")
-    .update(js)
-    .update(css)
-    .update(meta.sdkVersion)
-    .digest("hex")
-    .slice(0, 16);
+  const hasher = createHash("sha256").update(js).update(css);
+  for (const chunk of meta.chunks) {
+    const bytes = await readFile(new URL(`dist/${chunk}`, source));
+    hasher.update(chunk).update(bytes);
+    await mkdir(new URL("chunks/", assetDir), { recursive: true });
+    await writeFile(new URL(chunk, assetDir), bytes);
+  }
+  const hash = hasher.update(meta.sdkVersion).digest("hex").slice(0, 16);
   await writeFile(new URL("app.js", assetDir), js);
   await writeFile(new URL("app.css", assetDir), css);
   plugins.push({
@@ -62,8 +71,10 @@ for (const id of ["thread-list"]) {
     version: pkg.version,
     provenance: "builtin",
     isOrphanedBuiltin: false,
+    offeredBy: { sourceId: "bb", sourceName: "bb", installedBy: "source" },
     publisherLabel: "BB Official",
     sourceDisplay: "Built-in demo frontend",
+    sourceNotice: null,
     updateState: {},
     enabled: true,
     description: pkg.bb.description,
@@ -90,6 +101,14 @@ for (const id of ["thread-list"]) {
         sdkMajor: meta.sdkMajor,
         sdkVersion: meta.sdkVersion,
         compatible: true,
+        runtimeSlots: meta.runtimeSlots,
+        staticChunkUrls: meta.entryChunks.map(
+          (chunk) => `/demo-plugins/${id}/${chunk}`,
+        ),
+        lazyChunkUrls: meta.chunks
+          .filter((chunk) => !meta.entryChunks.includes(chunk))
+          .map((chunk) => `/demo-plugins/${id}/${chunk}`),
+        lazyRuntimeSlots: meta.chunkRuntimeSlots,
       },
     },
     logoUrl: null,
@@ -101,4 +120,13 @@ for (const id of ["thread-list"]) {
 await writeFile(
   new URL("demo-plugins/list.json", destination),
   JSON.stringify(pluginListResponseSchema.parse({ plugins })),
+);
+await writeFile(
+  new URL("demo-plugins/shell-summary.json", destination),
+  JSON.stringify(
+    pluginShellSummaryResponseSchema.parse({
+      version: PLUGIN_SHELL_SUMMARY_VERSION,
+      plugins: plugins.map(toPluginShellSummary),
+    }),
+  ),
 );

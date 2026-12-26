@@ -1,14 +1,14 @@
 import {
   ConfirmDeleteDialog,
   ConfirmDeleteDialogContent,
-} from "./ConfirmDeleteDialog";
+} from "@bb/shared-ui/confirm-delete-dialog";
 
 export interface ProjectDeleteDialogTarget {
   id: string;
   name: string;
 }
 
-interface ProjectDeleteDialogProps {
+export interface ProjectDeleteDialogProps {
   target: ProjectDeleteDialogTarget | null;
   pending: boolean;
   onOpenChange: (open: boolean) => void;

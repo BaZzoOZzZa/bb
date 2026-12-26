@@ -1,51 +1,82 @@
 ---
 name: inline-vis
-description: "Show a newly created or updated HTML demo, chart, or report, or Markdown plan, summary, or notes from the workspace or thread storage inline in BB chat with the inline-vis directive."
+description: "Shows an HTML chart, diagram, mockup, or report, or a Markdown file, inline in the reply. Use when the user asks to see something or a visual explains it better."
 ---
 
 # Inline previews
 
-When the user should see an HTML demo or a Markdown document **inline in the
-assistant message**, write (or update) a source-relative file, then emit this
-**message directive** as its own block (not inside a fenced code block):
+| Form                               | Use it for                                                                                                                                    |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| ` ```inline-vis ` fenced block     | A small, self-contained HTML page written in the reply. Nothing is saved.                                                                     |
+| `::inline-vis{file="…"}` directive | An HTML or Markdown file: bigger pages, pages with their own assets, anything to keep. Read [references/files.md](references/files.md) first. |
 
-```text
-::inline-vis{file="demo.html"}
-::inline-vis{file="notes.md"}
+A bb harness thread has no folder or thread storage, so it can only use the
+fenced block.
+
+The page appears as part of your reply, with no card or title bar. Put it where
+it belongs, and don't announce it or repeat what it says.
+
+## Write a fenced block
+
+````text
+```inline-vis
+<div style="display:flex;gap:12px">…</div>
 ```
+````
 
-Omitting `source` defaults to the workspace. Explicit `source="workspace"` is
-equivalent. For a read-only thread-storage artifact, write the document to
-`$BB_THREAD_STORAGE/reports/result.html`, then emit its storage-relative path:
+- The body is an HTML fragment or a full document. The block takes no
+  attributes.
+- Close the fence. Until then the reader sees "Writing visualization…", and an
+  unclosed or empty block shows as ordinary code.
+- If the page contains three backticks, fence it with four.
+- Inline the CSS, JavaScript, and data, or load them from absolute `https://`
+  URLs. Relative paths don't work.
+- Keep it small, since every character is part of your reply. Write a file for a
+  large page.
 
-```text
-::inline-vis{source="thread-storage" file="reports/result.html"}
-```
+## Lay it out
 
-## Rules
+The frame has no border and sits on the thread's own background. Design for any
+width from 360px to 1100px: about 710px on desktop, wider when the window has
+room, and 360px on phones.
 
-- `source` is optional and must be `workspace` or `thread-storage`.
-- `file` is relative to the selected source (e.g. `demo.html`,
-  `charts/out.html`, `notes.md`). Workspace paths are relative to the current
-  workspace; thread-storage paths are relative to `$BB_THREAD_STORAGE`. Never
-  put an absolute path in the directive.
-- `height` is optional and sets the preview height in pixels. It must be a whole
-  number from 120 through 1200; omit it for the 224px default.
-- `.html`, `.htm`, `.md`, and `.markdown` files are accepted.
-- Inline and external CSS/JavaScript are supported in HTML. Remote images,
-  fonts, media, fetches, and WebSockets are also allowed subject to normal
-  browser CORS, mixed-content, and remote-server policies. Scripts execute in an
-  opaque-origin iframe and cannot access the bb page, cookies, or storage.
-  Markdown uses BB's renderer with sanitized HTML support.
-- Keep files small (under the sidebar preview's 5 MiB document limit).
-- Emit the directive only after the file exists on disk in the selected source.
-- Prefer `thread-storage` for read-only generated reports and other artifacts
-  that should not modify the workspace.
-- Do **not** put the directive inside backticks or a markdown code fence, or it
-  stays literal text.
-- Incomplete streaming syntax stays literal until the closing `}` arrives — emit
-  a complete directive in one piece when possible.
+- Give `html`, `body`, and the outermost element no background, border, side
+  padding, or banner title. This overrides a general style preference such as a
+  black page.
+- Use fluid widths. Give charts fixed pixel heights.
+- Let the content set the height. `100vh` or `height: 100%` on `html` or `body`
+  can make the frame grow again and again. The frame fits up to 2000px, then
+  scrolls.
+- If a box needs its own background, give it at least 16px of padding and
+  `var(--radius)` corners.
 
-The bb app replaces the directive with an inline preview. If the plugin is
-disabled or the path is invalid, users see the original directive source or an
-inline error from the plugin.
+## Use the theme
+
+bb sets these CSS variables on `:root`, and they follow the user's theme and
+light or dark mode live. Use them instead of fixed colors:
+
+- **Surfaces and text**: `--background` (the thread around the frame),
+  `--foreground`, `--muted`, `--muted-foreground`, `--subtle-foreground`,
+  `--card`, `--card-foreground`, `--popover`, `--popover-foreground`,
+  `--surface-raised`, `--surface-recessed`.
+- **Controls**: `--primary` and `--primary-foreground` (solid buttons),
+  `--secondary`, `--secondary-foreground`, `--accent` and `--accent-foreground`
+  (hover), `--border`, `--input`, `--ring`.
+- **Color**: `--brand` (the one accent), `--destructive`,
+  `--destructive-foreground`, `--destructive-text`, `--warning`,
+  `--warning-text`, `--success`, `--attention`, `--diff-added`,
+  `--diff-removed`.
+- **Chart series**: `--chart-1` to `--chart-6`.
+- **Shape and type**: `--radius`, `--shadow-xs`, `--shadow-sm`, `--shadow-md`,
+  `--shadow-lg`, `--font-sans`, `--font-mono`.
+
+The page starts with bb's background, text color, and 14px sans font, no body
+margin, and no visible scrollbar. Your CSS overrides it.
+
+## What a page can do
+
+- Scripts, forms, and remote images, fonts, fetches, and WebSockets work, within
+  the usual browser rules (CORS, mixed content).
+- The frame is sandboxed. It can't reach bb, cookies, or storage, open pop-ups,
+  or download files.
+- An outside link opens a new browser tab. An `#anchor` moves within the page.

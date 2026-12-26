@@ -1,4 +1,4 @@
-import { createEventId, getThread } from "@bb/db";
+import { createEventId, getThread, type DbTransaction } from "@bb/db";
 import {
   THREAD_CONTEXT_CLEAR_OPERATION,
   THREAD_CONTEXT_CLEARED_DETAIL,
@@ -13,11 +13,14 @@ import { appendThreadEvent } from "./thread-events.js";
 import { stopThreadForCurrentState } from "./thread-lifecycle.js";
 import { buildThreadStatusChangeMetadata } from "./thread-runtime-display.js";
 import { requestQueuedMessageDispatch } from "./queued-message-dispatch.js";
+import { isServerPlacedProvider } from "./server-placed-thread.js";
+import { requireThreadCommandEnvironment } from "./thread-command-environment.js";
 
 export async function clearThreadContext(
   deps: LoggedPendingInteractionWorkSessionDeps,
   args: {
-    environment: Pick<Environment, "hostId" | "id">;
+    beforeCommitInTransaction?: (args: { tx: DbTransaction }) => void;
+    environment: Pick<Environment, "hostId" | "id"> | null;
     thread: Thread;
   },
 ): Promise<void> {
@@ -36,7 +39,9 @@ export async function clearThreadContext(
         "Context can only be cleared when the thread is idle or failed",
       );
     }
-    if (deps.pendingInteractions.hasTurnBoundPendingThreadInteraction(thread.id)) {
+    if (
+      deps.pendingInteractions.hasTurnBoundPendingThreadInteraction(thread.id)
+    ) {
       throw new ApiError(
         409,
         "awaiting_user_interaction",
@@ -57,18 +62,22 @@ export async function clearThreadContext(
       );
     }
 
-    appendThreadEvent(deps, {
-      threadId: releasedThread.id,
-      environmentId: releasedThread.environmentId,
-      type: "system/operation",
-      scope: threadScope(),
-      data: {
-        operation: THREAD_CONTEXT_CLEAR_OPERATION,
-        operationId: createEventId(),
-        status: "completed",
-        message: THREAD_CONTEXT_CLEARED_DETAIL,
+    appendThreadEvent(
+      deps,
+      {
+        threadId: releasedThread.id,
+        environmentId: releasedThread.environmentId,
+        type: "system/operation",
+        scope: threadScope(),
+        data: {
+          operation: THREAD_CONTEXT_CLEAR_OPERATION,
+          operationId: createEventId(),
+          status: "completed",
+          message: THREAD_CONTEXT_CLEARED_DETAIL,
+        },
       },
-    });
+      args.beforeCommitInTransaction,
+    );
     deps.hub.notifyThread(
       releasedThread.id,
       ["history-rewritten", "status-changed"],
@@ -79,4 +88,14 @@ export async function clearThreadContext(
     kind: "thread-ready",
     threadId: args.thread.id,
   });
+}
+
+export async function clearThreadContextOnRequest(
+  deps: LoggedPendingInteractionWorkSessionDeps,
+  thread: Thread,
+): Promise<void> {
+  const environment = isServerPlacedProvider(deps, thread.providerId)
+    ? null
+    : await requireThreadCommandEnvironment(deps, { thread });
+  await clearThreadContext(deps, { environment, thread });
 }

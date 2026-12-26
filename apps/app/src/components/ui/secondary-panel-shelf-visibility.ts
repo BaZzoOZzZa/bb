@@ -7,7 +7,22 @@ export const COMPACT_SHELF_HIDDEN_FIXED_CHROME_CLASS =
 
 let compactSecondaryPanelPresentation: CompactSecondaryPanelPresentation =
   "closed";
+let compactSecondaryPanelSwipeOpening = false;
 const listeners = new Set<() => void>();
+
+export function isCompactSecondaryPanelSwipeOpening(): boolean {
+  return compactSecondaryPanelSwipeOpening;
+}
+
+export function setCompactSecondaryPanelSwipeOpening(opening: boolean): void {
+  if (compactSecondaryPanelSwipeOpening === opening) {
+    return;
+  }
+  compactSecondaryPanelSwipeOpening = opening;
+  for (const listener of listeners) {
+    listener();
+  }
+}
 
 export function getCompactSecondaryPanelPresentation(): CompactSecondaryPanelPresentation {
   return compactSecondaryPanelPresentation;
@@ -47,4 +62,17 @@ export function usePanelShelfState({
     () => "closed" as const,
   );
   return isCompactViewport && !isSidebarDrawerOpen ? presentation : undefined;
+}
+
+export function useFixedChromePanelShelfState(args: {
+  isCompactViewport: boolean;
+  isSidebarDrawerOpen: boolean;
+}): CompactSecondaryPanelPresentation | undefined {
+  const presentation = usePanelShelfState(args);
+  const swipeOpening = useSyncExternalStore(
+    subscribeCompactSecondaryPanelShelfShowing,
+    isCompactSecondaryPanelSwipeOpening,
+    () => false,
+  );
+  return presentation !== undefined && swipeOpening ? "full" : presentation;
 }

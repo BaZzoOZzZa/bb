@@ -4,6 +4,7 @@ import type {
   StartedOnBehalfOf,
   ThreadCreateOrigin,
   ThreadOriginKind,
+  ThreadParentNotifications,
   ThreadVisibility,
 } from "@bb/domain";
 import type {
@@ -14,6 +15,7 @@ import type {
 } from "@bb/server-contract";
 
 export interface ThreadCreateServiceRequestInput {
+  createdByUserId: string;
   environment: CreateThreadEnvironmentArgs;
   executionInputSources?: CreateThreadRequest["executionInputSources"];
   /**
@@ -32,12 +34,15 @@ export interface ThreadCreateServiceRequestInput {
   originPluginId?: CreateThreadRequest["originPluginId"];
   originKind?: ThreadOriginKind | null;
   parentThreadId?: string;
+  senderThreadId?: CreateThreadRequest["senderThreadId"];
+  parentNotifications?: ThreadParentNotifications;
   lifecycleOwnerThreadId?: string;
   permissionMode?: CreateThreadRequest["permissionMode"];
   projectId: string;
   providerId?: CreateThreadRequest["providerId"];
   reasoningLevel?: CreateThreadRequest["reasoningLevel"];
   serviceTier?: CreateThreadRequest["serviceTier"];
+  sessionOptions?: CreateThreadRequest["sessionOptions"];
   sourceSeqEnd?: CreateThreadRequest["sourceSeqEnd"];
   sourceThreadId?: string;
   startedOnBehalfOf: StartedOnBehalfOf | null;
@@ -49,9 +54,10 @@ export interface ThreadCreateServiceRequest extends Omit<
   ThreadCreateServiceRequestInput,
   "environment" | "pluginMetadata" | "providerId"
 > {
-  environment: EnvironmentArgs | ProviderEnvironmentArgs;
+  environment: EnvironmentArgs | ProviderEnvironmentArgs | null;
   pluginMetadata: { pluginId: string; metadata: JsonObject } | null;
   providerId: string;
+  parentNotifications: ThreadParentNotifications;
   titleFallback: string | null;
   visibility: ThreadVisibility;
 }

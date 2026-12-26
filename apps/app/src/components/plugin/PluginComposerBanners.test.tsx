@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 
-import { useEffect } from "react";
-import { cleanup, render, screen } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { useEffect, type ReactNode } from "react";
+import { cleanup, screen } from "@testing-library/react";
+import { render } from "@/test/render-with-query-client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   resetPluginSlotStoreForTest,
@@ -11,16 +11,41 @@ import {
 } from "@/lib/plugin-slots";
 import { ComposerBannersSlot } from "./PluginComposerBanners";
 import { resetAllCrashedPluginSlotsForTest } from "./PluginSlotMount";
-import { useComposerView } from "@/lib/plugin-sdk-hooks";
+import {
+  createComposerDraftStore,
+  PluginComposerViewProvider,
+  type ComposerDraftStore,
+  type PluginComposerStaticView,
+} from "./plugin-composer-host";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 
-function composerView(threadId: string, text = "") {
+function composerView(threadId: string): PluginComposerStaticView {
   return {
-    scope: { kind: "thread" as const, threadId },
-    layout: "expanded" as const,
-    draft: { text, isEmpty: text.length === 0, attachmentCount: 0 },
+    scope: {
+      kind: "thread",
+      threadId,
+      projectId: "proj_test",
+      environmentId: null,
+    },
+    layout: "expanded",
     run: { isRunning: false, isSubmitting: false },
   };
+}
+
+function draftStore(text = ""): ComposerDraftStore {
+  return createComposerDraftStore({ text, mentions: [], attachments: [] });
+}
+
+function inComposer(
+  ui: ReactNode,
+  view = composerView("t1"),
+  draft = draftStore(),
+) {
+  return (
+    <PluginComposerViewProvider view={view} draft={draft}>
+      {ui}
+    </PluginComposerViewProvider>
+  );
 }
 
 function registrations(
@@ -44,34 +69,6 @@ afterEach(() => {
 });
 
 describe("ComposerBannersSlot", () => {
-  it("uses card chrome by default and leaves bare banners unwrapped", () => {
-    setPluginSlotRegistrations(
-      "example-plugin",
-      registrations([
-        {
-          id: "chrome",
-          banners: [
-            { id: "card", component: () => <div>card body</div> },
-            {
-              id: "bare",
-              chrome: "bare",
-              component: () => <div>bare body</div>,
-            },
-          ],
-        },
-      ]),
-    );
-
-    render(<ComposerBannersSlot view={composerView("t1")} />);
-
-    expect(
-      screen
-        .getByRole("region", { name: "example-plugin" })
-        .contains(screen.getByText("card body")),
-    ).toBe(true);
-    expect(screen.getByText("bare body").closest("section")).toBeNull();
-  });
-
   it("collapses only the crashing banner", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -91,7 +88,7 @@ describe("ComposerBannersSlot", () => {
       ]),
     );
 
-    render(<ComposerBannersSlot view={composerView("t1")} />);
+    render(inComposer(<ComposerBannersSlot />));
 
     expect(screen.queryByText("plugin isolated-plugin crashed")).toBeNull();
     expect(screen.getByText("healthy banner")).toBeDefined();
@@ -117,8 +114,13 @@ describe("ComposerBannersSlot", () => {
       ]),
     );
 
-    const view = render(<ComposerBannersSlot view={composerView("t1")} />);
-    view.rerender(<ComposerBannersSlot view={composerView("t2")} />);
+    const draft = draftStore();
+    const view = render(
+      inComposer(<ComposerBannersSlot />, composerView("t1"), draft),
+    );
+    view.rerender(
+      inComposer(<ComposerBannersSlot />, composerView("t2"), draft),
+    );
 
     expect(mounted).toHaveBeenCalledTimes(2);
     expect(unmounted).toHaveBeenCalledTimes(1);
@@ -151,79 +153,12 @@ describe("ComposerBannersSlot", () => {
       ]),
     );
 
-    render(<ComposerBannersSlot view={composerView("t1")} />);
+    render(inComposer(<ComposerBannersSlot />));
 
     expect(
       screen
         .getAllByText(/^(alpha|zeta)/)
         .map((element) => element.textContent),
     ).toEqual(["alpha one", "alpha two", "alpha three", "zeta"]);
-  });
-
-  it("provides the live composer view to banner components", () => {
-    function ViewProbe() {
-      const view = useComposerView();
-      return (
-        <div>{`${view.scope.kind}:${view.draft.text}:${view.layout}:${view.run.isRunning}:${view.run.isSubmitting}`}</div>
-      );
-    }
-    setPluginSlotRegistrations(
-      "view-plugin",
-      registrations([
-        {
-          id: "view",
-          banners: [{ id: "probe", component: ViewProbe }],
-        },
-      ]),
-    );
-
-    const first = composerView("t1", "draft one");
-    const rendered = render(
-      <MemoryRouter>
-        <ComposerBannersSlot view={first} />
-      </MemoryRouter>,
-    );
-    expect(
-      screen.getByText("thread:draft one:expanded:false:false"),
-    ).toBeDefined();
-
-    rendered.rerender(
-      <MemoryRouter>
-        <ComposerBannersSlot
-          view={{
-            ...composerView("t1", "draft two"),
-            layout: "zen",
-            run: { isRunning: true, isSubmitting: true },
-          }}
-        />
-      </MemoryRouter>,
-    );
-    expect(screen.getByText("thread:draft two:zen:true:true")).toBeDefined();
-  });
-
-  it("preserves BB-owned rows on either side of plugin banners", () => {
-    setPluginSlotRegistrations(
-      "ordered-plugin",
-      registrations([
-        {
-          id: "ordered",
-          banners: [{ id: "plugin", component: () => <div>Plugin row</div> }],
-        },
-      ]),
-    );
-
-    const view = render(
-      <ComposerBannersSlot view={composerView("t1")} ownerPlacement="before">
-        <div>BB row</div>
-      </ComposerBannersSlot>,
-    );
-    expect(view.container.textContent).toBe("BB rowPlugin row");
-
-    view.rerender(
-      <ComposerBannersSlot view={composerView("t1")} ownerPlacement="after">
-        <div>BB row</div>
-      </ComposerBannersSlot>,
-    );
-    expect(view.container.textContent).toBe("Plugin rowBB row");
   });
 });

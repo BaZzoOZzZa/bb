@@ -14,7 +14,6 @@ import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import {
   RemotePathBrowser,
   getFolderNameValidationMessage,
-  joinHostPath,
 } from "./RemotePathBrowser";
 
 vi.mock("@/lib/sdk", () => ({
@@ -37,14 +36,25 @@ function listing(path: string, entries: string[]): HostDirectoryListing {
       name,
       path: `${path}/${name}`,
     })),
+    roots: ["/"],
   };
 }
 
 const ENTRY_TEST_ROW_HEIGHT_PX = 28;
+const ENTRY_TEST_VIEWPORT_HEIGHT_PX = 224;
 beforeEach(() => {
   vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(
     function (this: HTMLElement) {
-      return this.tagName === "LI" ? ENTRY_TEST_ROW_HEIGHT_PX : 224;
+      return this.tagName === "LI"
+        ? ENTRY_TEST_ROW_HEIGHT_PX
+        : ENTRY_TEST_VIEWPORT_HEIGHT_PX;
+    },
+  );
+  vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(
+    function (this: Element) {
+      return this.tagName === "LI"
+        ? ENTRY_TEST_ROW_HEIGHT_PX
+        : ENTRY_TEST_VIEWPORT_HEIGHT_PX;
     },
   );
 });
@@ -53,16 +63,6 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   vi.restoreAllMocks();
-});
-
-describe("joinHostPath", () => {
-  it("joins with the separator implied by the directory", () => {
-    expect(joinHostPath("/home/me", "repo")).toBe("/home/me/repo");
-    expect(joinHostPath("/", "repo")).toBe("/repo");
-    expect(joinHostPath("/home/me/", "repo")).toBe("/home/me/repo");
-    expect(joinHostPath("C:\\Users\\me", "repo")).toBe("C:\\Users\\me\\repo");
-    expect(joinHostPath("C:\\", "repo")).toBe("C:\\repo");
-  });
 });
 
 describe("getFolderNameValidationMessage", () => {
@@ -76,24 +76,6 @@ describe("getFolderNameValidationMessage", () => {
 });
 
 describe("RemotePathBrowser new folder", () => {
-  it("hides folder creation for existing-folder pickers", async () => {
-    directory.mockResolvedValue(listing("/home/me", ["existing"]));
-    const { wrapper: Wrapper } = createQueryClientTestHarness();
-
-    render(
-      <Wrapper>
-        <RemotePathBrowser
-          hostId="host_atum"
-          allowCreateFolder={false}
-          onDirectoryChange={vi.fn()}
-        />
-      </Wrapper>,
-    );
-
-    await screen.findByText("existing");
-    expect(screen.queryByRole("button", { name: "New folder" })).toBeNull();
-  });
-
   it("does not create in the previous folder while navigation is loading", async () => {
     let resolveNextDirectory: (value: HostDirectoryListing) => void = () => {};
     const nextDirectory = new Promise<HostDirectoryListing>((resolve) => {

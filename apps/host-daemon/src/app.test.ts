@@ -1,6 +1,5 @@
 import fs from "node:fs/promises";
 import { execFileSync } from "node:child_process";
-import os from "node:os";
 import path from "node:path";
 import type { AgentRuntime, AgentRuntimeOptions } from "@bb/agent-runtime";
 import {
@@ -12,11 +11,14 @@ import {
 import {
   hostDaemonEventBatchRequestSchema,
   hostDaemonInteractiveInterruptRequestSchema,
+  hostDaemonInteractiveWithdrawRequestSchema,
+  type HostDaemonInteractiveRequestKey,
   type HostDaemonInteractiveRequestResponse,
   type HostDaemonContributedEnvEntry,
+  type HostDaemonOnlineRpcCommand,
 } from "@bb/host-daemon-contract";
 import type { HostWatcher } from "@bb/host-watcher";
-import { createDeferredPromise } from "@bb/test-helpers";
+import { createDeferredPromise, makeTempDir } from "@bb/test-helpers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DISPATCH_TEST_BRIDGE_LAUNCH,
@@ -29,6 +31,7 @@ import {
   type HostDaemonApp,
 } from "./app.js";
 import type { HostDaemonLogger } from "./logger.js";
+import { ServerRouteResolver } from "./server-routes.js";
 import type {
   RuntimeManagerReapIdleProviderSessionsArgs,
   RuntimeManagerReapIdleProviderSessionsResult,
@@ -57,6 +60,7 @@ interface CreateFetchRecorderArgs {
   interactiveRequestResponse?: HostDaemonInteractiveRequestResponse;
   interruptResponses?: Array<() => Response>;
   retiredEnvironmentIds?: string[];
+  endedInteractiveRequestsOnReconnect?: HostDaemonInteractiveRequestKey[];
   sessionIds?: string[];
 }
 
@@ -76,7 +80,14 @@ type StartIdleProviderSessionReaperArgsForTest = Parameters<
   typeof startIdleProviderSessionReaper
 >[0];
 
-const tempDirs: string[] = [];
+function testRoutes(): ServerRouteResolver {
+  return new ServerRouteResolver({
+    anchorUrl: "http://127.0.0.1:3334",
+    anchorHeaders: {},
+    persisted: null,
+    logger: createLogger(),
+  });
+}
 
 function createLogger() {
   return {
@@ -85,12 +96,6 @@ function createLogger() {
     warn: vi.fn(),
     error: vi.fn(),
   } satisfies HostDaemonLogger;
-}
-
-async function makeTempDir(prefix: string): Promise<string> {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
 }
 
 function readFetchUrl(input: RequestInfo | URL): URL {
@@ -141,13 +146,20 @@ function createFetchRecorder(
       return Response.json(
         {
           sessionId,
+          idleProviderSessionTimeoutMinutes: 30,
           machineEnvironment: {
             revision: 0,
             entries: args.machineEnvironment ?? [],
           },
           heartbeatIntervalMs: 30000,
           leaseTimeoutMs: 90000,
+          reconnectGraceMs: 90000,
           retiredEnvironmentIds: args.retiredEnvironmentIds ?? [],
+          serverRoutes: { serverId: "srv_test", routes: [] },
+          endedInteractiveRequests:
+            sessionOpenCount > 1
+              ? (args.endedInteractiveRequestsOnReconnect ?? [])
+              : [],
         },
         { status: 201 },
       );
@@ -180,6 +192,9 @@ function createFetchRecorder(
           status: "pending",
         };
       return Response.json(response);
+    }
+    if (url.pathname === "/internal/session/interactive-request/withdraw") {
+      return Response.json({ ok: true, interactionId: "pint_app_test" });
     }
     if (url.pathname === "/internal/session/interactive-request/interrupt") {
       const scripted = args.interruptResponses?.[interruptCount];
@@ -265,7 +280,9 @@ function createFakeRuntime(): AgentRuntime {
     async resumeThread() {
       return { providerThreadId: "provider-thread-app-test" };
     },
-    async runTurn() {},
+    async runTurn() {
+      return { status: "started" };
+    },
     async steerTurn() {
       return { status: "steered" };
     },
@@ -275,6 +292,9 @@ function createFakeRuntime(): AgentRuntime {
     async clearThreadGoal() {
       return { cleared: true };
     },
+    async stopBackgroundTask() {
+      return { stopped: true };
+    },
     async renameThread() {},
     async archiveThread() {},
     async unarchiveThread() {},
@@ -283,6 +303,9 @@ function createFakeRuntime(): AgentRuntime {
         models: [],
         selectedOnlyModels: [],
       };
+    },
+    async listCommands() {
+      return { commands: [] };
     },
     async providerHealth() {
       return { supported: false as const };
@@ -302,6 +325,9 @@ function createFakeRuntime(): AgentRuntime {
     getActiveTurnId() {
       return null;
     },
+    getActiveTurnRequestIds() {
+      return [];
+    },
     async waitForActiveTurn() {
       return null;
     },
@@ -319,6 +345,12 @@ function createFakeRuntime(): AgentRuntime {
     },
     hasOpenBackgroundWork() {
       return false;
+    },
+    listOpenBackgroundWork() {
+      return [];
+    },
+    async reconfigureSkillRoots() {
+      return { appliedToEveryProvider: false };
     },
     async shutdown() {},
   };
@@ -376,14 +408,9 @@ async function settleReaperPromiseChain(): Promise<void> {
   }
 }
 
-afterEach(async () => {
+afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
-  await Promise.all(
-    tempDirs
-      .splice(0)
-      .map((dir) => fs.rm(dir, { recursive: true, force: true })),
-  );
 });
 
 async function createAppFixture(
@@ -400,7 +427,7 @@ async function createAppFixture(
   const runtimeOptions: RuntimeOptionsRef = { current: null };
   const app = await createHostDaemonApp({
     dataDir,
-    serverUrl: "http://127.0.0.1:3334",
+    routes: testRoutes(),
     hostKey: "host-key-app-test",
     hostId: "host-app-test",
     hostName: "App Test Host",
@@ -441,6 +468,7 @@ describe("createHostDaemonApp", () => {
             value: "configured",
             source: { core: "machine-environment" },
             reason: "test",
+            recordValue: false,
           },
         ],
       },
@@ -467,12 +495,25 @@ describe("createHostDaemonApp", () => {
         "configured",
       );
       if (!socket) throw new Error("Expected daemon socket");
-      socket.onmessage?.({
-        data: JSON.stringify({
-          type: "machine-environment.replace",
-          environment: { revision: 1, entries: [] },
-        }),
-      });
+      const invalidateMaintenance = vi.spyOn(
+        app.runtimeManager,
+        "invalidateProviderMaintenanceRuntime",
+      );
+      const replaceMachineEnvironment = (seq: number) =>
+        socket?.onmessage?.({
+          data: JSON.stringify({
+            seq,
+            ack: 0,
+            message: {
+              type: "machine-environment.replace",
+              environment: { revision: seq, entries: [] },
+            },
+          }),
+        });
+      replaceMachineEnvironment(1);
+      expect(invalidateMaintenance).toHaveBeenCalledOnce();
+      replaceMachineEnvironment(2);
+      expect(invalidateMaintenance).toHaveBeenCalledOnce();
       expect(process.env.MACHINE_DAEMON_TEST).toBe("original");
       expect(readChild()).toBe("original");
       expect(app.runtimeManager.getShellEnv()).not.toHaveProperty(
@@ -499,25 +540,24 @@ describe("createHostDaemonApp", () => {
     await app.daemon.start();
     if (socket === undefined) throw new Error("Expected daemon socket");
 
-    socket.onmessage?.({ data: JSON.stringify({ type: "machine.shutdown" }) });
+    socket.onmessage?.({
+      data: JSON.stringify({
+        seq: 1,
+        ack: 0,
+        message: { type: "machine.shutdown" },
+      }),
+    });
     await app.daemon.waitUntilStopped();
 
     await expect(
       fs.access(path.join(dataDir, MACHINE_SUSPENSION_MARKER)),
     ).resolves.toBeUndefined();
-    expect(socket.send).toHaveBeenCalledWith(
-      JSON.stringify({ type: "machine.shutdown-ack" }),
-    );
+    expect(
+      vi
+        .mocked(socket.send)
+        .mock.calls.map(([frame]) => JSON.parse(String(frame)).message),
+    ).toContainEqual({ type: "machine.shutdown-ack" });
     expect(exitProcess).toHaveBeenCalledWith(0);
-  });
-
-  it("closes the machine authentication proxy during daemon shutdown", async () => {
-    const closeMachineAuthProxy = vi.fn(async () => undefined);
-    const { app } = await createAppFixture({}, { closeMachineAuthProxy });
-
-    await app.daemon.shutdown("test", 0);
-
-    expect(closeMachineAuthProxy).toHaveBeenCalledTimes(1);
   });
 
   it("refreshes runtime shell env before provider model listing", async () => {
@@ -526,10 +566,11 @@ describe("createHostDaemonApp", () => {
     const logger = createLogger();
     const runtimeOptions: RuntimeOptionsRef = { current: null };
     const model = {
-      id: "cursor-model",
-      model: "cursor-model",
-      displayName: "Cursor Model",
+      id: "grok-model",
+      model: "grok-model",
+      displayName: "Grok Model",
       description: "Test model",
+      reasoningDiscovery: "known" as const,
       supportedReasoningEfforts: [],
       defaultReasoningEffort: "medium" as const,
       isDefault: true,
@@ -544,7 +585,7 @@ describe("createHostDaemonApp", () => {
     }));
     const app = await createHostDaemonApp({
       dataDir,
-      serverUrl: "http://127.0.0.1:3334",
+      routes: testRoutes(),
       hostKey: "host-key-app-test",
       hostId: "host-app-test",
       hostName: "App Test Host",
@@ -570,8 +611,9 @@ describe("createHostDaemonApp", () => {
         requestId: "provider-models-app-test",
         command: {
           type: "provider.list_models",
-          providerId: "cursor",
+          providerId: "acp-grok",
           bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
+          contributedEnv: [],
           cwd: "/tmp/worktree",
         },
       });
@@ -596,8 +638,9 @@ describe("createHostDaemonApp", () => {
         }),
       );
       expect(listModels).toHaveBeenCalledWith({
-        providerId: "cursor",
+        providerId: "acp-grok",
         cwd: "/tmp/worktree",
+        contributedEnv: [],
         bridgeLaunch: {
           ...dispatchTestRuntimeBridgeLaunch(dataDir),
         },
@@ -609,8 +652,9 @@ describe("createHostDaemonApp", () => {
           requestId: "provider-models-app-test-again",
           command: {
             type: "provider.list_models",
-            providerId: "cursor",
+            providerId: "acp-grok",
             bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
+            contributedEnv: [],
           },
         }),
       ).resolves.toMatchObject({
@@ -633,6 +677,7 @@ describe("createHostDaemonApp", () => {
       model: "codex-model",
       displayName: "Codex Model",
       description: "Test model",
+      reasoningDiscovery: "known" as const,
       supportedReasoningEfforts: [],
       defaultReasoningEffort: "medium" as const,
       isDefault: true,
@@ -647,7 +692,7 @@ describe("createHostDaemonApp", () => {
     }));
     const app = await createHostDaemonApp({
       dataDir,
-      serverUrl: "http://127.0.0.1:3334",
+      routes: testRoutes(),
       hostKey: "host-key-app-test",
       hostId: "host-app-test",
       hostName: "App Test Host",
@@ -679,6 +724,7 @@ describe("createHostDaemonApp", () => {
             type: "provider.list_models",
             providerId: "codex",
             bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
+            contributedEnv: [],
           },
         }),
       ).resolves.toMatchObject({
@@ -698,7 +744,230 @@ describe("createHostDaemonApp", () => {
     }
   });
 
-  it("runs the idle provider session reaper on a non-overlapping interval", async () => {
+  type MaintenanceRuntimeMethod =
+    | "listCommands"
+    | "listModels"
+    | "providerHealth"
+    | "providerInstallationRun"
+    | "providerInstallationStatus"
+    | "providerUsage";
+
+  const maintenanceShellEnvCases: Array<{
+    command: HostDaemonOnlineRpcCommand;
+    method: MaintenanceRuntimeMethod;
+    waitsForFreshShellEnv: boolean;
+  }> = [
+    {
+      command: {
+        type: "provider.list_commands",
+        contributedEnv: [],
+        providerId: "codex",
+        bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
+        cwd: "/tmp/worktree",
+      },
+      method: "listCommands",
+      waitsForFreshShellEnv: false,
+    },
+    {
+      command: {
+        type: "provider.usage",
+        providerId: "codex",
+        bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
+      },
+      method: "providerUsage",
+      waitsForFreshShellEnv: false,
+    },
+    {
+      command: {
+        type: "provider.list_models",
+        providerId: "codex",
+        bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
+        contributedEnv: [],
+      },
+      method: "listModels",
+      waitsForFreshShellEnv: true,
+    },
+    {
+      command: {
+        type: "provider.health",
+        providerId: "codex",
+        bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
+        contributedEnv: [],
+      },
+      method: "providerHealth",
+      waitsForFreshShellEnv: true,
+    },
+    {
+      command: {
+        type: "provider.installation.status",
+        providerId: "codex",
+        bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
+        contributedEnv: [],
+      },
+      method: "providerInstallationStatus",
+      waitsForFreshShellEnv: true,
+    },
+    {
+      command: {
+        type: "provider.installation.run",
+        contributedEnv: [],
+        providerId: "codex",
+        action: "install",
+        bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
+      },
+      method: "providerInstallationRun",
+      waitsForFreshShellEnv: true,
+    },
+  ];
+
+  async function createExpiredShellEnvApp(args: {
+    resolvedAtMs: number | null;
+  }) {
+    const dataDir = await makeTempDir("bb-host-daemon-app-expired-env-");
+    const runtimeOptions: RuntimeOptionsRef = { current: null };
+    const freshShellEnv = createDeferredPromise<Record<string, string>>();
+    const resolveRuntimeShellEnv = vi.fn(() => freshShellEnv.promise);
+    const runtime = createFakeRuntime();
+    const calls: MaintenanceRuntimeMethod[] = [];
+    const recordCall =
+      <TArgs extends unknown[], TResult>(
+        method: MaintenanceRuntimeMethod,
+        call: (...args: TArgs) => Promise<TResult>,
+      ) =>
+      (...callArgs: TArgs) => {
+        calls.push(method);
+        return call(...callArgs);
+      };
+    const recordingRuntime: AgentRuntime = {
+      ...runtime,
+      listCommands: recordCall("listCommands", runtime.listCommands),
+      listModels: recordCall("listModels", runtime.listModels),
+      providerHealth: recordCall("providerHealth", runtime.providerHealth),
+      providerUsage: recordCall("providerUsage", runtime.providerUsage),
+      providerInstallationStatus: recordCall(
+        "providerInstallationStatus",
+        runtime.providerInstallationStatus,
+      ),
+      providerInstallationRun: recordCall(
+        "providerInstallationRun",
+        runtime.providerInstallationRun,
+      ),
+    };
+    const app = await createHostDaemonApp({
+      dataDir,
+      routes: testRoutes(),
+      hostKey: "host-key-app-test",
+      hostId: "host-app-test",
+      hostName: "App Test Host",
+      instanceId: "instance-app-test",
+      logger: createLogger(),
+      releaseLock: async () => undefined,
+      localApiConfig: null,
+      runtimeShellEnv: { PATH: "/last-resolved/bin:/usr/bin" },
+      ...(args.resolvedAtMs === null
+        ? {}
+        : { runtimeShellEnvResolvedAtMs: args.resolvedAtMs }),
+      resolveRuntimeShellEnv,
+      nowMs: () => 60_000,
+      createRuntime: (options) => {
+        runtimeOptions.current = options;
+        return recordingRuntime;
+      },
+      fetchFn: createFetchRecorder().fetchFn,
+      createWebSocket: createOpeningWebSocket(),
+    });
+    return {
+      app,
+      calls,
+      freshShellEnv,
+      resolveRuntimeShellEnv,
+      runtimeOptions,
+    };
+  }
+
+  it.each(maintenanceShellEnvCases)(
+    "$command.type waits for a fresh shell env: $waitsForFreshShellEnv",
+    async ({ command, method, waitsForFreshShellEnv }) => {
+      const {
+        app,
+        calls,
+        freshShellEnv,
+        resolveRuntimeShellEnv,
+        runtimeOptions,
+      } = await createExpiredShellEnvApp({ resolvedAtMs: 1_000 });
+      try {
+        const response = app.router.handleOnlineRpcRequest({
+          type: "host-rpc.request",
+          requestId: `expired-env-${command.type}`,
+          command,
+        });
+        await vi.waitFor(() =>
+          expect(resolveRuntimeShellEnv).toHaveBeenCalledTimes(1),
+        );
+
+        if (waitsForFreshShellEnv) {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          expect(calls).toEqual([]);
+          freshShellEnv.resolve({ PATH: "/fresh/bin:/usr/bin" });
+          await response;
+          expect(calls).toEqual([method]);
+          expect(runtimeOptions.current?.env).toEqual({
+            PATH: "/fresh/bin:/usr/bin",
+          });
+        } else {
+          await expect(response).resolves.toMatchObject({ ok: true });
+          expect(calls).toEqual([method]);
+          expect(runtimeOptions.current?.env).toEqual({
+            PATH: "/last-resolved/bin:/usr/bin",
+          });
+          freshShellEnv.resolve({ PATH: "/fresh/bin:/usr/bin" });
+        }
+      } finally {
+        freshShellEnv.resolve({ PATH: "/fresh/bin:/usr/bin" });
+        await app.daemon.shutdown("test", 0);
+      }
+    },
+  );
+
+  it("waits for the first shell env resolution before listing commands", async () => {
+    const {
+      app,
+      calls,
+      freshShellEnv,
+      resolveRuntimeShellEnv,
+      runtimeOptions,
+    } = await createExpiredShellEnvApp({ resolvedAtMs: null });
+    try {
+      const response = app.router.handleOnlineRpcRequest({
+        type: "host-rpc.request",
+        requestId: "first-env-list-commands",
+        command: {
+          type: "provider.list_commands",
+          contributedEnv: [],
+          providerId: "codex",
+          bridgeLaunch: DISPATCH_TEST_BRIDGE_LAUNCH,
+          cwd: "/tmp/worktree",
+        },
+      });
+      await vi.waitFor(() =>
+        expect(resolveRuntimeShellEnv).toHaveBeenCalledTimes(1),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(calls).toEqual([]);
+
+      freshShellEnv.resolve({ PATH: "/fresh/bin:/usr/bin" });
+      await expect(response).resolves.toMatchObject({ ok: true });
+      expect(calls).toEqual(["listCommands"]);
+      expect(runtimeOptions.current?.env).toEqual({
+        PATH: "/fresh/bin:/usr/bin",
+      });
+    } finally {
+      freshShellEnv.resolve({ PATH: "/fresh/bin:/usr/bin" });
+      await app.daemon.shutdown("test", 0);
+    }
+  });
+
+  it("uses the latest idle timeout without overlapping sweeps", async () => {
     const logger = createLogger();
     const firstReap =
       createDeferredPromise<RuntimeManagerReapIdleProviderSessionsResult>();
@@ -760,14 +1029,18 @@ describe("createHostDaemonApp", () => {
     expect(timer.unref).toHaveBeenCalledTimes(1);
 
     triggerTick();
+    expect(reapIdleProviderSessions).not.toHaveBeenCalled();
+    reaper.setTimeoutMinutes(5);
+    triggerTick();
     await settleReaperPromiseChain();
     expect(reapIdleProviderSessions).toHaveBeenCalledTimes(1);
     expect(reapIdleProviderSessions).toHaveBeenNthCalledWith(1, {
-      idleForMs: 1_800_000,
+      idleForMs: 300_000,
       nowMs: 1_000,
     });
 
     nowMs = 2_000;
+    reaper.setTimeoutMinutes(60);
     triggerTick();
     expect(reapIdleProviderSessions).toHaveBeenCalledTimes(1);
 
@@ -802,7 +1075,7 @@ describe("createHostDaemonApp", () => {
     await settleReaperPromiseChain();
     expect(reapIdleProviderSessions).toHaveBeenCalledTimes(2);
     expect(reapIdleProviderSessions).toHaveBeenNthCalledWith(2, {
-      idleForMs: 1_800_000,
+      idleForMs: 3_600_000,
       nowMs: 2_000,
     });
     expect(logger.warn).toHaveBeenCalledWith(
@@ -812,10 +1085,18 @@ describe("createHostDaemonApp", () => {
       "Idle provider session reaper failed",
     );
 
+    reaper.setTimeoutMinutes(0);
+    triggerTick();
+    await settleReaperPromiseChain();
+    expect(reapIdleProviderSessions).toHaveBeenNthCalledWith(3, {
+      idleForMs: 0,
+      nowMs: 2_000,
+    });
+
     reaper.stop();
     expect(timer.clear).toHaveBeenCalledTimes(1);
     triggerTick();
-    expect(reapIdleProviderSessions).toHaveBeenCalledTimes(2);
+    expect(reapIdleProviderSessions).toHaveBeenCalledTimes(3);
   });
 
   it("reconnects through the server connection when event posting sees an inactive session", async () => {
@@ -856,6 +1137,73 @@ describe("createHostDaemonApp", () => {
     }
   });
 
+  it("reports an open provider question on reconnect and ends it when the server closed it", async () => {
+    const request = createCommandApprovalRequest();
+    const key = {
+      threadId: request.threadId,
+      providerId: request.providerId,
+      providerThreadId: request.providerThreadId,
+      providerRequestId: request.providerRequestId,
+    };
+    const { app, fetchRecorder, runtimeOptions } = await createAppFixture({
+      inactiveSessionOnFirstEventPost: true,
+      sessionIds: ["session-app-test-1", "session-app-test-2"],
+      endedInteractiveRequestsOnReconnect: [key],
+    });
+    try {
+      await app.connection.start();
+      await app.runtimeManager.ensureEnvironment({
+        environmentId: "env-app-ended-question",
+        workspacePath: await makeTempDir("bb-host-daemon-app-ended-"),
+      });
+      const options = runtimeOptions.current;
+      if (!options?.onInteractiveRequest) {
+        throw new Error("Expected runtime callbacks to be captured");
+      }
+      const pending = options.onInteractiveRequest(
+        request,
+        new AbortController().signal,
+      );
+      const rejection = expect(pending).rejects.toMatchObject({
+        code: "interactive_request_ended",
+      });
+      await vi.waitFor(() => {
+        expect(
+          fetchRecorder.requests.filter(
+            (record) =>
+              record.pathname === "/internal/session/interactive-request",
+          ),
+        ).toHaveLength(1);
+      });
+
+      app.eventSink.emit({
+        threadId: request.threadId,
+        event: {
+          type: "turn/started",
+          threadId: request.threadId,
+          providerThreadId: request.providerThreadId,
+          scope: turnScope(request.turnId),
+        },
+      });
+
+      await rejection;
+      const reopened = fetchRecorder.requests
+        .filter((record) => record.pathname === "/internal/session/open")
+        .map((record) => JSON.parse(record.body ?? "{}"));
+      expect(reopened[1]).toMatchObject({
+        openThreadWork: [
+          {
+            threadId: request.threadId,
+            backgroundItemIds: [],
+            interactiveRequests: [key],
+          },
+        ],
+      });
+    } finally {
+      await app.daemon.shutdown("test", 0);
+    }
+  });
+
   it("forgets server-retired loaded environments when opening a session", async () => {
     const dataDir = await makeTempDir("bb-host-daemon-app-retired-");
     const workspacePath = await makeTempDir(
@@ -872,11 +1220,11 @@ describe("createHostDaemonApp", () => {
     } satisfies AgentRuntime;
     const hostWatcher = {
       watchWorkspace: vi.fn(() => stopWatchingStatus),
-      watchThreadStorageRoot: vi.fn(() => () => undefined),
+      watchThreadStorage: vi.fn(() => () => undefined),
     } satisfies HostWatcher;
     const app = await createHostDaemonApp({
       dataDir,
-      serverUrl: "http://127.0.0.1:3334",
+      routes: testRoutes(),
       hostKey: "host-key-retired-env",
       hostId: "host-retired-env",
       hostName: "Retired Environment Host",
@@ -1043,7 +1391,10 @@ describe("createHostDaemonApp", () => {
       }
 
       const request = createCommandApprovalRequest();
-      const pending = options.onInteractiveRequest(request);
+      const pending = options.onInteractiveRequest(
+        request,
+        new AbortController().signal,
+      );
       await vi.waitFor(() => {
         expect(
           fetchRecorder.requests.filter(
@@ -1097,6 +1448,71 @@ describe("createHostDaemonApp", () => {
         providerId: "codex",
         threadIds: [request.threadId],
         reason: 'Provider "codex" exited while awaiting user interaction',
+      });
+    } finally {
+      await app.daemon.shutdown("test", 0);
+    }
+  });
+
+  it("tells the server to close an interactive request the provider withdraws", async () => {
+    const { app, fetchRecorder, runtimeOptions } = await createAppFixture();
+    try {
+      const workspacePath = await makeTempDir("bb-host-daemon-app-workspace-");
+      await app.connection.start();
+      await app.runtimeManager.ensureEnvironment({
+        environmentId: "env-app-interactive",
+        workspacePath,
+      });
+      const options = runtimeOptions.current;
+      if (!options?.onInteractiveRequest) {
+        throw new Error("Expected runtime callbacks to be captured");
+      }
+
+      const request = createCommandApprovalRequest();
+      const provider = new AbortController();
+      const pending = options.onInteractiveRequest(request, provider.signal);
+      await vi.waitFor(() => {
+        expect(
+          fetchRecorder.requests.filter(
+            (record) =>
+              record.pathname === "/internal/session/interactive-request",
+          ),
+        ).toHaveLength(1);
+      });
+
+      provider.abort();
+      await expect(pending).rejects.toMatchObject({
+        code: "interactive_request_withdrawn",
+      });
+      await vi.waitFor(() => {
+        expect(
+          fetchRecorder.requests.filter(
+            (record) =>
+              record.pathname ===
+              "/internal/session/interactive-request/withdraw",
+          ),
+        ).toHaveLength(1);
+      });
+      const withdrawRequest = fetchRecorder.requests.find(
+        (record) =>
+          record.pathname === "/internal/session/interactive-request/withdraw",
+      );
+      if (!withdrawRequest?.body) {
+        throw new Error("Expected interactive withdraw request body");
+      }
+      expect(
+        hostDaemonInteractiveWithdrawRequestSchema.parse(
+          JSON.parse(withdrawRequest.body),
+        ),
+      ).toEqual({
+        sessionId: "session-app-test",
+        request: {
+          threadId: request.threadId,
+          providerId: request.providerId,
+          providerThreadId: request.providerThreadId,
+          providerRequestId: request.providerRequestId,
+        },
+        reason: "The agent stopped waiting for this answer",
       });
     } finally {
       await app.daemon.shutdown("test", 0);
@@ -1265,81 +1681,6 @@ describe("createHostDaemonApp", () => {
     }
   });
 
-  it("logs stack-bearing fields for dynamic tool forwarding failures", async () => {
-    const { app, logger, runtimeOptions } = await createAppFixture();
-    try {
-      const workspacePath = await makeTempDir("bb-host-daemon-app-tool-");
-      await app.runtimeManager.ensureEnvironment({
-        environmentId: "env-app-tool",
-        workspacePath,
-      });
-      await app.connection.start();
-      const options = runtimeOptions.current;
-      if (!options?.onToolCall) {
-        throw new Error("Expected tool call callback to be captured");
-      }
-
-      const request = createToolCallRequest();
-      await expect(options.onToolCall(request)).rejects.toThrow(
-        "Failed to call tool",
-      );
-
-      expect(logger.error).toHaveBeenCalledWith(
-        expect.objectContaining({
-          callId: request.callId,
-          err: expect.any(Error),
-          providerThreadId: request.providerThreadId,
-          threadId: request.threadId,
-          tool: request.tool,
-          turnId: request.turnId,
-        }),
-        "Failed to forward dynamic tool call to server",
-      );
-    } finally {
-      await app.daemon.shutdown("test", 0);
-    }
-  });
-
-  it("logs stack-bearing fields for unexpected interactive forwarding failures", async () => {
-    const registrationError = new Error("registration transport failed");
-    const { app, logger, runtimeOptions } = await createAppFixture({
-      interactiveRequestError: registrationError,
-    });
-    try {
-      const workspacePath = await makeTempDir(
-        "bb-host-daemon-app-interactive-error-",
-      );
-      await app.runtimeManager.ensureEnvironment({
-        environmentId: "env-app-interactive-error",
-        workspacePath,
-      });
-      await app.connection.start();
-      const options = runtimeOptions.current;
-      if (!options?.onInteractiveRequest) {
-        throw new Error("Expected interactive request callback to be captured");
-      }
-
-      const request = createCommandApprovalRequest();
-      await expect(options.onInteractiveRequest(request)).rejects.toThrow(
-        "registration transport failed",
-      );
-
-      expect(logger.error).toHaveBeenCalledWith(
-        expect.objectContaining({
-          err: registrationError,
-          kind: request.payload.kind,
-          providerRequestId: request.providerRequestId,
-          providerThreadId: request.providerThreadId,
-          threadId: request.threadId,
-          turnId: request.turnId,
-        }),
-        "Failed to forward interactive provider request to server",
-      );
-    } finally {
-      await app.daemon.shutdown("test", 0);
-    }
-  });
-
   it("logs rejected interactive request registrations with a structured code", async () => {
     const { app, logger, runtimeOptions } = await createAppFixture({
       interactiveRequestResponse: {
@@ -1362,9 +1703,9 @@ describe("createHostDaemonApp", () => {
       }
 
       const request = createCommandApprovalRequest();
-      await expect(options.onInteractiveRequest(request)).rejects.toThrow(
-        "Ask User Question feature is disabled",
-      );
+      await expect(
+        options.onInteractiveRequest(request, new AbortController().signal),
+      ).rejects.toThrow("Ask User Question feature is disabled");
 
       expect(logger.warn).toHaveBeenCalledWith(
         expect.objectContaining({

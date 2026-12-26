@@ -1,12 +1,10 @@
-import { join, resolve, sep } from "node:path";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { resolveDevInstanceConfig } from "@bb/config/runtime";
 import {
   createDesktopPackageCommand,
-  createDesktopRunCommand,
   resolveDesktopLaunchMode,
   resolveDesktopPackageTask,
-  resolveDesktopUserDataDir,
   toDesktopLaunchProcessEnv,
 } from "../src/commands/run-desktop.js";
 
@@ -40,16 +38,6 @@ describe("desktop packaging task", () => {
       expect.arrayContaining(["run", "package", "--filter=@bb/desktop"]),
     );
   });
-
-  it("runs the packaged app from the desktop package directory", () => {
-    const command = createDesktopRunCommand();
-    expect(command.cwd.endsWith(`${sep}${join("apps", "desktop")}`)).toBe(true);
-    expect(
-      command.args[0]?.endsWith(
-        `${sep}${join("scripts", "run-packaged-app.mjs")}`,
-      ),
-    ).toBe(true);
-  });
 });
 
 describe("desktop launch environment", () => {
@@ -68,10 +56,13 @@ describe("desktop launch environment", () => {
 
     expect(env).toMatchObject({
       BB_DATA_DIR: config.dataDir,
+      BB_DESKTOP_DEV_ICON: "1",
       BB_DESKTOP_OPEN_DEVTOOLS: "0",
       BB_DESKTOP_USER_DATA_DIR: join(config.dataDir, "desktop"),
       BB_HOST_DAEMON_PORT: String(config.ports.hostDaemonPort),
       BB_SERVER_PORT: String(config.ports.serverPort),
+      BB_QUERY_PLAN_AUDIT: "1",
+      BB_SKIP_ONBOARDING: "1",
       BB_TELEMETRY: "false",
       NODE_ENV: "production",
       OPENAI_API_KEY: "test-key",
@@ -79,33 +70,6 @@ describe("desktop launch environment", () => {
     expect(env.BB_DATA_DIR).not.toBe("/Users/tester/.bb");
     expect(env.BB_SERVER_PORT).not.toBe("38886");
     expect(env.BB_DEV_APP_PORT).toBeUndefined();
-  });
-
-  it("preserves an explicit Electron user data directory", () => {
-    const userDataDir = "/tmp/bb-desktop-profile";
-    const env = toDesktopLaunchProcessEnv({
-      baseEnv: { BB_DESKTOP_USER_DATA_DIR: ` ${userDataDir} ` },
-      config,
-      mode: "worktree",
-    });
-
-    expect(env.BB_DESKTOP_USER_DATA_DIR).toBe(resolve(userDataDir));
-    expect(
-      resolveDesktopUserDataDir(
-        { BB_DESKTOP_USER_DATA_DIR: "relative-profile" },
-        config,
-      ),
-    ).toBe(join(process.cwd(), "relative-profile"));
-  });
-
-  it("lets an explicit devtools choice survive the worktree default", () => {
-    const env = toDesktopLaunchProcessEnv({
-      baseEnv: { BB_DESKTOP_OPEN_DEVTOOLS: "1" },
-      config,
-      mode: "worktree",
-    });
-
-    expect(env.BB_DESKTOP_OPEN_DEVTOOLS).toBe("1");
   });
 
   it("leaves the installed data directory and ports alone without --worktree", () => {
@@ -119,6 +83,7 @@ describe("desktop launch environment", () => {
     expect(env.BB_SERVER_PORT).toBeUndefined();
     expect(env.BB_HOST_DAEMON_PORT).toBeUndefined();
     expect(env.BB_DESKTOP_USER_DATA_DIR).toBeUndefined();
+    expect(env.BB_SKIP_ONBOARDING).toBeUndefined();
     expect(env).toMatchObject({
       BB_DESKTOP_OPEN_DEVTOOLS: "0",
       NODE_ENV: "production",

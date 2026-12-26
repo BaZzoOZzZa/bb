@@ -1,13 +1,19 @@
 import { errorMessage } from "./error-message.js";
 import { createHash } from "node:crypto";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { StorageApi } from "@get-bb/plugin";
 import { z } from "zod";
+import type { ModalContext } from "./context.js";
 import type {
   ModalSandboxClient,
   ModalSandboxHandle,
 } from "./providers/modal/client.js";
 
 const prefix = "allocations/";
+const retrySchema = z.object({
+  failures: z.number().int().min(0).max(7),
+  nextAttemptAt: z.number().finite(),
+});
+const retryKey = (key: string) => `allocation-retries/${key}`;
 const allocationSchema = z.object({
   accountIdentity: z.string().min(1),
   appName: z.string().min(1),
@@ -18,26 +24,53 @@ const allocationSchema = z.object({
 export type ModalAllocation = z.infer<typeof allocationSchema>;
 
 export function modalAllocations(
-  bb: Pick<BbPluginApi, "storage" | "log">,
+  ctx: Pick<ModalContext, "log"> & { storage: Pick<StorageApi, "kv"> },
   now: () => number,
 ) {
   const allocating = new Set<string>();
   const keyForId = (id: string) => `${prefix}sandbox/${id}`;
   async function remember(allocation: ModalAllocation & { sandboxId: string }) {
-    await bb.storage.kv.set(keyForId(allocation.sandboxId), allocation);
+    const key = keyForId(allocation.sandboxId);
+    await ctx.storage.kv.set(key, allocation);
+    return key;
+  }
+  async function remove(key: string) {
+    await ctx.storage.kv.delete(key);
+    await ctx.storage.kv.delete(retryKey(key));
   }
   async function forget(sandboxId: string) {
-    await bb.storage.kv.delete(keyForId(sandboxId));
+    await remove(keyForId(sandboxId));
+  }
+  async function readRetry(key: string) {
+    const value = await ctx.storage.kv.get<unknown>(retryKey(key));
+    return value === undefined
+      ? { failures: 0, nextAttemptAt: 0 }
+      : retrySchema.parse(value);
   }
   return {
     remember,
     forget,
-    keys: () => bb.storage.kv.list(prefix),
+    keys: () => ctx.storage.kv.list(prefix),
     read: async (key: string) => {
-      const value = await bb.storage.kv.get<unknown>(key);
+      const value = await ctx.storage.kv.get<unknown>(key);
       return value === undefined ? null : allocationSchema.parse(value);
     },
-    remove: (key: string) => bb.storage.kv.delete(key),
+    remove,
+    async ready(key: string, at: number) {
+      return (await readRetry(key)).nextAttemptAt <= at;
+    },
+    async failed(key: string, at: number) {
+      const retry = await readRetry(key);
+      await ctx.storage.kv.set(retryKey(key), {
+        failures: Math.min(retry.failures + 1, 7),
+        nextAttemptAt:
+          at + Math.min(3_600_000, 60_000 * 2 ** Math.min(retry.failures, 6)),
+      });
+    },
+    async succeeded(key: string) {
+      if ((await readRetry(key)).failures > 0)
+        await ctx.storage.kv.delete(retryKey(key));
+    },
     isAllocating: (key: string) => allocating.has(key),
     wrap(client: ModalSandboxClient): ModalSandboxClient {
       function wrapHandle(sandbox: ModalSandboxHandle): ModalSandboxHandle {
@@ -49,7 +82,7 @@ export function modalAllocations(
               if ((await client.fromId(sandbox.sandboxId)) === null)
                 await forget(sandbox.sandboxId);
             } catch (error) {
-              bb.log.warn(
+              ctx.log.warn(
                 `Modal stopped ${sandbox.sandboxId}; allocation tracking will retry: ${errorMessage(error)}`,
               );
             }
@@ -76,10 +109,10 @@ export function modalAllocations(
           };
           allocating.add(key);
           try {
-            await bb.storage.kv.set(key, allocation);
+            await ctx.storage.kv.set(key, allocation);
             const sandbox = await client.create(request);
             await remember({ ...allocation, sandboxId: sandbox.sandboxId });
-            await bb.storage.kv.delete(key);
+            await remove(key);
             return wrapHandle(sandbox);
           } finally {
             allocating.delete(key);

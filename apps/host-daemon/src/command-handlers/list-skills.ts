@@ -2,12 +2,19 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { resolveDataDirSkillsRootPath } from "@bb/config/skill-storage-paths";
+import {
+  EMPTY_PROVIDER_NATIVE_ROOTS,
+  EMPTY_PROVIDER_RESOLVED_NATIVE_ROOTS,
+  providerNativeRootsAreEmpty,
+  type ProviderNativeRoots,
+} from "@bb/domain";
 import type {
+  DiscoveredSkill,
   HostDaemonOnlineRpcResult,
-  SkillRootKind,
 } from "@bb/host-daemon-contract";
 import {
   CommandDispatchError,
+  type CommandDispatchOptions,
   type CommandOf,
   ExpectedCommandDispatchError,
 } from "../command-dispatch-support.js";
@@ -22,42 +29,23 @@ import {
   resolveDeclaredScanRoots,
 } from "./list-commands.js";
 import { writeHostFile } from "./file-write.js";
+import { resolveNativeRootSet } from "./native-root-resolution.js";
 
 type SkillRootResolution = DeclaredScanRootResolution;
 
 const SHARED_SKILLS_PROVIDER_ID = "bb-shared";
 
-function createBbSkillScanRoot(
-  rootPath: string,
-  rootKind: Extract<SkillRootKind, `bb-${string}`>,
-): SkillScanRoot {
+function createBbSkillScanRoot(rootPath: string): SkillScanRoot {
   return {
     rootPath,
+    boundaryPath: path.dirname(path.dirname(rootPath)),
     shape: "skill",
     namePrefix: "",
     source: "skill",
-    origin: rootKind === "bb-project" ? "project" : "user",
-    identitySeed: rootKind,
-    rootKind,
+    origin: "project",
+    identitySeed: "bb-project",
+    rootKind: "bb-project",
   };
-}
-
-function resolveBbSkillScanRoots(
-  resolution: SkillRootResolution,
-): SkillScanRoot[] {
-  const roots: SkillScanRoot[] = [];
-  if (
-    resolution.cwd !== null &&
-    resolution.providerId !== SHARED_SKILLS_PROVIDER_ID
-  ) {
-    roots.push(
-      createBbSkillScanRoot(
-        path.join(resolution.cwd, ".bb", "skills"),
-        "bb-project",
-      ),
-    );
-  }
-  return roots;
 }
 
 function classifySkillRoot(
@@ -93,7 +81,7 @@ function classifySkillRoot(
 export async function resolveSkillScanRoots(
   resolution: SkillRootResolution,
 ): Promise<SkillScanRoot[]> {
-  const skillRoots = resolveBbSkillScanRoots(resolution);
+  const skillRoots: SkillScanRoot[] = [];
   const providerRoots = await resolveDeclaredScanRoots(resolution);
   for (const root of providerRoots) {
     const classification = classifySkillRoot(root, resolution);
@@ -105,21 +93,70 @@ export async function resolveSkillScanRoots(
   return skillRoots;
 }
 
-export async function listHostSkills(
-  command: CommandOf<"host.list_skills">,
-  _options: { dataDir: string },
-): Promise<HostDaemonOnlineRpcResult<"host.list_skills">> {
-  if (command.cwd !== null && !path.isAbsolute(command.cwd)) {
-    throw new CommandDispatchError("invalid_path", "cwd must be absolute");
+async function listWorkspaceSkills(
+  cwd: string | null,
+): Promise<DiscoveredSkill[]> {
+  if (cwd === null) {
+    return [];
+  }
+  return discoverSkills({
+    roots: [createBbSkillScanRoot(path.join(cwd, ".bb", "skills"))],
+  });
+}
+
+export async function listSharedSkills(args: {
+  cwd: string | null;
+  roots: ProviderNativeRoots;
+}): Promise<DiscoveredSkill[]> {
+  if (providerNativeRootsAreEmpty(args.roots)) {
+    return [];
   }
   const roots = await resolveSkillScanRoots({
-    cwd: command.cwd,
+    cwd: args.cwd,
     homeDir: os.homedir(),
-    providerId: command.providerId,
-    nativeRoots: command.nativeRoots,
+    providerId: SHARED_SKILLS_PROVIDER_ID,
+    nativeRoots: {
+      skills: args.roots,
+      commands: EMPTY_PROVIDER_NATIVE_ROOTS,
+      resolved: EMPTY_PROVIDER_RESOLVED_NATIVE_ROOTS,
+    },
   });
-  const skills = await discoverSkills({ roots });
-  return { skills };
+  return discoverSkills({ roots });
+}
+
+export async function listHostSkills(
+  command: CommandOf<"host.list_skills">,
+  options: Pick<CommandDispatchOptions, "logger" | "pluginHost">,
+  signal: AbortSignal,
+): Promise<HostDaemonOnlineRpcResult<"host.list_skills">> {
+  const { cwd } = command;
+  if (cwd !== null && !path.isAbsolute(cwd)) {
+    throw new CommandDispatchError("invalid_path", "cwd must be absolute");
+  }
+  const homeDir = os.homedir();
+  const [workspaceSkills, sharedSkills, providers] = await Promise.all([
+    listWorkspaceSkills(cwd),
+    listSharedSkills({ cwd, roots: command.sharedRoots }),
+    Promise.all(
+      command.providers.map(async (provider) => ({
+        providerId: provider.providerId,
+        skills: await discoverSkills({
+          roots: await resolveSkillScanRoots({
+            cwd,
+            homeDir,
+            providerId: provider.providerId,
+            nativeRoots: await resolveNativeRootSet(provider, {
+              cwd,
+              resolution: command.resolution,
+              options,
+              signal,
+            }),
+          }),
+        }),
+      })),
+    ),
+  ]);
+  return { workspaceSkills, sharedSkills, providers };
 }
 
 function isSafeSkillName(name: string): boolean {

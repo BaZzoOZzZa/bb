@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { SessionState } from "../session/session-scheduler";
 import {
   resolveShellLoadPath,
+  resolveShellOpen,
   resolveShellScreenState,
   revealsShellFailure,
   shouldReloadForSession,
@@ -19,31 +20,6 @@ const AUTHENTICATED: SessionState = {
 const BASE = { storeReady: true, hasAnyProfile: true, requiresSession: false };
 
 describe("resolveShellScreenState", () => {
-  it("sends a phone with no server to the add-server screen", () => {
-    expect(
-      resolveShellScreenState({
-        storeReady: true,
-        hasAnyProfile: false,
-        hasProfile: false,
-        requiresSession: false,
-        session: IDLE,
-        load: { kind: "loading" },
-      }),
-    ).toEqual({ kind: "no-profile" });
-  });
-
-  it("waits for the profile store before deciding anything", () => {
-    expect(
-      resolveShellScreenState({
-        storeReady: false,
-        hasAnyProfile: false,
-        hasProfile: false,
-        requiresSession: false,
-        session: IDLE,
-        load: { kind: "loading" },
-      }).kind,
-    ).toBe("loading");
-  });
   it("keeps a bb connect profile off the page until its session starts", () => {
     expect(
       resolveShellScreenState({
@@ -56,21 +32,11 @@ describe("resolveShellScreenState", () => {
     ).toEqual({ kind: "loading", message: "Signing in" });
   });
 
-  it("shows the page once a Direct profile is loaded", () => {
-    expect(
-      resolveShellScreenState({
-        ...BASE,
-        hasProfile: true,
-        session: IDLE,
-        load: READY,
-      }),
-    ).toEqual({ kind: "webview", serverErrorStatus: null });
-  });
-
   it("asks for re-pairing when the gate rejected the credential", () => {
     const state = resolveShellScreenState({
       ...BASE,
       hasProfile: true,
+      requiresSession: true,
       session: { status: "auth-required", detail: "credential revoked" },
       load: READY,
     });
@@ -79,6 +45,22 @@ describe("resolveShellScreenState", () => {
       title: "Could not sign in",
       detail:
         "bb connect could not renew this phone’s sign-in. Pair again to reconnect.",
+      action: "re-pair",
+    });
+  });
+
+  it("asks a direct server's phone to sign in again with the server's reason", () => {
+    const state = resolveShellScreenState({
+      ...BASE,
+      hasProfile: true,
+      requiresSession: false,
+      session: { status: "auth-required", detail: "sign-in revoked" },
+      load: READY,
+    });
+    expect(state).toEqual({
+      kind: "error",
+      title: "Could not sign in",
+      detail: "sign-in revoked",
       action: "re-pair",
     });
   });
@@ -131,25 +113,6 @@ describe("resolveShellScreenState", () => {
       }),
     ).toEqual({ kind: "webview", serverErrorStatus: null });
   });
-
-  it("waits for the profile and for the first session mint", () => {
-    expect(
-      resolveShellScreenState({
-        ...BASE,
-        hasProfile: false,
-        session: IDLE,
-        load: { kind: "loading" },
-      }).kind,
-    ).toBe("loading");
-    expect(
-      resolveShellScreenState({
-        ...BASE,
-        hasProfile: true,
-        session: { status: "authenticating" },
-        load: { kind: "loading" },
-      }).kind,
-    ).toBe("loading");
-  });
 });
 
 describe("revealsShellFailure", () => {
@@ -175,31 +138,70 @@ describe("revealsShellFailure", () => {
 });
 
 describe("resolveShellLoadPath", () => {
-  it("reloads the page where the user is, not where it was first opened", () => {
+  it("loads a thread the user asked to open that the page has not shown yet", () => {
     expect(
       resolveShellLoadPath({
-        visitedPath: "/projects/p1/threads/thr_new",
-        requestedPath: "/projects/p1/threads/thr_notified",
-      }),
-    ).toBe("/projects/p1/threads/thr_new");
-  });
-
-  it("opens a requested thread before the page reports where it is", () => {
-    expect(
-      resolveShellLoadPath({
-        visitedPath: null,
-        requestedPath: "/projects/p1/threads/thr_notified",
+        openPath: "/projects/p1/threads/thr_notified",
+        visitedPath: "/projects/p1/threads/thr_previous",
       }),
     ).toBe("/projects/p1/threads/thr_notified");
   });
 
-  it("opens the new-thread page on a cold start", () => {
+  it("reloads the page where the user is once the open has loaded", () => {
     expect(
-      resolveShellLoadPath({ visitedPath: null, requestedPath: undefined }),
-    ).toBe("/");
-    expect(resolveShellLoadPath({ visitedPath: null, requestedPath: "" })).toBe(
-      "/",
-    );
+      resolveShellLoadPath({
+        openPath: null,
+        visitedPath: "/projects/p1/threads/thr_new",
+      }),
+    ).toBe("/projects/p1/threads/thr_new");
+  });
+});
+
+describe("resolveShellOpen", () => {
+  it("moves a live page that takes navigation instead of loading a second one", () => {
+    expect(
+      resolveShellOpen({
+        switchingProfile: false,
+        load: READY,
+        pageNavigates: true,
+      }),
+    ).toBe("navigate");
+  });
+
+  it("loads the path when the page is an older bb that cannot navigate on request", () => {
+    expect(
+      resolveShellOpen({
+        switchingProfile: false,
+        load: READY,
+        pageNavigates: false,
+      }),
+    ).toBe("load");
+  });
+
+  it("loads the path while the page is still loading or failed", () => {
+    for (const load of [
+      { kind: "loading" },
+      { kind: "failed", detail: "offline" },
+      { kind: "http-error", status: 502 },
+    ] satisfies ShellLoadPhase[]) {
+      expect(
+        resolveShellOpen({
+          switchingProfile: false,
+          load,
+          pageNavigates: true,
+        }),
+      ).toBe("load");
+    }
+  });
+
+  it("never moves the current server's page to another server's thread", () => {
+    expect(
+      resolveShellOpen({
+        switchingProfile: true,
+        load: READY,
+        pageNavigates: true,
+      }),
+    ).toBe("load");
   });
 });
 

@@ -1,5 +1,8 @@
 import type { Environment, Thread } from "@bb/domain";
-import type { CreateThreadRequest } from "@bb/server-contract";
+import type {
+  CreateThreadRequest,
+  UnmanagedBranchSpec,
+} from "@bb/server-contract";
 import {
   createHostThread,
   createProject,
@@ -9,6 +12,7 @@ import {
 } from "./api.js";
 import { waitForEnvironmentStatus, waitForThreadStatus } from "./assertions.js";
 import type { IntegrationHarness } from "./harness.js";
+import { scaleTimeoutMs } from "./time.js";
 
 export interface CreateProjectFixtureOptions {
   name: string;
@@ -30,7 +34,7 @@ export interface ReadyHostThreadOptions {
   workspace:
     | { type: "managed-worktree" }
     | { type: "personal" }
-    | { path: string | null; type: "unmanaged" };
+    | { branch?: UnmanagedBranchSpec; path: string | null; type: "unmanaged" };
 }
 
 export interface ReadyReuseThreadOptions {
@@ -49,7 +53,7 @@ export interface ReadyThreadFixture {
   thread: Thread;
 }
 
-const DEFAULT_TIMEOUT_MS = 10_000;
+const DEFAULT_TIMEOUT_MS = scaleTimeoutMs(10_000);
 
 export async function createProjectFixture(
   harness: IntegrationHarness,

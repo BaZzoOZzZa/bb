@@ -1,13 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
 import { fetchFrontendCandidates } from "@/lib/plugin-frontend";
-import { markEnabledPluginListStale } from "@/hooks/cache-owners/plugin-cache-owner";
-import { pluginListQueryKey } from "./query-keys";
-import {
-  fetchInstalledPlugins,
-  removePlugin,
-  toPluginListItem,
-} from "./plugin-settings-queries";
+import { PLUGIN_SHELL_SUMMARY_VERSION } from "@bb/server-contract";
+import { makePluginShellSummary } from "@/test/fixtures/plugins";
+import { markPluginShellSummaryStale } from "@/hooks/cache-owners/plugin-cache-owner";
+import { pluginShellSummaryQueryKey } from "./query-keys";
+import { fetchInstalledPlugins } from "./plugin-list-requests";
+import { toPluginListItem } from "./plugin-settings-queries";
+import { removePlugin } from "./plugin-management-queries";
 
 const listPlugins = async (f: typeof fetch) => ({
   plugins: (await fetchInstalledPlugins(f)).map(toPluginListItem),
@@ -47,8 +47,14 @@ const ROW = {
   sourceDisplay: "npm · @bb-plugins/linear · pinned",
   updateState: {
     availableVersion: "1.7.0",
+    availableLabel: "1.7.0",
     lastCheckAt: 1752300000000,
-    lastFailure: { version: "1.7.0", at: 1752300000000, detail: "boom" },
+    lastFailure: {
+      version: "1.7.0",
+      label: "1.7.0",
+      at: 1752300000000,
+      detail: "boom",
+    },
   },
   description: "Linear integration",
   name: "Linear",
@@ -64,6 +70,15 @@ const ROW = {
   logoDarkUrl: null,
 };
 
+function shellSummaryBody(hash: string) {
+  return {
+    version: PLUGIN_SHELL_SUMMARY_VERSION,
+    plugins: [
+      makePluginShellSummary({ id: "linear", app: pluginWithBundle(hash).app }),
+    ],
+  };
+}
+
 function pluginWithBundle(hash: string) {
   return {
     ...ROW,
@@ -77,6 +92,10 @@ function pluginWithBundle(hash: string) {
         sdkMajor: 0,
         sdkVersion: "0.4.27",
         compatible: true,
+        runtimeSlots: [],
+        staticChunkUrls: [],
+        lazyChunkUrls: [],
+        lazyRuntimeSlots: [],
       },
     },
   };
@@ -87,19 +106,20 @@ afterEach(() => {
 });
 
 describe("plugin list envelope", () => {
-  it("lets the frontend loader reuse the app plugin list", async () => {
-    const plugin = pluginWithBundle("abc");
+  it("lets the frontend loader reuse the shell summary", async () => {
     const queryClient = new QueryClient();
     queryClient.setQueryData(
-      pluginListQueryKey(true),
-      await fetchInstalledPlugins(fetchReturning({ plugins: [plugin] })),
+      pluginShellSummaryQueryKey(),
+      shellSummaryBody("abc").plugins,
     );
-    const networkFetch = vi.fn(fetchReturning({ plugins: [plugin] }));
+    const networkFetch = vi.fn(fetchReturning(shellSummaryBody("abc")));
     vi.stubGlobal("fetch", networkFetch);
 
-    await expect(fetchFrontendCandidates(queryClient)).resolves.toEqual([
-      expect.objectContaining({ pluginId: "linear" }),
-    ]);
+    await expect(
+      fetchFrontendCandidates(queryClient, "await-refresh"),
+    ).resolves.toMatchObject({
+      candidates: [expect.objectContaining({ pluginId: "linear" })],
+    });
     expect(networkFetch).not.toHaveBeenCalled();
   });
 
@@ -116,31 +136,36 @@ describe("plugin list envelope", () => {
             resolveOlderRequest = resolve;
           }),
       )
-      .mockImplementationOnce(
-        fetchReturning({ plugins: [pluginWithBundle("new")] }),
-      );
+      .mockImplementationOnce(fetchReturning(shellSummaryBody("new")));
     vi.stubGlobal("fetch", networkFetch);
 
-    const olderCandidates = fetchFrontendCandidates(queryClient);
+    const olderCandidates = fetchFrontendCandidates(
+      queryClient,
+      "await-refresh",
+    );
     await vi.waitFor(() => {
       expect(networkFetch).toHaveBeenCalledTimes(1);
     });
-    const refresh = markEnabledPluginListStale({ queryClient });
-    resolveOlderRequest(
-      await fetchReturning({ plugins: [pluginWithBundle("old")] })(""),
-    );
+    const refresh = markPluginShellSummaryStale({ queryClient });
+    resolveOlderRequest(await fetchReturning(shellSummaryBody("old"))(""));
 
-    await expect(olderCandidates).resolves.toEqual([
-      expect.objectContaining({
-        bundle: expect.objectContaining({ hash: "old" }),
-      }),
-    ]);
+    await expect(olderCandidates).resolves.toMatchObject({
+      candidates: [
+        expect.objectContaining({
+          bundle: expect.objectContaining({ hash: "old" }),
+        }),
+      ],
+    });
     await refresh;
-    await expect(fetchFrontendCandidates(queryClient)).resolves.toEqual([
-      expect.objectContaining({
-        bundle: expect.objectContaining({ hash: "new" }),
-      }),
-    ]);
+    await expect(
+      fetchFrontendCandidates(queryClient, "await-refresh"),
+    ).resolves.toMatchObject({
+      candidates: [
+        expect.objectContaining({
+          bundle: expect.objectContaining({ hash: "new" }),
+        }),
+      ],
+    });
     expect(networkFetch).toHaveBeenCalledTimes(2);
   });
 
@@ -157,12 +182,15 @@ describe("plugin list envelope", () => {
     const plugin = result.plugins[0];
     expect(plugin?.provenance).toBe("direct");
     expect(plugin?.updateState.availableVersion).toBe("1.7.0");
+    expect(plugin?.updateState.availableLabel).toBe("1.7.0");
     expect(plugin?.updateState.lastFailure).toEqual({
       version: "1.7.0",
+      label: "1.7.0",
       at: 1752300000000,
       detail: "boom",
     });
     expect(plugin?.updateState.blockedVersion).toBeNull();
+    expect(plugin?.updateState.blockedLabel).toBeNull();
     expect(plugin?.updateState.blockedReasons).toEqual([]);
   });
 
@@ -232,10 +260,10 @@ describe("plugin list envelope", () => {
     ).rejects.toThrow();
   });
 
-  it("drops a row with a partial lastFailure rather than showing the quiet state", async () => {
+  it("rejects a list whose row has a partial lastFailure rather than showing the quiet state", async () => {
     const partialFailure = {
       ...ROW,
-      updateState: { lastFailure: { version: "1.7.0" } },
+      updateState: { lastFailure: { version: "1.7.0", label: "1.7.0" } },
     };
     await expect(
       listPlugins(fetchReturning({ plugins: [partialFailure] })),

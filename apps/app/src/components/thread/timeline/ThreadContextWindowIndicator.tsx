@@ -6,6 +6,7 @@ import { cn } from "@bb/shared-ui/lib/utils";
 import {
   calculateContextWindowUsagePercent,
   formatCompactTokenCount,
+  formatUsageCost,
 } from "./thread-context-window-usage.js";
 
 import {
@@ -16,17 +17,25 @@ import {
 
 interface ThreadContextWindowCardProps {
   usage: ThreadContextWindowUsage;
+  nextModelLabel?: string;
   className?: string;
 }
 
 interface ThreadContextWindowIndicatorProps {
   usage: ThreadContextWindowUsage;
+  nextModelLabel?: string;
   defaultOpen?: boolean;
 }
 
 const CONTEXT_WINDOW_POPOVER_CLOSE_DELAY_MS = 60;
+
+function contextWindowTitle(estimated: boolean): string {
+  return estimated ? "Last estimated context" : "Last reported context window";
+}
+
 export function ThreadContextWindowCard({
   usage,
+  nextModelLabel,
   className,
 }: ThreadContextWindowCardProps) {
   const details = usage.snapshot?.categories.length
@@ -47,7 +56,8 @@ export function ThreadContextWindowCard({
 
   const usedTokensLabel = formatCompactTokenCount(usage.usedTokens);
   const windowTokensLabel = formatCompactTokenCount(usage.modelContextWindow);
-  const titleLabel = usage.estimated ? "Estimated context" : "Context window";
+  const titleLabel = contextWindowTitle(usage.estimated);
+  const costLabel = usage.cost ? formatUsageCost(usage.cost) : null;
 
   return (
     <div
@@ -69,7 +79,7 @@ export function ThreadContextWindowCard({
           >
             {titleLabel}
           </span>
-          <span className={cn("font-medium tabular-nums", toneClass)}>
+          <span className={cn("shrink-0 font-medium tabular-nums", toneClass)}>
             {usedPercent}% used
           </span>
         </div>
@@ -115,6 +125,28 @@ export function ThreadContextWindowCard({
           </span>
           <span>{leftPercent}% left</span>
         </div>
+        {nextModelLabel ? (
+          <div
+            className={cn(
+              "flex items-baseline justify-between gap-2 text-xs text-muted-foreground max-md:pointer-coarse:text-sm",
+              details && detailsExpanded && "order-3",
+            )}
+          >
+            <span className="shrink-0">Next-turn model</span>
+            <span className="wrap-anywhere text-right">{nextModelLabel}</span>
+          </div>
+        ) : null}
+        {costLabel ? (
+          <div
+            className={cn(
+              "flex items-baseline justify-between gap-2 text-xs tabular-nums text-muted-foreground max-md:pointer-coarse:text-sm",
+              details && detailsExpanded && "order-3",
+            )}
+          >
+            <span>Session cost</span>
+            <span>{costLabel}</span>
+          </div>
+        ) : null}
       </div>
       {details ? (
         <>
@@ -157,6 +189,7 @@ export function ThreadContextWindowCard({
 
 export function ThreadContextWindowIndicator({
   usage,
+  nextModelLabel,
   defaultOpen,
 }: ThreadContextWindowIndicatorProps) {
   const details = usage.snapshot?.categories.length
@@ -187,7 +220,7 @@ export function ThreadContextWindowIndicator({
         ? "text-warning-text"
         : "text-muted-foreground";
 
-  const titleLabel = usage.estimated ? "Estimated context" : "Context window";
+  const titleLabel = contextWindowTitle(usage.estimated);
 
   return (
     <Popover open={open} onOpenChange={handleOpenChange}>
@@ -241,10 +274,11 @@ export function ThreadContextWindowIndicator({
         sideOffset={8}
         {...contentHoverProps}
         mobileTitle={titleLabel}
-        className="w-auto border-0 bg-transparent p-0 shadow-none max-md:p-0"
+        className="w-auto overflow-visible border-0 bg-transparent p-0 shadow-none max-md:p-0"
       >
         <ThreadContextWindowCard
           usage={usage}
+          nextModelLabel={nextModelLabel}
           className="max-md:w-full max-md:rounded-none max-md:border-0 max-md:bg-transparent max-md:px-4 max-md:pt-2 max-md:pb-[max(1rem,env(safe-area-inset-bottom))] max-md:shadow-none"
         />
       </PopoverContent>

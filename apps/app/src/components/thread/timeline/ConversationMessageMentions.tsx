@@ -7,11 +7,12 @@ import { cn } from "@bb/shared-ui/lib/utils";
 import {
   PROMPT_MENTION_PILL_CLASS,
   promptMentionTooltipLabel,
-} from "@/components/promptbox/mentions/prompt-mention-display";
+} from "@bb/client-core";
 import { PromptMentionIcon } from "@/components/promptbox/mentions/PromptMentionIcon";
-import { promptMentionClipboardDataAttributes } from "@/components/promptbox/mentions/prompt-mention-clipboard";
-import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
+import { promptMentionClipboardDataAttributes } from "@bb/client-core";
+import type { PromptMentionLinkResolver } from "@bb/client-core";
 import { useThreadRoutePath } from "@/components/thread/ThreadTitleMentions";
+import { isNonImeKey } from "@bb/shared-ui/lib/ime-keyboard";
 
 interface PromptMentionPillProps {
   interactive?: boolean;
@@ -169,7 +170,7 @@ export function PromptMentionPill({
           onActivate();
         }}
         onKeyDown={(event: KeyboardEvent<HTMLSpanElement>) => {
-          if (event.key === "Enter" || event.key === " ") {
+          if (isNonImeKey(event, "Enter") || event.key === " ") {
             event.preventDefault();
             event.stopPropagation();
             onActivate();
@@ -208,7 +209,7 @@ export function PromptMentionPill({
     );
   }
 
-  if (resource.kind === "path") {
+  if (resource.kind === "path" || resource.kind === "attachment") {
     const activate = resolveMentionLink?.(resource) ?? null;
     if (activate) {
       return (

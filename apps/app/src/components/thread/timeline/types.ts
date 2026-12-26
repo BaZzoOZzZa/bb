@@ -1,4 +1,7 @@
-import type { ThreadChatMessageReference } from "@get-bb/plugin-sdk";
+import type {
+  ExperimentalMessageActionInvocation,
+  ExperimentalMessageActionPlacement,
+} from "@get-bb/plugin-sdk";
 import type { PromptInput } from "@bb/domain";
 import type {
   MarkdownPreviewLocalFileLink,
@@ -6,7 +9,6 @@ import type {
 } from "../../ui/markdown-local-file-link.js";
 import type { MarkdownPreviewLinkHandler } from "../../ui/markdown-link.js";
 import type { PromptDraftAttachment } from "@bb/client-core";
-import type { MarkdownMessageDirectiveOpenThreadPanel } from "@/components/ui/markdown-message-directives";
 
 export type ThreadTimelineLocalFileLink = MarkdownPreviewLocalFileLink;
 
@@ -14,17 +16,6 @@ export type ThreadTimelineLocalFileLinkHandler =
   MarkdownPreviewLocalFileLinkHandler;
 
 export type ThreadTimelineLinkHandler = MarkdownPreviewLinkHandler;
-
-export type ThreadTimelineOpenPluginPanelHandler =
-  MarkdownMessageDirectiveOpenThreadPanel;
-
-interface ThreadTimelineForkMessageTarget {
-  sourceSeqEnd: number;
-}
-
-export type ThreadTimelineForkMessageHandler = (
-  target: ThreadTimelineForkMessageTarget,
-) => void;
 
 export interface ThreadTimelineEditMessageTarget {
   messageId: string;
@@ -46,31 +37,22 @@ export type ThreadTimelineAddToChatHandler = (
   attachments?: readonly PromptDraftAttachment[],
 ) => void;
 
-export interface ThreadTimelinePluginMessageAction {
+export interface ThreadTimelineMessageAction {
   key: string;
-  pluginId: string | null;
+  pluginId: string;
   icon: string | null;
   label: string;
-  onSelect: () => void;
+  placement: ExperimentalMessageActionPlacement | "selection";
+  disabled: boolean;
+  run(
+    invokedFrom: ExperimentalMessageActionInvocation,
+    confirm?: () => void,
+  ): Promise<void>;
 }
 
-export interface ThreadTimelineConsumerMessageAction {
-  id: string;
-  pluginId: string | null;
-  icon: string | null;
-  label: string;
-  roles?: readonly ("user" | "assistant")[];
-  run(message: ThreadChatMessageReference): void | Promise<void>;
+export interface ThreadTimelineUnreadDividerPlacement {
+  cutoffAt: number;
 }
-
-export type ThreadTimelineUnreadDividerPlacement =
-  | {
-      kind: "after-cutoff";
-      cutoffAt: number;
-    }
-  | {
-      kind: "before-first";
-    };
 
 export type UserAttachmentImageSrcResolver = (
   pathOrUrl: string,

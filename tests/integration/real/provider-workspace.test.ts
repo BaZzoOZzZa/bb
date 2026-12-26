@@ -39,10 +39,11 @@ describe("real provider workspace integration", () => {
           });
           const initialStatus = await getEnvironmentStatus(
             harness.api,
+            harness.server,
             environment.id,
           );
           const branches = await getEnvironmentBranches(
-            harness.api,
+            harness.server,
             environment.id,
           );
           expect(initialStatus.outcome).toBe("available");
@@ -71,9 +72,14 @@ describe("real provider workspace integration", () => {
           );
           const refreshedStatus = await getEnvironmentStatus(
             harness.api,
+            harness.server,
             environment.id,
           );
-          const diff = await getEnvironmentDiff(harness.api, environment.id);
+          const diff = await getEnvironmentDiff(
+            harness.api,
+            harness.server,
+            environment.id,
+          );
           expect(refreshedStatus.outcome).toBe("available");
           if (refreshedStatus.outcome !== "available") {
             throw new Error(

@@ -1,11 +1,11 @@
+import type { Cli, Client } from "@get-bb/plugin";
 import {
-  PluginCliError,
+  CliError,
   cliCommand,
   defineCli,
-  type BbPluginApi,
-  type PluginCliContext,
-  type PluginCliResult,
-} from "@get-bb/plugin-sdk";
+  type CliContext,
+  type CliResult,
+} from "@get-bb/plugin/server";
 import type { JsonValue } from "./types.js";
 import type {
   WorkflowCallInspection,
@@ -16,7 +16,10 @@ import type { WorkflowRunRow } from "./data.js";
 import type { WorkflowSourceInput } from "./source-resolution.js";
 import { parseStoredWorkflowSettings } from "./settings.js";
 import { utf8Prefix } from "./utf8.js";
-import { prepareWorkflowSource } from "./workflow-input.js";
+import {
+  prepareWorkflowSource,
+  type SourceServices,
+} from "./workflow-input.js";
 
 const STATUS_INLINE_RESULT_MAX_BYTES = 8 * 1024;
 const STATUS_DISPLAY_TEXT_MAX_BYTES = 1_024;
@@ -28,36 +31,23 @@ const MAX_HISTORY_LIMIT = 100;
 const DEFAULT_LIST_LIMIT = 20;
 const MAX_LIST_LIMIT = 50;
 
-function success(value: unknown): PluginCliResult {
+function success(value: unknown): CliResult {
   return { exitCode: 0, stdout: `${JSON.stringify(value)}\n` };
 }
 
-function jsonLines(records: readonly unknown[]): PluginCliResult {
+function jsonLines(records: readonly unknown[]): CliResult {
   return {
     exitCode: 0,
     stdout: `${records.map((record) => JSON.stringify(record)).join("\n")}\n`,
   };
 }
 
-async function guarded(
-  run: () => Promise<PluginCliResult>,
-): Promise<PluginCliResult> {
-  try {
-    return await run();
-  } catch (error) {
-    if (error instanceof PluginCliError) throw error;
-    throw new PluginCliError(
-      error instanceof Error ? error.message : String(error),
-    );
-  }
-}
-
-function requireContext(ctx: PluginCliContext): {
+function requireContext(ctx: CliContext): {
   projectId: string;
   threadId: string;
 } {
   if (ctx.projectId === undefined || ctx.threadId === undefined) {
-    throw new Error("This command must run inside a BB project thread");
+    throw new CliError("This command must run inside a BB project thread");
   }
   return { projectId: ctx.projectId, threadId: ctx.threadId };
 }
@@ -263,6 +253,7 @@ function runReferenceLogRecord(run: WorkflowRunRow, exportedAt: number) {
 
 function callLogRecord(call: WorkflowCallInspection, exportedAt: number) {
   const { optionsJson, resultJson, ...fields } = call;
+  // oxlint-disable-next-line typescript/no-meaningless-void-operator -- marks an intentionally unused binding
   void optionsJson;
   return {
     type: "call",
@@ -299,7 +290,7 @@ const SOURCE_OPTIONS = {
     placeholder: "path",
     aliases: ["script-file", "path"],
     description:
-      "Workflow file inside the origin workspace; relative paths resolve from the CLI working directory",
+      "Workflow file inside the origin folder; relative paths resolve from the CLI working directory",
   },
   name: {
     type: "string",
@@ -315,10 +306,11 @@ const SOURCE_CONSTRAINT = {
 } as const;
 
 export function registerWorkflowCli(
-  bb: BbPluginApi,
+  cli: Client<typeof Cli>,
+  services: SourceServices,
   service: WorkflowService,
 ): void {
-  bb.cli.register(
+  cli.register(
     defineCli({
       name: "workflows",
       summary: "Run and inspect durable BB workflows",
@@ -344,26 +336,24 @@ export function registerWorkflowCli(
             },
             json: { type: "boolean", description: JSON_OPTION_DESCRIPTION },
           },
-          run(input, ctx) {
-            return guarded(async () => {
-              const context = requireContext(ctx);
-              const prepared = await prepareWorkflowSource(
-                bb,
-                context,
-                sourceInput(input.options, ctx.cwd),
-              );
-              const run = await service.start({
-                projectId: context.projectId,
-                originThreadId: context.threadId,
-                source: prepared.source,
-                args: parseJsonOption(input.options.args),
-                resumedFromRunId: input.options.resume ?? null,
-              });
-              return success({
-                runId: run.id,
-                name: run.name,
-                status: run.status,
-              });
+          async run(input, ctx) {
+            const context = requireContext(ctx);
+            const prepared = await prepareWorkflowSource(
+              services,
+              context,
+              sourceInput(input.options, ctx.cwd),
+            );
+            const run = await service.start({
+              projectId: context.projectId,
+              originThreadId: context.threadId,
+              source: prepared.source,
+              args: parseJsonOption(input.options.args),
+              resumedFromRunId: input.options.resume ?? null,
+            });
+            return success({
+              runId: run.id,
+              name: run.name,
+              status: run.status,
             });
           },
         }),
@@ -374,18 +364,16 @@ export function registerWorkflowCli(
             ...SOURCE_OPTIONS,
             json: { type: "boolean", description: JSON_OPTION_DESCRIPTION },
           },
-          run(input, ctx) {
-            return guarded(async () => {
-              const context = requireContext(ctx);
-              const prepared = await prepareWorkflowSource(
-                bb,
-                context,
-                sourceInput(input.options, ctx.cwd),
-              );
-              return success({
-                ...prepared.validation,
-                origin: prepared.origin,
-              });
+          async run(input, ctx) {
+            const context = requireContext(ctx);
+            const prepared = await prepareWorkflowSource(
+              services,
+              context,
+              sourceInput(input.options, ctx.cwd),
+            );
+            return success({
+              ...prepared.validation,
+              origin: prepared.origin,
             });
           },
         }),
@@ -395,16 +383,14 @@ export function registerWorkflowCli(
           options: {
             json: { type: "boolean", description: JSON_OPTION_DESCRIPTION },
           },
-          run(input, ctx) {
-            return guarded(async () => {
-              const context = requireContext(ctx);
-              const runId = input.positionals["run-id"];
-              const page = service.inspectPage(runId, -1, 1);
-              if (page === null || page.run.projectId !== context.projectId) {
-                throw new Error(`Unknown workflow run ${runId}`);
-              }
-              return success(statusSummary(page));
-            });
+          async run(input, ctx) {
+            const context = requireContext(ctx);
+            const runId = input.positionals["run-id"];
+            const page = service.inspectPage(runId, -1, 1);
+            if (page === null || page.run.projectId !== context.projectId) {
+              throw new Error(`Unknown workflow run ${runId}`);
+            }
+            return success(statusSummary(page));
           },
         }),
         history: cliCommand({
@@ -429,38 +415,36 @@ export function registerWorkflowCli(
             },
             json: { type: "boolean", description: JSON_OPTION_DESCRIPTION },
           },
-          run(input, ctx) {
-            return guarded(async () => {
-              const runId = input.positionals["run-id"];
-              const { cursor, limit } = input.options;
-              const context = requireContext(ctx);
-              const page = service.inspectPage(runId, cursor - 1, limit + 1);
-              if (page === null || page.run.projectId !== context.projectId) {
-                throw new Error(`Unknown workflow run ${runId}`);
-              }
-              const exportedAt = Date.now();
-              const calls = page.calls.slice(0, limit);
-              const hasMore = page.calls.length > limit;
-              const nextCursor = hasMore ? calls.at(-1)!.callIndex + 1 : null;
-              return jsonLines([
-                cursor === 0
-                  ? runLogRecord(page.run, exportedAt)
-                  : runReferenceLogRecord(page.run, exportedAt),
-                ...calls.map((call) => callLogRecord(call, exportedAt)),
-                {
-                  type: "page",
-                  logVersion: 1,
-                  runId,
-                  cursor,
-                  limit,
-                  returned: calls.length,
-                  totalCalls: page.callCounts.total,
-                  hasMore,
-                  nextCursor,
-                  exportedAt,
-                },
-              ]);
-            });
+          async run(input, ctx) {
+            const runId = input.positionals["run-id"];
+            const { cursor, limit } = input.options;
+            const context = requireContext(ctx);
+            const page = service.inspectPage(runId, cursor - 1, limit + 1);
+            if (page === null || page.run.projectId !== context.projectId) {
+              throw new Error(`Unknown workflow run ${runId}`);
+            }
+            const exportedAt = Date.now();
+            const calls = page.calls.slice(0, limit);
+            const hasMore = page.calls.length > limit;
+            const nextCursor = hasMore ? calls.at(-1)!.callIndex + 1 : null;
+            return jsonLines([
+              cursor === 0
+                ? runLogRecord(page.run, exportedAt)
+                : runReferenceLogRecord(page.run, exportedAt),
+              ...calls.map((call) => callLogRecord(call, exportedAt)),
+              {
+                type: "page",
+                logVersion: 1,
+                runId,
+                cursor,
+                limit,
+                returned: calls.length,
+                totalCalls: page.callCounts.total,
+                hasMore,
+                nextCursor,
+                exportedAt,
+              },
+            ]);
           },
         }),
         list: cliCommand({
@@ -475,15 +459,13 @@ export function registerWorkflowCli(
             },
             json: { type: "boolean", description: JSON_OPTION_DESCRIPTION },
           },
-          run(input, ctx) {
-            return guarded(async () => {
-              const context = requireContext(ctx);
-              return success(
-                service
-                  .list(context.projectId, input.options.limit)
-                  .map(listRunSummary),
-              );
-            });
+          async run(input, ctx) {
+            const context = requireContext(ctx);
+            return success(
+              service
+                .list(context.projectId, input.options.limit)
+                .map(listRunSummary),
+            );
           },
         }),
         stop: cliCommand({
@@ -492,16 +474,14 @@ export function registerWorkflowCli(
           options: {
             json: { type: "boolean", description: JSON_OPTION_DESCRIPTION },
           },
-          run(input, ctx) {
-            return guarded(async () => {
-              const context = requireContext(ctx);
-              const runId = input.positionals["run-id"];
-              const run = service.get(runId);
-              if (run === null || run.projectId !== context.projectId) {
-                throw new Error(`Unknown workflow run ${runId}`);
-              }
-              return success({ runId, stopped: await service.stop(runId) });
-            });
+          async run(input, ctx) {
+            const context = requireContext(ctx);
+            const runId = input.positionals["run-id"];
+            const run = service.get(runId);
+            if (run === null || run.projectId !== context.projectId) {
+              throw new Error(`Unknown workflow run ${runId}`);
+            }
+            return success({ runId, stopped: await service.stop(runId) });
           },
         }),
       },

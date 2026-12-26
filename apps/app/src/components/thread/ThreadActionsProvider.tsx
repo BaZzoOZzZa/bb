@@ -3,13 +3,16 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
+  useState,
   type ReactNode,
 } from "react";
 import { useLocation } from "react-router-dom";
-import { useQueryClient } from "@tanstack/react-query";
-import { useSetAtom } from "jotai";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useSetAtom, useStore } from "jotai";
+import type { ExperimentalThreadRequests } from "@get-bb/plugin-sdk";
 import { appToast } from "@/components/ui/app-toast";
 import {
   closePanesForThreadsAtom,
@@ -17,7 +20,6 @@ import {
 } from "@/lib/split-layout/atoms";
 import type { Thread } from "@bb/domain";
 import {
-  ArchiveThreadConfirmationRequired,
   useArchiveThreadAndChildren,
   useDeleteThread,
   useMarkThreadRead,
@@ -31,35 +33,44 @@ import { sdk } from "@/lib/sdk";
 import { getPluginBoundSdk } from "@/lib/plugin-bound-sdk";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { useRouteState } from "@/hooks/useRouteState";
-import { useDialogState } from "@/hooks/useDialogState";
+import { useDialogState } from "@bb/shared-ui/use-dialog-state";
 import { showMutationErrorToast } from "@/lib/mutation-errors";
 import { getThreadDisplayTitle } from "@/lib/thread-title";
-import {
-  ThreadRenameDialog,
-  type ThreadRenameDialogPayload,
-  type ThreadRenameDialogTarget,
-} from "@/components/dialogs/ThreadRenameDialog";
-import {
-  ThreadDeleteDialog,
-  type ThreadDeleteDialogTarget,
+import { useRenameController } from "@bb/shared-ui/inline-rename";
+import { RenameControllerProvider } from "@/components/sidebar/SidebarInlineRename";
+import type {
+  ThreadDeleteDialogProps,
+  ThreadDeleteDialogTarget,
 } from "@/components/dialogs/ThreadDeleteDialog";
-import {
-  ThreadArchiveDialog,
-  type ThreadArchiveDialogTarget,
+import type {
+  ThreadArchiveDialogProps,
+  ThreadArchiveDialogTarget,
 } from "@/components/dialogs/ThreadArchiveDialog";
+import { defineSplit } from "@/lib/define-split";
 import { ArchivedThreadToastDescription } from "@/components/thread/ArchivedThreadToastDescription";
 import { destroyPersistedBrowserViewsForThread } from "@/components/secondary-panel/browserViewVisibilityCoordinator";
 import { getThreadReadToggleAction } from "@bb/client-core";
-import { getRootComposeRoutePath, getThreadRoutePath } from "@/lib/route-paths";
+import {
+  getRootComposeRoutePath,
+  getThreadLocationPath,
+} from "@/lib/route-paths";
 import { getDesktopBrowserApi } from "@/lib/bb-desktop";
 import { useRouteNavigate } from "@/components/ui/app-route-anchor";
+import { lookupCachedThread, resolveThread } from "@/lib/cached-thread";
+import { CORE_THREAD_ACTIONS } from "@/lib/thread-actions/core-thread-actions";
+import { ThreadActionCollectors } from "@/lib/thread-actions/thread-action-registry";
+import { planThreadSelection } from "@/lib/thread-selection-plan";
+import type { ThreadCascadeAction } from "@bb/server-contract";
+import { threadRequestsAtom } from "@/lib/thread-requests";
+import { openThread } from "@/lib/split-layout/openThread";
 
 export interface ThreadActionsContextValue {
   archiveEnvironmentThreads: (environmentId: string) => Promise<void>;
   requestArchive: (thread: Thread) => void;
+  requestArchiveThreads: (threads: readonly Thread[]) => void;
   renameThreadAsync: (threadId: string, title: string) => Promise<void>;
-  requestRename: (thread: Thread) => void;
   requestDelete: (thread: Thread) => void;
+  requestDeleteThreads: (threads: readonly Thread[]) => void;
   unarchiveThread: (thread: Thread) => void;
   togglePin: (thread: Thread) => void;
   toggleRead: (thread: Thread) => void;
@@ -83,23 +94,119 @@ interface ThreadActionsProviderProps {
   children: ReactNode;
 }
 
-interface ArchiveThreadActionRequest {
-  childThreadsConfirmed: boolean;
-  closeDialog?: () => void;
-  thread: Thread;
+interface ArchiveDialogRequest extends ThreadArchiveDialogTarget {
+  roots: readonly Thread[];
 }
 
-interface DeleteThreadActionRequest {
-  childThreadsConfirmed: boolean;
-  closeDialog: () => void;
-  thread: Thread;
+interface DeleteDialogRequest extends ThreadDeleteDialogTarget {
+  roots: readonly Thread[];
+  cascadeThreadIdsByRootId: ReadonlyMap<string, readonly string[]>;
 }
 
-interface ThreadActionContext {
-  childThreadCount: number;
+const ThreadDeleteDialog = defineSplit<
+  ThreadDeleteDialogProps<DeleteDialogRequest>
+>({
+  id: "thread-delete-dialog",
+  tier: "preload",
+  load: () =>
+    import("@/components/dialogs/ThreadDeleteDialog").then(
+      (module) => module.ThreadDeleteDialog<DeleteDialogRequest>,
+    ),
+  loading: () => null,
+  mountWhen: (props) => props.target !== null,
+  keepMounted: true,
+});
+
+const ThreadArchiveDialog = defineSplit<
+  ThreadArchiveDialogProps<ArchiveDialogRequest>
+>({
+  id: "thread-archive-dialog",
+  tier: "preload",
+  load: () =>
+    import("@/components/dialogs/ThreadArchiveDialog").then(
+      (module) => module.ThreadArchiveDialog<ArchiveDialogRequest>,
+    ),
+  loading: () => null,
+  mountWhen: (props) => props.target !== null,
+  keepMounted: true,
+});
+
+function describeThreadCount(count: number): string {
+  return count === 1 ? "1 thread" : `${count} threads`;
 }
 
 const ARCHIVE_UNDO_TOAST_DURATION_MS = 10_000;
+
+async function restoreArchivedThreads(
+  archivedThreadIds: readonly string[],
+  unarchiveThread: (threadId: string) => Promise<unknown>,
+  afterRestore: () => void,
+): Promise<void> {
+  try {
+    for (const threadId of [...archivedThreadIds].reverse())
+      await unarchiveThread(threadId);
+    afterRestore();
+  } catch (error) {
+    showMutationErrorToast({
+      error,
+      fallbackMessage: "Failed to restore archived threads",
+    });
+  }
+}
+
+interface DialogSettlement {
+  resolve: () => void;
+  open: boolean;
+  performing: boolean;
+}
+
+function finishSettlement(settlement: DialogSettlement): void {
+  if (!settlement.open && !settlement.performing) settlement.resolve();
+}
+
+interface DialogSettlements {
+  begin: () => Promise<void>;
+  closed: () => void;
+  perform: (run: () => Promise<void>) => Promise<void>;
+}
+
+function createDialogSettlements(): DialogSettlements {
+  let current: DialogSettlement | null = null;
+  const close = (settlement: DialogSettlement | null) => {
+    if (settlement === null) return;
+    settlement.open = false;
+    finishSettlement(settlement);
+  };
+  return {
+    begin: () => {
+      close(current);
+      return new Promise<void>((resolve) => {
+        current = { resolve, open: true, performing: false };
+      });
+    },
+    closed: () => close(current),
+    perform: async (run) => {
+      const settlement = current;
+      if (settlement === null) return run();
+      settlement.performing = true;
+      try {
+        await run();
+      } finally {
+        settlement.performing = false;
+        finishSettlement(settlement);
+      }
+    },
+  };
+}
+
+function hasRunningWork(thread: Thread): boolean {
+  return (
+    thread.archivedAt === null &&
+    (thread.status === "starting" ||
+      thread.status === "active" ||
+      thread.status === "stopping")
+  );
+}
 
 export function ThreadActionsProvider({
   children,
@@ -127,7 +234,6 @@ export function ThreadActionsProvider({
   const pinThread = usePinThread();
   const unpinThread = useUnpinThread();
   const deleteThread = useDeleteThread();
-  const updateThread = useUpdateThread();
   const inlineRenameThread = useUpdateThread({ showErrorToast: false });
   const threadActionContextAbortRef = useRef<AbortController | null>(null);
   const { mutateAsync: archiveThreadAndChildrenMutateAsync } =
@@ -137,18 +243,47 @@ export function ThreadActionsProvider({
   const { mutate: markUnreadMutate } = markThreadUnread;
   const { mutate: pinMutate } = pinThread;
   const { mutate: unpinMutate } = unpinThread;
-  const { mutate: deleteMutate } = deleteThread;
-  const { mutate: updateMutate } = updateThread;
+  const { mutateAsync: deleteMutateAsync } = deleteThread;
   const { mutateAsync: inlineRenameMutateAsync } = inlineRenameThread;
 
-  const renameDialog = useDialogState<ThreadRenameDialogTarget>();
-  const deleteDialog = useDialogState<ThreadDeleteDialogTarget>();
-  const archiveDialog = useDialogState<ThreadArchiveDialogTarget>();
+  const renameController = useRenameController();
+  const deleteDialog = useDialogState<DeleteDialogRequest>();
+  const archiveDialog = useDialogState<ArchiveDialogRequest>();
 
-  const { onClose: closeRenameDialog, onOpen: openRenameDialog } = renameDialog;
-  const { onClose: closeDeleteDialog, onOpen: openDeleteDialog } = deleteDialog;
-  const { onClose: closeArchiveDialog, onOpen: openArchiveDialog } =
-    archiveDialog;
+  const [deleteSettlements] = useState(createDialogSettlements);
+  const [archiveSettlements] = useState(createDialogSettlements);
+  const {
+    onClose: onCloseDeleteDialog,
+    onOpen: openDeleteDialog,
+    onOpenChange: onDeleteDialogOpenChange,
+  } = deleteDialog;
+  const {
+    onClose: onCloseArchiveDialog,
+    onOpen: openArchiveDialog,
+    onOpenChange: onArchiveDialogOpenChange,
+  } = archiveDialog;
+  const closeDeleteDialog = useCallback(() => {
+    onCloseDeleteDialog();
+    deleteSettlements.closed();
+  }, [deleteSettlements, onCloseDeleteDialog]);
+  const closeArchiveDialog = useCallback(() => {
+    onCloseArchiveDialog();
+    archiveSettlements.closed();
+  }, [archiveSettlements, onCloseArchiveDialog]);
+  const changeDeleteDialogOpen = useCallback(
+    (open: boolean) => {
+      onDeleteDialogOpenChange(open);
+      if (!open) deleteSettlements.closed();
+    },
+    [deleteSettlements, onDeleteDialogOpenChange],
+  );
+  const changeArchiveDialogOpen = useCallback(
+    (open: boolean) => {
+      onArchiveDialogOpenChange(open);
+      if (!open) archiveSettlements.closed();
+    },
+    [archiveSettlements, onArchiveDialogOpenChange],
+  );
 
   useEffect(() => {
     return () => {
@@ -157,36 +292,19 @@ export function ThreadActionsProvider({
     };
   }, []);
 
-  const navigateAwayIfViewing = useCallback(
-    (thread: Thread) => {
-      if (viewedThreadIdRef.current === thread.id) {
-        navigate(getRootComposeRoutePath());
-      }
-    },
-    [navigate],
-  );
-
   const syncNavigationAfterClose = useCallback(
     (result: ClosePanesForThreadsResult, navigateAway: () => void) => {
       if (result.removedAny && result.focusedRoute !== null) {
         if (result.focusedRoute.threadId !== viewedThreadIdRef.current) {
-          navigate(getThreadRoutePath(result.focusedRoute), { replace: true });
+          navigate(getThreadLocationPath(result.focusedRoute), {
+            replace: true,
+          });
         }
         return;
       }
       navigateAway();
     },
     [navigate],
-  );
-
-  const requestRename = useCallback(
-    (thread: Thread) => {
-      openRenameDialog({
-        id: thread.id,
-        currentTitle: getThreadDisplayTitle(thread),
-      });
-    },
-    [openRenameDialog],
   );
 
   const renameThreadAsync = useCallback(
@@ -196,45 +314,20 @@ export function ThreadActionsProvider({
     [inlineRenameMutateAsync],
   );
 
-  const submitRename = useCallback(
-    (threadId: string, payload: ThreadRenameDialogPayload) => {
-      updateMutate(
-        { id: threadId, ...payload },
-        {
-          onSuccess: () => {
-            closeRenameDialog();
-          },
-        },
-      );
+  const { start: startRename } = renameController;
+  const requestRename = useCallback(
+    (thread: Thread) => {
+      void startRename({
+        kind: "thread",
+        id: thread.id,
+        name: getThreadDisplayTitle(thread),
+        label: "Thread name",
+        onSave: (title) => renameThreadAsync(thread.id, title),
+        ownerKey: "thread-actions",
+        presentation: "dialog",
+      });
     },
-    [closeRenameDialog, updateMutate],
-  );
-
-  const loadThreadActionContext = useCallback(
-    async (
-      thread: Thread,
-      signal: AbortSignal,
-    ): Promise<ThreadActionContext | null> => {
-      try {
-        const childSummary = await sdk.threads.childSummary({
-          signal,
-          threadId: thread.id,
-        });
-        if (signal.aborted) return null;
-
-        return {
-          childThreadCount: childSummary?.nonDeletedChildCount ?? 0,
-        };
-      } catch (error) {
-        if (signal.aborted) return null;
-        showMutationErrorToast({
-          error,
-          fallbackMessage: "Failed to check thread state",
-        });
-        return null;
-      }
-    },
-    [],
+    [renameThreadAsync, startRename],
   );
 
   const claimThreadActionContextAbortController =
@@ -245,74 +338,101 @@ export function ThreadActionsProvider({
       return controller;
     }, []);
 
-  function buildDialogTargetFromContext<T extends { thread: Thread }>(
-    base: T,
-    context: ThreadActionContext,
-  ): T & { childThreadCount?: number } {
-    return {
-      ...base,
-      ...(context.childThreadCount > 0
-        ? { childThreadCount: context.childThreadCount }
-        : {}),
-    };
-  }
+  const claimSelectionPlan = useCallback(
+    async (threads: readonly Thread[], action: ThreadCascadeAction) => {
+      const controller = claimThreadActionContextAbortController();
+      try {
+        const plan = await planThreadSelection({
+          threads,
+          action,
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return null;
+        if (threadActionContextAbortRef.current === controller) {
+          threadActionContextAbortRef.current = null;
+        }
+        return plan;
+      } catch (error) {
+        if (controller.signal.aborted) return null;
+        showMutationErrorToast({
+          error,
+          fallbackMessage: "Failed to check thread state",
+        });
+        return null;
+      }
+    },
+    [claimThreadActionContextAbortController],
+  );
 
-  const performDelete = useCallback(
-    ({
-      childThreadsConfirmed,
-      closeDialog,
-      thread,
-    }: DeleteThreadActionRequest) => {
-      deleteMutate(
-        { id: thread.id, childThreadsConfirmed },
-        {
-          onSuccess: () => {
-            destroyPersistedBrowserViewsForThread({
-              desktopBrowser: getDesktopBrowserApi(),
-              threadId: thread.id,
-            });
-            closeDialog();
-            syncNavigationAfterClose(closePanesForThreads([thread.id]), () =>
-              navigateAwayIfViewing(thread),
-            );
-          },
-        },
+  const performDeleteThreads = useCallback(
+    async (request: DeleteDialogRequest) => {
+      const results = await Promise.allSettled(
+        request.roots.map((root) =>
+          deleteMutateAsync({ id: root.id, childThreadsConfirmed: true }),
+        ),
       );
+      const removedThreadIds = request.roots.flatMap((root, index) =>
+        results[index]?.status === "fulfilled"
+          ? [root.id, ...(request.cascadeThreadIdsByRootId.get(root.id) ?? [])]
+          : [],
+      );
+      if (removedThreadIds.length > 0) closeDeleteDialog();
+      for (const threadId of removedThreadIds) {
+        destroyPersistedBrowserViewsForThread({
+          desktopBrowser: getDesktopBrowserApi(),
+          threadId,
+        });
+      }
+      if (removedThreadIds.length === 0) return;
+      syncNavigationAfterClose(closePanesForThreads(removedThreadIds), () => {
+        const viewed = viewedThreadIdRef.current;
+        if (viewed !== undefined && removedThreadIds.includes(viewed)) {
+          navigate(getRootComposeRoutePath());
+        }
+      });
     },
     [
+      closeDeleteDialog,
       closePanesForThreads,
-      deleteMutate,
-      navigateAwayIfViewing,
+      deleteMutateAsync,
+      navigate,
       syncNavigationAfterClose,
     ],
   );
 
-  const requestDelete = useCallback(
-    async (thread: Thread) => {
-      const controller = claimThreadActionContextAbortController();
-      const context = await loadThreadActionContext(thread, controller.signal);
-      if (context === null || controller.signal.aborted) return;
-      if (threadActionContextAbortRef.current === controller) {
-        threadActionContextAbortRef.current = null;
-      }
-      openDeleteDialog(buildDialogTargetFromContext({ thread }, context));
+  const planAndRequestDeleteThreads = useCallback(
+    async (threads: readonly Thread[]) => {
+      if (threads.length === 0) return;
+      const plan = await claimSelectionPlan(threads, "delete");
+      if (plan === null) return;
+      const settled = deleteSettlements.begin();
+      openDeleteDialog({
+        threads,
+        roots: plan.roots,
+        cascadeThreadIdsByRootId: plan.cascadeThreadIdsByRootId,
+        ...(plan.childThreadCount > 0
+          ? { childThreadCount: plan.childThreadCount }
+          : {}),
+      });
+      await settled;
     },
-    [
-      claimThreadActionContextAbortController,
-      loadThreadActionContext,
-      openDeleteDialog,
-    ],
+    [claimSelectionPlan, deleteSettlements, openDeleteDialog],
+  );
+
+  const requestDeleteThreads = useCallback(
+    (threads: readonly Thread[]) => void planAndRequestDeleteThreads(threads),
+    [planAndRequestDeleteThreads],
+  );
+
+  const requestDelete = useCallback(
+    (thread: Thread) => requestDeleteThreads([thread]),
+    [requestDeleteThreads],
   );
 
   const confirmDelete = useCallback(
-    (target: ThreadDeleteDialogTarget) => {
-      performDelete({
-        childThreadsConfirmed: target.childThreadCount !== undefined,
-        closeDialog: closeDeleteDialog,
-        thread: target.thread,
-      });
-    },
-    [closeDeleteDialog, performDelete],
+    (target: DeleteDialogRequest) =>
+      void deleteSettlements.perform(() => performDeleteThreads(target)),
+    [deleteSettlements, performDeleteThreads],
   );
 
   const unarchiveThreadAction = useCallback(
@@ -322,63 +442,94 @@ export function ThreadActionsProvider({
     [unarchiveMutate],
   );
 
+  const { mutateAsync: archiveEnvironmentMutateAsync } = useMutation({
+    meta: { lifecycleOperation: "archive_thread", showErrorToast: false },
+    mutationFn: (environmentId: string) =>
+      getPluginBoundSdk(
+        sdk,
+        "thread-list",
+        queryClient,
+      ).environments.archiveThreads({ environmentId }),
+  });
+
+  const presentArchivedThreads = useCallback(
+    (
+      archivedThreadIds: readonly string[],
+      toastId: string,
+      singleThread: Thread | null,
+    ) => {
+      const browserSdk = getPluginBoundSdk(sdk, "thread-list", queryClient);
+      const displacedThreadId = viewedThreadIdRef.current;
+      const displaced =
+        displacedThreadId !== undefined &&
+        archivedThreadIds.includes(displacedThreadId);
+      const closeResult = closePanesForThreads([...archivedThreadIds]);
+      syncNavigationAfterClose(closeResult, () => {
+        const viewed = viewedThreadIdRef.current;
+        if (viewed && archivedThreadIds.includes(viewed))
+          navigate(getRootComposeRoutePath());
+      });
+      const destination = displaced
+        ? closeResult.focusedRoute !== null
+          ? getThreadLocationPath(closeResult.focusedRoute)
+          : getRootComposeRoutePath()
+        : null;
+      const previousRoute = viewedRouteRef.current;
+      if (destination !== null) viewedRouteRef.current = destination;
+      appToast.success(
+        singleThread !== null || archivedThreadIds.length === 1
+          ? "Thread archived"
+          : "Threads archived",
+        {
+          description: singleThread ? (
+            <ArchivedThreadToastDescription
+              archivedThreadCount={archivedThreadIds.length}
+              threadTitle={getThreadDisplayTitle(singleThread)}
+              onOpenThread={() => {
+                openThread({
+                  navigate,
+                  projectId: singleThread.projectId,
+                  threadId: singleThread.id,
+                });
+                appToast.dismiss(toastId);
+              }}
+            />
+          ) : (
+            `Archived ${describeThreadCount(archivedThreadIds.length)}`
+          ),
+          cancel: {
+            label: "Undo",
+            onClick: () => {
+              void restoreArchivedThreads(
+                archivedThreadIds,
+                (threadId) => browserSdk.threads.unarchive({ threadId }),
+                () => {
+                  if (
+                    destination !== null &&
+                    viewedRouteRef.current === destination
+                  )
+                    navigate(previousRoute);
+                },
+              );
+            },
+          },
+          duration: ARCHIVE_UNDO_TOAST_DURATION_MS,
+          id: toastId,
+        },
+      );
+    },
+    [queryClient, closePanesForThreads, syncNavigationAfterClose, navigate],
+  );
+
   const archiveEnvironmentThreads = useCallback(
     async (environmentId: string) => {
-      const browserSdk = getPluginBoundSdk(sdk, "thread-list", queryClient);
       try {
-        const response = await browserSdk.environments.archiveThreads({
-          environmentId,
-        });
+        const response = await archiveEnvironmentMutateAsync(environmentId);
         if (response.archivedThreadIds.length === 0) return;
-        const displacedThreadId = viewedThreadIdRef.current;
-        const displaced =
-          displacedThreadId !== undefined &&
-          response.archivedThreadIds.includes(displacedThreadId);
-        const closeResult = closePanesForThreads(response.archivedThreadIds);
-        syncNavigationAfterClose(closeResult, () => {
-          const viewed = viewedThreadIdRef.current;
-          if (viewed && response.archivedThreadIds.includes(viewed))
-            navigate(getRootComposeRoutePath());
-        });
-        const destination = displaced
-          ? closeResult.focusedRoute !== null
-            ? getThreadRoutePath(closeResult.focusedRoute)
-            : getRootComposeRoutePath()
-          : null;
-        const previousRoute = viewedRouteRef.current;
-        if (destination !== null) viewedRouteRef.current = destination;
-        appToast.success(
-          response.archivedThreadIds.length === 1
-            ? "Thread archived"
-            : "Threads archived",
-          {
-            description: `Archived ${response.archivedThreadIds.length} ${response.archivedThreadIds.length === 1 ? "thread" : "threads"}`,
-            cancel: {
-              label: "Undo",
-              onClick: () => {
-                void (async () => {
-                  try {
-                    for (const threadId of [
-                      ...response.archivedThreadIds,
-                    ].reverse())
-                      await browserSdk.threads.unarchive({ threadId });
-                    if (
-                      destination !== null &&
-                      viewedRouteRef.current === destination
-                    )
-                      navigate(previousRoute);
-                  } catch (error) {
-                    showMutationErrorToast({
-                      error,
-                      fallbackMessage: "Failed to restore archived threads",
-                    });
-                  }
-                })();
-              },
-            },
-            duration: ARCHIVE_UNDO_TOAST_DURATION_MS,
-            id: `environment-archived-${environmentId}`,
-          },
+        presentArchivedThreads(
+          response.archivedThreadIds,
+          `environment-archived-${environmentId}`,
+          null,
         );
       } catch (error) {
         showMutationErrorToast({
@@ -388,131 +539,164 @@ export function ThreadActionsProvider({
         throw error;
       }
     },
-    [queryClient, closePanesForThreads, syncNavigationAfterClose, navigate],
+    [archiveEnvironmentMutateAsync, presentArchivedThreads],
   );
 
-  const performArchive = useCallback(
-    ({
-      childThreadsConfirmed,
-      closeDialog,
-      thread,
-    }: ArchiveThreadActionRequest) => {
-      archiveThreadAndChildrenMutateAsync({
-        id: thread.id,
-        childThreadsConfirmed,
-      }).then(
-        (response) => {
-          closeDialog?.();
-          const viewedThreadId = viewedThreadIdRef.current;
-          const archiveDisplacedThread = viewedThreadId === thread.id;
-          const closeResult = closePanesForThreads(response.archivedThreadIds);
-          const archiveDestination =
-            archiveDisplacedThread &&
-            closeResult.removedAny &&
-            closeResult.focusedRoute !== null
-              ? getThreadRoutePath(closeResult.focusedRoute)
-              : archiveDisplacedThread
-                ? getRootComposeRoutePath()
-                : null;
-          const navigateAwayIfArchived = () => {
-            const viewed = viewedThreadIdRef.current;
-            if (viewed && response.archivedThreadIds.includes(viewed)) {
-              navigate(getRootComposeRoutePath());
-            }
-          };
-          syncNavigationAfterClose(closeResult, navigateAwayIfArchived);
-          if (archiveDestination !== null) {
-            viewedRouteRef.current = archiveDestination;
-          }
-          const toastId = `thread-archived-${thread.id}`;
-          appToast.success("Thread archived", {
-            description: (
-              <ArchivedThreadToastDescription
-                archivedThreadCount={response.archivedThreadIds.length}
-                threadTitle={getThreadDisplayTitle(thread)}
-                onOpenThread={() => {
-                  navigate(
-                    getThreadRoutePath({
-                      projectId: thread.projectId,
-                      threadId: thread.id,
-                    }),
-                  );
-                  appToast.dismiss(toastId);
-                }}
-              />
-            ),
-            cancel: {
-              label: "Undo",
-              onClick: () => {
-                const shouldReturnToThread =
-                  archiveDestination !== null &&
-                  viewedRouteRef.current === archiveDestination;
-                for (const threadId of [
-                  ...response.archivedThreadIds,
-                ].reverse()) {
-                  unarchiveMutate({ id: threadId });
-                }
-                if (shouldReturnToThread) {
-                  navigate(
-                    getThreadRoutePath({
-                      projectId: thread.projectId,
-                      threadId: thread.id,
-                    }),
-                  );
-                }
-              },
-            },
-            duration: ARCHIVE_UNDO_TOAST_DURATION_MS,
-            id: toastId,
-          });
-        },
-        (error: unknown) => {
-          if (error instanceof ArchiveThreadConfirmationRequired) {
-            openArchiveDialog({
-              thread,
-              childThreadCount: error.childThreadCount,
-            });
-            return;
-          }
-          closeDialog?.();
-          showMutationErrorToast({
-            error,
-            fallbackMessage: "Failed to archive thread and children",
-            lifecycleOperation: "archive_thread",
-          });
-        },
+  const performArchiveThreads = useCallback(
+    async ({ threads, roots }: ArchiveDialogRequest) => {
+      const results = await Promise.allSettled(
+        roots.map((root) =>
+          archiveThreadAndChildrenMutateAsync({ id: root.id }),
+        ),
+      );
+      closeArchiveDialog();
+      const failure = results.find((result) => result.status === "rejected");
+      if (failure !== undefined) {
+        showMutationErrorToast({
+          error: failure.reason,
+          fallbackMessage: "Failed to archive some threads",
+          lifecycleOperation: "archive_thread",
+        });
+      }
+      const archivedThreadIds = [
+        ...new Set(
+          results.flatMap((result) =>
+            result.status === "fulfilled" ? result.value.archivedThreadIds : [],
+          ),
+        ),
+      ];
+      if (archivedThreadIds.length === 0) return;
+      const singleThread = threads.length === 1 ? (threads[0] ?? null) : null;
+      presentArchivedThreads(
+        archivedThreadIds,
+        singleThread
+          ? `thread-archived-${singleThread.id}`
+          : `threads-archived-${roots.map((root) => root.id).join("-")}`,
+        singleThread,
       );
     },
     [
       archiveThreadAndChildrenMutateAsync,
-      openArchiveDialog,
-      closePanesForThreads,
-      navigate,
-      syncNavigationAfterClose,
-      unarchiveMutate,
+      closeArchiveDialog,
+      presentArchivedThreads,
     ],
   );
 
-  const requestArchive = useCallback(
-    (thread: Thread) => {
-      performArchive({
-        thread,
-        childThreadsConfirmed: !confirmThreadArchive,
-      });
+  const planAndArchiveThreads = useCallback(
+    async (threads: readonly Thread[]) => {
+      const active = threads.filter((thread) => thread.archivedAt === null);
+      if (active.length === 0) return;
+      const plan = await claimSelectionPlan(active, "archive");
+      if (plan === null) return;
+      const request: ArchiveDialogRequest = {
+        threads: active,
+        roots: plan.roots,
+        childThreadCount: plan.childThreadCount,
+        stopsRunningWork:
+          active.some(hasRunningWork) ||
+          [...plan.cascadeThreadIdsByRootId.values()].some((threadIds) =>
+            threadIds.some((threadId) => {
+              const thread = lookupCachedThread(queryClient, threadId);
+              return thread !== null && hasRunningWork(thread);
+            }),
+          ),
+      };
+      if (confirmThreadArchive && plan.childThreadCount > 0) {
+        const settled = archiveSettlements.begin();
+        openArchiveDialog(request);
+        await settled;
+      } else {
+        await performArchiveThreads(request);
+      }
     },
-    [confirmThreadArchive, performArchive],
+    [
+      archiveSettlements,
+      claimSelectionPlan,
+      confirmThreadArchive,
+      openArchiveDialog,
+      performArchiveThreads,
+      queryClient,
+    ],
+  );
+
+  const requestArchiveThreads = useCallback(
+    (threads: readonly Thread[]) => void planAndArchiveThreads(threads),
+    [planAndArchiveThreads],
+  );
+
+  const requestArchive = useCallback(
+    (thread: Thread) => requestArchiveThreads([thread]),
+    [requestArchiveThreads],
   );
 
   const confirmArchive = useCallback(
-    (target: ThreadArchiveDialogTarget) => {
-      performArchive({
-        childThreadsConfirmed: true,
-        closeDialog: closeArchiveDialog,
-        thread: target.thread,
-      });
-    },
-    [closeArchiveDialog, performArchive],
+    (target: ArchiveDialogRequest) =>
+      void archiveSettlements.perform(() => performArchiveThreads(target)),
+    [archiveSettlements, performArchiveThreads],
   );
+
+  const resolveRequestedThreads = useCallback(
+    async (
+      threadIds: readonly string[],
+      fallbackMessage: string,
+    ): Promise<Thread[] | null> => {
+      try {
+        return await Promise.all(
+          [...new Set(threadIds)].map((threadId) =>
+            resolveThread(queryClient, threadId),
+          ),
+        );
+      } catch (error) {
+        showMutationErrorToast({ error, fallbackMessage });
+        return null;
+      }
+    },
+    [queryClient],
+  );
+
+  const latestRequestFlows = useRef({
+    planAndArchiveThreads,
+    planAndRequestDeleteThreads,
+    resolveRequestedThreads,
+  });
+  useLayoutEffect(() => {
+    latestRequestFlows.current = {
+      planAndArchiveThreads,
+      planAndRequestDeleteThreads,
+      resolveRequestedThreads,
+    };
+  });
+  const [threadRequests] = useState<ExperimentalThreadRequests>(() => ({
+    requestArchive: async (threadIds) => {
+      const flows = latestRequestFlows.current;
+      const threads = await flows.resolveRequestedThreads(
+        threadIds,
+        threadIds.length === 1
+          ? "Failed to archive thread."
+          : "Failed to archive threads.",
+      );
+      if (threads !== null) await flows.planAndArchiveThreads(threads);
+    },
+    requestDelete: async (threadIds) => {
+      const flows = latestRequestFlows.current;
+      const threads = await flows.resolveRequestedThreads(
+        threadIds,
+        threadIds.length === 1
+          ? "Failed to delete thread."
+          : "Failed to delete threads.",
+      );
+      if (threads !== null) await flows.planAndRequestDeleteThreads(threads);
+    },
+  }));
+  const store = useStore();
+  useLayoutEffect(() => {
+    store.set(threadRequestsAtom, threadRequests);
+    return () => {
+      if (store.get(threadRequestsAtom) === threadRequests) {
+        store.set(threadRequestsAtom, null);
+      }
+    };
+  }, [store, threadRequests]);
 
   const toggleRead = useCallback(
     (thread: Thread) => {
@@ -560,9 +744,10 @@ export function ThreadActionsProvider({
     () => ({
       archiveEnvironmentThreads,
       renameThreadAsync,
-      requestRename,
       requestArchive,
+      requestArchiveThreads,
       requestDelete,
+      requestDeleteThreads,
       unarchiveThread: unarchiveThreadAction,
       togglePin,
       toggleRead,
@@ -571,33 +756,45 @@ export function ThreadActionsProvider({
       archiveEnvironmentThreads,
       renameThreadAsync,
       requestArchive,
-      requestRename,
+      requestArchiveThreads,
       requestDelete,
+      requestDeleteThreads,
       togglePin,
       toggleRead,
       unarchiveThreadAction,
     ],
   );
 
+  const requestRenameById = (threadId: string) => {
+    resolveThread(queryClient, threadId).then(
+      (thread) => window.setTimeout(() => requestRename(thread), 0),
+      (error: unknown) =>
+        showMutationErrorToast({
+          error,
+          fallbackMessage: "Failed to rename thread.",
+        }),
+    );
+  };
+
   return (
     <ThreadActionsContext.Provider value={value}>
-      {children}
-      <ThreadRenameDialog
-        target={renameDialog.target}
-        pending={updateThread.isPending}
-        onOpenChange={renameDialog.onOpenChange}
-        onRename={submitRename}
+      <ThreadActionCollectors
+        coreRegistrations={CORE_THREAD_ACTIONS}
+        requestRename={requestRenameById}
       />
+      <RenameControllerProvider controller={renameController}>
+        {children}
+      </RenameControllerProvider>
       <ThreadDeleteDialog
         target={deleteDialog.target}
         pending={deleteThread.isPending}
-        onOpenChange={deleteDialog.onOpenChange}
+        onOpenChange={changeDeleteDialogOpen}
         onDelete={confirmDelete}
       />
       <ThreadArchiveDialog
         target={archiveDialog.target}
         pending={archiveThreadAndChildrenMutation.isPending}
-        onOpenChange={archiveDialog.onOpenChange}
+        onOpenChange={changeArchiveDialogOpen}
         onArchive={confirmArchive}
       />
     </ThreadActionsContext.Provider>

@@ -1,29 +1,24 @@
-import { extractThreadContextWindowUsage } from "@bb/thread-view";
-import { clearTimelineOrderingContextCache } from "../../services/threads/timeline-context-order.js";
 import {
   getAppSettings,
   getDatabaseDataVersion,
   getThreadPluginMetadata,
   patchThreadPluginMetadata,
-  getLatestCompletedThreadContextClearSequence,
-  listContextWindowUsageRows,
   getLatestThreadSequence,
   getLatestStoredConversationOutlineSequence,
   listQueuedThreadMessages,
 } from "@bb/db";
 import type { Hono } from "hono";
 import {
-  DEFAULT_COMPLETED_TURN_DISPLAY,
   PROMPT_HISTORY_ENTRY_LIMIT,
   threadEventTypeSchema,
-  type AppSettings,
-  type CompletedTurnDisplay,
   type Thread,
+  type ThreadChangeKind,
   type ThreadEventType,
 } from "@bb/domain";
 import {
   publicApiRoutes,
   THREAD_EVENT_LIST_PAGE_SIZE,
+  THREAD_TIMELINE_ANCHOR_PAIR_MESSAGE,
   typedRoutes,
   type PublicApiSchema,
   type ThreadConversationOutlineResponse,
@@ -36,11 +31,15 @@ import { requirePublicThread } from "../../services/lib/entity-lookup.js";
 import { callHostRetryableOnlineRpc } from "../../services/hosts/online-rpc.js";
 import { requireThreadStorageTarget } from "../../services/threads/thread-storage.js";
 import { toThreadQueuedMessage } from "../../services/threads/thread-queued-messages.js";
+import { isCompactionOfferEnabled } from "../../services/threads/compaction-offer.js";
 import {
-  toThreadEventWithMeta,
+  readThreadContextWindowUsage,
+  readThreadHeadState,
+  resolveThreadHeadStateOptions,
+} from "../../services/threads/thread-head-state.js";
+import {
   buildThreadConversationOutlineProjectionKey,
   getThreadMessage,
-  buildThreadTimelineWithProfile,
   buildTimelineTurnSummaryDetails,
   loadThreadConversationOutline,
   THREAD_TIMELINE_DEFAULT_SEGMENT_LIMIT,
@@ -50,22 +49,14 @@ import type {
   ThreadTimelinePageKind,
   ThreadTimelinePageRequest,
 } from "../../services/threads/timeline-pagination.js";
-import { createSlowThreadTimelineBuildLogger } from "../../services/threads/timeline-build-log.js";
 import {
-  buildThreadTimelineCacheKey,
-  buildThreadTimelineParamsKey,
-  createThreadTimelineCache,
-} from "../../services/threads/timeline-cache.js";
-import { createTimelineLatestRowsCache } from "../../services/threads/timeline-latest-rows-cache.js";
-import {
-  DEFAULT_MAX_INLINE_OUTPUT_CHARS,
-  truncateTimelineResponseOutputs,
-} from "../../services/threads/timeline-output-truncation.js";
-import { previewTimelineResponseOutputs } from "../../services/threads/timeline-output-preview.js";
-import { computeTimelineRowDelta } from "@bb/server-contract";
+  createThreadTimelineWindows,
+  resolveThreadCompletedTurnDisplay,
+  resolveThreadProviderDisplayName,
+} from "../../services/threads/thread-timeline-windows.js";
 import {
   findThreadEvent,
-  getLastThreadOutput,
+  getLatestTurnFinalOutput,
   listThreadEventRows,
 } from "../../services/threads/thread-data.js";
 import { listThreadPromptHistory } from "../../services/prompt-history.js";
@@ -75,32 +66,16 @@ import {
   parseInteger,
   parseOptionalInteger,
 } from "../../services/lib/validation.js";
-import { resolveProviderPlanCommand } from "../../services/providers/provider-plan-command.js";
 import { parsePathKindInclusion } from "../path-list-inclusion.js";
 import {
   DEFAULT_PATH_LIST_EXCLUDE_NAMES,
   THREAD_STORAGE_PATH_LIST_INCLUDE_HIDDEN,
 } from "../path-list-policy.js";
 import { parseFileListLimit } from "../file-list-query.js";
+import { createThreadDerivedCache } from "../../services/threads/thread-derived-cache.js";
+import { toThreadResponseFromThread } from "../../services/threads/thread-runtime-display.js";
 
-function resolveThreadProviderDisplayName(
-  deps: Pick<AppDeps, "providerRegistry">,
-  providerId: string,
-): string | undefined {
-  return deps.providerRegistry.get(providerId)?.info.displayName;
-}
-
-function resolveThreadCompletedTurnDisplay(
-  deps: Pick<AppDeps, "providerRegistry">,
-  settings: AppSettings,
-  providerId: string,
-): CompletedTurnDisplay {
-  return (
-    settings.providerCompletedTurnDisplay[providerId] ??
-    deps.providerRegistry.get(providerId)?.info.completedTurnDisplay ??
-    DEFAULT_COMPLETED_TURN_DISPLAY
-  );
-}
+const THREAD_WAIT_MAX_MS = 60_000;
 
 function parseThreadEventTypes(
   value: string | undefined,
@@ -161,7 +136,7 @@ function parseThreadTimelinePage(
     throw new ApiError(
       400,
       "invalid_request",
-      "beforeAnchorSeq and beforeAnchorId must be provided together",
+      THREAD_TIMELINE_ANCHOR_PAIR_MESSAGE,
     );
   }
 
@@ -180,39 +155,10 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
     onValidationError: (msg) => new ApiError(400, "invalid_request", msg),
   });
   const routes = publicApiRoutes.threads;
-  const timelineCache = createThreadTimelineCache();
-  const timelineLatestRowsCache = createTimelineLatestRowsCache();
-  const timelineDeltaFloorByThreadId = new Map<string, number>();
-  deps.hub.onChangedMessage((message) => {
-    if (message.entity !== "thread") {
-      return;
-    }
-    if (message.changes.includes("thread-deleted")) {
-      timelineDeltaFloorByThreadId.delete(message.id);
-      return;
-    }
-    const rewritten = message.changes.includes("history-rewritten");
-    if (!rewritten && !message.changes.includes("history-compacted")) {
-      return;
-    }
-    if (rewritten) {
-      clearTimelineOrderingContextCache(deps.db);
-    }
-    timelineCache.invalidateThread(message.id);
-    timelineLatestRowsCache.invalidateThread(message.id);
-    timelineDeltaFloorByThreadId.set(
-      message.id,
-      getLatestThreadSequence(deps.db, { threadId: message.id }),
-    );
-  });
-  const slowTimelineBuildLogger = createSlowThreadTimelineBuildLogger({
-    logger: deps.logger,
-  });
-  const conversationOutlineCache = new Map<
-    string,
+  const timelineWindows = createThreadTimelineWindows(deps);
+  const conversationOutlineCache = createThreadDerivedCache<
     ThreadConversationOutlineResponse["items"]
-  >();
-  const CONVERSATION_OUTLINE_CACHE_MAX_ENTRIES = 128;
+  >({ maxEntries: 128, bytes: null });
   const resolveConversationRowsOptions = (thread: Thread) => {
     const providerDisplayName = resolveThreadProviderDisplayName(
       deps,
@@ -271,113 +217,40 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
 
   get(routes.context, (context) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
-    const sequenceStart =
-      getLatestCompletedThreadContextClearSequence(deps.db, {
-        threadId: thread.id,
-      }) ?? 0;
-    const rows = listContextWindowUsageRows(deps.db, {
-      threadId: thread.id,
-      sequenceStart,
-    });
     return context.json({
-      usage: extractThreadContextWindowUsage(rows.map(toThreadEventWithMeta)),
+      usage: readThreadContextWindowUsage(deps.db, {
+        compactionOfferEnabled: isCompactionOfferEnabled(
+          deps,
+          thread.providerId,
+        ),
+        threadId: thread.id,
+      }),
     });
+  });
+
+  get(routes.headState, (context) => {
+    const thread = requirePublicThread(deps.db, context.req.param("id"));
+    return context.json(
+      readThreadHeadState(
+        deps.db,
+        thread,
+        resolveThreadHeadStateOptions(deps, thread.providerId),
+      ),
+    );
   });
 
   get(routes.timeline, (context, query) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
-    const page = parseThreadTimelinePage(query);
-    const includeNestedRows = query.includeNestedRows === "true";
-    const deferContent = query.deferContent === "true";
-    const summaryOnly = query.summaryOnly === "true";
-
-    const providerDisplayName = resolveThreadProviderDisplayName(
-      deps,
-      thread.providerId,
-    );
-    const settings = getAppSettings(deps.db);
-    const includeDiagnosticOperations = settings.showDiagnosticEvents;
-    const includeClearedContextHistory = settings.keepHistoryAfterContextClear;
-    const completedTurnDisplay = resolveThreadCompletedTurnDisplay(
-      deps,
-      settings,
-      thread.providerId,
-    );
-    const maxSeq = getLatestThreadSequence(deps.db, {
-      threadId: thread.id,
-    });
-    const eventBudget = deps.config.featureFlags.timelineWindowEventBudget;
-    const keyArgs = {
-      threadId: thread.id,
-      status: thread.status,
-      environmentId: thread.environmentId,
-      providerDisplayName,
-      page,
-      includeNestedRows,
-      deferContent,
-      summaryOnly,
-      includeClearedContextHistory,
-      includeDiagnosticOperations,
-      completedTurnDisplay,
-    };
-    const full = timelineCache.getOrBuild(
-      thread.id,
-      buildThreadTimelineCacheKey({ ...keyArgs, maxSeq }),
-      () => {
-        const { profile, response } = buildThreadTimelineWithProfile(
-          deps.db,
-          thread,
-          {
-            completedTurnDisplay,
-            deferContent,
-            eventBudget,
-            includeClearedContextHistory,
-            includeDiagnosticOperations,
-            includeNestedRows,
-            maxInlineOutputChars: DEFAULT_MAX_INLINE_OUTPUT_CHARS,
-            maxSeq,
-            page,
-            providerDisplayName,
-            planCommand: resolveProviderPlanCommand(
-              deps.providerRegistry,
-              thread.providerId,
-            ),
-            summaryOnly,
-          },
-        );
-        slowTimelineBuildLogger.log({ profile, threadId: thread.id });
-        const truncated = truncateTimelineResponseOutputs(
-          response,
-          DEFAULT_MAX_INLINE_OUTPUT_CHARS,
-        );
-        return includeNestedRows
-          ? truncated
-          : previewTimelineResponseOutputs(truncated);
-      },
-    );
-
-    const afterSequence = parseOptionalInteger(
-      query.afterSequence,
-      "afterSequence",
-    );
-    const paramsKey = buildThreadTimelineParamsKey(keyArgs);
-    const deltaFloor = timelineDeltaFloorByThreadId.get(thread.id);
-    const previous =
-      afterSequence === undefined ||
-      (deltaFloor !== undefined && afterSequence <= deltaFloor)
-        ? undefined
-        : timelineLatestRowsCache.get(thread.id, paramsKey, afterSequence);
-    const delta =
-      previous === undefined
-        ? undefined
-        : computeTimelineRowDelta(previous.rows, full.rows);
-    timelineLatestRowsCache.set(thread.id, paramsKey, {
-      maxSeq,
-      rows: full.rows,
-    });
-
     return context.json(
-      delta === undefined ? full : { ...full, rows: [], delta },
+      timelineWindows.read(
+        thread,
+        {
+          deferContent: query.deferContent === "true",
+          includeNestedRows: query.includeNestedRows === "true",
+          page: parseThreadTimelinePage(query),
+        },
+        query.afterTag,
+      ),
     );
   });
 
@@ -394,36 +267,26 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
     );
     const outlineOptions = resolveConversationRowsOptions(thread);
     const { maxSeq } = outlineOptions;
-    const cacheKey = JSON.stringify([
-      thread.id,
-      getDatabaseDataVersion(deps.db),
-      buildThreadConversationOutlineProjectionKey(
-        thread,
-        outlineSequence,
-        outlineOptions,
-      ),
-    ]);
-    const cached = conversationOutlineCache.get(cacheKey);
-    if (cached !== undefined) {
-      conversationOutlineCache.delete(cacheKey);
-      conversationOutlineCache.set(cacheKey, cached);
-      return context.json({ items: selectItems(cached), maxSeq });
-    }
-    const response = loadThreadConversationOutline(deps.db, thread, {
-      ...outlineOptions,
-      outlineSequence,
+    const items = conversationOutlineCache.getOrBuild({
+      slot: thread.id,
+      threadId: thread.id,
+      revision: JSON.stringify([
+        getDatabaseDataVersion(deps.db),
+        buildThreadConversationOutlineProjectionKey(
+          thread,
+          outlineSequence,
+          outlineOptions,
+        ),
+      ]),
+      build: () => ({
+        expiresAt: null,
+        value: loadThreadConversationOutline(deps.db, thread, {
+          ...outlineOptions,
+          outlineSequence,
+        }).items,
+      }),
     });
-    conversationOutlineCache.set(cacheKey, response.items);
-    while (
-      conversationOutlineCache.size > CONVERSATION_OUTLINE_CACHE_MAX_ENTRIES
-    ) {
-      const oldest = conversationOutlineCache.keys().next().value;
-      if (oldest === undefined) {
-        break;
-      }
-      conversationOutlineCache.delete(oldest);
-    }
-    return context.json({ ...response, items: selectItems(response.items) });
+    return context.json({ items: selectItems(items), maxSeq });
   });
 
   get(routes.message, (context, query) => {
@@ -460,6 +323,7 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
           thread.providerId,
         ),
         includeDiagnosticOperations: settings.showDiagnosticEvents,
+        summarizeShellCommands: settings.summarizeShellCommands,
         providerDisplayName: resolveThreadProviderDisplayName(
           deps,
           thread.providerId,
@@ -474,7 +338,7 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
   get(routes.output, (context) => {
     requirePublicThread(deps.db, context.req.param("id"));
     return context.json({
-      output: getLastThreadOutput(deps.db, context.req.param("id")),
+      output: getLatestTurnFinalOutput(deps.db, context.req.param("id")),
     });
   });
 
@@ -530,7 +394,7 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
     const afterSeq = parseOptionalInteger(query.afterSeq, "afterSeq");
     const waitMs = Math.min(
       parseOptionalInteger(query.waitMs, "waitMs") ?? 30_000,
-      60_000,
+      THREAD_WAIT_MAX_MS,
     );
     const parsedEventType = threadEventTypeSchema.safeParse(query.type);
     if (!parsedEventType.success) {
@@ -563,6 +427,33 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
     return context.json(match);
   });
 
+  get(routes.statusWait, async (context, query) => {
+    const threadId = context.req.param("id");
+    const deadline =
+      Date.now() +
+      Math.min(parseInteger(query.waitMs, "waitMs"), THREAD_WAIT_MAX_MS);
+    let changes: readonly ThreadChangeKind[] | null = null;
+    while (true) {
+      const remaining = Math.max(0, deadline - Date.now());
+      const waiter = deps.hub.registerThreadEventWaiter(threadId, remaining);
+      try {
+        const thread = requirePublicThread(deps.db, threadId);
+        if (
+          thread.status !== query.notStatus ||
+          changes?.includes("queue-changed")
+        ) {
+          return context.json(toThreadResponseFromThread(deps, { thread }));
+        }
+        if (remaining === 0) {
+          return new Response(null, { status: 204 });
+        }
+        changes = await waiter.promise;
+      } finally {
+        waiter.cancel();
+      }
+    }
+  });
+
   get(routes.defaultExecutionOptions, async (context) => {
     const threadId = context.req.param("id");
     requirePublicThread(deps.db, threadId);
@@ -587,9 +478,11 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
     try {
       const result = await callHostRetryableOnlineRpc(deps, {
         hostId: target.hostId,
+        signal: context.req.raw.signal,
         timeoutMs: COMMAND_TIMEOUT_MS,
         command: {
           type: "host.list_files",
+          followRootSymlink: false,
           path: target.storagePath,
           ...(query.query ? { query: query.query } : {}),
           limit,
@@ -640,10 +533,12 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
     try {
       const result = await callHostRetryableOnlineRpc(deps, {
         hostId: target.hostId,
+        signal: context.req.raw.signal,
         timeoutMs: COMMAND_TIMEOUT_MS,
         command: {
           type: "host.list_paths",
-          path: target.storagePath,
+          rootPaths: [target.storagePath],
+          followRootSymlink: false,
           ...(query.query ? { query: query.query } : {}),
           limit,
           includeFiles: inclusion.includeFiles,
@@ -654,7 +549,7 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
         },
       });
       return context.json({
-        paths: result.paths,
+        paths: result.paths.map(({ rootPath: _rootPath, ...entry }) => entry),
         truncated: result.truncated,
         storageRootPath: target.storagePath,
       });

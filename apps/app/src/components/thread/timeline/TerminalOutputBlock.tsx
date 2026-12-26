@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import Convert from "ansi-to-html";
 import { cn } from "@bb/shared-ui/lib/utils";
+import { sanitizeTerminalOutput } from "@bb/text-utils";
 import { getDetailScrollMaxHeightClass } from "../../ui/detail-scroll-size.js";
 import { TimelineDetailScroll } from "./TimelineDetailScroll.js";
 
@@ -10,13 +11,6 @@ export interface TerminalOutputBlockProps {
   exitCode: number | null;
   metadataLines: readonly string[];
   streaming: boolean;
-}
-
-interface TerminalScrollContentKeyArgs {
-  commandLine: string;
-  exitCode: number | null;
-  metadataLines: readonly string[];
-  output: string;
 }
 
 const ANSI_THEME_COLORS: Record<number, string> = {
@@ -42,6 +36,8 @@ const BACKGROUND_RESET_STYLE = "background-color:var(--background)";
 const BACKGROUND_RESET_CONTRAST_STYLE = `${BACKGROUND_RESET_STYLE};color:var(--foreground)`;
 
 function addBackgroundContrastColors(html: string): string {
+  if (!html.includes("background-color:")) return html;
+
   let out = html;
   for (const colorIndex of ANSI_COLOR_INDEXES) {
     const backgroundStyle = `background-color:var(--ansi-${colorIndex})`;
@@ -65,28 +61,6 @@ const ANSI_TO_HTML = new Convert({
   colors: ANSI_THEME_COLORS,
 });
 
-function stringLengthSum(values: readonly string[]): number {
-  let length = 0;
-  for (const value of values) {
-    length += value.length;
-  }
-  return length;
-}
-
-function terminalScrollContentKey({
-  commandLine,
-  exitCode,
-  metadataLines,
-  output,
-}: TerminalScrollContentKeyArgs): string {
-  return [
-    commandLine.length,
-    stringLengthSum(metadataLines),
-    output.length,
-    exitCode ?? "",
-  ].join(":");
-}
-
 export function TerminalOutputBlock({
   commandLine,
   exitCode,
@@ -97,18 +71,14 @@ export function TerminalOutputBlock({
   const renderedOutputHtml = useMemo(
     () =>
       output.length > 0
-        ? addBackgroundContrastColors(ANSI_TO_HTML.toHtml(output))
+        ? addBackgroundContrastColors(
+            ANSI_TO_HTML.toHtml(sanitizeTerminalOutput(output)),
+          )
         : null,
     [output],
   );
 
   const showExitCode = exitCode !== null;
-  const outputContentKey = terminalScrollContentKey({
-    commandLine,
-    exitCode,
-    metadataLines,
-    output,
-  });
 
   return (
     <div className="overflow-hidden rounded-lg border border-border bg-card">
@@ -132,7 +102,6 @@ export function TerminalOutputBlock({
           <TimelineDetailScroll
             size="base"
             streaming={streaming}
-            contentKey={outputContentKey}
             className="mt-1.5"
             scrollClassName="whitespace-pre leading-tight text-muted-foreground"
           >

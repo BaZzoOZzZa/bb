@@ -24,6 +24,7 @@ import {
 import {
   garbageCollectPluginArtifacts,
   pluginArtifactStorageRoot,
+  removePluginStateSnapshot,
 } from "./plugin-artifact-gc.js";
 import type { PluginRuntimeStatus } from "@bb/server-contract";
 import type { PluginServiceDeps } from "./plugin-service-internal.js";
@@ -68,6 +69,7 @@ interface PluginActivationContext {
     readonly statusDetail: null;
   };
   sourceFingerprint: (row: InstalledPluginRow) => string;
+  installedUpdateVersion: (row: InstalledPluginRow) => { label: string };
   syncCliSkill: () => Promise<void>;
   notifyPluginsChanged: () => void;
 }
@@ -91,10 +93,12 @@ export function createPluginActivation(context: PluginActivationContext) {
     registrationMatchesForActivation,
     emptyPluginUpdateState,
     sourceFingerprint,
+    installedUpdateVersion,
     syncCliSkill,
     notifyPluginsChanged,
   } = context;
   const logger = deps.logger;
+  const startedAt = now();
 
   function requireRollbackMetadata(snapshot: PluginStateSnapshotRow) {
     if (
@@ -110,6 +114,7 @@ export function createPluginActivation(context: PluginActivationContext) {
     }
     return {
       candidateVersion: snapshot.rollbackCandidateVersion,
+      candidateLabel: snapshot.rollbackCandidateLabel,
       sourceFingerprint: snapshot.rollbackSourceFingerprint,
       bbVersion: snapshot.rollbackBbVersion,
       sdkVersion: snapshot.rollbackSdkVersion,
@@ -149,6 +154,7 @@ export function createPluginActivation(context: PluginActivationContext) {
     if (
       !setInstalledPluginLastFailure(deps.db, snapshot.pluginId, {
         version: rollback.candidateVersion,
+        label: rollback.candidateLabel,
         detail: rollback.detail,
         at: now(),
       })
@@ -232,6 +238,7 @@ export function createPluginActivation(context: PluginActivationContext) {
         throw error;
       }
       let pointerWritten = false;
+      let candidateLabel = candidateVersion;
       try {
         reportPluginUpdatePhase("activating");
         await args.beforePersist?.();
@@ -255,10 +262,10 @@ export function createPluginActivation(context: PluginActivationContext) {
           rootDir: args.rootDir,
           version: args.manifest.version,
           enabled: args.row.enabled,
-          enabledFollowsDefault: args.row.enabledFollowsDefault,
         });
         pointerWritten = true;
         const current = getInstalledPlugin(deps.db, args.row.id);
+        if (current) candidateLabel = installedUpdateVersion(current).label;
         stabilizingPluginIds.add(args.row.id);
         if (current) await loadOne(current);
         const immediate = statuses.get(args.row.id);
@@ -313,6 +320,7 @@ export function createPluginActivation(context: PluginActivationContext) {
         if (
           !setPluginStateSnapshotRollbackPending(deps.db, snapshot.id, {
             candidateVersion,
+            candidateLabel,
             sourceFingerprint: sourceFingerprint(args.row),
             bbVersion: deps.appVersion,
             sdkVersion: PLUGIN_SDK_VERSION,
@@ -332,6 +340,13 @@ export function createPluginActivation(context: PluginActivationContext) {
       } finally {
         stabilizingPluginIds.delete(args.row.id);
       }
+      try {
+        await removePluginStateSnapshot(deps.db, snapshot);
+      } catch (error) {
+        logger.warn(
+          `plugin snapshot cleanup failed for ${snapshot.id}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
     });
     await syncCliSkill();
     notifyPluginsChanged();
@@ -343,6 +358,7 @@ export function createPluginActivation(context: PluginActivationContext) {
       dataDir: deps.dataDir,
       now: now(),
       retentionMs: artifactRetentionMs,
+      snapshotsCreatedBefore: startedAt,
       warn: (message) => logger.warn(message),
     });
   }

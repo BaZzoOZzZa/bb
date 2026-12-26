@@ -1,7 +1,9 @@
 import {
   memo,
+  createContext,
   useCallback,
-  useMemo,
+  useContext,
+  useEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -12,6 +14,7 @@ import {
 import { useComposedRefs } from "@radix-ui/react-compose-refs";
 import { useAtomValue } from "jotai";
 import { Icon } from "@/components/ui/icon";
+import { useIsCompactViewport } from "@/components/ui/hooks/use-compact-viewport";
 import {
   Tooltip,
   TooltipContent,
@@ -25,44 +28,46 @@ import {
 import { cn } from "@/lib/utils";
 import { LIST_HOVER_TRANSITION } from "@/components/ui/motion";
 import {
-  hasThreadListWorkingActivity,
-  threadListIndicatorStateForThread,
-  NO_COLLAPSED_CHILD_ACTIVITY,
-  type CollapsedChildActivity,
-  type ThreadListIndicatorState,
-} from "../model/thread-activity.js";
+  resolveThreadStatus,
+  ThreadActionsContextMenu,
+  ThreadActionsMenu,
+  ThreadStatusGlyph,
+  ThreadRowMetadata,
+  THREAD_ACTION_GROUPS,
+  useThreadActions,
+  useSidebarThreadSplit,
+  ProviderIcon,
+} from "@get-bb/plugin/experimental-ui";
 import {
-  experimental_useSidebarThreadActions,
-  experimental_useSidebarThreadSplit,
-  experimental_useProviders,
-  experimental_ProviderIcon as ProviderIcon,
   ThreadTitle,
-  useSidebarSplitLayout,
   useSidebarThreadDraft,
   useSidebarThreadRowStatus,
   useSidebarThreadShortcut,
-  type PluginSidebarSplitPane,
-  type PluginSidebarThreadRowStatus,
-} from "@get-bb/plugin-sdk/app";
+  useSdk,
+  type ThreadActionsContextMenuProps,
+  type ThreadActionsInlineItem,
+  type ThreadActionsTriggerProps,
+  type ProvidersState,
+  type ThreadStatus,
+} from "@get-bb/plugin/ui";
 import type { SidebarThread } from "../model/sidebar-thread.js";
-import {
-  NO_THREAD_IDS,
-  useThreadsHaveDraft,
-} from "../list/sidebarDraftPresence.js";
+import { useThreadsHaveDraft } from "../list/sidebarDraftPresence.js";
+import { NO_HIDDEN_THREADS } from "../list/groupRollups.js";
 import { useSidebarProjectName } from "../model/use-sidebar-data.js";
 import {
   sidebarShowProviderIconsAtom,
+  sidebarShowRowMetadataAtom,
   threadRowActionsAtom,
 } from "../preferences/atoms.js";
-import { AppCommandShortcutPill } from "../ui/AppCommandShortcutPill.js";
+import { ShortcutPill } from "@/components/ui/shortcut-pill";
 import { SidebarStickyTier } from "../ui/sidebar.js";
 import {
   SIDEBAR_HOVER_ACTIONS_CLASS,
   SIDEBAR_HOVER_ACTIONS_FADE_CLASS,
   SIDEBAR_HOVER_ACTIONS_INSET_CLASS,
   SIDEBAR_HOVER_ACTIONS_ROW_CLASS,
-} from "../ui/sidebar-hover-actions.js";
-import type { ConsumeDragClickSuppression } from "../ui/use-drag-click-suppression.js";
+} from "@/components/ui/sidebar-hover-actions";
+import type { ConsumeDragClickSuppression } from "@/components/ui/use-drag-click-suppression";
 import { SidebarChildToggleChevron } from "./SidebarChildToggleChevron.js";
 import { useSidebarRename } from "./SidebarInlineRename.js";
 import { SidebarRowControls } from "./SidebarRowControls.js";
@@ -77,36 +82,40 @@ import {
   SIDEBAR_STATUS_GLYPH_BOX_CLASS,
   getSidebarThreadGroupLineLeft,
   getSidebarThreadRowPaddingLeft,
-} from "./sidebarRowClasses.js";
+} from "@/components/ui/sidebar-row-classes";
 import type {
   SidebarNestTargetState,
   SidebarReorderPlacement,
   ThreadRowNestDrop,
 } from "./sidebarThreadRowDroppable.js";
-import type { SidebarSortableDragBindings } from "./sortableMotion.js";
+import type { SidebarSortableDragBindings } from "@/components/ui/sortable-motion";
 import { SidebarThreadDragChip } from "../dnd/sidebarThreadDragChip.js";
-import { SplitPaneMiniMap } from "./SplitPaneMiniMap.js";
+import { SplitPaneMiniMap } from "@/components/ui/split-pane-mini-map";
+import { ThreadRowQuickActions } from "./ThreadRowQuickActions.js";
 import {
-  ThreadActionsContextMenu,
-  ThreadActionsMenu,
-  ThreadArchiveQuickAction,
-  canMoveThreadToSection,
-  ThreadRowQuickActions,
-  visibleThreadRowActions,
-} from "./ThreadActionsMenu.js";
-import { useThreadSectionMove } from "./ThreadSectionMoveProvider.js";
-import { useThreadRowActionsCustomizing } from "../list/customizeRowActionsContext.js";
+  useIsSelectionHidingActiveRow,
+  useIsThreadSelected,
+  useMultiSelectionContaining,
+  useThreadSelectionStore,
+} from "../selection/threadSelection.js";
+import { useThreadSelectionMenu } from "../selection/useThreadSelectionMenu.js";
+import { useOpenThreadInSplit } from "./threadRowNavigation.js";
+import { Button } from "@/components/ui/button";
+import { COARSE_POINTER_ICON_SIZE_CLASS } from "@/components/ui/coarse-pointer-sizing";
+import {
+  useCustomizeThreadRowActions,
+  useThreadRowActionsCustomizing,
+} from "../list/customizeRowActionsContext.js";
 import {
   ThreadRowActionsEditor,
   focusFirstRowActionSlot,
 } from "../list/ThreadRowActionsCustomize.js";
-import {
-  ThreadStatusGlyph,
-  resolveThreadStatus,
-  type ThreadStatusGlyphProps,
-} from "./ThreadStatusGlyph.js";
 
 const SIDEBAR_TITLE_DOUBLE_CLICK_MS = 400;
+
+export const SidebarProvidersContext = createContext<
+  ProvidersState["providers"]
+>([]);
 
 let lastSidebarTitleClick: { at: number; threadId: string } | null = null;
 
@@ -141,7 +150,7 @@ export type ThreadRowOptions =
       kind: "parent";
       isCollapsed: boolean;
       childCount: number;
-      childActivity: CollapsedChildActivity;
+      hiddenThreads: readonly SidebarThread[];
       stickyLevel?: number;
       onToggleCollapsed: (threadId: string) => void;
     });
@@ -163,6 +172,7 @@ interface ThreadRowContainerArgs {
   dragBindings?: SidebarSortableDragBindings;
   nestTargetState: SidebarNestTargetState | null;
   reorderPlacement: SidebarReorderPlacement | null;
+  selected: boolean;
   onClick?: MouseEventHandler<HTMLDivElement>;
   onClickCapture?: ThreadRowClickCaptureHandler;
   onSplitDragPointerDown?: PointerEventHandler<HTMLElement>;
@@ -185,9 +195,14 @@ export const REORDER_PLACEMENT_CLASS: Record<SidebarReorderPlacement, string> =
       "after:pointer-events-none after:absolute after:inset-x-1 after:-bottom-px after:h-0.5 after:rounded-full after:bg-sidebar-ring after:content-['']",
   };
 
+const QUICK_ACTION_LIMITS =
+  "@max-[13rem]/thread-row:[--bb-row-action-limit:2] @max-[11rem]/thread-row:[--bb-row-action-limit:1] @max-[9rem]/thread-row:[--bb-row-action-limit:0]";
+const QUICK_ACTION_VISIBILITY =
+  "@max-[13rem]/thread-row:[&_[data-thread-action]:nth-child(n+3)]:hidden @max-[11rem]/thread-row:[&_[data-thread-action]:nth-child(n+2)]:hidden @max-[9rem]/thread-row:[&_[data-thread-action]]:hidden";
+
 function getHoverActionsInsetStyle(actionCount: number): CSSProperties {
   return {
-    "--bb-sidebar-hover-actions-inset": `calc(var(--spacing) * ${7.5 * actionCount})`,
+    "--bb-sidebar-hover-actions-inset": `calc(var(--spacing) * 7.5 * min(${actionCount}, var(--bb-row-action-limit, 3)))`,
   } as CSSProperties;
 }
 
@@ -207,6 +222,7 @@ function renderThreadRowContainer({
   onClickCapture,
   onSplitDragPointerDown,
   reorderPlacement,
+  selected,
   stickyLevel,
   style,
 }: ThreadRowContainerArgs) {
@@ -216,6 +232,7 @@ function renderThreadRowContainer({
     style,
     "data-sidebar-nest-target": nestTargetState ?? undefined,
     "data-sidebar-reorder-placement": reorderPlacement ?? undefined,
+    "data-sidebar-thread-selected": selected ? "" : undefined,
     ...dragBindings?.attributes,
     ...(dragBindings?.listeners ?? {}),
     onClick,
@@ -242,46 +259,14 @@ function renderThreadRowContainer({
   );
 }
 
-interface CollapsedThreadStatusGlyphProps {
-  activity: CollapsedChildActivity;
-  pluginStatus?: PluginSidebarThreadRowStatus | null;
-}
-
-export function CollapsedThreadStatusGlyph({
-  activity,
-  pluginStatus = null,
-}: CollapsedThreadStatusGlyphProps) {
-  const hasUnsubmittedDraft = useThreadsHaveDraft(activity.threadIds);
-  const statusProps: ThreadListIndicatorState = {
-    hasPendingInteraction: activity.pending,
-    hasUnsubmittedDraft,
-    hasUnreadError: activity.unreadError,
-    hasUnreadSuccess: activity.unread,
-    isBackgroundAgentActive: activity.backgroundAgent,
-    isBackgroundCommandActive: activity.backgroundCommand,
-    isGoalActive: activity.goal,
-    queuedWork: "none",
-    isPlanModeActive: activity.planMode,
-    isRuntimeActive: activity.runtimeWorking,
-    isWorkflowActive: activity.workflow,
-  };
-  return <ThreadStatusGlyph {...statusProps} pluginStatus={pluginStatus} />;
-}
-
-type ThreadTrailingIndicatorProps = ThreadStatusGlyphProps & {
-  pluginStatus: PluginSidebarThreadRowStatus | null;
-};
-
 function ThreadTrailingIndicator({
-  pluginStatus,
-  ...statusProps
-}: ThreadTrailingIndicatorProps) {
-  const { indicatorKind, pluginStatusIsVisible } = resolveThreadStatus(
-    statusProps,
-    pluginStatus,
-  );
-
-  if (indicatorKind === "none" && !pluginStatusIsVisible) {
+  status,
+  hideIdleDraftLabel,
+}: {
+  status: ThreadStatus;
+  hideIdleDraftLabel: boolean;
+}) {
+  if (status.indicator === "none" && status.rowStatus === null) {
     return null;
   }
 
@@ -293,40 +278,41 @@ function ThreadTrailingIndicator({
         SIDEBAR_STATUS_GLYPH_BOX_CLASS,
       )}
     >
-      <ThreadStatusGlyph {...statusProps} pluginStatus={pluginStatus} />
-    </span>
-  );
-}
-
-function ThreadRestoreStatusAction({ thread }: { thread: SidebarThread }) {
-  return (
-    <span
-      className="relative z-10 pointer-events-auto"
-      onPointerDown={(event) => event.stopPropagation()}
-      onKeyDown={(event) => event.stopPropagation()}
-    >
-      <ThreadArchiveQuickAction
-        thread={thread}
-        className={SIDEBAR_CONTROL_BUTTON_CLASS}
+      <ThreadStatusGlyph
+        indicator={status.indicator}
+        rowStatus={status.rowStatus}
+        hideIdleDraftLabel={hideIdleDraftLabel}
       />
     </span>
   );
 }
 
-function useThreadSplitMiniMap(
-  threadId: string,
-): readonly PluginSidebarSplitPane[] | null {
-  const layout = useSidebarSplitLayout();
-  return useMemo(() => {
-    if (layout === null) return null;
-    const slots = layout.panes.map<PluginSidebarSplitPane>((pane) => ({
-      paneId: pane.paneId,
-      rect: pane.rect,
-      isMe: pane.threadId === threadId,
-      isFocused: pane.isFocused,
-    }));
-    return slots.some((slot) => slot.isMe) ? slots : null;
-  }, [layout, threadId]);
+const ARCHIVED_ROW_ACTION_KEYS = ["bb--core/archive"];
+const CUSTOMIZE_ROW_ACTIONS_KEY = "thread-list/customizeRowActions";
+
+function renderThreadActionsTrigger(props: ThreadActionsTriggerProps) {
+  return (
+    <Button
+      {...props}
+      type="button"
+      variant="ghost"
+      size="icon"
+      className={cn(
+        props.className,
+        "rounded-md p-0",
+        "data-[state=open]:bg-state-active data-[state=open]:text-foreground",
+        SIDEBAR_CONTROL_BUTTON_CLASS,
+      )}
+      aria-label="Thread actions"
+      data-thread-actions-trigger=""
+      onClick={(event) => {
+        props.onClick?.(event);
+        event.stopPropagation();
+      }}
+    >
+      <Icon name="MoreHorizontal" className={COARSE_POINTER_ICON_SIZE_CLASS} />
+    </Button>
+  );
 }
 
 function ThreadRowComponent({
@@ -338,9 +324,16 @@ function ThreadRowComponent({
 }: ThreadRowProps) {
   const [isDropdownActionsOpen, setIsDropdownActionsOpen] = useState(false);
   const [isContextActionsOpen, setIsContextActionsOpen] = useState(false);
-  const actions = experimental_useSidebarThreadActions();
+  const sdk = useSdk();
+  const openThreadInSplit = useOpenThreadInSplit();
+  const selectionStore = useThreadSelectionStore();
+  const isSelected = useIsThreadSelected(thread.id);
+  const selectionHidesActive = useIsSelectionHidingActiveRow(isActive);
+  const multiSelection = useMultiSelectionContaining(thread.id);
+  const selectionMenu = useThreadSelectionMenu(multiSelection);
   const showProviderIcons = useAtomValue(sidebarShowProviderIconsAtom);
-  const { providers } = experimental_useProviders();
+  const showRowMetadata = useAtomValue(sidebarShowRowMetadataAtom);
+  const providers = useContext(SidebarProvidersContext);
   const provider = showProviderIcons
     ? providers.find((candidate) => candidate.id === thread.providerId)
     : undefined;
@@ -349,11 +342,7 @@ function ThreadRowComponent({
   const { hasUnsubmittedDraft: hasComposerDraft } = useSidebarThreadDraft(
     thread.id,
   );
-  const showActive = isActive;
-  const threadStatus = threadListIndicatorStateForThread(
-    thread,
-    hasComposerDraft,
-  );
+  const showActive = isSelected || (isActive && !selectionHidesActive);
   const labelTitle = thread.displayTitle;
   const crossProjectName = useSidebarProjectName(crossProjectId);
   const crossProjectLabel =
@@ -363,8 +352,10 @@ function ThreadRowComponent({
         ? `In project ${crossProjectName}`
         : "In another project";
   const handleRename = useCallback(
-    (nextTitle: string) => actions.rename(thread.id, nextTitle),
-    [actions, thread.id],
+    async (nextTitle: string) => {
+      await sdk.threads.update({ threadId: thread.id, title: nextTitle });
+    },
+    [sdk, thread.id],
   );
   const rename = useSidebarRename({
     kind: "thread",
@@ -385,77 +376,67 @@ function ThreadRowComponent({
     },
     [startEditingFromDoubleClick],
   );
-  const miniMap = useThreadSplitMiniMap(thread.id);
+  const split = useSidebarThreadSplit(
+    thread.id,
+    multiSelection === null ? undefined : { dragThreadIds: multiSelection },
+  );
+  const miniMap = split.layout?.panes ?? null;
   const isOpenInSplit = miniMap !== null;
-  const split = experimental_useSidebarThreadSplit(thread.id);
   const onSplitDragPointerDown = split.splitProps.onPointerDown;
   const splitAvailable = split.isAvailable;
   const openInSplit = useCallback(() => {
-    actions.open(thread.id, { split: true });
-  }, [actions, thread.id]);
-  const sectionMove = useThreadSectionMove();
-  const rowActionIds = visibleThreadRowActions(
-    useAtomValue(threadRowActionsAtom),
-    {
-      split: splitAvailable,
-      move: canMoveThreadToSection(sectionMove, thread),
+    openThreadInSplit(thread.id);
+  }, [openThreadInSplit, thread.id]);
+  const rowActionKeys = useAtomValue(threadRowActionsAtom);
+  const quickActions = useThreadActions(thread, {
+    keys: thread.archivedAt !== null ? ARCHIVED_ROW_ACTION_KEYS : rowActionKeys,
+    requestRename: () => {
+      startEditing();
     },
-  );
+  });
+  const customizeRowActions = useCustomizeThreadRowActions();
+  const isCompactViewport = useIsCompactViewport();
+  const pendingMenuCustomize = useRef<(() => void) | null>(null);
+  const inlineMenuActions: ThreadActionsInlineItem[] =
+    customizeRowActions === null
+      ? []
+      : [
+          {
+            key: CUSTOMIZE_ROW_ACTIONS_KEY,
+            group: THREAD_ACTION_GROUPS.settings,
+            action: {
+              label: "Customize actions",
+              icon: "FilterHorizontal",
+              run: () => {
+                const begin = () => customizeRowActions(thread.id);
+                if (isCompactViewport) begin();
+                else pendingMenuCustomize.current = begin;
+              },
+            },
+          },
+        ];
+  const requestRenameFromMenu = () => {
+    rename.startEditingFromMenu();
+  };
   const parentOptions = options.kind === "parent" ? options : null;
   const isParentRow = parentOptions !== null;
   const isParentCollapsed = parentOptions?.isCollapsed ?? false;
   const childCount = parentOptions?.childCount ?? 0;
-  const childActivity =
-    parentOptions?.childActivity ?? NO_COLLAPSED_CHILD_ACTIVITY;
   const hasChildren = childCount > 0;
-  const reserveActionSpace =
-    crossProjectLabel !== null || (isParentRow && hasChildren);
   const hasHiddenChildren = isParentRow && isParentCollapsed && hasChildren;
-  const hiddenChildrenHaveDraft = useThreadsHaveDraft(
-    hasHiddenChildren ? childActivity.threadIds : NO_THREAD_IDS,
-  );
-  const trailingIndicatorState: ThreadListIndicatorState = {
-    hasPendingInteraction:
-      threadStatus.hasPendingInteraction ||
-      (hasHiddenChildren && childActivity.pending),
-    hasUnsubmittedDraft:
-      threadStatus.hasUnsubmittedDraft || hiddenChildrenHaveDraft,
-    hasUnreadError:
-      threadStatus.hasUnreadError ||
-      (hasHiddenChildren && childActivity.unreadError),
-    hasUnreadSuccess:
-      threadStatus.hasUnreadSuccess ||
-      (hasHiddenChildren && childActivity.unread),
-    isBackgroundAgentActive:
-      threadStatus.isBackgroundAgentActive ||
-      (hasHiddenChildren && childActivity.backgroundAgent),
-    isBackgroundCommandActive:
-      threadStatus.isBackgroundCommandActive ||
-      (hasHiddenChildren && childActivity.backgroundCommand),
-    isGoalActive:
-      threadStatus.isGoalActive || (hasHiddenChildren && childActivity.goal),
-    queuedWork: threadStatus.queuedWork,
-    isPlanModeActive:
-      threadStatus.isPlanModeActive ||
-      (hasHiddenChildren && childActivity.planMode),
-    isRuntimeActive:
-      threadStatus.isRuntimeActive ||
-      (hasHiddenChildren && childActivity.runtimeWorking),
-    isWorkflowActive:
-      threadStatus.isWorkflowActive ||
-      (hasHiddenChildren && childActivity.workflow),
-  };
-  const trailingIndicatorResolution = resolveThreadStatus(
-    trailingIndicatorState,
-    pluginThreadRowStatus,
-  );
-  const trailingIndicatorKind = trailingIndicatorResolution.indicatorKind;
-  const splitIndicatorIsWorking = hasThreadListWorkingActivity(
-    trailingIndicatorState,
-    pluginThreadRowStatus?.tone === "running",
-  );
-  const splitIndicatorLabel = trailingIndicatorResolution.accessibleLabel
-    ? `${labelTitle} — open in split; ${trailingIndicatorResolution.accessibleLabel}`
+  const hiddenThreads =
+    hasHiddenChildren && parentOptions
+      ? parentOptions.hiddenThreads
+      : NO_HIDDEN_THREADS;
+  const hiddenChildrenHaveDraft = useThreadsHaveDraft(hiddenThreads);
+  const trailingStatus = resolveThreadStatus({
+    thread,
+    hiddenThreads,
+    hasUnsubmittedDraft: hasComposerDraft || hiddenChildrenHaveDraft,
+    rowStatus: pluginThreadRowStatus,
+  });
+  const splitIndicatorLabel = trailingStatus.label
+    ? `${labelTitle} — open in split; ${trailingStatus.label}`
     : `${labelTitle} — open in split`;
   const linkLabel = hasComposerDraft
     ? `Open ${labelTitle} (unsubmitted draft)`
@@ -472,12 +453,17 @@ function ThreadRowComponent({
   const rowClassName = cn(
     SIDEBAR_HOVER_ACTIONS_ROW_CLASS,
     "group/thread-row cursor-pointer",
+    thread.archivedAt === null &&
+      quickActions.length > 0 &&
+      "@container/thread-row",
     SIDEBAR_ROW_BASE_CLASS,
     LIST_HOVER_TRANSITION,
     parentOptions?.stickyLevel === undefined && "relative",
     options.isCompact
       ? COARSE_POINTER_COMPACT_ROW_HEIGHT_CLASS
       : COARSE_POINTER_ROW_HEIGHT_CLASS,
+    showRowMetadata &&
+      "has-[[data-thread-row-metadata][data-has-items]]:h-auto has-[[data-thread-row-metadata][data-has-items]]:min-h-[var(--bb-sidebar-row-height)] max-md:pointer-coarse:has-[[data-thread-row-metadata][data-has-items]]:min-h-[var(--bb-sidebar-row-height-coarse)]",
     showActive
       ? SIDEBAR_ROW_SELECTED_STATE_CLASS
       : SIDEBAR_ROW_INTERACTIVE_STATE_CLASS,
@@ -487,7 +473,7 @@ function ThreadRowComponent({
     !isActionsOpen && "data-[sidebar-touch-armed=true]:!bg-transparent",
     nestTargetState && NEST_TARGET_STATE_CLASS[nestTargetState],
     reorderPlacement && REORDER_PLACEMENT_CLASS[reorderPlacement],
-    isCustomizingActions && "bg-sidebar-accent",
+    isCustomizingActions && "@container/row-actions bg-sidebar-accent",
   );
   const rowStyle = getThreadRowStyle(options.depth);
   const parentGuideLeft =
@@ -504,23 +490,38 @@ function ThreadRowComponent({
   );
 
   const rowLinkRef = useRef<HTMLAnchorElement>(null);
+  useEffect(() => {
+    if (isCustomizingActions) {
+      focusFirstRowActionSlot(
+        rowLinkRef.current?.closest("[data-sidebar-rename-row]"),
+      );
+    }
+  }, [isCustomizingActions]);
   const handleRowClick = useCallback<MouseEventHandler<HTMLDivElement>>(
     (event) => {
       if (event.target !== event.currentTarget) {
         if (!(event.target instanceof Element)) return;
-        if (!event.target.closest("[data-sidebar-thread-trailing]")) return;
+        if (
+          !event.target.closest(
+            "[data-sidebar-thread-trailing], [data-thread-row-metadata]",
+          )
+        )
+          return;
         if (event.target.closest("a, button")) return;
+      }
+      if (selectionStore.handleClick(thread.id, event, event.currentTarget)) {
+        return;
       }
       rowLinkRef.current?.click();
     },
-    [],
+    [selectionStore, thread.id],
   );
   const handleActionsMenuCloseAutoFocus = (event: Event) => {
-    if (isCustomizingActions) {
+    const begin = pendingMenuCustomize.current;
+    if (begin) {
+      pendingMenuCustomize.current = null;
       event.preventDefault();
-      focusFirstRowActionSlot(
-        rowLinkRef.current?.closest("[data-sidebar-rename-row]"),
-      );
+      begin();
       return;
     }
     rename.onCloseAutoFocus(event);
@@ -538,18 +539,20 @@ function ThreadRowComponent({
       <span
         className={cn(
           "relative flex min-w-0 flex-1 items-center gap-1.5 self-stretch",
+          isCustomizingActions && "@max-[14rem]/row-actions:hidden",
+          showRowMetadata &&
+            "has-[[data-thread-row-metadata][data-has-items]]:flex-wrap has-[[data-thread-row-metadata][data-has-items]]:content-center has-[[data-thread-row-metadata][data-has-items]]:gap-y-0 has-[[data-thread-row-metadata][data-has-items]]:py-1.25 has-[[data-thread-row-metadata][data-has-items]]:[&_.bb-thread-title]:leading-4",
           !isActionsOpen &&
             "group-data-[sidebar-touch-armed=true]/thread-row:hidden",
+          thread.archivedAt === null && QUICK_ACTION_LIMITS,
           !shortcut &&
             !isEditing &&
             !isCustomizingActions &&
-            (reserveActionSpace
+            (hasHiddenChildren
               ? "pr-(--bb-sidebar-hover-actions-inset) [@media(hover:none)]:pr-0"
               : SIDEBAR_HOVER_ACTIONS_INSET_CLASS),
         )}
-        style={getHoverActionsInsetStyle(
-          thread.archivedAt !== null ? 1 : rowActionIds.length,
-        )}
+        style={getHoverActionsInsetStyle(quickActions.length)}
       >
         <a
           ref={rowLinkRef}
@@ -564,12 +567,20 @@ function ThreadRowComponent({
               event.stopPropagation();
               return;
             }
+            if (
+              selectionStore.handleClick(thread.id, event, event.currentTarget)
+            ) {
+              event.preventDefault();
+              event.stopPropagation();
+              return;
+            }
             if (splitAvailable && (event.metaKey || event.ctrlKey)) {
               event.preventDefault();
               openInSplit();
               return;
             }
             if (
+              event.detail > 0 &&
               consumeSidebarTitleDoubleClick(thread.id) &&
               startEditingFromDoubleClick()
             ) {
@@ -585,85 +596,107 @@ function ThreadRowComponent({
           className="absolute inset-0 rounded-md outline-none"
         />
         <span
-          className={cn(
-            "pointer-events-none relative flex min-w-0 items-center self-stretch",
-            ((crossProjectLabel === null && (!parentOptions || !hasChildren)) ||
-              isEditing) &&
-              "flex-1",
-          )}
+          className={
+            showRowMetadata
+              ? "flex min-w-0 basis-full items-center gap-1.5 self-stretch"
+              : "contents"
+          }
         >
-          {provider ? (
+          <span
+            className={cn(
+              "pointer-events-none relative flex min-w-0 items-center self-stretch",
+              ((crossProjectLabel === null &&
+                (!parentOptions || !hasChildren)) ||
+                isEditing) &&
+                "flex-1",
+            )}
+          >
+            {provider ? (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span
+                    data-sidebar-thread-provider={provider.id}
+                    role="img"
+                    aria-label={provider.displayName}
+                    className="pointer-events-auto relative z-[31] flex size-4 shrink-0 items-center justify-center mr-2 text-muted-foreground"
+                    onClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      rowLinkRef.current?.click();
+                    }}
+                  >
+                    <ProviderIcon
+                      providerKind="agent"
+                      provider={provider}
+                      className="size-3.5"
+                    />
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent side="top">
+                  {provider.displayName}
+                </TooltipContent>
+              </Tooltip>
+            ) : null}
+            {isEditing ? (
+              <span className="pointer-events-auto relative z-10 min-w-0 flex-1 overflow-visible">
+                {editor}
+              </span>
+            ) : (
+              <span
+                className={cn(
+                  "bb-thread-title",
+                  crossProjectLabel !== null && "min-w-0 truncate",
+                )}
+                title={labelTitle}
+                onDoubleClick={startTitleEditing}
+              >
+                <ThreadTitle threadId={thread.id} />
+              </span>
+            )}
+          </span>
+          {crossProjectLabel !== null ? (
             <Tooltip>
               <TooltipTrigger asChild>
                 <span
-                  data-sidebar-thread-provider={provider.id}
+                  data-sidebar-thread-cross-project=""
                   role="img"
-                  aria-label={provider.displayName}
-                  className="pointer-events-auto relative z-[31] flex size-4 shrink-0 items-center justify-center mr-1.5 text-muted-foreground"
+                  aria-label={crossProjectLabel}
+                  className="relative z-[31] flex size-5 shrink-0 items-center justify-center text-muted-foreground"
                   onClick={(event) => {
                     event.preventDefault();
                     event.stopPropagation();
                     rowLinkRef.current?.click();
                   }}
                 >
-                  <ProviderIcon
-                    providerKind="agent"
-                    provider={provider}
-                    className="size-4"
-                  />
+                  <Icon name="FolderExport" className="size-3.5" aria-hidden />
                 </span>
               </TooltipTrigger>
-              <TooltipContent side="top">{provider.displayName}</TooltipContent>
+              <TooltipContent side="top">{crossProjectLabel}</TooltipContent>
             </Tooltip>
           ) : null}
-          {isEditing ? (
-            <span className="pointer-events-auto relative z-10 min-w-0 flex-1 overflow-visible">
-              {editor}
-            </span>
-          ) : (
-            <span
-              className={cn(
-                "bb-thread-title",
-                crossProjectLabel !== null && "min-w-0 truncate",
-              )}
-              title={labelTitle}
-              onDoubleClick={startTitleEditing}
-            >
-              <ThreadTitle threadId={thread.id} />
-            </span>
-          )}
+          {parentOptions && hasChildren ? (
+            <SidebarChildToggleChevron
+              disabled={isEditing}
+              className={cn("-my-0.5", isEditing && "hidden")}
+              isCollapsed={isParentCollapsed}
+              expandLabel={`Expand ${labelTitle} threads`}
+              collapseLabel={`Collapse ${labelTitle} threads`}
+              onToggle={() => parentOptions.onToggleCollapsed(thread.id)}
+              revealOnHover={!isParentCollapsed}
+              collapseAtRest={!isParentCollapsed}
+            />
+          ) : null}
         </span>
-        {crossProjectLabel !== null ? (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span
-                data-sidebar-thread-cross-project=""
-                role="img"
-                aria-label={crossProjectLabel}
-                className="relative z-[31] flex size-5 shrink-0 items-center justify-center text-muted-foreground"
-                onClick={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  rowLinkRef.current?.click();
-                }}
-              >
-                <Icon name="FolderExport" className="size-3.5" aria-hidden />
-              </span>
-            </TooltipTrigger>
-            <TooltipContent side="top">{crossProjectLabel}</TooltipContent>
-          </Tooltip>
-        ) : null}
-        {parentOptions && hasChildren ? (
-          <SidebarChildToggleChevron
-            disabled={isEditing}
-            className={isEditing ? "hidden" : undefined}
-            isCollapsed={isParentCollapsed}
-            expandLabel={`Expand ${labelTitle} threads`}
-            collapseLabel={`Collapse ${labelTitle} threads`}
-            onToggle={() => parentOptions.onToggleCollapsed(thread.id)}
-            revealOnHover={!isParentCollapsed}
-          />
-        ) : null}
+        {!showRowMetadata || isEditing || isCustomizingActions ? null : (
+          <span
+            className={cn(
+              "mt-px hidden min-w-0 basis-full has-[[data-thread-row-metadata][data-has-items]]:flex",
+              provider !== undefined && "pl-6",
+            )}
+          >
+            <ThreadRowMetadata thread={thread} />
+          </span>
+        )}
       </span>
       {rowDragBindings && !rowDragBindings.disabled && !isActionsOpen ? (
         <SidebarThreadDragChip
@@ -694,17 +727,29 @@ function ThreadRowComponent({
             >
               <ThreadActionsMenu
                 thread={thread}
-                triggerClassName={SIDEBAR_CONTROL_BUTTON_CLASS}
-                onOpenInSplit={splitAvailable ? openInSplit : undefined}
+                trigger={renderThreadActionsTrigger}
+                inline={inlineMenuActions}
+                requestRename={requestRenameFromMenu}
+                side="right"
+                align="start"
+                sideOffset={8}
                 onOpenChange={setIsDropdownActionsOpen}
-                onRename={rename.startEditingFromMenu}
                 onCloseAutoFocus={handleActionsMenuCloseAutoFocus}
               />
             </div>
-            <ThreadRestoreStatusAction thread={thread} />
+            <span
+              className="relative z-10 pointer-events-auto"
+              onPointerDown={(event) => event.stopPropagation()}
+              onKeyDown={(event) => event.stopPropagation()}
+            >
+              <ThreadRowQuickActions
+                entries={quickActions}
+                className={SIDEBAR_CONTROL_BUTTON_CLASS}
+              />
+            </span>
           </span>
         ) : shortcut ? (
-          <AppCommandShortcutPill shortcut={shortcut} />
+          <ShortcutPill shortcut={shortcut} />
         ) : (
           <span
             className={cn(
@@ -738,16 +783,15 @@ function ThreadRowComponent({
                     <SplitPaneMiniMap
                       slots={miniMap}
                       label={splitIndicatorLabel}
-                      isWorking={splitIndicatorIsWorking}
+                      isWorking={trailingStatus.isWorking}
                     />
                   </span>
                 ) : (
                   <ThreadTrailingIndicator
-                    {...trailingIndicatorState}
+                    status={trailingStatus}
                     hideIdleDraftLabel={
-                      !hasHiddenChildren && trailingIndicatorKind === "draft"
+                      !hasHiddenChildren && trailingStatus.indicator === "draft"
                     }
-                    pluginStatus={pluginThreadRowStatus}
                   />
                 )}
               </span>
@@ -758,28 +802,28 @@ function ThreadRowComponent({
                 className={cn(
                   SIDEBAR_HOVER_ACTIONS_CLASS,
                   "absolute inset-y-0 right-0 z-10 flex items-center justify-end [@media(hover:none)]:hidden",
+                  QUICK_ACTION_VISIBILITY,
                   isEditing && "invisible pointer-events-none",
                 )}
               >
                 <SidebarRowControls
                   primaryAction={
                     <ThreadRowQuickActions
-                      actionIds={rowActionIds}
-                      actions={actions}
-                      thread={thread}
+                      entries={quickActions}
                       className={SIDEBAR_CONTROL_BUTTON_CLASS}
-                      onOpenInSplit={openInSplit}
-                      onRename={startEditing}
                       onMenuOpenChange={setIsDropdownActionsOpen}
                     />
                   }
                 >
                   <ThreadActionsMenu
                     thread={thread}
-                    triggerClassName={SIDEBAR_CONTROL_BUTTON_CLASS}
-                    onOpenInSplit={splitAvailable ? openInSplit : undefined}
+                    trigger={renderThreadActionsTrigger}
+                    inline={inlineMenuActions}
+                    requestRename={requestRenameFromMenu}
+                    side="right"
+                    align="start"
+                    sideOffset={8}
                     onOpenChange={setIsDropdownActionsOpen}
-                    onRename={rename.startEditingFromMenu}
                     onCloseAutoFocus={handleActionsMenuCloseAutoFocus}
                   />
                 </SidebarRowControls>
@@ -801,6 +845,7 @@ function ThreadRowComponent({
     dragBindings: rowDragBindings,
     nestTargetState,
     reorderPlacement,
+    selected: isSelected,
     onClick: isEditing ? undefined : handleRowClick,
     onClickCapture:
       !isEditing && options.consumeClickSuppression
@@ -811,15 +856,29 @@ function ThreadRowComponent({
     style: rowStyle,
   });
 
+  const bulkMenuProps: Pick<
+    ThreadActionsContextMenuProps,
+    "experimental_bulkThreads" | "onEscapeKeyDown"
+  > =
+    selectionMenu === null
+      ? {}
+      : {
+          experimental_bulkThreads: selectionMenu.selection,
+          onEscapeKeyDown: selectionMenu.onEscapeKeyDown,
+        };
+
   return (
     <ThreadActionsContextMenu
       thread={thread}
-      onOpenInSplit={splitAvailable ? openInSplit : undefined}
+      inline={selectionMenu?.inline ?? inlineMenuActions}
+      requestRename={requestRenameFromMenu}
       onOpenChange={setIsContextActionsOpen}
-      onRename={rename.startEditingFromMenu}
-      onCloseAutoFocus={handleActionsMenuCloseAutoFocus}
+      onCloseAutoFocus={
+        selectionMenu?.onCloseAutoFocus ?? handleActionsMenuCloseAutoFocus
+      }
       disabled={isEditing}
       dragging={rowDragBindings?.isDragging ?? false}
+      {...bulkMenuProps}
     >
       {row}
     </ThreadActionsContextMenu>

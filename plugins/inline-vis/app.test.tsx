@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
+import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { fakeService } from "@get-bb/plugin/testing";
+import { loadPluginApp, renderSlot } from "@get-bb/plugin/testing/app";
+import { InlineVis } from "./contract";
 
 let app: Awaited<ReturnType<typeof loadPluginApp>>;
 
@@ -11,7 +13,10 @@ beforeEach(async () => {
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   window.localStorage.clear();
+  document.documentElement.classList.remove("dark");
 });
 
 const message = {
@@ -21,12 +26,116 @@ const message = {
   projectId: "proj_1",
 };
 
-describe("inline-vis messageDirective registration", () => {
-  it("registers the inline-vis directive", () => {
-    expect(app.messageDirectives).toHaveLength(1);
-    expect(app.messageDirectives[0]!.id).toBe("inline-vis");
+function directiveProps(attributes: Record<string, string>) {
+  const source = `::inline-vis{${Object.entries(attributes)
+    .map(([name, value]) => `${name}="${value}"`)
+    .join(" ")}}`;
+  return { attributes, source, message, openWorkspaceFile: null };
+}
+
+function htmlPreview(
+  file: string,
+  overrides: { content?: string; sha256?: string } = {},
+) {
+  return {
+    kind: "html" as const,
+    file,
+    source: "workspace" as const,
+    target: { kind: "workspace" as const, environmentId: "env_1", path: file },
+    url: `/api/v1/environments/env_1/files/${file
+      .split("/")
+      .map(encodeURIComponent)
+      .join("/")}`,
+    content: overrides.content ?? "<h1>Demo</h1>",
+    sha256: overrides.sha256 ?? `sha-${file}`,
+  };
+}
+
+async function findFrame(slot: {
+  container: HTMLElement;
+}): Promise<HTMLIFrameElement> {
+  return waitFor(() => {
+    const el = slot.container.querySelector("iframe");
+    if (!(el instanceof HTMLIFrameElement)) {
+      throw new Error("Expected the inline visualization iframe to render");
+    }
+    return el;
   });
-});
+}
+
+function frameBox(iframe: HTMLIFrameElement): HTMLElement {
+  const box = iframe.closest("[data-inline-vis-frame]");
+  if (!(box instanceof HTMLElement)) {
+    throw new Error("Expected the iframe to sit in an inline-vis frame");
+  }
+  return box;
+}
+
+function postMessageFrom(source: Window | null, data: unknown): void {
+  act(() => {
+    window.dispatchEvent(new MessageEvent("message", { data, source }));
+  });
+}
+
+function markdownPreview(file: string, content: string) {
+  return {
+    kind: "markdown" as const,
+    file,
+    source: "workspace" as const,
+    target: { kind: "workspace" as const, environmentId: "env_1", path: file },
+    rootPath: "/work/repo",
+    content,
+  };
+}
+
+function observeDocumentHeights() {
+  const observed = new Map<Element, () => void>();
+  let height = 0;
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      private readonly notify: () => void;
+      constructor(callback: ResizeObserverCallback) {
+        this.notify = () => callback([], this as unknown as ResizeObserver);
+      }
+      observe(element: Element) {
+        observed.set(element, this.notify);
+      }
+      disconnect() {
+        for (const [element, notify] of observed) {
+          if (notify === this.notify) observed.delete(element);
+        }
+      }
+    },
+  );
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    () => new DOMRect(0, 0, 700, height),
+  );
+  return {
+    report(next: number) {
+      height = next;
+      act(() => {
+        for (const notify of observed.values()) notify();
+      });
+    },
+  };
+}
+
+function documentBody(slot: { container: HTMLElement }): HTMLElement {
+  const body = slot.container.querySelector("[data-inline-vis-document]");
+  if (!(body instanceof HTMLElement)) {
+    throw new Error("Expected the Markdown document body to render");
+  }
+  return body;
+}
+
+function sizeChanged(height: number) {
+  return {
+    jsonrpc: "2.0",
+    method: "ui/notifications/size-changed",
+    params: { height },
+  };
+}
 
 describe("InlineVisDirective", () => {
   it.each(["not-found", "disconnected"] as const)(
@@ -39,30 +148,35 @@ describe("InlineVisDirective", () => {
         openWorkspaceFile: null,
       };
       const first = renderSlot(app.messageDirectives[0]!, props, {
-        rpc: {
-          preparePreview: () => ({
-            kind: "markdown",
-            file: "notes.md",
-            source: "workspace",
-            target: {
-              kind: "workspace",
-              environmentId: "env_1",
-              path: "notes.md",
-            },
-            rootPath: "/work/repo",
-            content: "Previously loaded notes",
+        services: [
+          fakeService(InlineVis, {
+            preparePreview: () => ({
+              kind: "markdown",
+              file: "notes.md",
+              source: "workspace",
+              target: {
+                kind: "workspace",
+                environmentId: "env_1",
+                path: "notes.md",
+              },
+              rootPath: "/work/repo",
+              content: "Previously loaded notes",
+            }),
           }),
-        },
+        ],
       });
       await first.findByText("Previously loaded notes");
       first.unmount();
       const options = {
-        rpc: {
-          preparePreview: () => {
-            if (failure === "disconnected") throw new Error("Connection lost");
-            return { kind: "not-found", file: "notes.md" };
-          },
-        },
+        services: [
+          fakeService(InlineVis, {
+            preparePreview: () => {
+              if (failure === "disconnected")
+                throw new Error("Connection lost");
+              return { kind: "not-found", file: "notes.md" };
+            },
+          }),
+        ],
       };
       const second = renderSlot(app.messageDirectives[0]!, props, options);
       if (failure === "not-found") {
@@ -91,7 +205,7 @@ describe("InlineVisDirective", () => {
         message,
         openWorkspaceFile: null,
       },
-      { rpc: {} },
+      { services: [fakeService(InlineVis)] },
     );
 
     await slot.findByRole("alert");
@@ -109,92 +223,74 @@ describe("InlineVisDirective", () => {
         openWorkspaceFile: null,
       },
       {
-        rpc: {
-          preparePreview: (input) => {
-            expect(input).toEqual({
-              threadId: "thr_1",
-              file: "demo.html",
-              source: "project",
-            });
-            throw new Error(
-              'Invalid option: expected "workspace"|"thread-storage"',
-            );
-          },
-        },
+        services: [fakeService(InlineVis)],
       },
     );
 
     const alert = await slot.findByRole("alert");
     expect(alert.textContent).toMatch(
-      /expected "workspace"\|"thread-storage"/i,
+      /expected one of "workspace"\|"thread-storage"/i,
     );
     expect(slot.container.querySelector("iframe")).toBeNull();
-    expect(slot.rpcCalls).toEqual([
-      {
-        method: "preparePreview",
-        input: {
-          threadId: "thr_1",
-          file: "demo.html",
-          source: "project",
-        },
-      },
-    ]);
+    expect(slot.rpcCalls).toEqual([]);
   });
 
-  it("uses the sidebar worktree route with an opaque-origin script sandbox", async () => {
+  it("renders an HTML page in a borderless opaque-origin frame built from its content", async () => {
     const slot = renderSlot(
       app.messageDirectives[0]!,
+      directiveProps({ file: "charts/demo file.html" }),
       {
-        attributes: { file: "charts/demo file.html" },
-        source: '::inline-vis{file="charts/demo file.html"}',
-        message,
-        openWorkspaceFile: null,
-      },
-      {
-        rpc: {
-          preparePreview: (input) => {
-            expect(input).toEqual({
-              threadId: "thr_1",
-              file: "charts/demo file.html",
-            });
-            return {
-              kind: "html",
-              file: "charts/demo file.html",
-              source: "workspace",
-              target: {
-                kind: "workspace",
-                environmentId: "env_1",
-                path: "charts/demo file.html",
-              },
-              url: "/api/v1/environments/env_1/files/charts/demo%20file.html",
-            };
-          },
-        },
+        experiments: ["inlineVisEmbedAssets"],
+        services: [
+          fakeService(InlineVis, {
+            preparePreview: (input) => {
+              expect(input).toEqual({
+                threadId: "thr_1",
+                file: "charts/demo file.html",
+                embedAssets: true,
+              });
+              return htmlPreview("charts/demo file.html", {
+                content: "<h1>Quarterly chart</h1>",
+              });
+            },
+          }),
+        ],
       },
     );
 
     await slot.findByRole("status", {
       name: "Loading visualization charts/demo file.html",
     });
+    const iframe = await findFrame(slot);
 
-    const iframe = await waitFor(() => {
-      const el = slot.container.querySelector("iframe");
-      expect(el).toBeTruthy();
-      return el as HTMLIFrameElement;
+    expect(iframe.getAttribute("sandbox")).toBe("allow-scripts allow-forms");
+    expect(iframe.getAttribute("src")).toBeNull();
+    expect(iframe.title).toBe("inline-vis: charts/demo file.html");
+    const srcDoc = iframe.getAttribute("srcdoc") ?? "";
+    expect(srcDoc).toContain("<h1>Quarterly chart</h1>");
+    expect(srcDoc).toContain('<style id="bb-theme">:root{color-scheme:light;');
+    expect(srcDoc).toContain(
+      `<base href="${window.location.origin}/api/v1/environments/env_1/files/charts/demo%20file.html">`,
+    );
+    expect(frameBox(iframe).style.height).toBe("224px");
+    expect(slot.queryByRole("status")).toBeNull();
+    expect(slot.queryByRole("button")).toBeNull();
+    expect(slot.queryByText("inline-vis")).toBeNull();
+
+    const open = slot.getByRole("link", {
+      name: "Open charts/demo file.html in sidebar",
     });
-
-    expect(iframe.getAttribute("sandbox")).toBe("allow-scripts");
-    expect(iframe.getAttribute("sandbox")).not.toContain("allow-same-origin");
-    expect(iframe.getAttribute("src")).toBe(
-      "/api/v1/environments/env_1/files/charts/demo%20file.html",
+    expect(frameBox(iframe).contains(open)).toBe(true);
+    expect(frameBox(iframe).classList.contains("group/inline-vis")).toBe(true);
+    expect(open.parentElement?.className).toContain("opacity-0");
+    expect(open.parentElement?.className).toContain(
+      "group-hover/inline-vis:opacity-100",
     );
-    expect(iframe.getAttribute("srcdoc")).toBeNull();
-    expect(iframe.style.height).toBe("224px");
-    fireEvent.click(
-      slot.getByRole("link", {
-        name: "Open charts/demo file.html in sidebar",
-      }),
+    expect(open.parentElement?.className).toContain("focus-within:opacity-100");
+    expect(open.parentElement?.className).toContain(
+      "pointer-coarse:opacity-100",
     );
+    fireEvent.click(open);
     expect(slot.navigateCalls).toEqual([
       {
         method: "experimental_openFilePreview",
@@ -205,15 +301,17 @@ describe("InlineVisDirective", () => {
             path: "charts/demo file.html",
           },
           location: null,
+          opener: "page",
         },
       },
     ]);
     expect(slot.rpcCalls).toEqual([
       {
-        method: "preparePreview",
+        method: "svc.inline-vis.preparePreview",
         input: {
           threadId: "thr_1",
           file: "charts/demo file.html",
+          embedAssets: true,
         },
       },
     ]);
@@ -222,50 +320,43 @@ describe("InlineVisDirective", () => {
   it("opens a thread-storage preview through its thread-storage target", async () => {
     const slot = renderSlot(
       app.messageDirectives[0]!,
+      directiveProps({
+        source: "thread-storage",
+        file: "reports/result file.html",
+      }),
       {
-        attributes: {
-          source: "thread-storage",
-          file: "reports/result file.html",
-        },
-        source:
-          '::inline-vis{source="thread-storage" file="reports/result file.html"}',
-        message,
-        openWorkspaceFile: null,
-      },
-      {
-        rpc: {
-          preparePreview: (input) => {
-            expect(input).toEqual({
-              threadId: "thr_1",
-              file: "reports/result file.html",
-              source: "thread-storage",
-            });
-            return {
-              kind: "html",
-              file: "reports/result file.html",
-              source: "thread-storage",
-              target: {
-                kind: "thread-storage",
+        services: [
+          fakeService(InlineVis, {
+            preparePreview: (input) => {
+              expect(input).toEqual({
                 threadId: "thr_1",
-                path: "reports/result file.html",
-              },
-              url: "/api/v1/threads/thr_1/thread-storage/files/reports/result%20file.html",
-            };
-          },
-        },
+                file: "reports/result file.html",
+                source: "thread-storage",
+                embedAssets: false,
+              });
+              return {
+                kind: "html",
+                file: "reports/result file.html",
+                source: "thread-storage",
+                target: {
+                  kind: "thread-storage",
+                  threadId: "thr_1",
+                  path: "reports/result file.html",
+                },
+                url: "/api/v1/threads/thr_1/thread-storage/files/reports/result%20file.html",
+                content: "<p>report</p>",
+                sha256: "sha-thread-storage-report",
+              };
+            },
+          }),
+        ],
       },
     );
 
-    const iframe = await waitFor(() => {
-      const el = slot.container.querySelector("iframe");
-      expect(el).toBeTruthy();
-      return el as HTMLIFrameElement;
-    });
-
-    expect(iframe.getAttribute("src")).toBe(
-      "/api/v1/threads/thr_1/thread-storage/files/reports/result%20file.html",
+    const iframe = await findFrame(slot);
+    expect(iframe.getAttribute("srcdoc")).toContain(
+      `<base href="${window.location.origin}/api/v1/threads/thr_1/thread-storage/files/reports/result%20file.html">`,
     );
-    expect(iframe.getAttribute("sandbox")).toBe("allow-scripts");
     fireEvent.click(
       slot.getByRole("link", {
         name: "Open reports/result file.html in sidebar",
@@ -281,6 +372,7 @@ describe("InlineVisDirective", () => {
             path: "reports/result file.html",
           },
           location: null,
+          opener: "page",
         },
       },
     ]);
@@ -289,26 +381,13 @@ describe("InlineVisDirective", () => {
   it("leaves modified clicks on the open action to the browser so they open the page itself", async () => {
     const slot = renderSlot(
       app.messageDirectives[0]!,
+      directiveProps({ file: "demo.html" }),
       {
-        attributes: { file: "demo.html" },
-        source: '::inline-vis{file="demo.html"}',
-        message,
-        openWorkspaceFile: null,
-      },
-      {
-        rpc: {
-          preparePreview: () => ({
-            kind: "html",
-            file: "demo.html",
-            source: "workspace",
-            target: {
-              kind: "workspace",
-              environmentId: "env_1",
-              path: "demo.html",
-            },
-            url: "/api/v1/environments/env_1/files/demo.html",
+        services: [
+          fakeService(InlineVis, {
+            preparePreview: () => htmlPreview("demo.html"),
           }),
-        },
+        ],
       },
     );
 
@@ -318,9 +397,11 @@ describe("InlineVisDirective", () => {
     expect(open.getAttribute("href")).toBe(
       "/api/v1/environments/env_1/files/demo.html",
     );
+    expect(open.getAttribute("target")).toBe("_blank");
     expect(fireEvent.click(open, { metaKey: true })).toBe(true);
     expect(fireEvent.click(open, { ctrlKey: true })).toBe(true);
     expect(fireEvent.click(open, { shiftKey: true })).toBe(true);
+    expect(fireEvent.click(open, { button: 1 })).toBe(true);
     expect(slot.navigateCalls).toEqual([]);
 
     expect(fireEvent.click(open)).toBe(false);
@@ -334,311 +415,363 @@ describe("InlineVisDirective", () => {
             path: "demo.html",
           },
           location: null,
+          opener: "page",
         },
       },
     ]);
   });
 
-  it("persists the collapsed preference for subsequent previews", async () => {
+  it("fits the frame to the height its own page reports, remembers it, and honours a height cap", async () => {
     const options = {
-      rpc: {
-        preparePreview: () => ({
-          kind: "html" as const,
-          file: "demo.html",
-          source: "workspace" as const,
-          target: {
-            kind: "workspace" as const,
-            environmentId: "env_1",
-            path: "demo.html",
-          },
-          url: "/api/v1/environments/env_1/files/demo.html",
+      services: [
+        fakeService(InlineVis, {
+          preparePreview: () => htmlPreview("fit.html", { sha256: "sha-fit" }),
         }),
+      ],
+    };
+    const first = renderSlot(
+      app.messageDirectives[0]!,
+      directiveProps({ file: "fit.html" }),
+      options,
+    );
+    const iframe = await findFrame(first);
+    expect(frameBox(iframe).style.height).toBe("224px");
+
+    postMessageFrom(window, sizeChanged(640));
+    expect(frameBox(iframe).style.height).toBe("224px");
+
+    postMessageFrom(iframe.contentWindow, sizeChanged(640));
+    expect(frameBox(iframe).style.height).toBe("640px");
+
+    postMessageFrom(iframe.contentWindow, sizeChanged(12));
+    expect(frameBox(iframe).style.height).toBe("80px");
+
+    postMessageFrom(iframe.contentWindow, sizeChanged(640));
+    first.unmount();
+
+    const second = renderSlot(
+      app.messageDirectives[0]!,
+      directiveProps({ file: "fit.html" }),
+      options,
+    );
+    expect(frameBox(await findFrame(second)).style.height).toBe("640px");
+    second.unmount();
+
+    const capped = renderSlot(
+      app.messageDirectives[0]!,
+      directiveProps({ file: "fit.html", height: "300" }),
+      options,
+    );
+    const cappedFrame = await findFrame(capped);
+    expect(frameBox(cappedFrame).style.height).toBe("300px");
+    postMessageFrom(cappedFrame.contentWindow, sizeChanged(120));
+    expect(frameBox(cappedFrame).style.height).toBe("120px");
+  });
+
+  it("opens a link the page requests only while the frame has focus", async () => {
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    const slot = renderSlot(
+      app.messageDirectives[0]!,
+      directiveProps({ file: "links.html" }),
+      {
+        services: [
+          fakeService(InlineVis, {
+            preparePreview: () => htmlPreview("links.html"),
+          }),
+        ],
       },
+    );
+    const iframe = await findFrame(slot);
+    const request = {
+      jsonrpc: "2.0",
+      id: "bb-link-1",
+      method: "ui/open-link",
+      params: { url: "https://example.com/docs" },
     };
-    const props = {
-      attributes: { file: "demo.html" },
-      source: '::inline-vis{file="demo.html"}',
-      message,
-      openWorkspaceFile: null,
+
+    postMessageFrom(iframe.contentWindow, request);
+    expect(open).not.toHaveBeenCalled();
+
+    iframe.focus();
+    expect(document.activeElement).toBe(iframe);
+    postMessageFrom(window, request);
+    postMessageFrom(iframe.contentWindow, {
+      ...request,
+      params: { url: "javascript:alert(1)" },
+    });
+    expect(open).not.toHaveBeenCalled();
+
+    postMessageFrom(iframe.contentWindow, request);
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledWith(
+      "https://example.com/docs",
+      "_blank",
+      "noopener,noreferrer",
+    );
+  });
+
+  it("clamps a tall Markdown document to a preview, expands it in place, and keeps the choice across a remount", async () => {
+    const heights = observeDocumentHeights();
+    const options = {
+      services: [
+        fakeService(InlineVis, {
+          preparePreview: () => markdownPreview("plan.md", "# Plan"),
+        }),
+      ],
     };
+    const props = directiveProps({ file: "plan.md" });
     const first = renderSlot(app.messageDirectives[0]!, props, options);
+    await first.findByTestId("bb-markdown");
+    heights.report(900);
 
-    await waitFor(() => {
-      expect(first.container.querySelector("iframe")).toBeTruthy();
-    });
-    const collapse = first.getByRole("button", {
-      name: "Collapse visualization demo.html",
-    });
-    const header = collapse.parentElement!;
-    expect(header.classList.contains("border-b")).toBe(true);
-    fireEvent.click(collapse);
+    expect(documentBody(first).style.maxHeight).toBe("256px");
+    const more = first.getByRole("button", { name: "Show more" });
+    expect(more.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(more);
 
-    expect(first.container.querySelector("iframe")).toBeNull();
-    expect(header.classList.contains("border-b")).toBe(false);
-    expect(window.localStorage.getItem("bb.inline-vis.collapsed")).toBe("true");
+    expect(documentBody(first).style.maxHeight).toBe("");
+    expect(
+      first
+        .getByRole("button", { name: "Show less" })
+        .getAttribute("aria-expanded"),
+    ).toBe("true");
+    expect(first.getByTestId("bb-markdown")).toBeTruthy();
     first.unmount();
 
     const second = renderSlot(app.messageDirectives[0]!, props, options);
-    const expand = await second.findByRole("button", {
-      name: "Expand visualization demo.html",
-    });
-    expect(second.container.querySelector("iframe")).toBeNull();
+    await second.findByTestId("bb-markdown");
+    heights.report(900);
+    expect(documentBody(second).style.maxHeight).toBe("");
 
-    fireEvent.click(expand);
+    fireEvent.click(second.getByRole("button", { name: "Show less" }));
+    expect(documentBody(second).style.maxHeight).toBe("256px");
+    second.unmount();
 
-    await waitFor(() => {
-      expect(second.container.querySelector("iframe")).toBeTruthy();
-    });
-    expect(window.localStorage.getItem("bb.inline-vis.collapsed")).toBe(
-      "false",
-    );
+    const third = renderSlot(app.messageDirectives[0]!, props, options);
+    await third.findByTestId("bb-markdown");
+    heights.report(900);
+    expect(documentBody(third).style.maxHeight).toBe("256px");
   });
 
-  it("reserves the preview height while loading so the timeline does not jump", async () => {
-    type HtmlPreview = {
-      kind: "html";
-      file: string;
-      source: "workspace" | "thread-storage";
-      target: { kind: "workspace"; environmentId: string; path: string };
-      url: string;
-    };
-    let resolvePreview = (_result: HtmlPreview) => {};
-    const pendingPreview = new Promise<HtmlPreview>((resolve) => {
-      resolvePreview = resolve;
-    });
+  it("shows a Markdown document whole, with no expand control, when it barely exceeds the preview", async () => {
+    const heights = observeDocumentHeights();
     const slot = renderSlot(
       app.messageDirectives[0]!,
+      directiveProps({ file: "short.md" }),
       {
-        attributes: { file: "demo.html", height: "480" },
-        source: '::inline-vis{file="demo.html" height="480"}',
-        message,
-        openWorkspaceFile: null,
-      },
-      {
-        rpc: {
-          preparePreview: () => pendingPreview,
-        },
-      },
-    );
-
-    const loading = await waitFor(() => {
-      const el = slot.container.querySelector('[aria-busy="true"]');
-      if (!(el instanceof HTMLElement)) {
-        throw new Error("Expected the inline visualization loader to render");
-      }
-      return el;
-    });
-    expect(loading.style.height).toBe("480px");
-    expect(
-      slot.getByRole("status", { name: "Loading visualization demo.html" }),
-    ).toBe(loading);
-
-    resolvePreview({
-      kind: "html",
-      file: "demo.html",
-      source: "workspace",
-      target: {
-        kind: "workspace",
-        environmentId: "env_1",
-        path: "demo.html",
-      },
-      url: "/api/v1/environments/env_1/files/demo.html",
-    });
-
-    const iframe = await waitFor(() => {
-      const el = slot.container.querySelector("iframe");
-      if (!(el instanceof HTMLIFrameElement)) {
-        throw new Error("Expected the inline visualization iframe to render");
-      }
-      return el;
-    });
-    expect(iframe.style.height).toBe("480px");
-    expect(slot.queryByRole("status")).toBeNull();
-  });
-
-  it("renders a Markdown document with the host renderer and no iframe", async () => {
-    const slot = renderSlot(
-      app.messageDirectives[0]!,
-      {
-        attributes: { file: "reports/notes.md" },
-        source: '::inline-vis{file="reports/notes.md"}',
-        message,
-        openWorkspaceFile: null,
-      },
-      {
-        rpc: {
-          preparePreview: (input) => {
-            expect(input).toEqual({
-              threadId: "thr_1",
-              file: "reports/notes.md",
-            });
-            return {
-              kind: "markdown",
-              file: "reports/notes.md",
-              source: "workspace",
-              target: {
-                kind: "workspace",
-                environmentId: "env_1",
-                path: "reports/notes.md",
-              },
-              rootPath: "/work/repo",
-              content: "# Notes\n\nReady for review.",
-            };
-          },
-        },
-      },
-    );
-
-    const markdown = await slot.findByTestId("bb-markdown");
-    expect(markdown.textContent).toBe("# Notes\n\nReady for review.");
-    expect(slot.container.querySelector("iframe")).toBeNull();
-    expect(markdown.parentElement?.style.height).toBe("224px");
-    expect(markdown.parentElement?.className).toContain("overflow-auto");
-
-    fireEvent.click(
-      slot.getByRole("button", {
-        name: "Open reports/notes.md in sidebar",
-      }),
-    );
-    expect(slot.navigateCalls).toEqual([
-      {
-        method: "experimental_openFilePreview",
-        options: {
-          target: {
-            kind: "workspace",
-            environmentId: "env_1",
-            path: "reports/notes.md",
-          },
-          location: null,
-        },
-      },
-    ]);
-  });
-
-  it("opens thread-storage Markdown through its thread-storage target", async () => {
-    const slot = renderSlot(
-      app.messageDirectives[0]!,
-      {
-        attributes: { source: "thread-storage", file: "reports/notes.md" },
-        source: '::inline-vis{source="thread-storage" file="reports/notes.md"}',
-        message,
-        openWorkspaceFile: null,
-      },
-      {
-        rpc: {
-          preparePreview: () => ({
-            kind: "markdown",
-            file: "reports/notes.md",
-            source: "thread-storage",
-            target: {
-              kind: "thread-storage",
-              threadId: "thr_1",
-              path: "reports/notes.md",
-            },
-            rootPath: "/storage/thr_1",
-            content: "# Notes",
+        services: [
+          fakeService(InlineVis, {
+            preparePreview: () => markdownPreview("short.md", "# Short"),
           }),
+        ],
+      },
+    );
+    await slot.findByTestId("bb-markdown");
+    expect(documentBody(slot).style.maxHeight).toBe("256px");
+
+    heights.report(300);
+
+    expect(documentBody(slot).style.maxHeight).toBe("");
+    expect(slot.queryByRole("button", { name: "Show more" })).toBeNull();
+
+    heights.report(321);
+    expect(documentBody(slot).style.maxHeight).toBe("256px");
+    expect(slot.getByRole("button", { name: "Show more" })).toBeTruthy();
+  });
+
+  it.each([
+    ["demo.html", "100vh"],
+    ["demo.html", "79"],
+    ["demo.html", "2001"],
+    ["notes.md", "79"],
+  ])(
+    "rejects the height of %s set to %s without calling rpc",
+    async (file, height) => {
+      const slot = renderSlot(
+        app.messageDirectives[0]!,
+        directiveProps({ file, height }),
+        { services: [fakeService(InlineVis)] },
+      );
+
+      expect((await slot.findByRole("alert")).textContent).toMatch(
+        /whole number from 80 to 2000 pixels/i,
+      );
+      expect(slot.container.querySelector("iframe")).toBeNull();
+      expect(slot.rpcCalls).toEqual([]);
+    },
+  );
+});
+
+describe("InlineVisFence", () => {
+  const Original = () => <pre data-testid="original">fence source</pre>;
+
+  function fenceProps(
+    overrides: Partial<{
+      code: string;
+      status: "streaming" | "closed" | "unclosed";
+      messageId: string;
+      index: number;
+    }> = {},
+  ) {
+    return {
+      code: overrides.code ?? "<p>Fenced chart</p>",
+      language: "inline-vis",
+      status: overrides.status ?? "closed",
+      index: overrides.index ?? 0,
+      message: { ...message, id: overrides.messageId ?? "msg_fence" },
+      Original,
+    };
+  }
+
+  it.each([
+    ["an unclosed fence", { status: "unclosed" as const }],
+    ["a closed fence with no page", { code: " \n " }],
+  ])("falls back to bb's code block for %s", (_label, overrides) => {
+    const slot = renderSlot(app.codeFenceRenderers[0]!, fenceProps(overrides));
+
+    expect(slot.getByTestId("original")).toBeTruthy();
+    expect(slot.container.querySelector("iframe")).toBeNull();
+    expect(slot.queryByRole("status")).toBeNull();
+  });
+
+  it("resizes to the height its own page reports and remembers it per message fence", async () => {
+    const props = fenceProps({ messageId: "msg_fence_resize", index: 1 });
+    const first = renderSlot(app.codeFenceRenderers[0]!, props);
+    const iframe = await findFrame(first);
+    expect(frameBox(iframe).style.height).toBe("224px");
+
+    postMessageFrom(window, sizeChanged(512));
+    expect(frameBox(iframe).style.height).toBe("224px");
+
+    postMessageFrom(iframe.contentWindow, sizeChanged(512));
+    expect(frameBox(iframe).style.height).toBe("512px");
+    first.unmount();
+
+    const again = renderSlot(app.codeFenceRenderers[0]!, props);
+    expect(frameBox(await findFrame(again)).style.height).toBe("512px");
+    again.unmount();
+
+    const sibling = renderSlot(
+      app.codeFenceRenderers[0]!,
+      fenceProps({ messageId: "msg_fence_resize", index: 2 }),
+    );
+    expect(frameBox(await findFrame(sibling)).style.height).toBe("224px");
+  });
+
+  it("starts a reopened page's frame at the height it last reported", async () => {
+    const props = fenceProps({ messageId: "msg_fence_reload", index: 0 });
+    const first = renderSlot(app.codeFenceRenderers[0]!, props);
+    postMessageFrom((await findFrame(first)).contentWindow, sizeChanged(456));
+    first.unmount();
+
+    vi.resetModules();
+    const reloaded = await loadPluginApp(() => import("./app"));
+    const reopened = renderSlot(reloaded.codeFenceRenderers[0]!, props);
+    expect(frameBox(await findFrame(reopened)).style.height).toBe("456px");
+  });
+});
+
+describe("expanded page opener", () => {
+  it("draws BB's preview of the file with the themed page as its body", async () => {
+    document.documentElement.classList.add("dark");
+    const url = `${window.location.origin}/api/v1/threads/thr_1/thread-storage/files/reports/result%20file.html`;
+    const inlineRequests: unknown[] = [];
+    const slot = renderSlot(
+      app.fileOpeners[0]!,
+      {
+        path: "reports/result file.html",
+        source: {
+          kind: "thread-storage",
+          threadId: "thr_1",
+          environmentId: null,
+          projectId: null,
         },
+        Original: () => <div>Built-in preview</div>,
+      },
+      {
+        filePreview: (target) =>
+          target.kind === "thread-storage" &&
+          target.threadId === "thr_1" &&
+          target.path === "reports/result file.html"
+            ? { content: '<h1>Report</h1><img src="chart.png">', url }
+            : null,
+        experiments: ["inlineVisEmbedAssets"],
+        services: [
+          fakeService(InlineVis, {
+            inlineAssets: (input) => {
+              inlineRequests.push(input);
+              return {
+                content:
+                  '<h1>Report</h1><img src="data:image/png;base64,AA==">',
+              };
+            },
+          }),
+        ],
       },
     );
 
-    const markdown = await slot.findByTestId("bb-markdown");
-    expect(markdown.textContent).toBe("# Notes");
-    expect(slot.container.querySelector("iframe")).toBeNull();
-    fireEvent.click(
-      slot.getByRole("button", {
-        name: "Open reports/notes.md in sidebar",
-      }),
-    );
-    expect(slot.navigateCalls).toEqual([
+    const srcDoc = (await findFrame(slot)).getAttribute("srcdoc") ?? "";
+    expect(inlineRequests).toEqual([
       {
-        method: "experimental_openFilePreview",
-        options: {
-          target: {
-            kind: "thread-storage",
-            threadId: "thr_1",
-            path: "reports/notes.md",
-          },
-          location: null,
+        target: {
+          kind: "thread-storage",
+          threadId: "thr_1",
+          path: "reports/result file.html",
         },
+        content: '<h1>Report</h1><img src="chart.png">',
       },
     ]);
+    expect(srcDoc).toContain('<img src="data:image/png;base64,AA==">');
+    expect(slot.getByTestId("bb-file-preview").getAttribute("data-path")).toBe(
+      "reports/result file.html",
+    );
+    expect(srcDoc).toContain('<style id="bb-theme">:root{color-scheme:dark;');
+    expect(srcDoc).toContain(`<base href="${url}">`);
+    expect(srcDoc).toContain("<h1>Report</h1>");
+    expect(slot.queryByText("Built-in preview")).toBeNull();
   });
 
-  it("reserves the Markdown preview height while loading", async () => {
-    type MarkdownPreview = {
-      kind: "markdown";
-      file: string;
-      source: "workspace";
-      target: { kind: "workspace"; environmentId: string; path: string };
-      rootPath: string;
-      content: string;
-    };
-    let resolvePreview = (_result: MarkdownPreview) => {};
-    const pendingPreview = new Promise<MarkdownPreview>((resolve) => {
-      resolvePreview = resolve;
-    });
+  it("draws the file's own content without embedding while the experiment is off", async () => {
+    const url = `${window.location.origin}/api/v1/threads/thr_1/thread-storage/files/reports/result.html`;
     const slot = renderSlot(
-      app.messageDirectives[0]!,
+      app.fileOpeners[0]!,
       {
-        attributes: { file: "notes.md", height: "480" },
-        source: '::inline-vis{file="notes.md" height="480"}',
-        message,
-        openWorkspaceFile: null,
-      },
-      {
-        rpc: {
-          preparePreview: () => pendingPreview,
+        path: "reports/result.html",
+        source: {
+          kind: "thread-storage",
+          threadId: "thr_1",
+          environmentId: null,
+          projectId: null,
         },
+        Original: () => <div>Built-in preview</div>,
+      },
+      {
+        filePreview: () => ({
+          content: '<h1>Report</h1><img src="chart.png">',
+          url,
+        }),
       },
     );
 
-    const loading = await waitFor(() => {
-      const el = slot.container.querySelector('[aria-busy="true"]');
-      if (!(el instanceof HTMLElement)) {
-        throw new Error("Expected the inline visualization loader to render");
-      }
-      return el;
-    });
-    expect(loading.style.height).toBe("480px");
-    const loadingCard = loading.parentElement!;
-
-    resolvePreview({
-      kind: "markdown",
-      file: "notes.md",
-      source: "workspace",
-      target: {
-        kind: "workspace",
-        environmentId: "env_1",
-        path: "notes.md",
-      },
-      rootPath: "/work/repo",
-      content: "# Notes",
-    });
-
-    const markdown = await slot.findByTestId("bb-markdown");
-    const markdownBody = markdown.parentElement!;
-    expect(markdownBody.style.height).toBe("480px");
-    expect(slot.queryByRole("status")).toBeNull();
-    expect(markdownBody.parentElement!.className).toBe(loadingCard.className);
+    const srcDoc = (await findFrame(slot)).getAttribute("srcdoc") ?? "";
+    expect(srcDoc).toContain('<img src="chart.png">');
+    expect(srcDoc).toContain(`<base href="${url}">`);
+    expect(slot.rpcCalls).toEqual([]);
   });
 
-  it("rejects an invalid height without calling rpc", async () => {
-    const slot = renderSlot(
-      app.messageDirectives[0]!,
-      {
-        attributes: { file: "demo.html", height: "100vh" },
-        source: '::inline-vis{file="demo.html" height="100vh"}',
-        message,
-        openWorkspaceFile: null,
+  it("leaves files it cannot address to BB's preview", () => {
+    const slot = renderSlot(app.fileOpeners[0]!, {
+      path: "/tmp/report.html",
+      source: {
+        kind: "host",
+        threadId: "thr_1",
+        environmentId: "env_1",
+        projectId: null,
       },
-      { rpc: {} },
-    );
+      Original: () => <div>Built-in preview</div>,
+    });
 
-    expect((await slot.findByRole("alert")).textContent).toMatch(
-      /whole number from 120 to 1200 pixels/i,
-    );
-    expect(slot.container.querySelector("iframe")).toBeNull();
-    expect(slot.rpcCalls).toEqual([]);
+    expect(slot.getByText("Built-in preview")).toBeTruthy();
+    expect(slot.queryByTestId("bb-file-preview")).toBeNull();
   });
 });

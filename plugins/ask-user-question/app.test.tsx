@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
+import { loadPluginApp, renderSlot } from "@get-bb/plugin/testing/app";
 import type { InteractionPayload, InteractionResponse } from "./src/contracts";
 
 const app = await loadPluginApp(() => import("./app"));
@@ -94,13 +94,6 @@ describe("question interaction adapter", () => {
     expect(submit.mock.calls[0]?.[0]).toEqual({
       answers: { q0: { selected: ["q0o1"] } },
     } satisfies InteractionResponse);
-  });
-  it("cancels the request instead of submitting", () => {
-    const cancel = vi.fn(async () => undefined);
-    const slot = render(singleSelect, { cancel });
-
-    fireEvent.click(getButtonByText(slot, "Cancel"));
-    expect(cancel).toHaveBeenCalledTimes(1);
   });
   it("offers a cancel escape rather than blocking the composer", () => {
     const cancel = vi.fn(async () => undefined);

@@ -1,0 +1,17 @@
+{
+  "provider": "acp-opencode",
+  "cell": "settings-steer",
+  "threadId": "thr_1dcec7e3a3",
+  "scope": "thread",
+  "cliVersion": "opencode 2.0.22",
+  "recordedAt": "2026-12-09",
+  "description": "Long turns, each steered with one changed setting: model, env var, permission mode, reasoning level.",
+  "note": "",
+  "bridgeRuns": 1,
+  "lines": {
+    "runtime→bridge": 11,
+    "bridge→runtime": 120,
+    "provider→bridge": 100,
+    "bridge→provider": 23
+  }
+}

@@ -2,10 +2,10 @@ import { getExperiments, type DbConnection } from "@bb/db";
 import { startPerformanceDiagnostics } from "@bb/process-utils";
 import type { ServerLogger } from "../../types.js";
 import type { NotificationHub } from "../../ws/hub.js";
-import { runEventLoopWorkSync } from "./event-loop-work.js";
 
 export async function startGatedPerformanceDiagnostics(options: {
   allowed: boolean;
+  codeOwners: () => readonly { location: string; owner: string }[];
   dataDir: string;
   db: DbConnection;
   hub: NotificationHub;
@@ -25,9 +25,9 @@ export async function startGatedPerformanceDiagnostics(options: {
       .then(async () => {
         if (enabled && recorder === null) {
           recorder = await startPerformanceDiagnostics({
+            codeOwners: options.codeOwners,
             dataDir: options.dataDir,
             logger: options.logger,
-            runSynchronousWork: runEventLoopWorkSync,
           });
         }
         if (!enabled && recorder !== null) {

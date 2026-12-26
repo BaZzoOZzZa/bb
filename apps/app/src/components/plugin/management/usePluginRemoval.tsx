@@ -3,7 +3,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   ConfirmDeleteDialog,
   ConfirmDeleteDialogContent,
-} from "@/components/dialogs/ConfirmDeleteDialog";
+} from "@bb/shared-ui/confirm-delete-dialog";
 import {
   pluginIsLocalSource,
   pluginRemovalDescription,
@@ -15,10 +15,8 @@ import {
   invalidatePluginCatalogSearch,
   invalidatePluginList,
 } from "@/hooks/cache-owners/plugin-cache-owner";
-import {
-  removePlugin,
-  type PluginListItem,
-} from "@/hooks/queries/plugin-settings-queries";
+import { type PluginListItem } from "@/hooks/queries/plugin-settings-queries";
+import { removePlugin } from "@/hooks/queries/plugin-management-queries";
 
 export function usePluginRemoval() {
   const queryClient = useQueryClient();

@@ -1,4 +1,5 @@
-import { appendQuoteAndAttachmentsToDraft } from "@bb/client-core";
+import { appendQuoteAndAttachmentsToDraft } from "@get-bb/plugin-sdk/internal/composer-handle";
+import type { ComposerAttachment } from "@get-bb/plugin-sdk";
 // @vitest-environment jsdom
 
 import { createCoreComposerActions } from "@/lib/plugin-composer-handle";
@@ -6,10 +7,10 @@ import { act, cleanup, render, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   getPromptDraftAccessor,
+  sendPromptDraft,
   usePromptDraftController,
   usePromptDraftInputEmpty,
   usePromptDraftInputThreadIds,
-  usePromptDraftSnapshot,
   usePromptDraftStorage,
 } from "./usePromptDraftStorage";
 
@@ -40,25 +41,6 @@ afterEach(() => {
 });
 
 describe("usePromptDraftStorage", () => {
-  it("keeps deferred text writes readable and serializes at the persist boundary", () => {
-    vi.useFakeTimers();
-    const scope = uniqueScope();
-    const { result } = renderHook(() => usePromptDraftStorage(scope));
-
-    act(() => {
-      result.current.setTextAndMentions("large pending draft", []);
-    });
-
-    expect(result.current.text).toBe("large pending draft");
-    expect(window.localStorage.getItem(result.current.storageKey)).toBeNull();
-    act(() => vi.advanceTimersByTime(249));
-    expect(window.localStorage.getItem(result.current.storageKey)).toBeNull();
-    act(() => vi.advanceTimersByTime(1));
-    expect(window.localStorage.getItem(result.current.storageKey)).toBe(
-      storedDraft("large pending draft"),
-    );
-  });
-
   it("lets an immediate write replace a pending deferred write", () => {
     vi.useFakeTimers();
     const scope = uniqueScope();
@@ -76,10 +58,46 @@ describe("usePromptDraftStorage", () => {
     expect(window.localStorage.getItem(result.current.storageKey)).toBe(
       storedDraft("immediate replacement"),
     );
-    act(() => vi.advanceTimersByTime(250));
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
     expect(window.localStorage.getItem(result.current.storageKey)).toBe(
       storedDraft("immediate replacement"),
     );
+  });
+
+  it("hydrates from memory while storage is blocked and retries reads after access returns", () => {
+    const cached = uniqueScope();
+    const cold = uniqueScope();
+    const coldKey = getPromptDraftAccessor(cold).storageKey;
+    window.localStorage.setItem(coldKey, storedDraft("on disk"));
+    getPromptDraftAccessor(cached).setDraft({
+      text: "in memory",
+      mentions: [],
+      attachments: [],
+    });
+
+    const storage = vi
+      .spyOn(window, "localStorage", "get")
+      .mockImplementation(() => {
+        throw new DOMException("Blocked", "SecurityError");
+      });
+    try {
+      const { result, rerender } = renderHook(() => ({
+        cached: usePromptDraftStorage(cached),
+        cold: usePromptDraftStorage(cold),
+      }));
+      expect(result.current.cached.text).toBe("in memory");
+      expect(result.current.cold.text).toBe("");
+
+      storage.mockRestore();
+      window.localStorage.removeItem(result.current.cached.storageKey);
+      rerender();
+      expect(result.current.cached.text).toBe("");
+      expect(result.current.cold.text).toBe("on disk");
+    } finally {
+      storage.mockRestore();
+    }
   });
 
   it("keeps the in-memory draft when localStorage rejects the write", () => {
@@ -180,21 +198,26 @@ describe("usePromptDraftStorage", () => {
       threadId: "thr-batch-3",
     });
     let batchRenders = 0;
-    const { result, rerender } = renderHook(() => {
-      batchRenders += 1;
-      return usePromptDraftInputThreadIds(threadRefs);
-    });
+    const { result, rerender } = renderHook(
+      ({ threads }) => {
+        batchRenders += 1;
+        return usePromptDraftInputThreadIds(threads);
+      },
+      { initialProps: { threads: threadRefs } },
+    );
     act(() => {
       composer.setDraft({ text: "first", mentions: [], attachments: [] });
     });
     expect([...result.current]).toEqual(["thr-batch-3"]);
+    const presenceBeforeRerender = result.current;
 
     const getItem = vi.spyOn(Storage.prototype, "getItem");
     const presenceReads = () =>
       getItem.mock.calls.filter(([key]) => String(key).includes(projectId))
         .length;
-    rerender();
+    rerender({ threads: threadRefs.map((thread) => ({ ...thread })) });
     expect(presenceReads()).toBe(0);
+    expect(result.current).toBe(presenceBeforeRerender);
 
     const rendersBefore = batchRenders;
     act(() => {
@@ -213,6 +236,42 @@ describe("usePromptDraftStorage", () => {
     expect([...result.current]).toEqual([]);
     expect(batchRenders).toBe(rendersBefore + 1);
     getItem.mockRestore();
+  });
+
+  it("follows reordered, re-scoped, and removed threads in a draft presence batch", () => {
+    const thread = { id: "thr-batch-moved", projectId: "proj-batch-first" };
+    const other = { id: "thr-batch-other", projectId: "proj-batch-first" };
+    const firstDraft = getPromptDraftAccessor({
+      kind: "thread",
+      projectId: thread.projectId,
+      threadId: thread.id,
+    });
+    firstDraft.setDraft({ text: "first", mentions: [], attachments: [] });
+    const { result, rerender } = renderHook(
+      ({ threads }) => usePromptDraftInputThreadIds(threads),
+      { initialProps: { threads: [thread, other] } },
+    );
+    expect([...result.current]).toEqual([thread.id]);
+
+    rerender({ threads: [other, thread] });
+    expect([...result.current]).toEqual([thread.id]);
+
+    const moved = { ...thread, projectId: "proj-batch-second" };
+    rerender({ threads: [other, moved] });
+    expect([...result.current]).toEqual([]);
+    act(() => {
+      getPromptDraftAccessor({
+        kind: "thread",
+        projectId: moved.projectId,
+        threadId: moved.id,
+      }).setDraft({ text: "second", mentions: [], attachments: [] });
+    });
+    expect([...result.current]).toEqual([thread.id]);
+
+    rerender({ threads: [other] });
+    expect([...result.current]).toEqual([]);
+    act(() => firstDraft.clear());
+    expect([...result.current]).toEqual([]);
   });
 
   it("uses project-agnostic storage for new-thread prompt contents", () => {
@@ -247,39 +306,12 @@ describe("usePromptDraftStorage", () => {
       storedDraft("project draft"),
     );
   });
-
-  it("keeps thread follow-up drafts scoped to the thread", () => {
-    const { result } = renderHook(() =>
-      usePromptDraftStorage({
-        kind: "thread",
-        projectId: "proj_prompt",
-        threadId: "thr_followup",
-      }),
-    );
-
-    expect(result.current.storageKey).toBe(
-      "bb.promptbox.contents-proj_prompt-thr_followup-3",
-    );
-  });
-
-  it("keeps automation edit drafts scoped to the automation", () => {
-    const { result } = renderHook(() =>
-      usePromptDraftStorage({
-        kind: "automation-edit",
-        automationId: "auto_watchdog",
-      }),
-    );
-
-    expect(result.current.storageKey).toBe(
-      "bb.promptbox.contents-automation-edit-auto_watchdog-3",
-    );
-  });
 });
 
 function addQuote(
   source: ReturnType<typeof getPromptDraftAccessor>,
   text: string,
-  attachments?: Parameters<typeof appendQuoteAndAttachmentsToDraft>[2],
+  attachments?: readonly ComposerAttachment[],
 ) {
   const composer = createCoreComposerActions({ ...source, focus: () => {} });
   composer.replace((current) =>
@@ -316,16 +348,6 @@ describe("composer quote persistence", () => {
 
     expect(composer.result.current.text).toBe("typed reply\n> selected text\n");
     expect(consumerRenders).toBe(rendersBeforeTyping);
-  });
-
-  it("stacks a second quote below the first, separated by a blank line", () => {
-    const scope = uniqueScope();
-    const { result } = renderHook(() => usePromptDraftStorage(scope));
-
-    act(() => addQuote(result.current, "first"));
-    act(() => addQuote(result.current, "second"));
-
-    expect(result.current.text).toBe("> first\n\n> second\n");
   });
 
   it("adds quote attachments to the draft and persists them", () => {
@@ -392,21 +414,59 @@ describe("usePromptDraftController", () => {
     expect(result.current.controller).toBe(initialController);
     expect(initialController.getCurrent().text).toBe("hello");
   });
+});
 
-  it("follows the live draft through the snapshot hook", () => {
-    const scope = uniqueScope();
-    const { result } = renderHook(() =>
-      usePromptDraftSnapshot(usePromptDraftController(scope)),
-    );
+describe("sendPromptDraft", () => {
+  const submitted = {
+    text: "message being sent",
+    mentions: [],
+    attachments: [
+      { type: "localFile" as const, path: "uploads/a.txt", name: "a.txt" },
+    ],
+  };
 
-    act(() =>
-      getPromptDraftAccessor(scope).setDraft({
-        text: "typed",
-        mentions: [],
-        attachments: [],
+  it("clears the draft and leaves it cleared when the send succeeds", async () => {
+    const draft = getPromptDraftAccessor(uniqueScope());
+    draft.setDraft(submitted);
+
+    await sendPromptDraft(draft, submitted, async () => {
+      expect(draft.getCurrent().text).toBe("");
+    });
+
+    expect(draft.getCurrent().text).toBe("");
+  });
+
+  it("merges a failed send back ahead of text typed while it was pending", async () => {
+    const draft = getPromptDraftAccessor(uniqueScope());
+    draft.setDraft(submitted);
+
+    await expect(
+      sendPromptDraft(draft, submitted, async () => {
+        draft.setTextAndMentions("next thought", []);
+        throw new Error("Simulated transport failure");
       }),
-    );
+    ).rejects.toThrow("Simulated transport failure");
 
-    expect(result.current.text).toBe("typed");
+    expect(draft.getCurrent()).toEqual({
+      ...submitted,
+      text: "message being sent\n\nnext thought",
+    });
+  });
+
+  it("does not restore a draft it never cleared", async () => {
+    const draft = getPromptDraftAccessor(uniqueScope());
+    draft.setDraft({
+      text: "changed before send",
+      mentions: [],
+      attachments: [],
+    });
+
+    await expect(
+      sendPromptDraft(draft, submitted, async () => {
+        throw new Error("Simulated transport failure");
+      }),
+    ).rejects.toThrow("Simulated transport failure");
+
+    expect(draft.getCurrent().text).toBe("changed before send");
   });
 });

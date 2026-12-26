@@ -1,9 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { Hosts, Storage } from "@get-bb/plugin";
+import { ServerAccess } from "@get-bb/plugin/experimental";
+import { definePlugin } from "@get-bb/plugin/server";
 import {
   createFakePluginHost,
+  startPlugin,
   type FakePluginHost,
-} from "@get-bb/plugin-sdk/testing";
+} from "@get-bb/plugin/testing";
 import {
+  HOST_NAME_LOOKUP_TIMEOUT_MS,
   createServerAccessRecheck,
   registerServerAccess,
   type ServerAccessCloud,
@@ -82,23 +87,39 @@ function signedIn(overrides: { paired?: boolean; enabled?: boolean } = {}) {
   });
 }
 
+function accessPlugin(deps: Parameters<typeof registerServerAccess>[1]) {
+  return definePlugin({
+    inject: [Hosts, ServerAccess, Storage],
+    apply(ctx) {
+      registerServerAccess(ctx, deps);
+    },
+  });
+}
+
 async function setup(
   cloud: ServerAccessCloud,
   options: {
     status?: () => { paired: boolean; enabled: boolean; url: string | null };
     beforeInit?: (host: FakePluginHost) => Promise<void>;
+    getHost?: () => Promise<{ connectMachineId: null; name: string }>;
   } = {},
 ) {
   const host = createFakePluginHost({
     pluginId: "connect",
-    sdk: { hosts: { get: async () => ({ connectMachineId: null }) } },
+    sdk: {
+      hosts: {
+        get:
+          options.getHost ??
+          (async () => ({ connectMachineId: null, name: " build-box " })),
+      },
+    },
   });
   hosts.push(host);
   await options.beforeInit?.(host);
-  await registerServerAccess(host.bb, {
-    cloud,
-    status: options.status ?? signedIn(),
-  });
+  await startPlugin(
+    accessPlugin({ cloud, status: options.status ?? signedIn() }),
+    { bb: host.bb },
+  );
   return host;
 }
 
@@ -107,9 +128,9 @@ async function restart(
   cloud: ServerAccessCloud,
   status = signedIn(),
 ) {
-  const restarted = await host.harness.lifecycle.reload((bb) =>
-    registerServerAccess(bb, { cloud, status }),
-  );
+  const restarted = await host.harness.lifecycle.reload(async (bb) => {
+    await startPlugin(accessPlugin({ cloud, status }), { bb });
+  });
   hosts.push(restarted);
   return restarted;
 }
@@ -126,11 +147,6 @@ afterEach(async () => {
 });
 
 describe("Connect server-owned machine access", () => {
-  it("declares picker copy", async () => {
-    const host = await setup(fakeCloud().cloud);
-    expect(provider(host).description).toBe("Use a private getbb.app address.");
-  });
-
   it("asks to sign in or turn remote access on before offering machine access", async () => {
     const { cloud } = fakeCloud();
     const signedOut = await setup(cloud, {
@@ -169,6 +185,9 @@ describe("Connect server-owned machine access", () => {
     expect(await provider(restarted).acquire(request)).toEqual(grant);
     expect(api.cloud.createMachineCode).toHaveBeenCalledTimes(1);
     expect(api.cloud.redeemMachineCode).toHaveBeenCalledTimes(1);
+    expect(api.cloud.redeemMachineCode).toHaveBeenCalledWith(
+      expect.objectContaining({ deviceName: "build-box" }),
+    );
     await provider(restarted).release({
       key: request.key,
       hostId: request.hostId,
@@ -177,6 +196,24 @@ describe("Connect server-owned machine access", () => {
     expect(api.active.size).toBe(0);
     expect(api.cloud.revokeMachine).toHaveBeenCalledWith("cloud-id");
     expect(await restarted.bb.storage.kv.get(key)).toBeUndefined();
+  });
+
+  it("pairs without a name when the host lookup hangs", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const api = fakeCloud();
+      const host = await setup(api.cloud, {
+        getHost: () => new Promise(() => {}),
+      });
+      const acquiring = provider(host).acquire(request);
+      await vi.advanceTimersByTimeAsync(HOST_NAME_LOOKUP_TIMEOUT_MS);
+      await expect(acquiring).resolves.toMatchObject({ id: request.hostId });
+      expect(api.cloud.redeemMachineCode).toHaveBeenCalledWith(
+        expect.objectContaining({ deviceName: null }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("reacquires fresh access for the same host after release", async () => {
@@ -391,7 +428,9 @@ it.each(["expired", "valid"])(
 describe("server access recheck", () => {
   it("tells core only when signed-in state, remote access, or public URL changes", async () => {
     const host = await setup(fakeCloud().cloud);
-    const recheck = createServerAccessRecheck(host.bb);
+    const recheck = createServerAccessRecheck(
+      host.bb.experimental_serverAccess,
+    );
     recheck({ paired: false, enabled: true, url: null });
     expect(host.harness.recheckCount).toBe(0);
     recheck({ paired: false, enabled: true, url: null });

@@ -2,13 +2,15 @@ import { SourceLoadingSkeleton } from "@/components/code/code-loading-skeletons"
 import {
   type CSSProperties,
   type ReactNode,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { FilePreviewScrollPositionContext } from "./filePreviewScrollPositionContext";
+import { FilePreviewRenderPreviewContext } from "./filePreviewRenderPreviewContext";
 import { Button } from "@bb/shared-ui/button";
 import {
   DropdownMenu,
@@ -21,6 +23,7 @@ import {
 } from "@bb/shared-ui/dropdown-menu";
 import { useIsCompactViewport } from "@bb/shared-ui/hooks/use-compact-viewport";
 import { useElementWidth } from "@/hooks/useElementWidth";
+import { useCompilerSafeVirtualizer } from "@/hooks/useCompilerSafeVirtualizer";
 import { SourceCodeHost } from "@/components/code/SourceCodeHost";
 import {
   COARSE_POINTER_COMPACT_ICON_SIZE_SHRINK_CLASS,
@@ -28,8 +31,9 @@ import {
 } from "@bb/shared-ui/coarse-pointer-sizing";
 import { EmptyStatePanel } from "@bb/shared-ui/empty-state";
 import { CopyButton } from "@/components/ui/copy-button.js";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
 import { Icon } from "@bb/shared-ui/icon";
-import { OpenInEditorButton } from "@/components/ui/open-in-editor-button.js";
+import { OpenInEditorButton } from "@bb/shared-ui/open-in-editor-button";
 import { useAppCommandShortcut } from "@/components/commands/AppCommandProvider";
 import { AppCommandShortcutHint } from "@/components/commands/AppCommandShortcutHint";
 import type { MarkdownLinkRouting } from "@/components/ui/markdown-link-routing.js";
@@ -41,22 +45,27 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@bb/shared-ui/tooltip";
-import { TruncateStart } from "@/components/ui/truncate-start.js";
 import { copyToClipboardWithToast } from "@/lib/clipboard";
-import { formatByteSize } from "@/lib/format-byte-size";
+import { formatByteSize } from "@bb/shared-ui/lib/format-byte-size";
+import { saveFile } from "@/lib/save-file";
 import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 import type {
   FilePreviewLineRange,
   UnsupportedFilePreviewReason,
-  WorkspaceFilePreviewStatusLabel,
 } from "@bb/client-core";
 import {
   DEFAULT_CODE_OVERFLOW_MODE,
+  LINE_WRAP_LABEL,
   type CodeOverflowMode,
   type CodeOverflowModeChangeHandler,
 } from "@/lib/code-overflow-mode";
 import { cn } from "@bb/shared-ui/lib/utils";
 import { SecondaryPanelSelectionActions } from "./SecondaryPanelSelectionActions.js";
+import {
+  FILE_PREVIEW_WRAPPER_STYLE,
+  FilePreviewHeaderFrame,
+  FilePreviewPath,
+} from "./FilePreviewChrome.js";
 import { useImageTabLightbox } from "./ImageTabLightboxContext.js";
 
 export interface FilePreviewFile {
@@ -102,7 +111,13 @@ export type FilePreviewState =
       textPreviewKind: TextFilePreviewKind | null;
     };
 
+interface FilePreviewDownload {
+  url: string;
+  fileName: string;
+}
+
 interface FilePreviewProps {
+  download?: FilePreviewDownload | null;
   state: FilePreviewState;
   path: string;
   copyPath?: string | null;
@@ -112,11 +127,14 @@ interface FilePreviewProps {
   onRefresh?: () => void;
   isRefreshing?: boolean;
   markdownLinkRouting?: MarkdownLinkRouting;
-  statusLabel?: WorkspaceFilePreviewStatusLabel | null;
+  statusLabel?: string | null;
+  headerAccessory?: ReactNode;
+  notFoundMessage?: string;
 }
 
 interface FilePreviewBodyProps {
   iframePreview: ReactNode;
+  notFoundMessage: string;
   state: FilePreviewState;
   path: string;
   lineOverflowMode: CodeOverflowMode;
@@ -134,6 +152,8 @@ interface HtmlFilePreviewBodyProps {
 }
 
 interface FilePreviewHeaderProps {
+  accessory: ReactNode;
+  download: FilePreviewDownload | null;
   previewIcon: ReactNode;
   path: string;
   copyPath: string | null;
@@ -142,7 +162,7 @@ interface FilePreviewHeaderProps {
   onOpenInEditor?: (path: string) => void;
   onRefresh?: () => void;
   isRefreshing: boolean;
-  statusLabel: WorkspaceFilePreviewStatusLabel | null;
+  statusLabel: string | null;
   toggleKind: FilePreviewToggleKind | null;
   showLineOverflowToggle: boolean;
   lineOverflowMode: CodeOverflowMode;
@@ -155,11 +175,6 @@ interface FilePreviewLineWrapButtonProps {
   showLineOverflowToggle: boolean;
   lineOverflowMode: CodeOverflowMode;
   onLineOverflowModeChange: CodeOverflowModeChangeHandler;
-}
-
-interface FilePreviewPathProps {
-  path: string;
-  copyPath: string | null;
 }
 
 interface MarkdownFilePreviewProps {
@@ -223,10 +238,6 @@ const CSV_PREVIEW_MAX_ROWS = 500;
 const CSV_PREVIEW_ROW_HEIGHT_PX = 29;
 const CSV_PREVIEW_OVERSCAN_ROWS = 8;
 
-const FILE_PREVIEW_WRAPPER_STYLE = {
-  "--md-content-w": "100cqi",
-} as CSSProperties;
-
 const HTML_FILE_PREVIEW_IFRAME_STYLE = {
   width: "100%",
   height: "100%",
@@ -286,10 +297,6 @@ function getFileContentsCopyLabel(kind: FilePreviewToggleKind | null): string {
     return "Copy HTML source";
   }
   return "Copy file contents";
-}
-
-function getLineWrapToggleLabel(lineOverflowMode: CodeOverflowMode): string {
-  return lineOverflowMode === "wrap" ? "Disable line wrap" : "Wrap lines";
 }
 
 function getFilePreviewLineRange(
@@ -449,6 +456,7 @@ export function getCsvTruncationNote(
 }
 
 export function FilePreview({
+  download = null,
   state,
   path,
   copyPath = null,
@@ -459,6 +467,8 @@ export function FilePreview({
   isRefreshing = false,
   markdownLinkRouting,
   statusLabel = null,
+  headerAccessory = null,
+  notFoundMessage = "File not found.",
 }: FilePreviewProps) {
   const iframeTarget = state.kind === "html" ? state.iframe : null;
   const iframeKey = JSON.stringify([
@@ -504,50 +514,81 @@ export function FilePreview({
   const [lineOverflowMode, setLineOverflowMode] = useState<CodeOverflowMode>(
     DEFAULT_CODE_OVERFLOW_MODE,
   );
-  useEffect(() => {
+  const [viewModeSource, setViewModeSource] = useState({
+    lineRange: filePreviewLineRange,
+    path,
+    toggleKind,
+  });
+  if (
+    viewModeSource.lineRange !== filePreviewLineRange ||
+    viewModeSource.path !== path ||
+    viewModeSource.toggleKind !== toggleKind
+  ) {
+    setViewModeSource({ lineRange: filePreviewLineRange, path, toggleKind });
     setViewMode(
       getInitialFilePreviewViewMode({
         lineRange: filePreviewLineRange,
         toggleKind,
       }),
     );
-  }, [filePreviewLineRange, path, toggleKind]);
+  }
 
-  const usesIframeLayout = state.kind === "html" && viewMode === "preview";
+  const renderPreview = useContext(FilePreviewRenderPreviewContext);
   const bodyViewMode: FilePreviewViewMode =
     toggleKind === null ? "preview" : viewMode;
+  const customPreviewFile =
+    renderPreview !== null &&
+    toggleKind !== null &&
+    rawContents !== null &&
+    download !== null &&
+    bodyViewMode === "preview"
+      ? { content: rawContents, url: toAbsolutePreviewUrl(download.url) }
+      : null;
+  const usesCustomPreviewLayout = customPreviewFile !== null;
+  const usesIframeLayout =
+    state.kind === "html" && viewMode === "preview" && !usesCustomPreviewLayout;
   const usesCodeLayout = usesCodeViewLayout(state, bodyViewMode);
   const showLineOverflowToggle = usesCodeLayout;
   const usesMarkdownPreviewLayout =
     state.kind === "ready" &&
     state.textPreviewKind === "markdown" &&
-    bodyViewMode === "preview";
+    bodyViewMode === "preview" &&
+    !usesCustomPreviewLayout;
   const usesCsvPreviewLayout =
     state.kind === "ready" &&
     state.textPreviewKind === "csv" &&
-    bodyViewMode === "preview";
+    bodyViewMode === "preview" &&
+    !usesCustomPreviewLayout;
   const usesFullHeightLayout =
-    usesIframeLayout || usesCsvPreviewLayout || usesCodeLayout;
-  const usesContentHeightLayout = usesMarkdownPreviewLayout;
+    usesIframeLayout ||
+    usesCsvPreviewLayout ||
+    usesCodeLayout ||
+    usesMarkdownPreviewLayout ||
+    usesCustomPreviewLayout;
 
   return (
     <div
       className={
         usesFullHeightLayout
-          ? "@container/page flex h-full min-h-0 flex-col"
-          : usesContentHeightLayout
-            ? "@container/page flex min-h-full flex-col"
-            : "@container/page min-h-full"
+          ? cn(
+              "@container/page flex h-full min-h-0 flex-col",
+              usesMarkdownPreviewLayout && "overflow-y-auto",
+            )
+          : "@container/page min-h-full"
+      }
+      data-file-preview-scroll-container={
+        usesMarkdownPreviewLayout ? "" : undefined
       }
       style={FILE_PREVIEW_WRAPPER_STYLE}
     >
       {headerMode === "file" ? (
         <FilePreviewHeader
+          accessory={headerAccessory}
+          download={download}
           previewIcon={
             <FilePreviewIcon
               key={path}
               loading={
-                state.kind === "loading" ||
                 isRefreshing ||
                 (usesIframeLayout && iframeLoadState === "loading")
               }
@@ -569,21 +610,29 @@ export function FilePreview({
           onViewModeChange={setViewMode}
         />
       ) : null}
-      <FilePreviewBody
-        iframePreview={iframePreview}
-        state={state}
-        path={path}
-        lineOverflowMode={lineOverflowMode}
-        viewMode={bodyViewMode}
-        markdownLinkRouting={markdownLinkRouting}
-        onSelectionAddToChat={onSelectionAddToChat}
-      />
+      {renderPreview !== null && customPreviewFile !== null ? (
+        <div className="min-h-0 flex-1 overflow-hidden">
+          {renderPreview(customPreviewFile)}
+        </div>
+      ) : (
+        <FilePreviewBody
+          iframePreview={iframePreview}
+          notFoundMessage={notFoundMessage}
+          state={state}
+          path={path}
+          lineOverflowMode={lineOverflowMode}
+          viewMode={bodyViewMode}
+          markdownLinkRouting={markdownLinkRouting}
+          onSelectionAddToChat={onSelectionAddToChat}
+        />
+      )}
     </div>
   );
 }
 
 function FilePreviewBody({
   iframePreview,
+  notFoundMessage,
   state,
   path,
   lineOverflowMode,
@@ -598,7 +647,7 @@ function FilePreviewBody({
     return <FilePreviewMessage message="Empty file." />;
   }
   if (state.kind === "not-found") {
-    return <FilePreviewMessage message="File not found." role="alert" />;
+    return <FilePreviewMessage message={notFoundMessage} role="alert" />;
   }
   if (state.kind === "error") {
     return (
@@ -657,6 +706,8 @@ function FilePreviewBody({
 }
 
 function FilePreviewHeader({
+  accessory,
+  download,
   previewIcon,
   path,
   copyPath,
@@ -681,23 +732,23 @@ function FilePreviewHeader({
   const copyFileContentsLabel = getFileContentsCopyLabel(toggleKind);
 
   return (
-    <div ref={headerRef} className="sticky top-0 z-10 bg-sidebar">
-      <div className="flex h-9 items-center gap-2 bg-surface-raised px-4 max-md:pointer-coarse:h-12 max-md:pointer-coarse:px-3">
-        <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          {previewIcon}
-          <FilePreviewPath path={path} copyPath={copyPath} />
-          {statusLabel === null ? null : (
-            <span
-              className={cn(
-                "shrink-0 leading-5 text-muted-foreground",
-                COARSE_POINTER_TEXT_SM_CLASS,
-              )}
-            >
-              ({statusLabel})
-            </span>
-          )}
+    <FilePreviewHeaderFrame headerRef={headerRef}>
+      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+        {previewIcon}
+        <FilePreviewPath path={path} copyPath={copyPath} />
+        {statusLabel === null ? null : (
+          <span
+            className={cn(
+              "shrink-0 leading-5 text-muted-foreground",
+              COARSE_POINTER_TEXT_SM_CLASS,
+            )}
+          >
+            ({statusLabel})
+          </span>
+        )}
+        <TooltipProvider delayDuration={300}>
           {!isNarrow ? (
-            <TooltipProvider delayDuration={300}>
+            <>
               {onRefresh ? (
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -723,6 +774,23 @@ function FilePreviewHeader({
                   </TooltipContent>
                 </Tooltip>
               ) : null}
+              {download !== null ? (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className={FILE_PREVIEW_HEADER_ICON_BUTTON_CLASS}
+                      onClick={() => void saveFile(download)}
+                      aria-label="Download"
+                    >
+                      <Icon name="Download" aria-hidden />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">Download</TooltipContent>
+                </Tooltip>
+              ) : null}
               {rawContents === null ? null : (
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -740,227 +808,186 @@ function FilePreviewHeader({
                   </TooltipContent>
                 </Tooltip>
               )}
-              {externalUrl === null ? null : (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon"
-                      className={cn(
-                        FILE_PREVIEW_HEADER_ICON_BUTTON_CLASS,
-                        "shrink-0 text-muted-foreground hover:bg-state-hover hover:text-foreground",
-                      )}
-                      onClick={() => {
-                        openUrlInExternalBrowser(
-                          toAbsolutePreviewUrl(externalUrl),
-                        );
-                      }}
-                      aria-label="Open in external browser"
-                    >
-                      <Icon name="Globe" aria-hidden />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent side="bottom">
-                    Open in external browser
-                  </TooltipContent>
-                </Tooltip>
-              )}
-              {onOpenInEditor ? (
-                <>
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <OpenInEditorButton
-                        onClick={() => onOpenInEditor(path)}
-                        className={FILE_PREVIEW_HEADER_ICON_BUTTON_CLASS}
-                        label={
-                          openShortcut
-                            ? `Open in editor (${openShortcut.label})`
-                            : "Open in editor"
-                        }
-                        aria-keyshortcuts={openShortcut?.ariaKeyshortcuts}
-                      />
-                    </TooltipTrigger>
-                    <TooltipContent side="bottom">
-                      {openShortcut
-                        ? `Open in editor (${openShortcut.label})`
-                        : "Open in editor"}
-                    </TooltipContent>
-                  </Tooltip>
-                  <AppCommandShortcutHint shortcut={openShortcut} />
-                </>
-              ) : null}
-            </TooltipProvider>
+            </>
           ) : null}
-        </div>
-        {showHeaderControls || isNarrow ? (
-          <div className="ml-auto flex shrink-0 items-center gap-1">
-            <FilePreviewLineWrapButton
-              showLineOverflowToggle={showLineOverflowToggle && !isNarrow}
-              lineOverflowMode={lineOverflowMode}
-              onLineOverflowModeChange={onLineOverflowModeChange}
-            />
-            {toggleKind !== null ? (
-              <div
-                className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-border p-0.5"
-                role="tablist"
-                aria-label={getToggleAriaLabel(toggleKind)}
+          {externalUrl === null ? null : (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className={cn(
+                    FILE_PREVIEW_HEADER_ICON_BUTTON_CLASS,
+                    "shrink-0 text-muted-foreground hover:bg-state-hover hover:text-foreground",
+                  )}
+                  onClick={() => {
+                    openUrlInExternalBrowser(toAbsolutePreviewUrl(externalUrl));
+                  }}
+                  aria-label="Open in external browser"
+                >
+                  <Icon name="Globe" aria-hidden />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">
+                Open in external browser
+              </TooltipContent>
+            </Tooltip>
+          )}
+          {!isNarrow && onOpenInEditor ? (
+            <>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <OpenInEditorButton
+                    onClick={() => onOpenInEditor(path)}
+                    className={FILE_PREVIEW_HEADER_ICON_BUTTON_CLASS}
+                    label={
+                      openShortcut
+                        ? `Open in editor (${openShortcut.label})`
+                        : "Open in editor"
+                    }
+                    aria-keyshortcuts={openShortcut?.ariaKeyshortcuts}
+                  />
+                </TooltipTrigger>
+                <TooltipContent side="bottom">
+                  {openShortcut
+                    ? `Open in editor (${openShortcut.label})`
+                    : "Open in editor"}
+                </TooltipContent>
+              </Tooltip>
+              <AppCommandShortcutHint shortcut={openShortcut} />
+            </>
+          ) : null}
+        </TooltipProvider>
+      </div>
+      {showHeaderControls || isNarrow || accessory !== null ? (
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+          {accessory}
+          <FilePreviewLineWrapButton
+            showLineOverflowToggle={showLineOverflowToggle && !isNarrow}
+            lineOverflowMode={lineOverflowMode}
+            onLineOverflowModeChange={onLineOverflowModeChange}
+          />
+          {toggleKind !== null ? (
+            <div
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-border p-0.5"
+              role="tablist"
+              aria-label={getToggleAriaLabel(toggleKind)}
+            >
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className={cn(
+                  FILE_PREVIEW_VIEW_MODE_BUTTON_CLASS,
+                  COARSE_POINTER_TEXT_SM_CLASS,
+                )}
+                onClick={() => onViewModeChange("preview")}
+                aria-pressed={viewMode === "preview"}
               >
+                Preview
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className={cn(
+                  FILE_PREVIEW_VIEW_MODE_BUTTON_CLASS,
+                  COARSE_POINTER_TEXT_SM_CLASS,
+                )}
+                onClick={() => onViewModeChange("source")}
+                aria-pressed={viewMode === "source"}
+              >
+                Raw
+              </Button>
+            </div>
+          ) : null}
+          {isNarrow ? (
+            <DropdownMenu modal={false}>
+              <DropdownMenuTrigger asChild>
                 <Button
-                  type="button"
                   variant="ghost"
-                  size="sm"
+                  size="icon"
                   className={cn(
-                    FILE_PREVIEW_VIEW_MODE_BUTTON_CLASS,
-                    COARSE_POINTER_TEXT_SM_CLASS,
+                    FILE_PREVIEW_HEADER_ICON_BUTTON_CLASS,
+                    "shrink-0 max-md:pointer-coarse:size-10",
                   )}
-                  onClick={() => onViewModeChange("preview")}
-                  aria-pressed={viewMode === "preview"}
+                  aria-label="File actions"
                 >
-                  Preview
+                  <Icon name="MoreHorizontal" aria-hidden />
                 </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className={cn(
-                    FILE_PREVIEW_VIEW_MODE_BUTTON_CLASS,
-                    COARSE_POINTER_TEXT_SM_CLASS,
-                  )}
-                  onClick={() => onViewModeChange("source")}
-                  aria-pressed={viewMode === "source"}
+              </DropdownMenuTrigger>
+              <DropdownMenuContent
+                align="end"
+                mobileTitle="File actions"
+                className="max-md:pointer-coarse:[&_[role=menuitem]]:min-h-11 max-md:pointer-coarse:[&_[role=menuitem]]:text-sm max-md:pointer-coarse:[&_[role=menuitemcheckbox]]:min-h-11 max-md:pointer-coarse:[&_[role=menuitemcheckbox]]:text-sm"
+              >
+                <DropdownMenuLabel className="max-w-80 break-all font-mono">
+                  {path}
+                </DropdownMenuLabel>
+                <DropdownMenuSeparator />
+                <DropdownMenuItem
+                  onSelect={() => {
+                    void copyToClipboardWithToast(copyPath ?? path, {
+                      successMessage: "File path copied",
+                      errorMessage: "Failed to copy file path",
+                    });
+                  }}
                 >
-                  Raw
-                </Button>
-              </div>
-            ) : null}
-            {isNarrow ? (
-              <DropdownMenu modal={false}>
-                <DropdownMenuTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className={cn(
-                      FILE_PREVIEW_HEADER_ICON_BUTTON_CLASS,
-                      "shrink-0 max-md:pointer-coarse:size-10",
-                    )}
-                    aria-label="File actions"
-                  >
-                    <Icon name="MoreHorizontal" aria-hidden />
-                  </Button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent
-                  align="end"
-                  mobileTitle="File actions"
-                  className="max-md:pointer-coarse:[&_[role=menuitem]]:min-h-11 max-md:pointer-coarse:[&_[role=menuitem]]:text-sm max-md:pointer-coarse:[&_[role=menuitemcheckbox]]:min-h-11 max-md:pointer-coarse:[&_[role=menuitemcheckbox]]:text-sm"
-                >
-                  <DropdownMenuLabel className="max-w-80 break-all font-mono">
-                    {path}
-                  </DropdownMenuLabel>
-                  <DropdownMenuSeparator />
+                  <Icon name="Copy" aria-hidden /> Copy file path
+                </DropdownMenuItem>
+                {rawContents !== null ? (
                   <DropdownMenuItem
                     onSelect={() => {
-                      void copyToClipboardWithToast(copyPath ?? path, {
-                        successMessage: "File path copied",
-                        errorMessage: "Failed to copy file path",
+                      void copyToClipboardWithToast(rawContents, {
+                        successMessage: "Copied to clipboard",
+                        errorMessage: "Failed to copy file contents",
                       });
                     }}
                   >
-                    <Icon name="Copy" aria-hidden /> Copy file path
+                    <Icon name="Copy" aria-hidden /> {copyFileContentsLabel}
                   </DropdownMenuItem>
-                  {rawContents !== null ? (
-                    <DropdownMenuItem
-                      onSelect={() => {
-                        void copyToClipboardWithToast(rawContents, {
-                          successMessage: "Copied to clipboard",
-                          errorMessage: "Failed to copy file contents",
-                        });
-                      }}
-                    >
-                      <Icon name="Copy" aria-hidden /> {copyFileContentsLabel}
-                    </DropdownMenuItem>
-                  ) : null}
-                  {onRefresh ? (
-                    <DropdownMenuItem
-                      disabled={isRefreshing}
-                      onSelect={onRefresh}
-                    >
-                      <Icon name="RotateCcw" aria-hidden />{" "}
-                      {isRefreshing ? "Refreshing file" : "Refresh file"}
-                    </DropdownMenuItem>
-                  ) : null}
-                  {externalUrl !== null ? (
-                    <DropdownMenuItem
-                      onSelect={() =>
-                        openUrlInExternalBrowser(
-                          toAbsolutePreviewUrl(externalUrl),
-                        )
+                ) : null}
+                {download !== null ? (
+                  <DropdownMenuItem onSelect={() => void saveFile(download)}>
+                    <Icon name="Download" aria-hidden /> Download
+                  </DropdownMenuItem>
+                ) : null}
+                {onRefresh ? (
+                  <DropdownMenuItem
+                    disabled={isRefreshing}
+                    onSelect={onRefresh}
+                  >
+                    <Icon name="RotateCcw" aria-hidden />{" "}
+                    {isRefreshing ? "Refreshing file" : "Refresh file"}
+                  </DropdownMenuItem>
+                ) : null}
+                {onOpenInEditor ? (
+                  <DropdownMenuItem onSelect={() => onOpenInEditor(path)}>
+                    <Icon name="ExternalLink" aria-hidden /> Open in editor
+                  </DropdownMenuItem>
+                ) : null}
+                {showLineOverflowToggle ? (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuCheckboxItem
+                      className="gap-2 [&>[data-icon-root]]:size-4 [&>[data-icon-root]]:shrink-0"
+                      checked={lineOverflowMode === "wrap"}
+                      onCheckedChange={(checked) =>
+                        onLineOverflowModeChange(checked ? "wrap" : "scroll")
                       }
                     >
-                      <Icon name="Globe" aria-hidden /> Open in external browser
-                    </DropdownMenuItem>
-                  ) : null}
-                  {onOpenInEditor ? (
-                    <DropdownMenuItem onSelect={() => onOpenInEditor(path)}>
-                      <Icon name="ExternalLink" aria-hidden /> Open in editor
-                    </DropdownMenuItem>
-                  ) : null}
-                  {showLineOverflowToggle ? (
-                    <>
-                      <DropdownMenuSeparator />
-                      <DropdownMenuCheckboxItem
-                        className="gap-2 [&>[data-icon-root]]:size-4 [&>[data-icon-root]]:shrink-0"
-                        checked={lineOverflowMode === "wrap"}
-                        onCheckedChange={(checked) =>
-                          onLineOverflowModeChange(checked ? "wrap" : "scroll")
-                        }
-                      >
-                        <Icon name="TextWrap" aria-hidden /> Wrap lines
-                      </DropdownMenuCheckboxItem>
-                    </>
-                  ) : null}
-                </DropdownMenuContent>
-              </DropdownMenu>
-            ) : null}
-          </div>
-        ) : null}
-      </div>
-    </div>
-  );
-}
-
-function FilePreviewPath({ path, copyPath }: FilePreviewPathProps) {
-  const copyTarget = copyPath ?? path;
-  const label = "Copy file path";
-  const className = cn(
-    "min-w-0 font-mono font-medium leading-5 text-file-accent",
-    COARSE_POINTER_TEXT_SM_CLASS,
-  );
-
-  return (
-    <TooltipProvider delayDuration={300}>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <button
-            type="button"
-            className={cn(
-              className,
-              "cursor-pointer rounded-sm text-left underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-            )}
-            aria-label={label}
-            onClick={() => {
-              void copyToClipboardWithToast(copyTarget, {
-                successMessage: "File path copied",
-                errorMessage: "Failed to copy file path",
-              });
-            }}
-          >
-            <TruncateStart>{path}</TruncateStart>
-          </button>
-        </TooltipTrigger>
-        <TooltipContent side="bottom">{label}</TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
+                      <Icon name="TextWrap" aria-hidden />
+                      {LINE_WRAP_LABEL}
+                    </DropdownMenuCheckboxItem>
+                  </>
+                ) : null}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          ) : null}
+        </div>
+      ) : null}
+    </FilePreviewHeaderFrame>
   );
 }
 
@@ -972,8 +999,6 @@ function FilePreviewLineWrapButton({
   if (!showLineOverflowToggle) {
     return null;
   }
-
-  const label = getLineWrapToggleLabel(lineOverflowMode);
 
   return (
     <TooltipProvider delayDuration={300}>
@@ -987,7 +1012,7 @@ function FilePreviewLineWrapButton({
               FILE_PREVIEW_HEADER_ICON_BUTTON_CLASS,
               "text-muted-foreground",
             )}
-            aria-label={label}
+            aria-label={LINE_WRAP_LABEL}
             aria-pressed={lineOverflowMode === "wrap"}
             onClick={() => {
               onLineOverflowModeChange(
@@ -998,7 +1023,7 @@ function FilePreviewLineWrapButton({
             <Icon name="TextWrap" />
           </Button>
         </TooltipTrigger>
-        <TooltipContent side="bottom">{label}</TooltipContent>
+        <TooltipContent side="bottom">{LINE_WRAP_LABEL}</TooltipContent>
       </Tooltip>
     </TooltipProvider>
   );
@@ -1041,9 +1066,26 @@ function MarkdownFilePreview({
   onSelectionAddToChat,
   markdownLinkRouting,
 }: MarkdownFilePreviewProps) {
+  const contentRef = useRef<HTMLDivElement>(null);
+  const scrollPosition = useContext(FilePreviewScrollPositionContext);
+  useLayoutEffect(() => {
+    const container = contentRef.current?.closest<HTMLElement>(
+      "[data-file-preview-scroll-container]",
+    );
+    if (!container || !scrollPosition) return;
+    container.scrollTop = scrollPosition.scrollTop;
+    const savePosition = () => {
+      scrollPosition.scrollTop = container.scrollTop;
+    };
+    container.addEventListener("scroll", savePosition);
+    return () => container.removeEventListener("scroll", savePosition);
+  }, [scrollPosition, file.name, file.contents]);
   return (
-    <SecondaryPanelSelectionActions onSelectionAddToChat={onSelectionAddToChat}>
-      <div className="flex-auto bg-background px-4 py-4">
+    <SecondaryPanelSelectionActions
+      markdown
+      onSelectionAddToChat={onSelectionAddToChat}
+    >
+      <div ref={contentRef} className="flex-auto bg-background px-4 py-4">
         <MarkdownPreview
           allowHtml
           content={file.contents}
@@ -1069,14 +1111,16 @@ function CsvFilePreview({ file, onSelectionAddToChat }: CsvFilePreviewProps) {
   const truncationNote = getCsvTruncationNote(preview, bodyRows.length);
 
   const scrollRef = useRef<HTMLDivElement>(null);
-  const rowVirtualizer = useVirtualizer({
+  const {
+    virtualItems: virtualRows,
+    totalSize: totalRowsHeight,
+    measureElement: measureRowElement,
+  } = useCompilerSafeVirtualizer({
     count: bodyRows.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => CSV_PREVIEW_ROW_HEIGHT_PX,
     overscan: CSV_PREVIEW_OVERSCAN_ROWS,
   });
-  const virtualRows = rowVirtualizer.getVirtualItems();
-  const totalRowsHeight = rowVirtualizer.getTotalSize();
   const firstVirtualRow = virtualRows[0];
   const lastVirtualRow = virtualRows[virtualRows.length - 1];
   const spacerTopHeight = firstVirtualRow?.start ?? 0;
@@ -1138,7 +1182,7 @@ function CsvFilePreview({ file, onSelectionAddToChat }: CsvFilePreviewProps) {
                   <tr
                     key={virtualRow.key}
                     data-index={rowIndex}
-                    ref={rowVirtualizer.measureElement}
+                    ref={measureRowElement}
                   >
                     <th
                       scope="row"
@@ -1235,11 +1279,11 @@ function FilePreviewVideo({ url, title }: FilePreviewVideoProps) {
 
 function FilePreviewIcon({ loading }: { loading: boolean }) {
   const [showLoading, setShowLoading] = useState(false);
+  if (!loading && showLoading) {
+    setShowLoading(false);
+  }
   useEffect(() => {
-    if (!loading) {
-      setShowLoading(false);
-      return;
-    }
+    if (!loading) return;
     const timeout = window.setTimeout(
       () => setShowLoading(true),
       IFRAME_LOADING_INDICATOR_DELAY_MS,
@@ -1254,12 +1298,12 @@ function FilePreviewIcon({ loading }: { loading: boolean }) {
         COARSE_POINTER_COMPACT_ICON_SIZE_SHRINK_CLASS,
       )}
     >
-      <Icon
-        name={spinning ? "Spinner" : "File"}
-        className={cn(
-          "size-full",
-          spinning && "animate-spin motion-reduce:animate-none",
-        )}
+      <ActivityMotion
+        motion="spin"
+        active={spinning}
+        icon={spinning ? "Spinner" : "File"}
+        className="size-full"
+        iconClassName="size-full"
         aria-hidden
       />
       {spinning ? (
@@ -1326,7 +1370,14 @@ function UnsupportedFilePreview({ file }: UnsupportedFilePreviewProps) {
           : "This file type can't be previewed."}
       </p>
       <Button asChild variant="outline" size="sm">
-        <a href={file.url} download={file.name}>
+        <a
+          href={file.url}
+          download={file.name}
+          onClick={(event) => {
+            event.preventDefault();
+            void saveFile({ url: file.url, fileName: file.name });
+          }}
+        >
           <Icon name="Download" aria-hidden />
           Download
         </a>
@@ -1361,11 +1412,10 @@ function FilePreviewCode({
     <SourceCodeHost
       content={file.contents}
       path={path}
-      cacheKey={file.cacheKey ?? file.name}
+      cacheKey={file.cacheKey}
       overflow={lineOverflowMode}
       highlightedLines={highlightedLines}
       scrollToHighlightedLines
-      fallback={<SourceLoadingSkeleton />}
       onSelectionAddToChat={onSelectionAddToChat}
     />
   );

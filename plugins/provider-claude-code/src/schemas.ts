@@ -53,6 +53,10 @@ export const toolResultBlockSchema = z.object({
   tool_use_result: claudeToolUseResultSchema.nullish(),
 });
 
+export const toolResultContentBlocksSchema = z.array(
+  z.object({ type: z.string() }).passthrough(),
+);
+
 export const thinkingBlockSchema = z
   .object({
     type: z.literal("thinking"),
@@ -75,6 +79,14 @@ export const sdkUsageSchema = z
     output_tokens: z.number().optional(),
     cache_read_input_tokens: z.number().nonnegative().optional(),
     cache_creation_input_tokens: z.number().nonnegative().optional(),
+    cache_creation: z
+      .object({
+        ephemeral_5m_input_tokens: z.number().nonnegative().optional(),
+        ephemeral_1h_input_tokens: z.number().nonnegative().optional(),
+      })
+      .nullable()
+      .optional()
+      .catch(undefined),
   })
   .passthrough();
 export type ClaudeSdkUsage = z.infer<typeof sdkUsageSchema>;
@@ -162,6 +174,22 @@ export const claudeSystemMessageSchema = z
   })
   .passthrough();
 
+export const claudeBlockingInformationalSystemMessageSchema =
+  claudeSystemMessageSchema
+    .extend({
+      subtype: z.literal("informational"),
+      content: z.string(),
+      prevent_continuation: z.literal(true),
+    })
+    .passthrough();
+
+export const claudePromptBlockedByHookOutcomeSchema = z
+  .object({
+    kind: z.literal("blocked_by_hook"),
+    reason: z.string().trim().min(1),
+  })
+  .passthrough();
+
 export const claudeApiRetryMessageSchema = claudeSystemMessageSchema
   .extend({
     subtype: z.literal("api_retry"),
@@ -237,6 +265,7 @@ export const claudeTaskStartedMessageSchema = claudeSystemMessageSchema
     workflow_name: z.string().optional(),
     prompt: z.string().optional(),
     skip_transcript: z.boolean().optional(),
+    is_backgrounded: z.boolean().optional(),
   })
   .passthrough();
 
@@ -399,6 +428,7 @@ export const claudeResultMessageSchema = z
     usage: z.unknown().optional(),
     modelUsage: z.unknown().optional(),
     origin: claudeMessageOriginSchema.optional(),
+    user_message_uuids: z.array(z.string()).optional(),
   })
   .passthrough();
 export type ClaudeResultMessage = z.infer<typeof claudeResultMessageSchema>;

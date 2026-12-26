@@ -1,10 +1,16 @@
+import { saveFile } from "@get-bb/plugin/experimental-ui";
 import { useEffect, useState } from "react";
 import { attachmentDownloadUrl } from "../../shared/attachments.js";
 import type { Attachment } from "../../shared/contract.js";
 import { errorMessage } from "../../shared/errors.js";
 import { formatFileSize } from "../activity/time.js";
-import { ConfirmDialog } from "../../components/confirm-dialog.js";
+import {
+  ConfirmDeleteDialog,
+  ConfirmDeleteDialogContent,
+} from "@/components/ui/confirm-delete-dialog";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Icon } from "@/components/ui/icon";
+import { isNonImeKey } from "@/lib/ime-keyboard";
 
 let tokenPromise: Promise<string> | null = null;
 
@@ -72,7 +78,7 @@ export function Lightbox({
 }) {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (!isNonImeKey(event, "Escape")) return;
       event.preventDefault();
       event.stopPropagation();
       onClose();
@@ -115,7 +121,12 @@ export function Lightbox({
 function RemovalSpinner() {
   return (
     <span role="status" aria-label="Removing" className="inline-flex">
-      <Icon name="Spinner" className="size-3.5 animate-spin" aria-hidden />
+      <ActivityMotion
+        motion="spin"
+        icon="Spinner"
+        iconClassName="size-3.5"
+        aria-hidden
+      />
     </span>
   );
 }
@@ -188,6 +199,13 @@ export function AttachmentsGrid({
       <a
         href={attachmentDownloadUrl(attachment.id)}
         download={attachment.fileName}
+        onClick={(event) => {
+          event.preventDefault();
+          void saveFile({
+            url: attachmentDownloadUrl(attachment.id),
+            fileName: attachment.fileName,
+          });
+        }}
         className="flex min-w-0 items-center gap-2 rounded-sm hover:bg-state-hover"
       >
         <span className="flex size-6 shrink-0 items-center justify-center rounded-sm bg-secondary text-muted-foreground">
@@ -249,22 +267,28 @@ export function AttachmentsGrid({
       {lightbox ? (
         <Lightbox attachment={lightbox} onClose={() => setLightbox(null)} />
       ) : null}
-      <ConfirmDialog
+      <ConfirmDeleteDialog
+        className="max-w-sm"
         open={confirm !== null}
         onOpenChange={(open) => {
           if (!open) setConfirm(null);
         }}
-        title="Remove attachment?"
-        description={
-          confirm
-            ? `"${confirm.fileName}" will be permanently removed. Any references in the task description will be removed too. This cannot be undone.`
-            : ""
-        }
-        confirmLabel="Remove"
-        onConfirm={() => {
-          if (confirm) void performRemove(confirm);
-        }}
-      />
+      >
+        {confirm ? (
+          <ConfirmDeleteDialogContent
+            title="Remove attachment?"
+            description={`"${confirm.fileName}" will be permanently removed. Any references in the task description will be removed too. This cannot be undone.`}
+            confirmLabel="Remove"
+            pending={false}
+            size="sm"
+            onCancel={() => setConfirm(null)}
+            onConfirm={() => {
+              setConfirm(null);
+              void performRemove(confirm);
+            }}
+          />
+        ) : null}
+      </ConfirmDeleteDialog>
     </div>
   );
 }

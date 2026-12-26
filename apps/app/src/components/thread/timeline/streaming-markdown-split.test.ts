@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { splitStreamingMarkdown } from "./streaming-markdown-split";
+import {
+  resolveStreamingMarkdown,
+  splitStreamingMarkdown,
+} from "./streaming-markdown-split";
 
 function expectSplit(text: string, settled: string) {
   const split = splitStreamingMarkdown(text);
@@ -110,5 +113,82 @@ describe("splitStreamingMarkdown", () => {
       "Intro text.\n\n## Section\n\nBody paragraph.\n\nMore",
       "Intro text.\n\n## Section\n\n",
     );
+  });
+});
+
+function streamingDocument(text: string, streaming: boolean): string {
+  return resolveStreamingMarkdown(text, streaming);
+}
+
+describe("resolveStreamingMarkdown", () => {
+  it.each([
+    ["**Streaming bold", "**Streaming bold**"],
+    ["`streaming code", "`streaming code`"],
+    ["Read [the docs](https://example", "Read the docs"],
+    ["Image ![preview](/workspace/preview", "Image "],
+  ])(
+    "repairs an unsplit live tail and restores raw source on completion: %s",
+    (source, repaired) => {
+      expect(streamingDocument(source, true)).toBe(repaired);
+      expect(streamingDocument(source, false)).toBe(source);
+    },
+  );
+
+  it("repairs only the live tail after the settled prefix", () => {
+    expect(
+      streamingDocument(
+        "Settled **source.\n\nSecond paragraph.\n\n`live code",
+        true,
+      ),
+    ).toBe("Settled **source.\n\nSecond paragraph.\n\n`live code`");
+  });
+
+  it("repairs unfinished formatting after ordinary double-colon text", () => {
+    const source = "Call Namespace::Method, then **live bold";
+    expect(streamingDocument(source, true)).toBe(
+      "Call Namespace::Method, then **live bold**",
+    );
+    expect(
+      streamingDocument(`Settled.\n\nSecond paragraph.\n\n${source}`, true),
+    ).toBe(`Settled.\n\nSecond paragraph.\n\n${source}**`);
+  });
+
+  it.each([
+    "::inline-vis[label",
+    "  ::inline-vis[label",
+    "> ::inline-vis[label",
+    "- ::inline-vis[label",
+    '::inline-vis{file="[draft.html"}',
+    '::inline-vis{file="a__b.html"}',
+    '::unknown{title="**source"}',
+  ])("preserves directive source in a live tail: %s", (source) => {
+    expect(streamingDocument(source, true)).toBe(source);
+  });
+
+  it("resumes repair after a directive moves into the settled prefix", () => {
+    const source = '::inline-vis{file="[draft.html"}';
+    expect(streamingDocument(`${source}\n\n**live`, true)).toBe(
+      `${source}\n\n**live`,
+    );
+    expect(
+      streamingDocument(`${source}\n\nSecond paragraph.\n\n**live`, true),
+    ).toBe(`${source}\n\nSecond paragraph.\n\n**live**`);
+  });
+
+  it.each([
+    '~~~ts\nconst x = "**text";\n',
+    '> ~~~ts\n> const x = "**text";\n',
+    '- ```ts\n  const x = "**text";\n',
+  ])("preserves fenced code verbatim in the live tail: %s", (source) => {
+    expect(streamingDocument(source, true)).toBe(source);
+  });
+
+  it("leaves complete text unchanged while streaming and returns the raw source when not streaming", () => {
+    expect(streamingDocument("Only one paragraph", true)).toBe(
+      "Only one paragraph",
+    );
+    expect(
+      streamingDocument("Para one.\n\nPara two.\n\nPara three", false),
+    ).toBe("Para one.\n\nPara two.\n\nPara three");
   });
 });

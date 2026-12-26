@@ -1,7 +1,8 @@
+import { isWindowsHostPath, isWindowsUncHostPath } from "@bb/domain";
 import {
   isAbsoluteFilePathWithinRoot,
   normalizeAbsoluteFilePath,
-} from "@/lib/absolute-file-path";
+} from "@bb/shared-ui/lib/absolute-file-path";
 import {
   createFilePreviewLineRange,
   type FilePreviewLineRange,
@@ -209,11 +210,10 @@ function parseLineSuffix(value: string): LocalFileHrefParts | null {
   };
 }
 
-const WINDOWS_DRIVE_PATH_PATTERN = /^[A-Za-z]:[\\/]/u;
-const FILE_URL_WINDOWS_DRIVE_PATHNAME_PATTERN = /^\/[A-Za-z]:\//u;
-
 export function isWindowsDriveLocalFilePath(path: string): boolean {
-  return WINDOWS_DRIVE_PATH_PATTERN.test(path);
+  return (
+    path.length > 2 && isWindowsHostPath(path) && !isWindowsUncHostPath(path)
+  );
 }
 
 function isAbsoluteLocalFilePathStart(path: string): boolean {
@@ -221,6 +221,12 @@ function isAbsoluteLocalFilePathStart(path: string): boolean {
     (path.startsWith("/") && !path.startsWith("//")) ||
     isWindowsDriveLocalFilePath(path)
   );
+}
+
+function removeSlashBeforeWindowsDrive(path: string): string {
+  return path.startsWith("/") && isWindowsDriveLocalFilePath(path.slice(1))
+    ? path.slice(1)
+    : path;
 }
 
 function hasLikelyFileBasename(path: string): boolean {
@@ -273,17 +279,13 @@ function parseAbsoluteLocalFileHref(
   }
 
   const parsed = parseLineSuffix(safeDecodeURIComponent(href));
-  if (
-    !parsed ||
-    !isValidAbsoluteLocalFilePath({
-      path: parsed.path,
-      requireLikelyFileBasename,
-    })
-  ) {
+  if (parsed === null) {
     return null;
   }
-
-  return parsed;
+  const path = removeSlashBeforeWindowsDrive(parsed.path);
+  return isValidAbsoluteLocalFilePath({ path, requireLikelyFileBasename })
+    ? { ...parsed, path }
+    : null;
 }
 
 const URI_SCHEME_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:/u;
@@ -380,13 +382,10 @@ function parseLocalFileUrl(href: string): LocalFileUrlParts | null {
   if (url.search.length > 0) {
     return null;
   }
-  const pathname = FILE_URL_WINDOWS_DRIVE_PATHNAME_PATTERN.test(url.pathname)
-    ? url.pathname.slice(1)
-    : url.pathname;
   if (url.protocol === "file:") {
     return url.host.length > 0
       ? null
-      : { openTargetId: null, path: pathname + url.hash };
+      : { openTargetId: null, path: url.pathname + url.hash };
   }
   const openTargetId = EDITOR_FILE_URL_OPEN_TARGET_IDS.get(
     url.protocol.slice(0, -1),
@@ -400,7 +399,7 @@ function parseLocalFileUrl(href: string): LocalFileUrlParts | null {
   ) {
     return null;
   }
-  return { openTargetId, path: pathname };
+  return { openTargetId, path: url.pathname };
 }
 
 export function parseLocalFileHref({

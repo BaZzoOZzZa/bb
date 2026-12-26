@@ -1,3 +1,4 @@
+import { outputJson } from "../../command-result.js";
 import { Command } from "commander";
 import {
   threadStatusSchema,
@@ -13,11 +14,13 @@ import type { ThreadCountResult } from "@bb/sdk";
 import { action } from "../../action.js";
 import { createCliBbSdk } from "../../client.js";
 import { columnWidths, printBorderlessTable } from "../../table.js";
-import { joinValues, outputJson } from "../helpers.js";
+import { joinValues } from "../helpers.js";
 
 interface ThreadCountCommandOptions {
   by?: string;
   host?: string;
+  includeArchived?: boolean;
+  includeHidden?: boolean;
   json?: boolean;
   parent?: string;
   project?: string;
@@ -38,7 +41,7 @@ export function registerCountCommand(
   parent
     .command("count")
     .description(
-      "Count threads without listing them; excludes archived and hidden threads",
+      "Count threads without listing them; excludes archived and hidden threads unless asked",
     )
     .option(
       "--status <status>",
@@ -52,6 +55,8 @@ export function registerCountCommand(
       `Count children of this thread, or '${THREAD_COUNT_ROOT_PARENT}' for threads with no parent`,
     )
     .option("--by <dimension>", "Group the count by host, provider, or project")
+    .option("--include-archived", "Count archived threads too")
+    .option("--include-hidden", "Count hidden threads too")
     .option("--json", "Print machine-readable JSON output")
     .action(
       action(async (opts: ThreadCountCommandOptions) => {
@@ -63,6 +68,8 @@ export function registerCountCommand(
           ...(opts.project ? { projectId: opts.project } : {}),
           ...(opts.parent ? { parentThreadId: opts.parent } : {}),
           ...(groupBy ? { groupBy } : {}),
+          ...(opts.includeArchived ? { includeArchived: true } : {}),
+          ...(opts.includeHidden ? { includeHidden: true } : {}),
         });
         if (outputJson(opts, result)) return;
         printThreadCount(result, groupBy);

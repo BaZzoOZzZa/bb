@@ -1,4 +1,22 @@
+import { LAST_KNOWN_GITHUB_STARS } from "../server/github-stars";
+
 export const GITHUB_URL = "https://github.com/get-bb/bb";
+
+declare const __GITHUB_STARS__: number | undefined;
+export const GITHUB_STARS: number =
+  typeof __GITHUB_STARS__ === "number"
+    ? __GITHUB_STARS__
+    : LAST_KNOWN_GITHUB_STARS;
+
+export function formatStarCount(count: number): string {
+  return new Intl.NumberFormat("en", {
+    notation: "compact",
+    maximumFractionDigits: 1,
+  })
+    .format(count)
+    .toLowerCase();
+}
+
 export const DISCORD_URL = "https://discord.gg/kvBU6tJhcJ";
 export const X_URL = "https://x.com/get_bb_app";
 export const DOWNLOAD_FALLBACK_URL =
@@ -6,14 +24,12 @@ export const DOWNLOAD_FALLBACK_URL =
 export const DOWNLOAD_RELEASE_ASSET_BASE_URL =
   "https://github.com/get-bb/bb/releases/download/desktop-latest";
 
-export type DesktopPlatform = "macos" | "linux";
+export type DesktopPlatform = "macos" | "linux" | "windows";
 
 export const DEFAULT_DESKTOP_PLATFORM: DesktopPlatform = "macos";
 
 export type DesktopDownload = {
-  label: string;
   buttonLabel: string;
-  note: string;
   installerExtension: string;
   versionFeedUrl: string;
   redirectPath: string;
@@ -21,28 +37,40 @@ export type DesktopDownload = {
 
 export const DESKTOP_DOWNLOADS: Record<DesktopPlatform, DesktopDownload> = {
   macos: {
-    label: "macOS",
     buttonLabel: "Download for macOS",
-    note: "Apple Silicon",
     installerExtension: ".dmg",
     versionFeedUrl: `${DOWNLOAD_RELEASE_ASSET_BASE_URL}/desktop-version.json`,
     redirectPath: "/download/macos",
   },
   linux: {
-    label: "Linux",
     buttonLabel: "Download for Linux",
-    note: "x64 AppImage, alpha",
     installerExtension: ".AppImage",
     versionFeedUrl: `${DOWNLOAD_RELEASE_ASSET_BASE_URL}/desktop-version-linux.json`,
     redirectPath: "/download/linux",
   },
+  windows: {
+    buttonLabel: "Download for Windows",
+    installerExtension: ".exe",
+    versionFeedUrl: `${DOWNLOAD_RELEASE_ASSET_BASE_URL}/desktop-version-windows.json`,
+    redirectPath: "/download/windows",
+  },
 };
 export const SUBSCRIBE_PATH = "/api/subscribe";
 export const CLI_COMMAND = "npx bb-app@latest";
-export const WINDOWS_DOWNLOAD_URL =
-  "https://github.com/get-bb/bb/releases/latest";
+export const WINDOWS_DOWNLOAD_URL = "/download/windows";
+export const DOWNLOAD_PAGE_PATH = "/download";
+export const DOWNLOAD_PHONES_PATH = `${DOWNLOAD_PAGE_PATH}#phones`;
 
-export type CtaPlacement = "nav" | "hero" | "local" | "closer" | "footer";
+export type MobileAppPlatform = "ios" | "android";
+
+export type CtaPlacement =
+  | "nav"
+  | "hero"
+  | "local"
+  | "customize"
+  | "closer"
+  | "footer"
+  | "download_page";
 
 export const UTM_PARAM_NAMES = [
   "utm_source",
@@ -50,6 +78,20 @@ export const UTM_PARAM_NAMES = [
   "utm_campaign",
   "utm_term",
   "utm_content",
+] as const;
+
+export const CLICK_ID_PARAM_NAMES = ["gclid", "gbraid", "wbraid"] as const;
+
+export const CAMPAIGN_PARAM_NAMES = [
+  ...UTM_PARAM_NAMES,
+  ...CLICK_ID_PARAM_NAMES,
+] as const;
+
+export const VISIT_PARAM_NAMES = [
+  "visitor_id",
+  "session_id",
+  "first_page",
+  "first_referrer",
 ] as const;
 
 export function downloadHref(

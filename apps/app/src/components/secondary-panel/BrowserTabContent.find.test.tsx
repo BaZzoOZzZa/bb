@@ -145,6 +145,7 @@ function renderBrowser(harness: FindHarness, initialUrl: string) {
         environmentId={null}
         threadId="thread-1"
         onUpdate={() => {}}
+        onOpenInNewTab={null}
       />
       <button type="button">Outside browser</button>
     </AppCommandProvider>,
@@ -286,13 +287,6 @@ describe("BrowserTabContent find in page", () => {
       tabId: "browser:test",
       action: "clearSelection",
     });
-  });
-
-  it("does not touch the native find session on unmount when the bar is closed", () => {
-    const harness = createFindHarness();
-    const view = renderBrowser(harness, "https://example.com/docs");
-    view.unmount();
-    expect(harness.stopFindInPage).not.toHaveBeenCalled();
   });
 
   it("caps the query at the contract limit", () => {

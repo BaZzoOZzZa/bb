@@ -1,11 +1,13 @@
 import {
+  HOST_DAEMON_COMPATIBLE_PROTOCOL_VERSIONS,
   HOST_DAEMON_PROTOCOL_VERSION,
   type HostDaemonInternalSchema,
 } from "@bb/host-daemon-contract";
 import type { Hono } from "hono";
 import { hc } from "hono/client";
 import { describe, expect, it } from "vitest";
-import { getHost, updateHost, upsertHost } from "@bb/db";
+import { getHost, setAppSettings, updateHost, upsertHost } from "@bb/db";
+import { defaultAppSettings, type HostMachineFacts } from "@bb/domain";
 import {
   createTestDaemonHostKey,
   startTestServer,
@@ -46,6 +48,8 @@ describe("internal session protocol version", () => {
               localApiPort: 38_888,
               protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
               activeThreads: [],
+              openThreadWork: [],
+              turnCommandThreadIds: [],
               undeliveredEventThreadIds: [],
               loadedEnvironments: [],
             }),
@@ -71,6 +75,10 @@ describe("internal session protocol version", () => {
       const hostKey = createTestDaemonHostKey({ hostId });
       upsertHost(server.db, server.hub, { id: hostId, name: "Resuming Host" });
       updateHost(server.db, server.hub, hostId, { phase: "resuming" });
+      setAppSettings(server.db, {
+        ...defaultAppSettings,
+        idleProviderSessionTimeoutMinutes: 5,
+      });
 
       const response = await fetch(`${server.baseUrl}/internal/session/open`, {
         method: "POST",
@@ -88,12 +96,17 @@ describe("internal session protocol version", () => {
           localApiPort: 38_888,
           protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
           activeThreads: [],
+          openThreadWork: [],
+          turnCommandThreadIds: [],
           undeliveredEventThreadIds: [],
           loadedEnvironments: [],
         }),
       });
 
       expect(response.status).toBe(201);
+      expect(await response.json()).toMatchObject({
+        idleProviderSessionTimeoutMinutes: 5,
+      });
     } finally {
       await server.close();
     }
@@ -108,7 +121,8 @@ describe("internal session protocol version", () => {
         name: "Protocol Host",
       });
       const daemonClient = createHostDaemonClient(server.baseUrl, hostKey);
-      const staleProtocolVersion = HOST_DAEMON_PROTOCOL_VERSION - 1;
+      const staleProtocolVersion =
+        Math.min(...HOST_DAEMON_COMPATIBLE_PROTOCOL_VERSIONS) - 1;
 
       const priorProtocolResponse = await fetch(
         `${server.baseUrl}/internal/session/open`,
@@ -125,10 +139,13 @@ describe("internal session protocol version", () => {
             hostType: "persistent",
             hasMachineCredential: false,
             platform: "darwin",
+            machine: null,
             dataDir: "/tmp/host-protocol-data",
             localApiPort: 38_888,
             protocolVersion: 188,
             activeThreads: [],
+            openThreadWork: [],
+            turnCommandThreadIds: [],
             undeliveredEventThreadIds: [],
             loadedEnvironments: [],
           }),
@@ -162,9 +179,12 @@ describe("internal session protocol version", () => {
             hostName: "Protocol Host",
             hasMachineCredential: false,
             platform: "darwin",
+            machine: null,
             dataDir: "/tmp/host-protocol-data",
             protocolVersion: preLocalApiPortProtocolVersion,
             activeThreads: [],
+            openThreadWork: [],
+            turnCommandThreadIds: [],
             undeliveredEventThreadIds: [],
             loadedEnvironments: [],
           }),
@@ -190,12 +210,16 @@ describe("internal session protocol version", () => {
           hostName: "Protocol Host",
           hasMachineCredential: false,
           platform: "darwin",
+          machine: null,
           dataDir: "/tmp/host-protocol-data",
           localApiPort: 38_888,
           protocolVersion: staleProtocolVersion,
           activeThreads: [],
+          openThreadWork: [],
+          turnCommandThreadIds: [],
           undeliveredEventThreadIds: [],
           loadedEnvironments: [],
+          route: null,
         },
       });
 
@@ -212,9 +236,9 @@ describe("internal session protocol version", () => {
         getHost(server.db, "host-protocol")?.lastRejectedProtocolVersion,
       ).toBe(staleProtocolVersion);
       await expect(
-        fetch(`${server.baseUrl}/api/v1/hosts/host-protocol`).then((result) =>
-          result.json(),
-        ),
+        fetch(`${server.baseUrl}/api/v1/hosts/host-protocol`, {
+          headers: { authorization: server.localAuthorization },
+        }).then((result) => result.json()),
       ).resolves.toMatchObject({
         lastRejectedProtocolVersion: staleProtocolVersion,
       });
@@ -227,12 +251,16 @@ describe("internal session protocol version", () => {
           hostName: "Protocol Host",
           hasMachineCredential: false,
           platform: "darwin",
+          machine: null,
           dataDir: "/tmp/host-protocol-data",
           localApiPort: 38_888,
           protocolVersion: staleProtocolVersion,
           activeThreads: [],
+          openThreadWork: [],
+          turnCommandThreadIds: [],
           undeliveredEventThreadIds: [],
           loadedEnvironments: [],
+          route: null,
         },
       });
       expect(await forcedRetry.json()).toMatchObject({
@@ -246,12 +274,16 @@ describe("internal session protocol version", () => {
           hostName: "Protocol Host",
           hasMachineCredential: false,
           platform: "darwin",
+          machine: null,
           dataDir: "/tmp/host-protocol-data",
           localApiPort: 38_888,
           protocolVersion: staleProtocolVersion,
           activeThreads: [],
+          openThreadWork: [],
+          turnCommandThreadIds: [],
           undeliveredEventThreadIds: [],
           loadedEnvironments: [],
+          route: null,
         },
       });
       expect(await consumedRetry.json()).toMatchObject({
@@ -265,12 +297,16 @@ describe("internal session protocol version", () => {
           hostName: "Protocol Host",
           hasMachineCredential: false,
           platform: "darwin",
+          machine: null,
           dataDir: "/tmp/host-protocol-data",
           localApiPort: 38_888,
           protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
           activeThreads: [],
+          openThreadWork: [],
+          turnCommandThreadIds: [],
           undeliveredEventThreadIds: [],
           loadedEnvironments: [],
+          route: null,
         },
       });
       expect(accepted.status).toBe(201);
@@ -278,10 +314,85 @@ describe("internal session protocol version", () => {
         getHost(server.db, "host-protocol")?.lastRejectedProtocolVersion,
       ).toBeNull();
       await expect(
-        fetch(`${server.baseUrl}/api/v1/hosts/host-protocol`).then((result) =>
-          result.json(),
-        ),
+        fetch(`${server.baseUrl}/api/v1/hosts/host-protocol`, {
+          headers: { authorization: server.localAuthorization },
+        }).then((result) => result.json()),
       ).resolves.toMatchObject({ lastRejectedProtocolVersion: null });
+    } finally {
+      await server.close();
+    }
+  });
+  it("records what kind of machine the daemon reported, and keeps it when a later open reports none", async () => {
+    const server = await startTestServer();
+    try {
+      const hostId = "host-kind";
+      const hostKey = createTestDaemonHostKey({ hostId });
+      upsertHost(server.db, server.hub, { id: hostId, name: "asus" });
+      updateHost(server.db, server.hub, hostId, {
+        machineProviderId: "manual",
+      });
+      const daemonClient = createHostDaemonClient(server.baseUrl, hostKey);
+      const open = (instanceId: string, machine: HostMachineFacts | null) =>
+        daemonClient.session.open.$post({
+          json: {
+            hostId,
+            instanceId,
+            hostName: "asus",
+            hasMachineCredential: false,
+            platform: "linux",
+            machine,
+            dataDir: "/tmp/host-kind",
+            localApiPort: 38_888,
+            protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
+            activeThreads: [],
+            openThreadWork: [],
+            turnCommandThreadIds: [],
+            undeliveredEventThreadIds: [],
+            loadedEnvironments: [],
+            route: null,
+          },
+        });
+      const readHost = () =>
+        fetch(`${server.baseUrl}/api/v1/hosts/${hostId}`, {
+          headers: { authorization: server.localAuthorization },
+        }).then((result) => result.json());
+      const os = {
+        family: "linux" as const,
+        id: "omarchy",
+        idLike: ["arch"],
+        name: "Omarchy",
+        version: "4.6.0",
+      };
+
+      expect(
+        (
+          await open("instance-1", {
+            os,
+            model: "ROG Zephyrus G14",
+            chassisType: 10,
+            internalBattery: true,
+            virtualization: null,
+            graphicalSession: true,
+            serverEdition: null,
+          })
+        ).status,
+      ).toBe(201);
+      await expect(readHost()).resolves.toMatchObject({
+        kind: "laptop",
+        os,
+        model: "ROG Zephyrus G14",
+      });
+
+      expect((await open("instance-2", null)).status).toBe(201);
+      await expect(readHost()).resolves.toMatchObject({
+        kind: "laptop",
+        os,
+      });
+
+      updateHost(server.db, server.hub, hostId, {
+        machineProviderId: "modal-sandbox",
+      });
+      await expect(readHost()).resolves.toMatchObject({ kind: "cloud" });
     } finally {
       await server.close();
     }

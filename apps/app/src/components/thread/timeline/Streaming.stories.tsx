@@ -50,8 +50,20 @@ function useStreamingTick(
   restartKey: number,
 ): number {
   const [step, setStep] = useState(0);
-  useEffect(() => {
+  const [tickKey, setTickKey] = useState({
+    intervalMs,
+    restartKey,
+    totalSteps,
+  });
+  if (
+    tickKey.totalSteps !== totalSteps ||
+    tickKey.intervalMs !== intervalMs ||
+    tickKey.restartKey !== restartKey
+  ) {
+    setTickKey({ intervalMs, restartKey, totalSteps });
     setStep(0);
+  }
+  useEffect(() => {
     if (totalSteps === 0) return;
     const id = window.setInterval(() => {
       setStep((current) => {
@@ -72,7 +84,7 @@ const PROVISIONING_LINES: readonly string[] = [
   "HEAD is now at 37eeec85 Refactor timeline row titles",
   "Preparing worktree (new branch 'bb/investigate-thread-timeline-load')",
   "Created worktree (305ms)",
-  "Using workspace: /Users/michael/.bb-dev/worktrees/env_etyr7f84cg/bb",
+  "Using folder: /Users/michael/.bb-dev/worktrees/env_etyr7f84cg/bb",
   "Running .bb-env-setup.sh",
   "[bb-env-setup] Running: pnpm install",
   "Scope: all 35 workspace projects",
@@ -191,6 +203,7 @@ function RunningCommandStreaming({ restartKey }: { restartKey: number }) {
     status: completed ? "completed" : "pending",
     callId: "streaming-command",
     command: "pnpm exec turbo run test --filter=@bb/server",
+    description: null,
     cwd: null,
     source: null,
     output,

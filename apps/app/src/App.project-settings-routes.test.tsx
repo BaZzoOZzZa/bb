@@ -2,7 +2,8 @@
 
 import type { ReactNode } from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { whenCriticalLoadsSettled } from "./lib/split-prefetch";
 import {
   MemoryRouter,
   useLocation,
@@ -34,7 +35,7 @@ function NavigationProbe() {
         {location.search}
         {location.hash}
       </output>
-      <button onClick={() => navigate(-1)}>Back</button>
+      <button onClick={() => void navigate(-1)}>Back</button>
     </>
   );
 }
@@ -48,7 +49,23 @@ function renderRoute(path: string) {
   );
 }
 
+afterAll(() => whenCriticalLoadsSettled());
 afterEach(cleanup);
+
+it.each(["/settings", "/settings/appearance"])(
+  "shows a busy status until settings loads at %s",
+  async (path) => {
+    renderRoute(path);
+    expect(
+      screen.getByRole("status", { name: "Loading", busy: true }),
+    ).toBeTruthy();
+
+    expect(
+      await screen.findByRole("heading", { name: "Settings" }),
+    ).toBeTruthy();
+    expect(screen.queryByRole("status", { name: "Loading" })).toBeNull();
+  },
+);
 
 describe("project settings routes", () => {
   it.each([
@@ -73,14 +90,5 @@ describe("project settings routes", () => {
       await screen.findByRole("heading", { name: "Settings" }),
     ).toBeTruthy();
     expect(screen.getByRole("status").textContent).toBe("/settings");
-  });
-
-  it("keeps the Settings detail destination directly accessible", async () => {
-    renderRoute("/settings/projects/proj_example");
-    expect(
-      await screen.findByRole("heading", {
-        name: "Project detail: proj_example",
-      }),
-    ).toBeTruthy();
   });
 });

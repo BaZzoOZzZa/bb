@@ -1,47 +1,35 @@
 import {
+  ensureGitRepo,
   readDefaultBranchRefs,
-  type DefaultBranchRelation,
+  resolveBranchRef,
+  type ResolvedBranchRef,
 } from "bb-environment-provider-host/git";
 import type { WorktreeBaseBranch } from "../contract.js";
 
-interface ResolveDefaultWorktreeBaseBranchArgs {
-  defaultBranch: string | null;
-  defaultBranchRelation: DefaultBranchRelation | null;
-  originDefaultBranch: string | null;
+export interface ResolvedWorktreeBaseBranch {
+  ref: string;
+  fetchFailureFallback: boolean;
 }
 
-export function resolveDefaultWorktreeBaseBranch(
-  args: ResolveDefaultWorktreeBaseBranchArgs,
-): string | null {
-  if (!args.originDefaultBranch) {
-    return args.defaultBranch;
-  }
-  if (!args.defaultBranch) {
-    return args.originDefaultBranch;
-  }
-  if (
-    args.defaultBranchRelation === "equal" ||
-    args.defaultBranchRelation === "local-behind"
-  ) {
-    return args.originDefaultBranch;
-  }
-  return args.defaultBranch;
+function worktreeBaseBranch(
+  resolved: ResolvedBranchRef | undefined,
+): ResolvedWorktreeBaseBranch | null {
+  if (resolved === undefined) return null;
+  return {
+    ref: resolved.ref,
+    fetchFailureFallback: resolved.source === "origin",
+  };
 }
 
 export async function resolveWorktreeBaseBranch(
   sourcePath: string,
   requested: WorktreeBaseBranch,
-): Promise<string | null> {
+): Promise<ResolvedWorktreeBaseBranch | null> {
+  const repo = await ensureGitRepo(sourcePath);
   if (requested.kind === "named") {
-    return requested.name;
+    return worktreeBaseBranch(
+      await resolveBranchRef(repo.path, requested.name),
+    );
   }
-  const refs = await readDefaultBranchRefs(sourcePath);
-  const resolved = resolveDefaultWorktreeBaseBranch({
-    defaultBranch: refs.defaultBranch ?? null,
-    defaultBranchRelation: refs.defaultBranchRelation ?? null,
-    originDefaultBranch: refs.originDefaultBranch ?? null,
-  });
-  return resolved && resolved !== (refs.defaultBranch ?? null)
-    ? resolved
-    : null;
+  return worktreeBaseBranch((await readDefaultBranchRefs(repo)).baseBranch);
 }

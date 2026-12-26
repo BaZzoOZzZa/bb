@@ -24,10 +24,7 @@ branch. Under the hood it's `git worktree add` plus some bookkeeping:
 - It lives at
   `<BB_DATA_DIR>/plugins/environment-git-worktree/host-data/worktrees/<thread-id>/<repo-name>`
   — for example, `~/.bb/plugins/environment-git-worktree/host-data/worktrees/thr_abc.../myrepo`.
-- Once every thread using the environment is deleted, bb cleans the worktree up
-  (`git worktree remove --force`). Archiving the last thread starts a
-  five-minute grace period instead, so unarchiving within it keeps the
-  worktree; after it elapses the worktree is removed the same way.
+- bb removes it once no thread uses it; see [Cleanup](#cleanup).
 
 Worktrees are created by bb's built-in **Worktree** plugin, which is enabled by
 default. Disabling it in Settings → Installed plugins leaves existing worktrees alone
@@ -48,8 +45,15 @@ pnpm bb thread spawn \
   --prompt "..."
 ```
 
-Omit `--base-branch` for bb's smart default. Explicit values are exact:
-`main` is local and `origin/main` is remote.
+Omit `--base-branch` for bb's smart default. A bare name such as `main` uses
+`origin/main` when the local branch is equal to it or behind it, and the local
+branch when it is ahead or has diverged. `origin/main` and full refs such as
+`refs/heads/main` are used exactly as given.
+
+New worktree branches start at the selected base without tracking it as an
+upstream, even when Git's `branch.autoSetupMerge` is enabled. Publish with
+`git push -u origin HEAD` to set the upstream to the task's remote branch.
+Reusing an existing branch preserves its upstream configuration.
 
 ## Copy local files with `.worktreeinclude`
 
@@ -91,7 +95,7 @@ Drop a file named `.bb-env-setup.sh` at the root of your project. If bb finds
 one after an environment provider creates a path it owns (`ownsPath: true`), bb
 runs the script inside that path before handing the thread to the agent. Core
 owns this policy for every provider. Attaching a project checkout or personal
-workspace (`ownsPath: false`) does not run either hook. Provider-specific
+folder (`ownsPath: false`) does not run either hook. Provider-specific
 preparation, including `.worktreeinclude` copying, finishes before setup starts.
 
 Use it for anything the agent will need in a fresh checkout — install
@@ -108,6 +112,13 @@ pnpm install
 Contract:
 
 - The script runs with `env bash`, working directory set to the new worktree.
+- It gets the daemon's sanitized environment overlaid with your login shell's
+  environment (including its `PATH`), plus the variables you configured for the
+  machine and project. Teardown gets the same environment.
+- In a new worktree, setup starts while the thread's title, and so its branch
+  name, is still being generated: HEAD is detached at the base, and bb creates
+  the branch alongside setup. The branch exists before the agent starts. Don't
+  read the branch name in setup.
 - stdin is closed. stdout and stderr stream into the thread's provisioning
   transcript in the app.
 - A non-zero exit, a signal, or a timeout (15 minutes) fails provisioning and
@@ -115,6 +126,48 @@ Contract:
 - A bash script on every platform. On native Windows bb runs it with the bash
   that Git for Windows installs and fails with a message naming Git for Windows
   when there is none.
+
+## Warm worktrees
+
+A project can keep up to four warm worktrees per checkout: worktrees already
+created at the project's default base with `.worktreeinclude` copied and
+`.bb-env-setup.sh` finished. A new worktree thread on the default base takes
+one instead of waiting for git and the setup script, in the same order as a
+fresh worktree: in one call to the machine, bb asks the remote for its current
+default base (`git ls-remote`), checks the warm worktree and fast-forwards it
+to that commit; it then hands the warm worktree to the thread, reruns setup
+while the thread's title is generated if the worktree moved, and names the
+branch from the title last. A warm worktree at the remote's commit starts the thread without running
+setup again. A warm worktree behind it is fast-forwarded to that commit and
+`.bb-env-setup.sh` runs again before the thread starts, so a thread never
+starts on older code than a fresh worktree would. If bb restarts before the
+handover finishes, that warm worktree is deleted and the thread gets another
+one, or a fresh worktree. A setup script that skips work whose inputs did not
+change (this repository's skips `pnpm install` when the lockfile is unchanged)
+makes that second run short. If the remote can't be reached, bb uses the last
+fetched default base instead, as a fresh worktree would, and the thread's
+provisioning log says it may be out of date. The log names the commit the
+thread starts on. Named bases, existing worktrees and restores always build a
+fresh worktree, and so does a thread that finds no usable warm worktree.
+
+Turn it on per project in the Worktree plugin's settings, or with
+`bb worktree pool set <project-id> <size>` (`0` turns it off and deletes the
+idle ones); `bb worktree pool status` lists them. Every machine with a checkout
+keeps the project's count unless you give that machine its own: pick a count
+next to the machine in settings, or run
+`bb worktree pool set <project-id> <size> --host <host-id>` (`project` as the
+size makes the machine follow the project's count again). While a project keeps warm
+worktrees, bb fetches its default base every two minutes and replaces warm
+worktrees that are no longer on it (the default branch was rewritten); a warm
+worktree that is only behind is kept and moved forward when a thread takes it.
+Refills run one at a time per machine
+after a handoff, idle worktrees are replaced after eight hours, and a failed
+one is deleted and retried after ten minutes. Warm worktrees are environments
+held by the Worktree plugin (`bb environment list --held-by
+plugin:environment-git-worktree`); threads cannot join them, and deleting the
+project or removing the machine removes them. Disabling or uninstalling the
+Worktree plugin releases them, and they are then removed like any unused
+worktree once the plugin is enabled again.
 
 ## Cleanup
 
@@ -125,10 +178,8 @@ worktree it made and removes the ones nothing is using:
 - Archiving the last thread starts a five-minute grace period. Unarchive a
   thread within it and the worktree is kept; let it elapse and the worktree
   goes.
-- Archiving is not an instant stop. For 30 seconds an archived thread keeps its
-  terminals, and one that is mid-turn keeps running, so Undo on the archive
-  toast — or an unarchive within those 30 seconds — picks up exactly where it
-  was. After that bb stops the thread and closes its terminals.
+- An archived thread keeps running for 30 seconds so Undo can restore it;
+  see `bb guide thread-lifecycle`.
 
 Removal runs `.bb-env-teardown.sh` inside the worktree first, then stops
 every process whose working directory is inside the worktree — the agent's
@@ -136,10 +187,20 @@ provider process, its background jobs (dev servers, MCP servers, `nohup`
 jobs), and any process you started there yourself, such as a shell you `cd`'d
 into the worktree or an editor terminal. Each process gets `SIGTERM`, then
 `SIGKILL` after a short grace period. Then `git worktree remove --force` runs
-and the directory is deleted. The branch is left behind, so work you committed
-to it survives the worktree. If you want to keep uncommitted work, commit and
-push (or open a PR) from inside the worktree before letting the thread go, and
-move your own shells out of the worktree first if you want to keep them.
+and the directory is deleted.
+
+bb then deletes the branch it created for the worktree, but only when nothing
+would be lost: no other worktree has it checked out, and every commit on it is
+on a remote, a tag, or the base it started from, or the branch was
+squash-merged into that base. Otherwise the branch is kept, so work you
+committed but never pushed survives the worktree, even if another local branch
+also has it. Branches you check out or create yourself
+inside a worktree are never deleted, and neither are the branches of worktrees
+bb did not create. Restoring an archived thread whose branch was deleted
+recreates it from the remote branch when one exists, or from the base. If you
+want to keep uncommitted work, commit and push (or open a PR) from inside the
+worktree before letting the thread go, and move your own shells out of the
+worktree first if you want to keep them.
 
 ## Run teardown with `.bb-env-teardown.sh`
 
@@ -169,12 +230,8 @@ Contract:
   that Git for Windows installs and fails with a message naming Git for Windows
   when there is none.
 
-Hook operation IDs and their started/finished state are saved per launch attempt.
-After a server restart, bb reconciles the original daemon operation instead of
-starting setup again. If an RPC disconnects, cleanup cancels the operation and
-waits for its process group to terminate before releasing the path. An
-unreachable daemon leaves cleanup pending for retry. Durable daemon cancellation
-records resolve never-started operations and prevent delayed execution.
+A server restart does not rerun a hook that already started. An unreachable
+daemon leaves cleanup pending for retry.
 
 ## If something isn't working
 
@@ -203,11 +260,7 @@ checkout. `.bb-env-setup.sh` must succeed before the environment is ready.
 is reported but does not prevent removal. A user-maintained checkout attached to
 BB remains unowned and runs neither hook.
 
-Fresh machine clones do not apply `.worktreeinclude`: no local source checkout
-exists on the new host. Supply local files and secrets through core Machine
-environment settings. Keep the repo hook's cache/no-op logic in the repository;
-Modal's stored Dockerfile recipe contains image-build instructions only.
-
-Restoring a machine filesystem does not rerun `.bb-env-setup.sh`. Setup runs when core first creates an owned environment. Fresh machine clones do not apply `.worktreeinclude`; supply local files and secrets through Machine environment settings.
-
-Thread startup does not validate workspace fingerprints, probe agent authentication, or automatically install agent CLIs.
+Fresh machine clones do not apply `.worktreeinclude`, because the new host has
+no local source checkout; supply local files and secrets through Machine
+environment settings. Restoring a machine filesystem does not rerun
+`.bb-env-setup.sh`.

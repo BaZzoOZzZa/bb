@@ -7,6 +7,7 @@ import {
   THREAD_CHANGE_KINDS,
   type ThreadChangeKind,
 } from "@bb/domain";
+import { terminalServerMessageSchema } from "@bb/server-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { NotificationHub } from "../../src/ws/hub.js";
 import { createMockHubSocket } from "../helpers/mock-hub-socket.js";
@@ -40,25 +41,6 @@ describe("NotificationHub", () => {
     });
   });
 
-  it("subscribes clients and delivers environment notifications", () => {
-    const hub = new NotificationHub();
-    const socket = createMockHubSocket();
-
-    hub.subscribe(socket, {
-      kind: "environment-detail",
-      environmentId: "environment-1",
-    });
-    hub.notifyEnvironment("environment-1", ["metadata-changed"]);
-
-    expect(socket.messages).toHaveLength(1);
-    expect(JSON.parse(socket.messages[0])).toMatchObject({
-      type: "changed",
-      entity: "environment",
-      id: "environment-1",
-      changes: ["metadata-changed"],
-    });
-  });
-
   it("cleans up subscriptions on client disconnect", () => {
     const hub = new NotificationHub();
     const socket = createMockHubSocket();
@@ -70,6 +52,106 @@ describe("NotificationHub", () => {
     hub.notifyProject("project-1", ["threads-changed"]);
 
     expect(socket.messages).toHaveLength(0);
+  });
+
+  it("watches a target from its first subscriber until its last one leaves", () => {
+    const hub = new NotificationHub();
+    const first = createMockHubSocket();
+    const second = createMockHubSocket();
+    const environment = {
+      kind: "environment-detail",
+      environmentId: "environment-1",
+    } as const;
+    const thread = { kind: "thread-detail", threadId: "thread-1" } as const;
+    const changes: unknown[] = [];
+    hub.onWatchedTargets(["environment-detail", "thread-detail"], (change) => {
+      changes.push(change);
+    });
+
+    hub.subscribe(first, environment);
+    hub.subscribe(second, { ...environment });
+    hub.subscribe(first, thread);
+    hub.subscribe(first, { kind: "project-detail", projectId: "project-1" });
+    hub.unsubscribe(first, environment);
+    expect(hub.listWatchedTargets("environment-detail")).toEqual([environment]);
+    hub.subscribe(second, thread);
+    hub.subscribe(second, { kind: "host-list" });
+    hub.unregisterClient(first);
+    hub.unregisterClient(second);
+
+    expect(changes).toEqual([
+      { started: [environment], stopped: [] },
+      { started: [thread], stopped: [] },
+      { started: [], stopped: [environment, thread] },
+    ]);
+    expect(hub.listWatchedTargets("environment-detail")).toEqual([]);
+    expect(hub.listWatchedTargets("thread-detail")).toEqual([]);
+  });
+
+  it("replays already watched targets to a late listener", () => {
+    const hub = new NotificationHub();
+    const socket = createMockHubSocket();
+    const target = {
+      kind: "thread-timeline",
+      threadId: "thread-1",
+      segmentLimit: null,
+      deferContent: false,
+    } as const;
+    hub.subscribe(socket, target);
+    hub.subscribe(socket, { kind: "thread-detail", threadId: "thread-1" });
+    const changes: unknown[] = [];
+
+    const stop = hub.onWatchedTargets(["thread-timeline"], (change) => {
+      changes.push(change);
+    });
+    stop();
+    hub.unregisterClient(socket);
+
+    expect(changes).toEqual([{ started: [target], stopped: [] }]);
+  });
+
+  it("watches only for visible clients while still routing changes to hidden ones", () => {
+    const hub = new NotificationHub();
+    const first = createMockHubSocket();
+    const second = createMockHubSocket();
+    const environment = {
+      kind: "environment-detail",
+      environmentId: "environment-1",
+    } as const;
+    const pullRequest = {
+      kind: "plugin-read",
+      pluginId: "bb--github-pr-status",
+      method: "pullRequests",
+      read: { key: "environment-1" },
+    } as const;
+    const changes: unknown[] = [];
+    hub.onWatchedTargets(["environment-detail", "plugin-read"], (change) => {
+      changes.push(change);
+    });
+
+    hub.subscribe(first, environment);
+    hub.subscribe(second, { ...environment });
+    hub.setClientVisible(first, false);
+    hub.setClientVisible(first, false);
+    expect(hub.listWatchedTargets("environment-detail")).toEqual([environment]);
+    hub.setClientVisible(second, false);
+    hub.subscribe(second, pullRequest);
+    hub.notifyEnvironment("environment-1", ["metadata-changed"]);
+    hub.setClientVisible(second, true);
+    hub.unregisterClient(second);
+    hub.unregisterClient(first);
+
+    expect(changes).toEqual([
+      { started: [environment], stopped: [] },
+      { started: [], stopped: [environment] },
+      { started: [environment, pullRequest], stopped: [] },
+      { started: [], stopped: [environment, pullRequest] },
+    ]);
+    for (const socket of [first, second]) {
+      expect(socket.messages.map((message) => JSON.parse(message))).toEqual([
+        expect.objectContaining({ entity: "environment", id: "environment-1" }),
+      ]);
+    }
   });
 
   it("registers terminal clients and removes them when the socket disconnects", () => {
@@ -102,6 +184,33 @@ describe("NotificationHub", () => {
         },
       },
     ]);
+  });
+
+  it("sends terminal output without a schema parse and still parses other terminal messages", () => {
+    const hub = new NotificationHub();
+    const socket = createMockHubSocket();
+    const parse = vi.spyOn(terminalServerMessageSchema, "parse");
+    const output = {
+      type: "output" as const,
+      chunk: { seq: 0, dataBase64: "aGVsbG8=" },
+    };
+    try {
+      hub.registerTerminalClient("term-1", socket);
+
+      hub.sendTerminalClientMessage("term-1", output);
+      hub.sendTerminalSocketMessage(socket, output);
+      expect(parse).not.toHaveBeenCalled();
+      hub.sendTerminalSocketMessage(socket, { type: "pong" });
+      expect(parse).toHaveBeenCalledTimes(1);
+
+      expect(socket.messages.map((message) => JSON.parse(message))).toEqual([
+        output,
+        output,
+        { type: "pong" },
+      ]);
+    } finally {
+      parse.mockRestore();
+    }
   });
 
   it("gives terminal resize ownership to the latest client and restores it on detach", () => {
@@ -267,6 +376,7 @@ describe("NotificationHub", () => {
         requestId: "rpc-1",
         command: {
           type: "provider.list_models",
+          contributedEnv: [],
           providerId: "codex",
           bridgeLaunch: TRANSPORT_TEST_BRIDGE_LAUNCH,
         },
@@ -279,6 +389,7 @@ describe("NotificationHub", () => {
         requestId: "rpc-1",
         command: {
           type: "provider.list_models",
+          contributedEnv: [],
           providerId: "codex",
           bridgeLaunch: TRANSPORT_TEST_BRIDGE_LAUNCH,
         },
@@ -305,6 +416,111 @@ describe("NotificationHub", () => {
     });
   });
 
+  it("cancels the daemon request when the caller aborts", async () => {
+    const hub = new NotificationHub();
+    const socket = createMockHubSocket();
+    hub.registerDaemon("session-1", "host-1", socket);
+    const abortController = new AbortController();
+
+    const wait = hub.requestHostOnlineRpc({
+      hostId: "host-1",
+      signal: abortController.signal,
+      timeoutMs: 1_000,
+      message: {
+        type: "host-rpc.request",
+        requestId: "rpc-1",
+        command: {
+          type: "provider.list_models",
+          contributedEnv: [],
+          providerId: "codex",
+          bridgeLaunch: TRANSPORT_TEST_BRIDGE_LAUNCH,
+        },
+      },
+    });
+    abortController.abort();
+
+    await expect(wait).rejects.toThrow("Host RPC request was cancelled");
+    expect(socket.messages.map((message) => JSON.parse(message).type)).toEqual([
+      "host-rpc.request",
+      "host-rpc.cancel",
+    ]);
+    expect(JSON.parse(socket.messages[1])).toEqual({
+      type: "host-rpc.cancel",
+      requestId: "rpc-1",
+    });
+    expect(
+      hub.recordHostOnlineRpcResponse({
+        message: {
+          type: "host-rpc.response",
+          requestId: "rpc-1",
+          commandType: "provider.list_models",
+          ok: true,
+          result: { models: [], selectedOnlyModels: [] },
+        },
+        sessionId: "session-1",
+      }),
+    ).toEqual({ handled: false, reason: "stale" });
+  });
+
+  it("cancels the daemon request when the wait times out", async () => {
+    vi.useFakeTimers();
+    const hub = new NotificationHub();
+    const socket = createMockHubSocket();
+    hub.registerDaemon("session-1", "host-1", socket);
+
+    const wait = hub.requestHostOnlineRpc({
+      hostId: "host-1",
+      timeoutMs: 1_000,
+      message: {
+        type: "host-rpc.request",
+        requestId: "rpc-1",
+        command: {
+          type: "provider.list_models",
+          contributedEnv: [],
+          providerId: "codex",
+          bridgeLaunch: TRANSPORT_TEST_BRIDGE_LAUNCH,
+        },
+      },
+    });
+    const rejection = expect(wait).rejects.toThrow(
+      "Timed out waiting for host RPC response",
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    await rejection;
+    expect(JSON.parse(socket.messages[1])).toEqual({
+      type: "host-rpc.cancel",
+      requestId: "rpc-1",
+    });
+  });
+
+  it("does not send a request whose signal is already aborted", async () => {
+    const hub = new NotificationHub();
+    const socket = createMockHubSocket();
+    hub.registerDaemon("session-1", "host-1", socket);
+    const abortController = new AbortController();
+    abortController.abort();
+
+    await expect(
+      hub.requestHostOnlineRpc({
+        hostId: "host-1",
+        signal: abortController.signal,
+        timeoutMs: 1_000,
+        message: {
+          type: "host-rpc.request",
+          requestId: "rpc-1",
+          command: {
+            type: "provider.list_models",
+            contributedEnv: [],
+            providerId: "codex",
+            bridgeLaunch: TRANSPORT_TEST_BRIDGE_LAUNCH,
+          },
+        },
+      }),
+    ).rejects.toThrow("Host RPC request was cancelled");
+    expect(socket.messages).toEqual([]);
+  });
+
   it("rejects in-flight host RPC requests when the daemon unregisters", async () => {
     const hub = new NotificationHub();
     const socket = createMockHubSocket();
@@ -318,6 +534,7 @@ describe("NotificationHub", () => {
         requestId: "rpc-1",
         command: {
           type: "provider.list_models",
+          contributedEnv: [],
           providerId: "codex",
           bridgeLaunch: TRANSPORT_TEST_BRIDGE_LAUNCH,
         },
@@ -365,6 +582,22 @@ describe("NotificationHub", () => {
       entity: "system",
       changes: ["config-changed"],
     });
+  });
+
+  it("stops delivering change notifications to clients once stopped", () => {
+    const hub = new NotificationHub();
+    const socket = createMockHubSocket();
+    const listener = vi.fn();
+    hub.onChangedMessage(listener);
+    hub.subscribe(socket, { kind: "system" });
+    hub.subscribe(socket, { kind: "host-list" });
+
+    hub.stopClientChangeNotifications();
+    hub.notifySystem(["provider-registrations-changed"]);
+    hub.notifyHost("host-1", ["provider-model-catalog-changed"]);
+
+    expect(socket.messages).toHaveLength(0);
+    expect(listener).toHaveBeenCalledTimes(2);
   });
 
   it("delivers host notifications to list and detail subscribers", () => {
@@ -600,7 +833,7 @@ describe("NotificationHub events-appended thread-list coalescing", () => {
 
     const waiter = hub.registerThreadEventWaiter("thread-1", 10_000).promise;
     hub.notifyThread("thread-1", ["events-appended"]);
-    await expect(waiter).resolves.toBe(true);
+    await expect(waiter).resolves.toEqual(["events-appended"]);
     vi.advanceTimersByTime(1_000);
     expect(listSocket.messages).toHaveLength(3);
     expect(messagesOf(listSocket)[2]).toEqual({
@@ -619,7 +852,7 @@ describe("NotificationHub events-appended thread-list coalescing", () => {
     const otherDetailSocket = createMockHubSocket();
     const seen: string[][] = [];
     hub.onChangedMessage((message) => {
-      seen.push([...message.changes]);
+      if (message.entity === "thread") seen.push([...message.changes]);
     });
     hub.subscribe(detailSocket, {
       kind: "thread-detail",
@@ -655,10 +888,35 @@ describe("NotificationHub events-appended thread-list coalescing", () => {
     const hub = new NotificationHub();
     const seen: string[][] = [];
     hub.onChangedMessage((message) => {
-      seen.push([...message.changes]);
+      if (message.entity === "thread") seen.push([...message.changes]);
     });
     hub.notifyThread("thread-1", ["events-appended"]);
     hub.notifyThread("thread-1", ["events-appended"]);
     expect(seen).toEqual([["events-appended"], ["events-appended"]]);
   });
+});
+
+it("shares watched producers across sockets", () => {
+  const hub = new NotificationHub();
+  const a = createMockHubSocket();
+  const b = createMockHubSocket();
+  const changes = vi.fn();
+  const read = {
+    kind: "plugin-read",
+    pluginId: "demo",
+    method: "status",
+    read: { input: { a: 1, b: 2 } },
+  } as const;
+  const stop = hub.onWatchedTargets(["plugin-read"], changes);
+  hub.subscribe(a, read);
+  hub.subscribe(b, { ...read, read: { input: { b: 2, a: 1 } } });
+  expect(changes.mock.calls).toEqual([[{ started: [read], stopped: [] }]]);
+  hub.unsubscribe(a, read);
+  expect(changes).toHaveBeenCalledTimes(1);
+  hub.unregisterClient(b);
+  expect(changes.mock.calls).toEqual([
+    [{ started: [read], stopped: [] }],
+    [{ started: [], stopped: [read] }],
+  ]);
+  stop();
 });

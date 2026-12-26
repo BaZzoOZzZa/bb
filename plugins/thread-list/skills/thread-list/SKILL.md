@@ -1,17 +1,9 @@
 ---
 name: thread-list
-description: "Inspect or change the sidebar thread list's layout preferences: organization mode, sort, section order, hidden groups, collapsed groups, and thread row actions."
+description: "Changes how the sidebar thread list is grouped, sorted, and filtered. Use to reorganize it, or when a thread or project is missing from it."
 ---
 
 # Thread list preferences
-
-The Thread list plugin owns the sidebar's layout state. Read it with
-`bb thread-list prefs list --json`; keys are `showProviderIcons`, `threadLifecycles`, `organizationMode`,
-`environmentGrouping`, `groupByReadStatus`, `chronologicalSort`, `sortDirection`, `sectionOrder`,
-`manualSectionOrder`, `machineSectionOrder`, `hiddenGroups` (including the
-built-in `threads` group), `rowActions`,
-`collapsedSections`, `collapsedProjects`, `collapsedThreads`,
-`collapsedEnvironments`, `collapsedThreadSections`, and `collapsedMachines`.
 
 ```sh
 bb thread-list prefs list [--json]
@@ -20,48 +12,72 @@ bb thread-list prefs set <key> <value> [--json]
 bb thread-list prefs reset <key> [--json]
 ```
 
-`set` takes JSON; a bare word is read as a string, so
-`bb thread-list prefs set organizationMode machine` and
-`bb thread-list prefs set manualSectionOrder '["pinned","sections","threads"]'`
-both work. A value the key's schema rejects fails with
-`invalid_preference_value` and leaves the stored value alone. Every open
-window applies a change immediately. Sections themselves and a thread's
-section are bb core state: use `bb thread section` and `bb thread update`.
+`set` takes JSON, and reads a bare word as a string. It replaces the whole
+value, so for a list include the entries to keep. A value that doesn't fit fails
+with `invalid_preference_value` and changes nothing. Open windows update at
+once.
 
-On first load the plugin copies any non-default `sidebar.*` values from
-`bb settings ui` once; after that the two are independent.
+Sections, and which section a thread is in, belong to bb core: use
+`bb thread section` and `bb thread update`.
 
-The header's Filter menu selects Active, Archived, or both; at least one must
-remain selected. `bb thread-list prefs set threadLifecycles '["archived"]'`
-shows archived threads, and `'["active","archived"]'` shows both. The default
-is `'["active"]'`. Archived results load in pages; use Show more at the end
-of the list. The same preference is available through `setPreference` RPC.
+## Common changes
 
-`rowActions` picks up to three quick-action buttons a thread row shows on
-hover, left to right before its actions menu. Choose from `split`, `copyLink`, `read`,
-`pin`, `move` (opens a section menu), `rename`, and `archive`; the default is `'["archive"]'` and `'[]'`
-leaves only the menu. For example,
-`bb thread-list prefs set rowActions '["pin","archive"]'`. In the app, a thread
-row's actions menu has Customize row actions, which turns that row's quick
-actions into three editable slots in place; each slot picks an action, a filled
-slot can Hide, and filled slots drag to reorder. Done, Escape, or a click
-elsewhere finishes.
+```sh
+bb thread-list prefs set organizationMode machine
+bb thread-list prefs set manualSectionOrder '["pinned","sections","threads"]'
+bb thread-list prefs set hiddenGroups '["threads","project:proj_example"]'
+bb thread-list prefs set threadLifecycles '["active","archived"]'
+bb thread-list prefs set rowActions '["bb--core/pin","bb--core/archive"]'
+```
 
-Organize → Rows → Provider icons toggles the icon before each thread title.
-`showProviderIcons` defaults to `true`; use
-`bb thread-list prefs set showProviderIcons false` to hide them. Unknown
-provider ids have no icon.
+## Preferences
 
-Organize → Groups → By read status lists threads that show the unread dot above
-the rest, keeping the selected sort within each group. `groupByReadStatus`
-defaults to `false`; use `bb thread-list prefs set groupByReadStatus true` to
-turn it on. Parents start collapsed while it is on, without changing
-`collapsedThreads`, and `environmentGrouping` is ignored. The open thread keeps
-its place until another thread is opened.
+| Key                                                                                                                                   | What it does                                                                                                                                                                    |
+| ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `organizationMode`                                                                                                                    | How threads are grouped: `project`, `machine`, or `chronological`                                                                                                               |
+| `chronologicalSort`, `sortDirection`                                                                                                  | The sort field (`updated`, `created`, `alpha`, or `none`), and `default` (newest first for dates, A–Z for titles), `ascending`, or `descending`                                 |
+| `sectionOrder`, `manualSectionOrder`, `machineSectionOrder`                                                                           | The order of groups                                                                                                                                                             |
+| `threadLifecycles`                                                                                                                    | `["active"]` (default), `["archived"]`, or both; at least one. Archived threads load in pages                                                                                   |
+| `hiddenGroups`                                                                                                                        | Groups moved into More: `threads`, `project:<id>`, `section:<id>`, `machine:<hostId>`, or `machine:no-machine`. `threads` applies in every organization. Pinned can't be hidden |
+| `showEmptyProjects`                                                                                                                   | `true` by default. `false` leaves out projects with no visible thread; hidden threads and ones under Pinned don't count                                                         |
+| `groupByReadStatus`                                                                                                                   | `false` by default. `true` puts unread threads above the rest                                                                                                                   |
+| `environmentGrouping`                                                                                                                 | Whether threads that share a worktree become one row: `"auto"` (default; not when chronological), `false`, or `true`                                                            |
+| `rowActions`                                                                                                                          | Up to three hover buttons. Default `["bb--core/archive"]`; `[]` leaves only the menu                                                                                            |
+| `showProviderIcons`                                                                                                                   | `true` by default. The provider icon before each title                                                                                                                          |
+| `showRowMetadata`                                                                                                                     | `false` by default. A line under the title where plugins show details, such as the PR number                                                                                    |
+| `collapsedSections`, `collapsedProjects`, `collapsedThreads`, `collapsedEnvironments`, `collapsedThreadSections`, `collapsedMachines` | What is collapsed                                                                                                                                                               |
 
-New threads inherit the sidebar group where creation was invoked. Pinned
-creates pinned threads; custom sections supply their section; project, machine,
-and general thread groups start unsectioned and unpinned. Environment rows
-reuse their environment and the containing group's placement. In Pinned,
-they retain the group's common underlying section for unpinning; mixed-section
-groups use no underlying section.
+Row action keys are `bb--core/split`, `copyLink`, `read`, `pin`, `rename`,
+`archive`, and `delete` (each with the `bb--core/` prefix), `thread-list/move`,
+and another plugin's `<pluginId>/<actionId>`.
+
+In the app these are under Organize and Filter in the list's header, and
+Customize actions in a row's menu.
+
+## Why the list looks the way it does
+
+- **A thread or project is missing**: check `hiddenGroups`, `threadLifecycles`,
+  and `showEmptyProjects`. Hiding a group keeps its threads, order, and collapse
+  state.
+- **Updated at order**: active threads come first, newest-created first.
+  Inactive ones go by when they last needed attention. A child also moves up
+  when its status changes, so finishing moves it without making it unread.
+  Reading or renaming doesn't move it.
+- **Collapsed groups** stay collapsed when threads in them appear or become
+  unread. Opening a thread reveals its groups in that window only.
+- **By read status**: parents start collapsed without changing
+  `collapsedThreads`, `environmentGrouping` is ignored, and the open thread
+  stays put until you open another.
+- **Children** in their parent's worktree sit directly under it.
+- **A new thread** goes in the group it was started from. Pinned makes a pinned
+  thread, a section its section, and an environment row reuses that environment.
+  Project, machine, and general groups start it unsectioned and unpinned.
+
+## From code
+
+`setPreference` is the RPC. Every write goes out on the plugin's `preferences`
+realtime channel as `{ key, value, origin }`. Pass your own `origin` to
+recognize your write; the CLI sends null.
+
+On first load the plugin copied any changed `sidebar.*` values from
+`bb settings ui`. The two are independent since then.

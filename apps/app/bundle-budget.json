@@ -75,7 +75,7 @@
     "NewThreadPage decide how slow bb feels on a phone after boot. Their",
     "forbiddenPackages are the diff engine, math, file tree and terminal code",
     "that only a user action needs.",
-    "The composer (tiptap/prosemirror) is visible on both pages and is allowed.",
+    "The composer is the bundled Composer plugin, so core ships no tiptap.",
     "Run `node scripts/why-eager.mjs --from=views/SplitWorkspaceRoute.tsx <package>`",
     "to print the static chain that pulled a package into the route.",
     "",
@@ -123,10 +123,196 @@
     "leaving about 15% raw headroom, and both journey limits are set 25% above",
     "their measured sizes (20% headroom) so ordinary feature work does not hit",
     "them every week. The forbidden-package and split-boundary guards catch",
-    "structural regressions."
+    "structural regressions.",
+    "",
+    "On 2026-10-21 the plugin runtime stopped importing @pierre/diffs eagerly.",
+    "Bundles that import it get it before they evaluate; experimental_Diff",
+    "loads behind a split. The PluginFrontend closure, which every plugin",
+    "waits on, measures 528.9 KB raw / 165.3 KB brotli. Its limits sit 25%",
+    "above that, and the diff engine and Shiki are forbidden.",
+    "",
+    "On 2026-11-03 app chunks were grouped by page journey (vite-journey-chunks.ts):",
+    "the workspace route, the plugin runtime, the code ThreadPage and NewThreadPage",
+    "share, and each page's own code. A cold load had fetched 149 app chunks,",
+    "85 of them under 2 KB brotli. Over HTTP/1.1 at 100 ms latency they queued",
+    "on six connections ahead of first content. The plugin runtime chunk now",
+    "statically imports the workspace-route chunk that every page modulepreloads,",
+    "so PluginFrontend measures the same page journey as the other two closures:",
+    "the workspace route plus the plugin runtime. Measured that way, main was",
+    "56 chunks / 760.8 KB raw / 234.2 KB brotli and is now 2 chunks / 771.2 KB raw /",
+    "203.2 KB brotli. Journey membership follows only the re-exports a module",
+    "actually imports, so package barrels do not pull unused code forward. The",
+    "PluginFrontend limits sit 25% above the new measurement. ThreadPage went",
+    "from 95 chunks / 522.0 KB brotli to 4 / 460.2 KB, and NewThreadPage from 74 /",
+    "291.1 KB to 4 / 252.0 KB. Their limits are unchanged.",
+    "",
+    "On 2026-11-16 the boot brotli limit rose 1 KiB. Routing every resize",
+    "observer through the shared same-frame scheduler added 0.9 KB raw and",
+    "1.0 KB brotli to the boot path, and main sat 0.9 KB under the limit. The",
+    "raw limit did not change.",
+    "",
+    "On 2026-11-15 the boot brotli limit rose 3 KiB (425,055 to 428,127 bytes)",
+    "when the React Compiler became authoritative: about 100 functions it used",
+    "to skip, AppLayout and the sidebar navigation model among them, now carry",
+    "memo caches. The boot payload measured 417.2 KB brotli. The raw limit did",
+    "not change.",
+    "",
+    "On 2026-11-16 the boot brotli limit rose 512 bytes (428,127 to 428,639)",
+    "for the screen paint signal that first-run onboarding now sends, plus its",
+    "3-second fallback, which keep onboarding from stranding plugins that load",
+    "after paint (PR #7615). The boot payload measured 418.2 KB brotli, 0.3 KB",
+    "more than without them. The raw limit did not change.",
+    "",
+    "On 2026-11-17 the boot brotli limit rose 512 bytes (428,639 to 429,151).",
+    "PR #7615 measured its boot cost on an older base; on main it took the boot",
+    "payload from 417.6 KB to 418.7 KB brotli, 0.1 KB over the limit. The npm",
+    "version guard failed earlier in the same CI job, so the budget step never",
+    "ran on main. The raw limit did not change.",
+    "",
+    "On 2026-11-17 the boot payload dropped from 428,928 to 402,655 bytes",
+    "brotli (1,717,479 to 1,597,774 raw). The sidebar updates badge imported",
+    "pluginHasUpdateSurfaces from PluginUpdatesCard, which put the plugin",
+    "management UI, the shared-ui resource list and @radix-ui/react-scroll-area",
+    "on boot; the helper moved to plugin-status.ts (19.7 KB). The plugin",
+    "file-open hook left plugin-navigation-hooks.ts, so the local open-target",
+    "hooks load with the pages that use them (2.4 KB). The project path,",
+    "project rename and delete, and thread delete and archive dialogs load",
+    "behind preload-tier splits that mount when opened (3.1 KB).",
+    "vite-journey-chunks.ts now ignores the preload helper Vite adds to any",
+    "module with a dynamic import, which had made such a module follow every",
+    "name of every import and pulled the thread timeline into the plugin",
+    "runtime chunk. ThreadPage measures 506,727 brotli (+2,235), NewThreadPage",
+    "274,769 (+4,179) and PluginFrontend 223,750 (+3,196); boot plus each page",
+    "is 22 to 24 KB smaller. treeshake manualPureFunctions [\"z\"] is not used:",
+    "rolldown matches the name in every module, so it also removed calls to",
+    "unrelated functions named z in sonner, cmdk and d3-scale. The limits stay:",
+    "10% over the new measurement would raise them, and the payload has 6.2%",
+    "brotli headroom.",
+    "",
+    "On 2026-11-24 core contributions split with experimental_lazy, the",
+    "public SDK helper plugins use. Component modules live in",
+    "src/core-contributions/components/, and the src/core-contributions/components/*",
+    "split boundary keeps every one of them out of boot and both page journeys;",
+    "a pattern ending in /* matches the modules directly in that directory.",
+    "The rail outline moved out of ThreadPage (7.1 KB raw, 1.0 KB brotli), and",
+    "the ThreadPage limits dropped by that. The shared reveal rule, the lazy",
+    "helper and the core contribution registrations added 3.9 KB raw and",
+    "1.2 KB brotli to boot, within its limits, so the boot limits did not change.",
+    "",
+    "On 2026-12-01 the boot payload dropped from 428,920 to 419,163 bytes",
+    "brotli (1,708,056 to 1,668,548 raw). plugin-navigation-hooks read the",
+    "timeline pane's thread id from timeline-viewport, which also held the",
+    "scroll source and so put bottom-anchored-scroll-body and",
+    "scroll-position-keeper on boot; the scroll source moved to",
+    "timeline-viewport-scroll-source.tsx. The action-context binder built",
+    "the active composer's plugin handle inside active-composer.ts, and",
+    "plugin navigation converted initial prompts through",
+    "plugin-composer-handle.ts, which put the composer handle and its",
+    "draft actions on boot; each composer now registers its own handle",
+    "factory from active-composer-handle.ts, and initial prompts convert in",
+    "initial-prompt-seed.ts through the SDK's composer-draft-transforms.",
+    "Every page shell uses the scroll body and every page loads the plugin",
+    "runtime, so the code moved into the shared page chunks: ThreadPage",
+    "measures 507,873 brotli (+9,362), NewThreadPage 277,858 (+9,632) and",
+    "PluginFrontend 229,475 (+9,662); boot plus each page is within 0.4 KB",
+    "of before. The limits stay, leaving 2.3% boot brotli headroom.",
+    "",
+    "On 2026-12-09 the boot brotli limit rose 1 KiB (429,151 to 430,175).",
+    "main at 45e087dddcb already measured 419.3 KB brotli, 0.2 KB over the",
+    "limit, and PR #9244 adds about 0.1 KB raw / 0.2 KB brotli for the",
+    "route loading skeleton's page variant, which stops plugin and settings",
+    "pages from drawing the thread composer skeleton. The raw limit did not",
+    "change. The pending boot reductions (#9243, #9245, #9246) should lower",
+    "it again.",
+    "",
+    "On 2026-12-09 the compact-viewport half of components/ui/sidebar.tsx",
+    "moved to sidebar-mobile.tsx, which sidebar.tsx imports only once the",
+    "viewport is compact: the drawer panel with its focus trap and",
+    "drag-to-dismiss, and the swipe and trackpad-wheel gestures that open it.",
+    "Desktop never loads it. On a phone the import starts on the first",
+    "render while the closed drawer is still hidden behind the page inset,",
+    "and a drawer opened before it arrives waits for it. The boot payload",
+    "dropped from 1,708,318 to 1,691,161 bytes raw (429,543 to 425,297",
+    "brotli), so the boot brotli limit returns to 429,151. use-horizontal-",
+    "dismiss-drag now loads with the compact secondary-panel shelf, its",
+    "other user, so ThreadPage and NewThreadPage grew about 6.0 KB raw /",
+    "1.3-1.9 KB brotli; boot plus each page is about 11.2 KB raw smaller.",
+    "PluginFrontend grew 0.9 KB raw / 0.3 KB brotli for gesture-dom, which",
+    "scroll-position-keeper also uses. Split boundaries keep both modules",
+    "off boot.",
+    "",
+    "On 2026-12-09 status surfaces that most sessions never show left boot:",
+    "1,651.5 KB raw / 415.3 KB brotli became 1,566.9 / 394.0. The sidebar",
+    "updates badge, its update inventory and radix hover-card mount after",
+    "screen paint; the notification center panel, app update restart overlay",
+    "and result dialog, provider CLI install log dialog and plugin job toasts",
+    "load behind preload splits that mount when there is something to show;",
+    "the server move controller loads once a move exists; the desktop zoom",
+    "toolbar loads on desktop only; and first-run onboarding loads its shell",
+    "and settings mutation with the flow. operationFailureReason moved out of",
+    "onboarding-model, and the provider CLI install store reads",
+    "appQueryClient directly, which took onboarding-model, the install store",
+    "and @bb/text-utils terminal output off boot. The plugin runtime itself",
+    "re-exports radix hover-card and ProviderIcon to plugins, so those and a",
+    "few small helpers boot used to carry now count in PluginFrontend",
+    "(+8.9 KB raw, +2.0 KB brotli). The compose view uses the install store,",
+    "so NewThreadPage grew 23.5 KB raw. Boot plus every page journey is",
+    "smaller. The split boundaries and forbidden hover-card keep them off boot.",
+    "No limit changed.",
+    "",
+    "On 2026-12-09 the boot payload dropped from 1,604,465 to 1,558,732",
+    "bytes raw (403,487 to 393,690 brotli). The command palette's dialog, its",
+    "command metadata and mode chip load after first paint; the palette's",
+    "shortcuts and plugin app-command handlers stay on boot and open the",
+    "dialog once it arrives. The rename dialog and the sidebar navigation",
+    "customize panel also load after first paint. The palette was the last",
+    "boot user of radix dialog, so it now counts in PluginFrontend, which",
+    "re-exports it to plugins (+17.2 KB raw, +3.6 KB brotli across",
+    "PluginFrontend, ThreadPage and NewThreadPage); boot plus every page",
+    "journey is about 6 KB brotli smaller. The Radix menu stack did not",
+    "move: the plugin runtime provides the Radix menu packages to plugins and",
+    "every thread row mounts a context menu, so taking it off boot only moved",
+    "it into PluginFrontend. ThreadActionsProvider, the thread action",
+    "registry, core thread actions and AppCommandProvider are shared with the",
+    "plugin runtime and stay. The split boundaries and forbidden radix dialog",
+    "keep them off boot. No limit changed.",
+    "",
+    "On 2026-12-09 the data layer stopped riding on the boot payload. Rolldown",
+    "keeps a module in one chunk, so when boot needed one export of a query",
+    "module, every export a page used came along. Page-only reads and writes",
+    "moved to their own modules: file previews (and the client-core preview",
+    "builders), thread timeline, turn summary and prompt history reads (and",
+    "client-core timeline-merge), settings, onboarding and plugin management",
+    "queries and mutations, project source edits, host folder browsing and",
+    "thread search. Boot went from 1522.2 KB raw / 384.5 KB brotli to",
+    "1491.9 / 378.0, 9.8% under the 419.1 KB brotli limit.",
+    "PluginFrontend grew 2.6 KB raw / 1.1 KB brotli: file-content-urls",
+    "and the file-preview tab helpers it uses itself had been on boot.",
+    "ThreadPage grew 17.2 KB raw / 4.3 KB brotli and NewThreadPage 3.8 KB",
+    "raw / 1.2 KB brotli with the code that moved there. The split boundaries",
+    "below keep each new module out of the closures that do not use it.",
+    "zod's JSON Schema code stays on boot: classic zod wires it into every",
+    "schema constructor and the plugin runtime re-exports zod.toJSONSchema.",
+    "",
+    "On 2026-12-09 the plugin runtime stopped carrying SDK components that",
+    "only some plugins render: the new-thread composer, the provider/model,",
+    "permission-mode and branch pickers, the follow-up composer, the voice",
+    "textarea and the image lightbox. Each is a preload split",
+    "(src/components/plugin/lazy-sdk-components.tsx). A plugin slot that",
+    "renders one before it loads waits for it before it first appears, and on",
+    "a plugin page the splits start loading with the plugin runtime rather",
+    "than at idle. The follow-up composer, voice textarea and lightbox share",
+    "the plugin-sdk-thread-members journey chunk, so none of them loads",
+    "thread-detail. Against 0a526fb7626, PluginFrontend went from",
+    "937.7 KB raw / 245.3 KB brotli to 644.2 / 171.6, ThreadPage from",
+    "1979.9 / 524.1 to 1849.6 / 496.9 and NewThreadPage from 1104.3 / 296.5",
+    "to 1049.0 / 286.7. Boot gained 0.5 KB raw (the slot reveal signal in",
+    "PluginSlotMount). The limits did not change; the new splitBoundaries",
+    "keep the moved modules out of PluginFrontend and the pages that do not",
+    "render them."
   ],
-  "maxBootBytes": 1640415,
-  "maxBootBrotliBytes": 403839,
+  "maxBootBytes": 1722436,
+  "maxBootBrotliBytes": 429151,
   "forbiddenBootPackages": [
     "@dnd-kit/accessibility",
     "@dnd-kit/core",
@@ -135,11 +321,16 @@
     "@pierre/diffs",
     "@pierre/theming",
     "@pierre/trees",
+    "@radix-ui/react-dialog",
+    "@radix-ui/react-hover-card",
+    "@radix-ui/react-scroll-area",
     "@shikijs/core",
     "@shikijs/engine-javascript",
     "@shikijs/engine-oniguruma",
     "@shikijs/langs",
     "@shikijs/vscode-textmate",
+    "@tanstack/react-virtual",
+    "@tanstack/virtual-core",
     "@tiptap/core",
     "@tiptap/pm",
     "@tiptap/react",
@@ -159,6 +350,18 @@
     "sonner"
   ],
   "splitBoundaries": {
+    "src/components/plugin/management/PluginUpdatesCard.tsx": ["boot"],
+    "src/components/plugin/management/UpdatePluginDialog.tsx": ["boot"],
+    "src/hooks/useLocalOpenTargets.ts": ["boot"],
+    "src/components/dialogs/ProjectPathDialog.tsx": ["boot"],
+    "src/components/dialogs/ProjectRenameDialog.tsx": ["boot"],
+    "src/components/dialogs/ProjectDeleteDialog.tsx": ["boot"],
+    "src/components/dialogs/ThreadDeleteDialog.tsx": ["boot"],
+    "src/components/dialogs/ThreadArchiveDialog.tsx": ["boot"],
+    "src/components/settings/SettingsSidebar.tsx": ["boot"],
+    "src/components/dialogs/RemotePathBrowser.tsx": ["boot"],
+    "src/lib/plugin-sdk-hooks.ts": ["boot"],
+    "src/lib/plugin-sidebar-hooks.ts": ["boot"],
     "src/components/promptbox/MicrophonePreferences.tsx": [
       "boot",
       "ThreadPage",
@@ -235,6 +438,24 @@
       "ThreadPage",
       "NewThreadPage"
     ],
+    "src/components/commands/CommandPaletteDialog.tsx": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/lib/app-command-metadata.ts": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/components/sidebar/SidebarNavigationCustomize.tsx": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
     "src/components/commands/PaletteShell.tsx": [
       "boot",
       "ThreadPage",
@@ -257,7 +478,198 @@
       "NewThreadPage",
       "PluginFrontend"
     ],
-    "src/views/RootComposeView.tsx": ["boot", "ThreadPage"]
+    "src/views/RootComposeView.tsx": ["boot", "ThreadPage"],
+    "src/components/ui/bottom-anchored-scroll-body.tsx": ["boot"],
+    "src/lib/active-composer-handle.ts": ["boot"],
+    "src/lib/plugin-composer-handle.ts": ["boot"],
+    "src/core-contributions/components/*": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage"
+    ],
+    "src/components/ui/sidebar-mobile.tsx": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/components/ui/use-horizontal-dismiss-drag.ts": ["boot"],
+    "src/components/sidebar/SidebarUpdatesBadge.tsx": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/hooks/useUpdateInventory.ts": ["boot"],
+    "src/components/notifications/NotificationCenterPanel.tsx": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/components/app-update/AppUpdateHostViews.tsx": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/components/machines/ServerMoveOverlayController.tsx": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/components/machines/server-move.ts": ["boot"],
+    "src/components/onboarding/OnboardingFirstRun.tsx": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/components/onboarding/onboarding-model.ts": ["boot", "PluginFrontend"],
+    "src/components/layout/DesktopZoomToolbar.tsx": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/components/plugin/PluginInstallJobsHost.tsx": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/components/plugin/PluginUpdateJobsHost.tsx": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/components/provider-cli/provider-cli-install.tsx": ["boot"],
+    "src/components/provider-cli/provider-cli-install-store.ts": ["boot"],
+    "src/components/dialogs/ProviderCliInstallLogDialog.tsx": ["boot"],
+    "src/lib/file-preview-requests.ts": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/hooks/queries/file-preview-queries.ts": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/hooks/queries/thread-detail-queries.ts": [
+      "boot",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/hooks/queries/system-provider-info-query.ts": [
+      "boot",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/hooks/queries/system-settings-queries.ts": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/hooks/queries/host-provider-state-queries.ts": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/hooks/queries/plugin-management-queries.ts": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/hooks/queries/host-browse-queries.ts": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/hooks/queries/thread-search-queries.ts": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/hooks/mutations/settings-page-mutations.ts": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/hooks/mutations/project-settings-mutations.ts": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/components/plugin/PluginNewThreadComposer.tsx": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/components/plugin/PluginProviderModelPicker.tsx": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/components/plugin/PluginPermissionModePicker.tsx": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/components/plugin/PluginBranchPicker.tsx": [
+      "boot",
+      "ThreadPage",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/components/plugin/plugin-sdk-thread-members.ts": [
+      "boot",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/components/plugin/PluginFollowUpComposer.tsx": [
+      "boot",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/components/ui/image-lightbox.tsx": [
+      "boot",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/components/promptbox/VoiceInputTextarea.tsx": [
+      "boot",
+      "NewThreadPage",
+      "PluginFrontend"
+    ],
+    "src/components/promptbox/NewThreadComposer.tsx": [
+      "boot",
+      "ThreadPage",
+      "PluginFrontend"
+    ],
+    "src/components/pickers/EnvironmentPicker.tsx": [
+      "boot",
+      "ThreadPage",
+      "PluginFrontend"
+    ],
+    "src/components/pickers/ModelReasoningPicker.tsx": [
+      "boot",
+      "PluginFrontend"
+    ]
   },
   "onDemandPackages": {
     "ansi-to-html": "src/components/thread/timeline/TerminalOutputBlock.tsx",
@@ -267,9 +679,24 @@
     "rehype-sanitize": "src/components/ui/markdown-html.tsx"
   },
   "routeClosures": {
+    "PluginFrontend": {
+      "maxBytes": 987175,
+      "maxBrotliBytes": 260094,
+      "forbiddenPackages": [
+        "@pierre/diffs",
+        "@pierre/theming",
+        "@shikijs/core",
+        "@shikijs/engine-javascript",
+        "@shikijs/engine-oniguruma",
+        "@shikijs/langs",
+        "@shikijs/vscode-textmate",
+        "oniguruma-to-es",
+        "shiki"
+      ]
+    },
     "ThreadPage": {
-      "maxBytes": 2313248,
-      "maxBrotliBytes": 665732,
+      "maxBytes": 2421641,
+      "maxBrotliBytes": 697995,
       "forbiddenPackages": [
         "@dnd-kit/accessibility",
         "@dnd-kit/core",
@@ -304,8 +731,8 @@
       ]
     },
     "NewThreadPage": {
-      "maxBytes": 1396228,
-      "maxBrotliBytes": 410950,
+      "maxBytes": 1466040,
+      "maxBrotliBytes": 431498,
       "forbiddenPackages": [
         "@dnd-kit/accessibility",
         "@dnd-kit/core",

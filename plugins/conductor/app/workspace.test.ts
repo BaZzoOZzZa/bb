@@ -1,0 +1,50 @@
+import { describe, expect, it } from "vitest";
+import type { SidebarProject } from "@get-bb/plugin/ui";
+import { testThread } from "./testing/thread.js";
+import { findWorkspace } from "./workspace.js";
+
+const projects: SidebarProject[] = [
+  {
+    id: "p1",
+    name: "wowza",
+    isPersonal: false,
+    href: "/projects/p1",
+    settingsHref: "/projects/p1/settings",
+  },
+];
+
+describe("findWorkspace", () => {
+  it("names the workspace after its environment, falling back to the branch", () => {
+    const threads = [
+      testThread("a", { createdAt: 2, branchName: "bb/cool-topic-thr_a" }),
+      testThread("b", { createdAt: 1, branchName: "bb/cool-topic-thr_a" }),
+    ];
+    const workspace = findWorkspace(threads, projects, "env-a", null);
+    expect(workspace).toMatchObject({
+      projectId: "p1",
+      projectName: "wowza",
+      label: "cool-topic",
+      branchName: "bb/cool-topic-thr_a",
+    });
+    expect(workspace?.chats.map((chat) => chat.id)).toEqual(["b", "a"]);
+  });
+
+  it("prefers the environment name and then the checkout folder", () => {
+    expect(
+      findWorkspace(
+        [testThread("a", { name: "Albuquerque", branchName: "bb/x" })],
+        projects,
+        "env-a",
+        null,
+      )?.label,
+    ).toBe("Albuquerque");
+    expect(
+      findWorkspace(
+        [testThread("a", { path: "/work/trees/denver/" })],
+        projects,
+        "env-a",
+        null,
+      )?.label,
+    ).toBe("denver");
+  });
+});

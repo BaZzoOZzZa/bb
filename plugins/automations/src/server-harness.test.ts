@@ -1,14 +1,24 @@
+import * as v from "valibot";
 import { unlink } from "node:fs/promises";
 import { dirname, join, sep } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import type { ThreadSettledEvent } from "@get-bb/plugin/server";
 import {
   createFakePluginHost,
+  fakeService,
+  makeQueueEntry,
   makeThreadResponse,
   PluginContextStaleError,
+  startPlugin,
   type FakePluginHost,
-} from "@get-bb/plugin-sdk/testing";
-import plugin from "./server.js";
-import { createAutomationService } from "./service.js";
+} from "@get-bb/plugin/testing";
+import {
+  ProviderRetry,
+  type RetryDiagnostic,
+} from "bb-plugin-provider-retry/contract";
+import { createScriptRunScope } from "./script-runner.js";
+import entry from "./server.js";
+import { createTestService as createAutomationService } from "./test-service.js";
 import {
   automationListResponseSchema,
   automationsOverviewResponseSchema,
@@ -16,7 +26,32 @@ import {
   automationResponseSchema,
   automationRunListResponseSchema,
   automationRunRpcResponseSchema,
-} from "./rpc-types.js";
+  type AutomationRunResponse,
+} from "./schemas.js";
+
+function observeCompletedRun(host: FakePluginHost, automationId: string) {
+  const { harness } = host;
+  const publish = host.bb.realtime.publish.bind(host.bb.realtime);
+  const publishSpy = vi.spyOn(host.bb.realtime, "publish");
+  const completedRun = new Promise<AutomationRunResponse>((resolve, reject) => {
+    publishSpy.mockImplementation((...args) => {
+      publish(...args);
+      void harness
+        .callRpc("automations_runs", {
+          projectId: PROJECT_ID,
+          automationId,
+        })
+        .then((result) => {
+          const { runs } = v.parse(automationRunListResponseSchema, result);
+          if (runs[0] !== undefined && runs[0].status !== "running") {
+            resolve(runs[0]);
+          }
+        })
+        .catch(reject);
+    });
+  });
+  return { completedRun, stop: () => publishSpy.mockRestore() };
+}
 
 function storedScriptPathPattern(automationId: string): RegExp {
   const suffix = join(sep, "scripts", automationId, "script.sh");
@@ -28,6 +63,70 @@ const MISSING_PROJECT_ID = "proj_missing";
 const DELETED_PROJECT_ID = "proj_deleted";
 const THREAD_ID = "thr_target";
 const SECTION_ID = "sec_reviews";
+const FAILED_REQUEST_ID = "creq_failedturn";
+
+it.each([
+  [
+    "//server/share/scripts",
+    "check.sh",
+    "\\\\server\\share\\scripts\\check.sh",
+  ],
+  ["C:", "check.sh", "C:\\check.sh"],
+])("loads script files from remote cwd %s", async (cwd, file, expected) => {
+  const host = await bootAutomationsPlugin();
+  try {
+    host.harness.sdk.stub("files.read", async () => ({
+      content: "echo hello",
+      contentEncoding: "utf8",
+    }));
+    const result = await host.harness.runCli(
+      [
+        "create",
+        "--project",
+        PROJECT_ID,
+        "--name",
+        "Remote script",
+        "--in",
+        "30m",
+        "--script-file",
+        file,
+      ],
+      { cwd },
+    );
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(result.stdout).toContain(`${sep}check.sh`);
+    expect(host.harness.sdk.callsTo("files.read")).toEqual([
+      [expect.objectContaining({ path: expected })],
+    ]);
+  } finally {
+    await host.harness.lifecycle.dispose();
+  }
+});
+
+it("rejects a script file path that names no file", async () => {
+  const host = await bootAutomationsPlugin();
+  try {
+    const result = await host.harness.runCli(
+      [
+        "create",
+        "--project",
+        PROJECT_ID,
+        "--name",
+        "Root script",
+        "--in",
+        "30m",
+        "--script-file",
+        "/",
+      ],
+      { cwd: "/workspace" },
+    );
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr).toContain("--script-file must name a file");
+    expect(host.harness.sdk.callsTo("files.read")).toEqual([]);
+  } finally {
+    await host.harness.lifecycle.dispose();
+  }
+});
 
 const rpcMethods = [
   "automations_overview",
@@ -40,7 +139,12 @@ const rpcMethods = [
   "automations_resume",
   "automations_run",
   "automations_runs",
-].sort();
+]
+  .flatMap((name) => [
+    name,
+    `svc.automations.${name.slice("automations_".length)}`,
+  ])
+  .sort();
 
 function project(projectId = PROJECT_ID) {
   return {
@@ -73,9 +177,12 @@ async function bootAutomationsPlugin(
     "full",
   ],
   routedPermissionModes?: Array<"accept-edits" | "auto" | "full">,
+  loopbackBaseUrl?: string,
+  services?: NonNullable<Parameters<typeof startPlugin>[1]>["services"],
 ): Promise<FakePluginHost> {
   const host = createFakePluginHost({
     pluginId: "automations",
+    loopbackBaseUrl,
     sdk: {
       system: { config: async () => ({ primaryHostId: "host_fake" }) },
       projects: {
@@ -123,6 +230,7 @@ async function bootAutomationsPlugin(
       threads: {
         async get({ threadId }) {
           return {
+            ...makeThreadResponse({ id: threadId }),
             id: threadId,
             archivedAt: null,
             deletedAt: null,
@@ -141,10 +249,28 @@ async function bootAutomationsPlugin(
             status: "idle",
           };
         },
+        events: {
+          async list() {
+            return [
+              {
+                type: "client/turn/requested",
+                data: {
+                  requestId: FAILED_REQUEST_ID,
+                  target: { kind: "new-turn" },
+                },
+              },
+            ] as never;
+          },
+        },
+        queue: {
+          async list() {
+            return [];
+          },
+        },
       },
     },
   });
-  await plugin(host.bb as unknown as Parameters<typeof plugin>[0]);
+  await startPlugin(entry, { bb: host.bb, services });
   return host;
 }
 
@@ -174,7 +300,8 @@ async function createAgentAutomation(
     targetThreadId?: string;
   } = {},
 ) {
-  return automationDetailResponseSchema.parse(
+  return v.parse(
+    automationDetailResponseSchema,
     await harness.callRpc("automations_create", {
       projectId: PROJECT_ID,
       name: options.name ?? "Agent automation",
@@ -184,6 +311,19 @@ async function createAgentAutomation(
       origin: "human",
     }),
   );
+}
+
+async function listRuns(
+  harness: FakePluginHost["harness"],
+  automationId: string,
+): Promise<AutomationRunResponse[]> {
+  return v.parse(
+    automationRunListResponseSchema,
+    await harness.callRpc("automations_runs", {
+      projectId: PROJECT_ID,
+      automationId,
+    }),
+  ).runs;
 }
 
 function signalKinds(host: FakePluginHost) {
@@ -214,9 +354,10 @@ describe("automations server plugin harness", () => {
       harness.registrations.services.map((service) => service.name),
     ).toEqual(["automation-sweep"]);
     expect(harness.registrations.threadEventHandlers).toMatchObject({
-      "thread.idle": 1,
-      "thread.failed": 1,
-      "thread.deleted": 1,
+      "experimental_thread.settled": 1,
+      "thread.idle": 0,
+      "thread.failed": 0,
+      "thread.deleted": 0,
     });
     expect(harness.registrations.settingsDescriptors).toEqual({});
 
@@ -231,11 +372,13 @@ describe("automations server plugin harness", () => {
       name: "RPC agent",
       targetThreadId: THREAD_ID,
     });
-    const listed = automationListResponseSchema.parse(
+    const listed = v.parse(
+      automationListResponseSchema,
       await harness.callRpc("automations_list", { projectId: PROJECT_ID }),
     );
     expect(listed.map((automation) => automation.id)).toContain(created.id);
-    const overview = automationsOverviewResponseSchema.parse(
+    const overview = v.parse(
+      automationsOverviewResponseSchema,
       await harness.callRpc("automations_overview"),
     );
     expect(overview.automations).toContainEqual(
@@ -245,7 +388,8 @@ describe("automations server plugin harness", () => {
       }),
     );
 
-    const found = automationDetailResponseSchema.parse(
+    const found = v.parse(
+      automationDetailResponseSchema,
       await harness.callRpc("automations_get", {
         projectId: PROJECT_ID,
         automationId: created.id,
@@ -286,7 +430,8 @@ describe("automations server plugin harness", () => {
       }),
     ).resolves.toEqual({ ok: true });
     expect(
-      automationListResponseSchema.parse(
+      v.parse(
+        automationListResponseSchema,
         await harness.callRpc("automations_list", { projectId: PROJECT_ID }),
       ),
     ).toHaveLength(0);
@@ -314,7 +459,8 @@ describe("automations server plugin harness", () => {
       "--json",
     ]);
     expect(createdResult.exitCode).toBe(0);
-    const created = automationDetailResponseSchema.parse(
+    const created = v.parse(
+      automationDetailResponseSchema,
       JSON.parse(createdResult.stdout ?? ""),
     );
     expect(created).toMatchObject({
@@ -330,16 +476,18 @@ describe("automations server plugin harness", () => {
     ]);
     expect(cliList.exitCode).toBe(0);
     expect(
-      automationListResponseSchema
-        .parse(JSON.parse(cliList.stdout ?? ""))
+      v
+        .parse(automationListResponseSchema, JSON.parse(cliList.stdout ?? ""))
         .map((automation) => automation.id),
     ).toEqual([created.id]);
     expect(
-      automationListResponseSchema.parse(
+      v.parse(
+        automationListResponseSchema,
         await harness.callRpc("automations_list", { projectId: PROJECT_ID }),
       )[0]?.id,
     ).toBe(created.id);
-    const editable = automationDetailResponseSchema.parse(
+    const editable = v.parse(
+      automationDetailResponseSchema,
       await harness.callRpc("automations_get", {
         projectId: PROJECT_ID,
         automationId: created.id,
@@ -374,7 +522,8 @@ describe("automations server plugin harness", () => {
       "--json",
     ]);
     expect(agentUpdateResult.exitCode).toBe(0);
-    const agentUpdated = automationDetailResponseSchema.parse(
+    const agentUpdated = v.parse(
+      automationDetailResponseSchema,
       JSON.parse(agentUpdateResult.stdout ?? ""),
     );
     expect(agentUpdated.execution).toEqual({
@@ -405,7 +554,8 @@ describe("automations server plugin harness", () => {
       "--json",
     ]);
     expect(scriptUpdateResult.exitCode).toBe(0);
-    const scriptUpdated = automationDetailResponseSchema.parse(
+    const scriptUpdated = v.parse(
+      automationDetailResponseSchema,
       JSON.parse(scriptUpdateResult.stdout ?? ""),
     );
     expect(scriptUpdated.execution).toEqual({
@@ -420,7 +570,8 @@ describe("automations server plugin harness", () => {
       timeoutMs: 12_000,
       env: { CHANNEL: "qa" },
     });
-    const updatedEditable = automationDetailResponseSchema.parse(
+    const updatedEditable = v.parse(
+      automationDetailResponseSchema,
       await harness.callRpc("automations_get", {
         projectId: PROJECT_ID,
         automationId: created.id,
@@ -438,6 +589,72 @@ describe("automations server plugin harness", () => {
       timeoutMs: 12_000,
       env: { CHANNEL: "qa" },
     });
+
+    const readScript = async () =>
+      v.parse(
+        automationDetailResponseSchema,
+        await harness.callRpc("automations_get", {
+          projectId: PROJECT_ID,
+          automationId: created.id,
+        }),
+      ).execution;
+    const contentOnlyResult = await harness.runCli([
+      "update",
+      created.id,
+      "--project",
+      PROJECT_ID,
+      "--script",
+      "echo refreshed",
+    ]);
+    expect(contentOnlyResult.exitCode).toBe(0);
+    expect(await readScript()).toMatchObject({
+      script: "echo refreshed",
+      interpreter: "bash",
+      workingDirectory: { type: "project" },
+      timeoutMs: 12_000,
+      env: { CHANNEL: "qa" },
+    });
+
+    const envOnlyResult = await harness.runCli([
+      "update",
+      created.id,
+      "--project",
+      PROJECT_ID,
+      "--env-json",
+      '{"CHANNEL":"prod"}',
+    ]);
+    expect(envOnlyResult.exitCode).toBe(0);
+    expect(await readScript()).toMatchObject({
+      script: "echo refreshed",
+      timeoutMs: 12_000,
+      env: { CHANNEL: "prod" },
+    });
+
+    const clearEnvResult = await harness.runCli([
+      "update",
+      created.id,
+      "--project",
+      PROJECT_ID,
+      "--env-json",
+      "{}",
+    ]);
+    expect(clearEnvResult.exitCode).toBe(0);
+    expect(await readScript()).not.toHaveProperty("env");
+
+    const mixedResult = await harness.runCli([
+      "update",
+      created.id,
+      "--project",
+      PROJECT_ID,
+      "--model",
+      "gpt-5",
+      "--timeout",
+      "5000",
+    ]);
+    expect(mixedResult.exitCode).toBe(1);
+    expect(mixedResult.stderr).toContain(
+      "Cannot combine agent execution flags with script flags",
+    );
 
     const errorResult = await harness.runCli([
       "create",
@@ -473,7 +690,7 @@ describe("automations server plugin harness", () => {
     ]);
     expect(bare.exitCode, bare.stderr).toBe(0);
     expect(
-      automationDetailResponseSchema.parse(JSON.parse(bare.stdout ?? ""))
+      v.parse(automationDetailResponseSchema, JSON.parse(bare.stdout ?? ""))
         .execution,
     ).toMatchObject({ mode: "script", timeoutMs: 5_000 });
 
@@ -493,7 +710,7 @@ describe("automations server plugin harness", () => {
     ]);
     expect(withUnit.exitCode, withUnit.stderr).toBe(0);
     expect(
-      automationDetailResponseSchema.parse(JSON.parse(withUnit.stdout ?? ""))
+      v.parse(automationDetailResponseSchema, JSON.parse(withUnit.stdout ?? ""))
         .execution,
     ).toMatchObject({ mode: "script", timeoutMs: 90_000 });
 
@@ -512,26 +729,6 @@ describe("automations server plugin harness", () => {
     ]);
     expect(tooLong.exitCode).toBe(1);
     expect(tooLong.stderr).toContain("invalid value '20m' for --timeout");
-
-    await harness.dispose();
-  });
-
-  it("prints help for the whole CLI and for one command with exit 0", async () => {
-    const { harness } = await bootAutomationsPlugin();
-
-    const topLevel = await harness.runCli(["--help"]);
-    expect(topLevel.exitCode, topLevel.stderr).toBe(0);
-    expect(topLevel.stdout).toContain("bb automation list");
-    expect(topLevel.stdout).toContain("bb automation delete");
-
-    const perCommand = await harness.runCli(["runs", "--help"]);
-    expect(perCommand.exitCode, perCommand.stderr).toBe(0);
-    expect(perCommand.stdout).toContain("bb automation runs <automationId>");
-    expect(perCommand.stdout).toContain("--limit <1-200>");
-
-    const bare = await harness.runCli([]);
-    expect(bare.exitCode, bare.stderr).toBe(0);
-    expect(bare.stdout).toContain("bb automation <command> [options]");
 
     await harness.dispose();
   });
@@ -607,7 +804,8 @@ describe("automations server plugin harness", () => {
       "echo ok",
       "--json",
     ]);
-    const created = automationDetailResponseSchema.parse(
+    const created = v.parse(
+      automationDetailResponseSchema,
       JSON.parse(createdResult.stdout ?? ""),
     );
     if (
@@ -618,7 +816,8 @@ describe("automations server plugin harness", () => {
     }
     await unlink(created.execution.storedScriptPath);
 
-    const listed = automationListResponseSchema.parse(
+    const listed = v.parse(
+      automationListResponseSchema,
       await harness.callRpc("automations_list", { projectId: PROJECT_ID }),
     );
     expect(listed).toContainEqual(
@@ -633,6 +832,178 @@ describe("automations server plugin harness", () => {
     ).rejects.toThrow("Script file was not found");
 
     await harness.dispose();
+  });
+
+  it("lists only automations that re-prompt a thread, not ones it created", async () => {
+    const { harness } = await bootAutomationsPlugin();
+    const targeted = await createAgentAutomation(harness, {
+      name: "Targets the thread",
+      targetThreadId: THREAD_ID,
+    });
+    await harness.callRpc("automations_create", {
+      projectId: PROJECT_ID,
+      name: "Created by the thread",
+      enabled: true,
+      trigger: oneShotTrigger(),
+      execution: agentExecution(),
+      origin: "agent",
+      createdByThreadId: THREAD_ID,
+    });
+
+    const listed = v.parse(
+      automationListResponseSchema,
+      await harness.callRpc("automations_list", { targetThreadId: THREAD_ID }),
+    );
+    expect(listed.map((automation) => automation.id)).toEqual([targeted.id]);
+
+    const cliList = await harness.runCli([
+      "list",
+      "--target-thread",
+      THREAD_ID,
+      "--json",
+    ]);
+    expect(cliList.exitCode).toBe(0);
+    expect(
+      v
+        .parse(automationListResponseSchema, JSON.parse(cliList.stdout ?? ""))
+        .map((automation) => automation.id),
+    ).toEqual([targeted.id]);
+
+    const conflicting = await harness.runCli([
+      "list",
+      "--project",
+      PROJECT_ID,
+      "--target-thread",
+      THREAD_ID,
+    ]);
+    expect(conflicting.exitCode).not.toBe(0);
+
+    await harness.dispose();
+  });
+
+  it.each(["agent", "script"] as const)(
+    "allows a user thread to create %s work after its heartbeat settles, preserving history",
+    async (mode) => {
+      const { harness } = await bootAutomationsPlugin();
+      try {
+        const heartbeat = await createAgentAutomation(harness, {
+          targetThreadId: THREAD_ID,
+        });
+        await harness.callRpc("automations_run", {
+          projectId: PROJECT_ID,
+          automationId: heartbeat.id,
+        });
+        await vi.waitFor(() => {
+          expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
+        });
+        const request = {
+          projectId: PROJECT_ID,
+          createdByThreadId: THREAD_ID,
+        };
+        await expect(
+          harness.callRpc("automations_create", {
+            ...request,
+            name: "Recursive work",
+            trigger: oneShotTrigger(),
+            execution:
+              mode === "agent"
+                ? agentExecution()
+                : { mode: "script", script: "echo ok", interpreter: "bash" },
+            origin: "agent",
+          }),
+        ).rejects.toThrow();
+        await harness.emitThreadEvent("experimental_thread.settled", {
+          outcome: "completed",
+          thread: makeThreadResponse({ id: THREAD_ID }),
+          lastAssistantText: "Build delivered and heartbeat stopped",
+        });
+        await harness.callRpc("automations_pause", {
+          projectId: PROJECT_ID,
+          automationId: heartbeat.id,
+        });
+        const created = await harness.callRpc("automations_create", {
+          ...request,
+          name: "New closeout",
+          trigger: oneShotTrigger(),
+          execution:
+            mode === "agent"
+              ? agentExecution()
+              : { mode: "script", script: "echo ok", interpreter: "bash" },
+          origin: "agent",
+        });
+        expect(created).toMatchObject({
+          name: "New closeout",
+          createdByThreadId: THREAD_ID,
+        });
+        expect(
+          await harness.callRpc("automations_get", {
+            projectId: PROJECT_ID,
+            automationId: heartbeat.id,
+          }),
+        ).toMatchObject({ enabled: false });
+        expect(
+          await harness.callRpc("automations_runs", {
+            projectId: PROJECT_ID,
+            automationId: heartbeat.id,
+          }),
+        ).toMatchObject({
+          runs: [expect.objectContaining({ status: "succeeded" })],
+        });
+      } finally {
+        await harness.dispose();
+      }
+    },
+  );
+
+  it("rejects threads spawned by automations", async () => {
+    const { harness } = await bootAutomationsPlugin();
+    try {
+      harness.sdk.stub("threads.get", async ({ threadId }) =>
+        makeThreadResponse({ id: threadId, originPluginId: "automations" }),
+      );
+      const request = {
+        projectId: PROJECT_ID,
+        createdByThreadId: "thr_spawned",
+      };
+      await expect(
+        harness.callRpc("automations_create", {
+          ...request,
+          name: "Recursive scheduler",
+          trigger: oneShotTrigger(),
+          execution: agentExecution(),
+          origin: "agent",
+        }),
+      ).rejects.toThrow("Automation-spawned threads cannot create automations");
+      expect(
+        await harness.callRpc("automations_list", { projectId: PROJECT_ID }),
+      ).toEqual([]);
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("rejects creation when the creator thread cannot be read", async () => {
+    const { harness } = await bootAutomationsPlugin();
+    try {
+      harness.sdk.stub("threads.get", async () => {
+        throw new Error("Creator lookup unavailable");
+      });
+      await expect(
+        harness.callRpc("automations_create", {
+          projectId: PROJECT_ID,
+          createdByThreadId: THREAD_ID,
+          name: "Unknown creator",
+          trigger: oneShotTrigger(),
+          execution: agentExecution(),
+          origin: "agent",
+        }),
+      ).rejects.toThrow("Creator lookup unavailable");
+      expect(
+        await harness.callRpc("automations_list", { projectId: PROJECT_ID }),
+      ).toEqual([]);
+    } finally {
+      await harness.dispose();
+    }
   });
 
   it.each([
@@ -666,7 +1037,8 @@ describe("automations server plugin harness", () => {
       ]);
 
       expect(result.exitCode).toBe(0);
-      const automation = automationDetailResponseSchema.parse(
+      const automation = v.parse(
+        automationDetailResponseSchema,
         JSON.parse(result.stdout ?? ""),
       );
       expect(automation.execution).toMatchObject({
@@ -725,7 +1097,8 @@ describe("automations server plugin harness", () => {
       "--json",
     ]);
     expect(environmentUpdate.exitCode).toBe(0);
-    const environmentTargeted = automationDetailResponseSchema.parse(
+    const environmentTargeted = v.parse(
+      automationDetailResponseSchema,
       JSON.parse(environmentUpdate.stdout ?? ""),
     );
     expect(environmentTargeted).toMatchObject({
@@ -740,7 +1113,7 @@ describe("automations server plugin harness", () => {
         permissionMode: "auto",
         environment: {
           type: "host",
-          hostId: "host_test",
+          hostId: "host_fake",
           workspace: { type: "unmanaged", path: "/tmp/design-doctrine" },
         },
       },
@@ -757,7 +1130,8 @@ describe("automations server plugin harness", () => {
       "--json",
     ]);
     expect(threadTargetUpdate.exitCode).toBe(0);
-    const threadTargeted = automationDetailResponseSchema.parse(
+    const threadTargeted = v.parse(
+      automationDetailResponseSchema,
       JSON.parse(threadTargetUpdate.stdout ?? ""),
     );
     expect(threadTargeted.execution).toMatchObject({
@@ -765,7 +1139,7 @@ describe("automations server plugin harness", () => {
       targetThreadId: THREAD_ID,
       environment: {
         type: "host",
-        hostId: "host_test",
+        hostId: "host_fake",
         workspace: { type: "unmanaged", path: "/tmp/design-doctrine" },
       },
     });
@@ -782,7 +1156,8 @@ describe("automations server plugin harness", () => {
       "--json",
     ]);
     expect(worktreeUpdate.exitCode).toBe(0);
-    const worktreeTargeted = automationDetailResponseSchema.parse(
+    const worktreeTargeted = v.parse(
+      automationDetailResponseSchema,
       JSON.parse(worktreeUpdate.stdout ?? ""),
     );
     expect(worktreeTargeted.execution).toMatchObject({
@@ -793,7 +1168,7 @@ describe("automations server plugin harness", () => {
       permissionMode: "auto",
       environment: {
         type: "host",
-        hostId: "host_test",
+        hostId: "host_fake",
         workspace: {
           type: "managed-worktree",
           baseBranch: { kind: "named", name: "release" },
@@ -802,12 +1177,133 @@ describe("automations server plugin harness", () => {
     });
     expect(worktreeTargeted.execution).not.toHaveProperty("targetThreadId");
     expect(
-      automationListResponseSchema.parse(
+      v.parse(
+        automationListResponseSchema,
         await harness.callRpc("automations_list", { projectId: PROJECT_ID }),
       ),
     ).toHaveLength(1);
 
     await harness.dispose();
+  });
+
+  it.each([
+    {
+      flags: ["--environment", "C:\\repo"],
+      workspace: { type: "unmanaged", path: "C:\\repo" },
+    },
+    {
+      flags: ["--new-environment", "worktree"],
+      workspace: { type: "managed-worktree", baseBranch: { kind: "default" } },
+    },
+  ])(
+    "runs $flags on the calling thread's machine",
+    async ({ flags, workspace }) => {
+      const { harness } = await bootAutomationsPlugin();
+      try {
+        harness.sdk.stub("threads.get", async ({ threadId }) => ({
+          ...makeThreadResponse({ id: threadId }),
+          environment: { hostId: "host_caller" },
+        }));
+        const result = await harness.runCli(
+          [
+            "create",
+            "--project",
+            PROJECT_ID,
+            "--name",
+            "Caller machine",
+            "--in",
+            "30m",
+            "--prompt",
+            "Check the build",
+            "--provider",
+            "codex",
+            "--model",
+            "gpt-5",
+            ...flags,
+            "--json",
+          ],
+          { threadId: THREAD_ID },
+        );
+        expect(result.exitCode).toBe(0);
+        expect(
+          v.parse(
+            automationDetailResponseSchema,
+            JSON.parse(result.stdout ?? ""),
+          ).execution,
+        ).toMatchObject({
+          environment: { type: "host", hostId: "host_caller", workspace },
+        });
+      } finally {
+        await harness.dispose();
+      }
+    },
+  );
+
+  it("requires --host for hostless new-worktree placement", async () => {
+    const { harness } = await bootAutomationsPlugin();
+    try {
+      harness.sdk.stub("threads.get", async ({ threadId }) => ({
+        ...makeThreadResponse({ id: threadId }),
+        environment: null,
+      }));
+      const args = [
+        "create",
+        "--project",
+        PROJECT_ID,
+        "--name",
+        "Hostless placement",
+        "--in",
+        "30m",
+        "--prompt",
+        "Check build",
+        "--provider",
+        "codex",
+        "--model",
+        "gpt-5",
+        "--new-environment",
+        "worktree",
+      ];
+      const missing = await harness.runCli(args, { threadId: THREAD_ID });
+      expect(missing.exitCode).toBe(1);
+      expect(missing.stderr).toContain("pass --host <machine>");
+      harness.sdk.stub("hosts.list", async () => [
+        { id: "host_test", name: "bee" },
+      ]);
+      const placed = await harness.runCli(
+        [...args, "--host", "bee", "--json"],
+        { threadId: THREAD_ID },
+      );
+      expect(placed.exitCode).toBe(0);
+      expect(
+        JSON.parse(placed.stdout ?? "{}").execution.environment,
+      ).toMatchObject({
+        hostId: "host_test",
+        workspace: { type: "managed-worktree" },
+      });
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("rejects a date-only --at as ambiguous", async () => {
+    const { harness } = await bootAutomationsPlugin();
+    try {
+      const result = await harness.runCli([
+        "create",
+        "--project",
+        PROJECT_ID,
+        "--name",
+        "Date only",
+        "--at",
+        `${new Date().getFullYear() + 1}-01-01`,
+        "--script",
+        "echo ok",
+      ]);
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain("--at needs a time of day");
+    } finally {
+      await harness.dispose();
+    }
   });
 
   it("accepts a long prompt and keeps the automation readable afterwards", async () => {
@@ -827,15 +1323,18 @@ describe("automations server plugin harness", () => {
     ]);
     expect(update.exitCode).toBe(0);
     expect(
-      automationDetailResponseSchema.parse(JSON.parse(update.stdout ?? ""))
+      v.parse(automationDetailResponseSchema, JSON.parse(update.stdout ?? ""))
         .execution,
     ).toMatchObject({ mode: "agent", prompt: longPrompt });
 
-    const listed = automationListResponseSchema.parse(
+    const listed = v.parse(
+      automationListResponseSchema,
       await harness.callRpc("automations_list", { projectId: PROJECT_ID }),
     );
     expect(listed).toHaveLength(1);
-    expect(automationResponseSchema.parse(listed[0]).execution).toMatchObject({
+    expect(
+      v.parse(automationResponseSchema, listed[0]).execution,
+    ).toMatchObject({
       prompt: longPrompt,
     });
 
@@ -848,11 +1347,12 @@ describe("automations server plugin harness", () => {
     ]);
     expect(shown.exitCode).toBe(0);
     expect(
-      automationDetailResponseSchema.parse(JSON.parse(shown.stdout ?? ""))
+      v.parse(automationDetailResponseSchema, JSON.parse(shown.stdout ?? ""))
         .execution,
     ).toMatchObject({ prompt: longPrompt });
 
-    const repaired = automationDetailResponseSchema.parse(
+    const repaired = v.parse(
+      automationDetailResponseSchema,
       await harness.callRpc("automations_update", {
         projectId: PROJECT_ID,
         automationId: created.id,
@@ -885,7 +1385,8 @@ describe("automations server plugin harness", () => {
 
     expect(result.exitCode).toBe(1);
     expect(
-      automationListResponseSchema.parse(
+      v.parse(
+        automationListResponseSchema,
         await harness.callRpc("automations_list", { projectId: PROJECT_ID }),
       ),
     ).toHaveLength(0);
@@ -910,7 +1411,8 @@ describe("automations server plugin harness", () => {
       .prepare("UPDATE automations SET execution = ? WHERE name = ?")
       .run("not json", "Invalid stored row");
 
-    const listed = automationListResponseSchema.parse(
+    const listed = v.parse(
+      automationListResponseSchema,
       await harness.callRpc("automations_list", { projectId: PROJECT_ID }),
     );
     const repairTarget = listed.find(
@@ -932,7 +1434,8 @@ describe("automations server plugin harness", () => {
     expect(invalidTarget).toMatchObject({ name: "Invalid stored row" });
     expect(listed).toContainEqual(expect.objectContaining({ id: healthy.id }));
     expect(
-      automationsOverviewResponseSchema.parse(
+      v.parse(
+        automationsOverviewResponseSchema,
         await harness.callRpc("automations_overview"),
       ).automations,
     ).toEqual(
@@ -1038,7 +1541,8 @@ describe("automations server plugin harness", () => {
     ]);
     expect(update.exitCode).toBe(0);
     expect(
-      automationListResponseSchema.parse(
+      v.parse(
+        automationListResponseSchema,
         await harness.callRpc("automations_list", { projectId: PROJECT_ID }),
       ),
     ).toEqual(
@@ -1052,7 +1556,8 @@ describe("automations server plugin harness", () => {
       ]),
     );
     expect(
-      automationListResponseSchema.parse(
+      v.parse(
+        automationListResponseSchema,
         await harness.callRpc("automations_list", {
           projectId: MISSING_PROJECT_ID,
         }),
@@ -1083,10 +1588,21 @@ describe("automations server plugin harness", () => {
     expect(fullResult.exitCode).toBe(1);
 
     const service = createAutomationService({
+      threads: {
+        send(): never {
+          throw new Error("Unexpected thread send");
+        },
+        get() {
+          throw new Error("Unexpected thread lookup");
+        },
+        spawn() {
+          throw new Error("Unexpected thread creation");
+        },
+      },
       bb: host.bb as never,
       db: host.bb.storage.database(),
       pluginDataDir: "/tmp/bb-automations-test",
-      serverUrl: "http://127.0.0.1:38886",
+      scriptRuns: createScriptRunScope(),
     });
     await expect(
       service.update({
@@ -1097,7 +1613,8 @@ describe("automations server plugin harness", () => {
     ).rejects.toThrow();
 
     for (const automationId of [full.id, partial.id]) {
-      const unchanged = automationDetailResponseSchema.parse(
+      const unchanged = v.parse(
+        automationDetailResponseSchema,
         await harness.callRpc("automations_get", {
           projectId: PROJECT_ID,
           automationId,
@@ -1151,7 +1668,8 @@ describe("automations server plugin harness", () => {
     const { harness } = await bootAutomationsPlugin();
     const created = await createAgentAutomation(harness);
 
-    const updated = automationDetailResponseSchema.parse(
+    const updated = v.parse(
+      automationDetailResponseSchema,
       await harness.callRpc("automations_update", {
         projectId: PROJECT_ID,
         automationId: created.id,
@@ -1232,7 +1750,8 @@ describe("automations server plugin harness", () => {
       "Permission mode auto is not supported by provider codex.",
     );
 
-    const unchanged = automationDetailResponseSchema.parse(
+    const unchanged = v.parse(
+      automationDetailResponseSchema,
       await harness.callRpc("automations_get", {
         projectId: PROJECT_ID,
         automationId: created.id,
@@ -1280,14 +1799,16 @@ describe("automations server plugin harness", () => {
     const { harness } = await bootAutomationsPlugin();
     const automation = await createAgentAutomation(harness);
 
-    const first = automationRunRpcResponseSchema.parse(
+    const first = v.parse(
+      automationRunRpcResponseSchema,
       await harness.callRpc("automations_run", {
         projectId: PROJECT_ID,
         automationId: automation.id,
         idempotencyKey: "same-key",
       }),
     );
-    const second = automationRunRpcResponseSchema.parse(
+    const second = v.parse(
+      automationRunRpcResponseSchema,
       await harness.callRpc("automations_run", {
         projectId: PROJECT_ID,
         automationId: automation.id,
@@ -1296,7 +1817,8 @@ describe("automations server plugin harness", () => {
     );
     expect(second.run.id).toBe(first.run.id);
     expect(
-      automationRunListResponseSchema.parse(
+      v.parse(
+        automationRunListResponseSchema,
         await harness.callRpc("automations_runs", {
           projectId: PROJECT_ID,
           automationId: automation.id,
@@ -1311,7 +1833,8 @@ describe("automations server plugin harness", () => {
     const host = await bootAutomationsPlugin();
     const { harness } = host;
     const automation = await createAgentAutomation(harness);
-    const started = automationRunRpcResponseSchema.parse(
+    const started = v.parse(
+      automationRunRpcResponseSchema,
       await harness.callRpc("automations_run", {
         projectId: PROJECT_ID,
         automationId: automation.id,
@@ -1319,12 +1842,13 @@ describe("automations server plugin harness", () => {
     );
     expect(started.run.status).toBe("running");
 
-    const reloaded = await harness.reload(
-      plugin as unknown as Parameters<typeof harness.reload>[0],
-    );
+    const reloaded = await harness.reload(async (bb) => {
+      await startPlugin(entry, { bb });
+    });
     const service = reloaded.harness.runService("automation-sweep");
     await vi.waitFor(async () => {
-      const runs = automationRunListResponseSchema.parse(
+      const runs = v.parse(
+        automationRunListResponseSchema,
         await reloaded.harness.callRpc("automations_runs", {
           projectId: PROJECT_ID,
           automationId: automation.id,
@@ -1337,7 +1861,8 @@ describe("automations server plugin harness", () => {
     });
     service.controller.abort();
     await service.done;
-    const next = automationRunRpcResponseSchema.parse(
+    const next = v.parse(
+      automationRunRpcResponseSchema,
       await reloaded.harness.callRpc("automations_run", {
         projectId: PROJECT_ID,
         automationId: automation.id,
@@ -1374,12 +1899,14 @@ describe("automations server plugin harness", () => {
       "--json",
     ]);
     expect(created.exitCode).toBe(0);
-    const automation = automationDetailResponseSchema.parse(
+    const automation = v.parse(
+      automationDetailResponseSchema,
       JSON.parse(created.stdout!),
     );
     let primaryHostId: string | null = null;
     harness.sdk.stub("system.config", () => ({ primaryHostId }));
     const initialCalls = harness.sdk.callsTo("system.config").length;
+    const { completedRun, stop } = observeCompletedRun(host, automation.id);
     const service = harness.runService("automation-sweep");
     try {
       await vi.waitFor(() =>
@@ -1389,19 +1916,11 @@ describe("automations server plugin harness", () => {
       );
       primaryHostId = "host_fake";
       await vi.advanceTimersByTimeAsync(60_000);
-      await vi.waitFor(async () => {
-        const { runs } = automationRunListResponseSchema.parse(
-          await harness.callRpc("automations_runs", {
-            projectId: PROJECT_ID,
-            automationId: automation.id,
-          }),
-        );
-        expect(runs[0]).toMatchObject({
-          status: "succeeded",
-          output: expect.stringMatching(/(?:^|\n)late enrollment OK$/),
-          exitCode: 0,
-          error: null,
-        });
+      expect(await completedRun).toMatchObject({
+        status: "succeeded",
+        output: expect.stringMatching(/(?:^|\n)late enrollment OK$/),
+        exitCode: 0,
+        error: null,
       });
       const calls = harness.sdk.callsTo("system.config").length;
       await vi.advanceTimersByTimeAsync(20_000);
@@ -1409,6 +1928,56 @@ describe("automations server plugin harness", () => {
     } finally {
       service.controller.abort();
       await service.done;
+      stop();
+      await harness.dispose();
+    }
+  });
+
+  it("points a script's bb calls at the server the plugin runs in", async () => {
+    const host = await bootAutomationsPlugin(
+      undefined,
+      undefined,
+      "http://127.0.0.1:48886",
+    );
+    const { harness } = host;
+    const created = await harness.runCli([
+      "create",
+      "--project",
+      PROJECT_ID,
+      "--name",
+      "Server URL",
+      "--in",
+      "1h",
+      "--script",
+      'printf "%s" "$BB_SERVER_URL"',
+      "--interpreter",
+      "sh",
+      "--working-directory",
+      "automation-storage",
+      "--json",
+    ]);
+    expect(created.exitCode).toBe(0);
+    const automation = v.parse(
+      automationDetailResponseSchema,
+      JSON.parse(created.stdout!),
+    );
+
+    const { completedRun, stop } = observeCompletedRun(host, automation.id);
+    try {
+      const started = v.parse(
+        automationRunRpcResponseSchema,
+        await harness.callRpc("automations_run", {
+          projectId: PROJECT_ID,
+          automationId: automation.id,
+        }),
+      );
+      expect(await completedRun).toMatchObject({
+        id: started.run.id,
+        status: "succeeded",
+        output: expect.stringMatching(/(?:^|\n)http:\/\/127\.0\.0\.1:48886$/),
+      });
+    } finally {
+      stop();
       await harness.dispose();
     }
   });
@@ -1439,7 +2008,8 @@ describe("automations server plugin harness", () => {
       origin: "plugin",
       originPluginId: "automations",
     });
-    const runningRuns = automationRunListResponseSchema.parse(
+    const runningRuns = v.parse(
+      automationRunListResponseSchema,
       await harness.callRpc("automations_runs", {
         projectId: PROJECT_ID,
         automationId: automation.id,
@@ -1453,11 +2023,13 @@ describe("automations server plugin harness", () => {
       trigger: "schedule",
     });
 
-    await harness.emitThreadEvent("thread.idle", {
+    await harness.emitThreadEvent("experimental_thread.settled", {
+      outcome: "completed",
       thread: makeThreadResponse({ id: "thr_spawned", projectId: PROJECT_ID }),
       lastAssistantText: null,
     });
-    const closedRuns = automationRunListResponseSchema.parse(
+    const closedRuns = v.parse(
+      automationRunListResponseSchema,
       await harness.callRpc("automations_runs", {
         projectId: PROJECT_ID,
         automationId: automation.id,
@@ -1477,6 +2049,544 @@ describe("automations server plugin harness", () => {
     await harness.dispose();
   });
 
+  const SETTLED_RUNS: Record<
+    ThreadSettledEvent["outcome"],
+    {
+      event: (thread: ThreadSettledEvent["thread"]) => ThreadSettledEvent;
+      run: Partial<AutomationRunResponse>;
+    }
+  > = {
+    completed: {
+      event: (thread) => ({
+        outcome: "completed",
+        thread,
+        lastAssistantText: "done",
+      }),
+      run: { status: "succeeded", error: null, skipReason: null },
+    },
+    failed: {
+      event: (thread) => ({
+        outcome: "failed",
+        thread,
+        error: "HTTP 400: stub failure",
+      }),
+      run: { status: "failed", error: "HTTP 400: stub failure" },
+    },
+    cancelled: {
+      event: (thread) => ({
+        outcome: "cancelled",
+        thread,
+        entry: makeQueueEntry({
+          threadId: thread.id,
+          originPluginId: "automations",
+        }),
+      }),
+      run: {
+        status: "skipped",
+        skipReason: "cancelled: its message was deleted before it ran",
+      },
+    },
+    archived: {
+      event: (thread) => ({ outcome: "archived", thread }),
+      run: {
+        status: "skipped",
+        skipReason: "interrupted: thread thr_settled was archived",
+      },
+    },
+    deleted: {
+      event: (thread) => ({ outcome: "deleted", thread }),
+      run: {
+        status: "skipped",
+        skipReason: "interrupted: thread thr_settled was deleted",
+      },
+    },
+  };
+
+  it.each(
+    Object.entries(SETTLED_RUNS).flatMap(([outcome, expected]) =>
+      (["before", "after"] as const).map((timing) => ({
+        outcome,
+        timing,
+        expected,
+      })),
+    ),
+  )(
+    "closes an agent run when its thread settles as $outcome $timing spawn returns",
+    async ({ timing, expected }) => {
+      const host = await bootAutomationsPlugin();
+      const { harness } = host;
+      const automation = await createAgentAutomation(harness, {
+        name: "Settled run",
+      });
+      let thread = makeThreadResponse({ id: "thr_settled" });
+      harness.sdk.stub("threads.spawn", async () => {
+        thread = makeThreadResponse({
+          id: "thr_settled",
+          projectId: PROJECT_ID,
+          createdAt: Date.now(),
+        });
+        if (timing === "before") {
+          void harness.emitThreadEvent(
+            "experimental_thread.settled",
+            expected.event(thread),
+          );
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        return thread;
+      });
+
+      await harness.callRpc("automations_run", {
+        projectId: PROJECT_ID,
+        automationId: automation.id,
+      });
+      if (timing === "after") {
+        await vi.waitFor(async () => {
+          expect(await listRuns(harness, automation.id)).toEqual([
+            expect.objectContaining({ threadId: "thr_settled" }),
+          ]);
+        });
+        await harness.emitThreadEvent(
+          "experimental_thread.settled",
+          expected.event(thread),
+        );
+      }
+
+      await vi.waitFor(async () => {
+        expect(await listRuns(harness, automation.id)).toEqual([
+          expect.objectContaining({
+            threadId: "thr_settled",
+            ...expected.run,
+          }),
+        ]);
+      });
+      await harness.dispose();
+    },
+  );
+
+  it("leaves its run open when another sender's queued message is cancelled", async () => {
+    const host = await bootAutomationsPlugin();
+    const { harness } = host;
+    const automation = await createAgentAutomation(harness, {
+      name: "Busy thread",
+    });
+    const thread = makeThreadResponse({
+      id: "thr_settled",
+      projectId: PROJECT_ID,
+    });
+    harness.sdk.stub("threads.spawn", async () => thread);
+    await harness.callRpc("automations_run", {
+      projectId: PROJECT_ID,
+      automationId: automation.id,
+    });
+    await vi.waitFor(async () => {
+      expect(await listRuns(harness, automation.id)).toEqual([
+        expect.objectContaining({ threadId: "thr_settled" }),
+      ]);
+    });
+
+    await harness.emitThreadEvent("experimental_thread.settled", {
+      outcome: "cancelled",
+      thread,
+      entry: makeQueueEntry({ threadId: thread.id, originPluginId: null }),
+    });
+
+    expect(await listRuns(harness, automation.id)).toEqual([
+      expect.objectContaining({ status: "running" }),
+    ]);
+    await harness.dispose();
+  });
+
+  async function failScheduledRun(harness: FakePluginHost["harness"]) {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00.000Z"));
+    const automation = await createAgentAutomation(harness, {
+      name: "Morning brief",
+      trigger: { triggerType: "schedule", cron: "0 * * * *", timezone: "UTC" },
+    });
+    vi.setSystemTime(new Date("2026-01-01T01:00:05.000Z"));
+    const sweep = harness.runService("automation-sweep");
+    await vi.waitFor(() =>
+      expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(1),
+    );
+    sweep.controller.abort();
+    await sweep.done;
+    await harness.emitThreadEvent("thread.failed", {
+      thread: makeThreadResponse({ id: "thr_spawned", projectId: PROJECT_ID }),
+      error: "Provider unavailable",
+    });
+    return automation;
+  }
+
+  async function bootWithProviderRetry() {
+    const decision = vi.fn(
+      async (_threadId: string): Promise<RetryDiagnostic | null> => null,
+    );
+    const { harness } = await bootAutomationsPlugin(
+      undefined,
+      undefined,
+      undefined,
+      [fakeService(ProviderRetry, { decision })],
+    );
+    return { harness, decision };
+  }
+
+  function stubFailedThread(
+    harness: FakePluginHost["harness"],
+    state: {
+      status: "error" | "active" | "idle";
+      queuedRetryReason: string | null;
+      latestRequest: Record<string, unknown>;
+      providerRetry: "absent" | { decidedRequestId: string | null };
+      retryQueuedWithDecision?: boolean;
+    },
+    decision?: Awaited<ReturnType<typeof bootWithProviderRetry>>["decision"],
+  ) {
+    let decisionRead = false;
+    harness.sdk.stub(
+      "threads.get",
+      async ({ threadId }: { threadId: string }) => ({
+        ...makeThreadResponse({ id: threadId, projectId: PROJECT_ID }),
+        archivedAt: null,
+        deletedAt: null,
+        status: state.status,
+      }),
+    );
+    harness.sdk.stub(
+      "threads.queue.list",
+      async () =>
+        (state.queuedRetryReason === null &&
+        !(state.retryQueuedWithDecision === true && decisionRead)
+          ? []
+          : [
+              {
+                payload: {
+                  kind: "retry",
+                  retryOfTurnRequestId: FAILED_REQUEST_ID,
+                  attempt: 2,
+                  reason: state.queuedRetryReason ?? "Provider unavailable",
+                },
+              },
+            ]) as never,
+    );
+    harness.sdk.stub(
+      "threads.events.list",
+      async () =>
+        [
+          {
+            type: "client/turn/requested",
+            data: { ...state.latestRequest, target: { kind: "thread-start" } },
+          },
+        ] as never,
+    );
+    const providerRetry = state.providerRetry;
+    if (providerRetry === "absent") return;
+    decision?.mockImplementation(async () => {
+      decisionRead = true;
+      return providerRetry.decidedRequestId === null
+        ? null
+        : {
+            requestId: providerRetry.decidedRequestId,
+            observedAt: Date.now(),
+            availability: { kind: "not-routed" },
+            decision:
+              state.retryQueuedWithDecision === true
+                ? {
+                    kind: "retry",
+                    reason: "Provider unavailable",
+                    sendAt: Date.now(),
+                  }
+                : { kind: "decline", reason: "not-retryable" },
+          };
+    });
+  }
+
+  async function listRuns(
+    harness: FakePluginHost["harness"],
+    automationId: string,
+  ) {
+    return v.parse(
+      automationRunListResponseSchema,
+      await harness.callRpc("automations_runs", {
+        projectId: PROJECT_ID,
+        automationId,
+      }),
+    ).runs;
+  }
+
+  async function sweepAt(
+    harness: FakePluginHost["harness"],
+    at: string,
+    until: () => Promise<void>,
+  ) {
+    vi.setSystemTime(new Date(at));
+    const sweep = harness.runService("automation-sweep");
+    await vi.waitFor(until);
+    sweep.controller.abort();
+    await sweep.done;
+  }
+
+  it.each([
+    {
+      name: "provider retry queued a retry",
+      thread: {
+        status: "error",
+        queuedRetryReason: "Provider unavailable",
+        latestRequest: { requestId: FAILED_REQUEST_ID },
+        providerRetry: { decidedRequestId: null },
+      },
+      reRuns: false,
+      reason: "a retry (Provider unavailable) is queued in thread thr_spawned",
+    },
+    {
+      name: "core queued a restart resume",
+      thread: {
+        status: "error",
+        queuedRetryReason: "bb restarted",
+        latestRequest: { requestId: FAILED_REQUEST_ID },
+        providerRetry: "absent",
+      },
+      reRuns: false,
+      reason: "a retry (bb restarted) is queued in thread thr_spawned",
+    },
+    {
+      name: "a retry already ran",
+      thread: {
+        status: "active",
+        queuedRetryReason: null,
+        latestRequest: {
+          requestId: "creq_retry",
+          retryOfRequestId: FAILED_REQUEST_ID,
+          retryAttempt: 2,
+        },
+        providerRetry: { decidedRequestId: FAILED_REQUEST_ID },
+      },
+      reRuns: false,
+      reason: "a retry of the failed turn ran in thread thr_spawned",
+    },
+    {
+      name: "its retry lands mid-check",
+      thread: {
+        status: "error",
+        queuedRetryReason: null,
+        latestRequest: { requestId: FAILED_REQUEST_ID },
+        providerRetry: { decidedRequestId: FAILED_REQUEST_ID },
+        retryQueuedWithDecision: true,
+      },
+      reRuns: false,
+      reason: "a retry (Provider unavailable) is queued in thread thr_spawned",
+    },
+    {
+      name: "provider retry declined the failure",
+      thread: {
+        status: "error",
+        queuedRetryReason: null,
+        latestRequest: { requestId: FAILED_REQUEST_ID },
+        providerRetry: { decidedRequestId: FAILED_REQUEST_ID },
+      },
+      reRuns: true,
+      reason: null,
+    },
+    {
+      name: "provider retry is not installed",
+      thread: {
+        status: "error",
+        queuedRetryReason: null,
+        latestRequest: { requestId: FAILED_REQUEST_ID },
+        providerRetry: "absent",
+      },
+      reRuns: true,
+      reason: null,
+    },
+  ] as const)(
+    "hands a failed recurring run's retry over when $name",
+    async ({ thread, reRuns, reason }) => {
+      const { harness, decision } =
+        thread.providerRetry === "absent"
+          ? { ...(await bootAutomationsPlugin()), decision: undefined }
+          : await bootWithProviderRetry();
+      const automation = await failScheduledRun(harness);
+      stubFailedThread(harness, thread, decision);
+
+      await sweepAt(harness, "2026-01-01T01:00:40.000Z", async () => {
+        expect(await listRuns(harness, automation.id)).toHaveLength(2);
+      });
+      const runs = await listRuns(harness, automation.id);
+
+      expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(reRuns ? 2 : 1);
+      expect(runs.map((run) => run.status)).toEqual([
+        reRuns ? "running" : "skipped",
+        "failed",
+      ]);
+      if (reason !== null) {
+        expect(runs[0]?.skipReason).toBe(
+          `failed run ${runs[1]?.id} is not re-run: ${reason}`,
+        );
+        const after = v.parse(
+          automationDetailResponseSchema,
+          await harness.callRpc("automations_get", {
+            projectId: PROJECT_ID,
+            automationId: automation.id,
+          }),
+        );
+        expect(after.nextRunAt).toBe(Date.parse("2026-01-01T02:00:00.000Z"));
+      }
+      await harness.dispose();
+    },
+  );
+
+  it("reads provider retry's decision once per sweep and waits for it", async () => {
+    const { harness, decision } = await bootWithProviderRetry();
+    const automation = await failScheduledRun(harness);
+    stubFailedThread(
+      harness,
+      {
+        status: "error",
+        queuedRetryReason: null,
+        latestRequest: { requestId: FAILED_REQUEST_ID },
+        providerRetry: { decidedRequestId: null },
+      },
+      decision,
+    );
+    await sweepAt(harness, "2026-01-01T01:00:40.000Z", async () => {
+      expect(decision).toHaveBeenCalledWith("thr_spawned", expect.anything());
+    });
+    expect(decision).toHaveBeenCalledTimes(1);
+    expect(harness.sdk.callsTo("plugins.callRpc")).toHaveLength(0);
+    expect(await listRuns(harness, automation.id)).toHaveLength(1);
+    await harness.dispose();
+  });
+
+  it.each(["error", "timeout"])(
+    "keeps the failed-run grace period on a decision %s without a second read",
+    async (failure) => {
+      const { harness, decision } = await bootWithProviderRetry();
+      const automation = await failScheduledRun(harness);
+      stubFailedThread(harness, {
+        status: "error",
+        queuedRetryReason: null,
+        latestRequest: { requestId: FAILED_REQUEST_ID },
+        providerRetry: { decidedRequestId: FAILED_REQUEST_ID },
+      });
+      decision.mockImplementation(async () => {
+        if (failure === "error") throw new Error("read failed");
+        return new Promise<never>(() => {});
+      });
+      const timeout = vi
+        .spyOn(AbortSignal, "timeout")
+        .mockImplementation((ms) => {
+          const controller = new AbortController();
+          setTimeout(() => controller.abort(), ms);
+          return controller.signal;
+        });
+      onTestFinished(() => timeout.mockRestore());
+      for (const [i, at] of ["01:00:40", "01:01:10"].entries()) {
+        vi.setSystemTime(new Date("2026-01-01T" + at + ".000Z"));
+        const sweep = harness.runService("automation-sweep");
+        await vi.waitFor(() => expect(decision).toHaveBeenCalledTimes(i + 1));
+        if (failure === "timeout") await vi.advanceTimersByTimeAsync(5_000);
+        sweep.controller.abort();
+        await sweep.done;
+        expect(await listRuns(harness, automation.id)).toHaveLength(i + 1);
+      }
+      expect(harness.sdk.callsTo("plugins.callRpc")).toHaveLength(0);
+      await harness.dispose();
+    },
+  );
+
+  it("waits for provider retry to decide on the failed turn before re-running it", async () => {
+    const { harness, decision } = await bootWithProviderRetry();
+    const automation = await failScheduledRun(harness);
+    const undecided = {
+      status: "error",
+      queuedRetryReason: null,
+      latestRequest: { requestId: FAILED_REQUEST_ID },
+      providerRetry: { decidedRequestId: null },
+    } as const;
+    stubFailedThread(harness, undecided, decision);
+
+    await sweepAt(harness, "2026-01-01T01:00:40.000Z", async () => {
+      expect(decision).toHaveBeenCalledTimes(1);
+    });
+    expect(
+      (await listRuns(harness, automation.id)).map((run) => run.status),
+    ).toEqual(["failed"]);
+
+    stubFailedThread(
+      harness,
+      {
+        ...undecided,
+        queuedRetryReason: "Provider unavailable",
+      },
+      decision,
+    );
+    await sweepAt(harness, "2026-01-01T01:00:50.000Z", async () => {
+      expect(await listRuns(harness, automation.id)).toHaveLength(2);
+    });
+    expect(
+      (await listRuns(harness, automation.id)).map((run) => run.status),
+    ).toEqual(["skipped", "failed"]);
+    expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(1);
+    await harness.dispose();
+  });
+
+  it("re-runs a failed recurring run once provider retry has not decided for a minute", async () => {
+    const { harness, decision } = await bootWithProviderRetry();
+    const automation = await failScheduledRun(harness);
+    stubFailedThread(
+      harness,
+      {
+        status: "error",
+        queuedRetryReason: null,
+        latestRequest: { requestId: FAILED_REQUEST_ID },
+        providerRetry: { decidedRequestId: null },
+      },
+      decision,
+    );
+
+    await sweepAt(harness, "2026-01-01T01:01:10.000Z", async () => {
+      expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(2);
+    });
+    const runs = await listRuns(harness, automation.id);
+
+    expect(runs.map((run) => run.status)).toEqual(["running", "failed"]);
+    expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(2);
+    await harness.dispose();
+  });
+
+  it("waits while provider retry's decision cannot be read, then re-runs after a minute", async () => {
+    const { harness, decision } = await bootWithProviderRetry();
+    const automation = await failScheduledRun(harness);
+    stubFailedThread(
+      harness,
+      {
+        status: "error",
+        queuedRetryReason: null,
+        latestRequest: { requestId: FAILED_REQUEST_ID },
+        providerRetry: { decidedRequestId: null },
+      },
+      decision,
+    );
+    decision.mockImplementation(async () => {
+      throw new Error("The operation was aborted due to timeout");
+    });
+
+    await sweepAt(harness, "2026-01-01T01:00:40.000Z", async () => {
+      expect(decision).toHaveBeenCalledTimes(1);
+    });
+    expect(
+      (await listRuns(harness, automation.id)).map((run) => run.status),
+    ).toEqual(["failed"]);
+    expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(1);
+
+    await sweepAt(harness, "2026-01-01T01:01:10.000Z", async () => {
+      expect(harness.sdk.callsTo("threads.spawn")).toHaveLength(2);
+    });
+    expect(
+      (await listRuns(harness, automation.id)).map((run) => run.status),
+    ).toEqual(["running", "failed"]);
+    await harness.dispose();
+  });
+
   it("disables automations targeting a deleted thread", async () => {
     const { harness } = await bootAutomationsPlugin();
     const automation = await createAgentAutomation(harness, {
@@ -1484,7 +2594,8 @@ describe("automations server plugin harness", () => {
       targetThreadId: THREAD_ID,
     });
 
-    await harness.emitThreadEvent("thread.deleted", {
+    await harness.emitThreadEvent("experimental_thread.settled", {
+      outcome: "deleted",
       thread: makeThreadResponse({
         id: THREAD_ID,
         projectId: PROJECT_ID,
@@ -1492,7 +2603,8 @@ describe("automations server plugin harness", () => {
       }),
     });
 
-    const disabled = automationDetailResponseSchema.parse(
+    const disabled = v.parse(
+      automationDetailResponseSchema,
       await harness.callRpc("automations_get", {
         projectId: PROJECT_ID,
         automationId: automation.id,
@@ -1501,7 +2613,7 @@ describe("automations server plugin harness", () => {
     expect(disabled).toMatchObject({
       enabled: false,
       nextRunAt: null,
-      lastError: "target thread deleted",
+      lastError: "Target thread thr_target was deleted",
     });
 
     await harness.dispose();

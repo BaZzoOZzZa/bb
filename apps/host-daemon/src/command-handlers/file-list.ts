@@ -1,16 +1,23 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import { fuzzyMatchPaths } from "@bb/fuzzy-match";
-import { detectGitRepo, runGit } from "@bb/host-workspace";
 import type {
   HostPathEntry,
   HostPathEntryKind,
 } from "@bb/host-daemon-contract";
+import { ExpectedCommandDispatchError } from "../command-dispatch-support.js";
+import { runInSerialLane } from "../serial-lane.js";
+import {
+  detectGitRepo,
+  runGit,
+} from "bb-environment-provider-host/workspace-git";
 
 interface FinalizeListedFilesArgs {
   filePaths: string[];
   limit: number;
   query?: string;
+  signal: AbortSignal;
 }
 
 interface FinalizedFileList {
@@ -23,7 +30,7 @@ interface FileListEntry {
   name: string;
 }
 
-interface ListedPath {
+export interface ListedPath {
   kind: HostPathEntryKind;
   path: string;
   name: string;
@@ -34,23 +41,32 @@ interface PathListInclusion {
   includeDirectories: boolean;
 }
 
-interface FinalizeListedPathsArgs extends PathListInclusion {
-  paths: ListedPath[];
+interface FinalizeListedPathsArgs<
+  T extends ListedPath,
+> extends PathListInclusion {
+  paths: T[];
   limit: number;
   query?: string;
+  signal: AbortSignal;
 }
 
-interface FinalizedPathList {
-  paths: HostPathEntry[];
+type RankedPath<T extends ListedPath> = T &
+  Pick<HostPathEntry, "score" | "positions">;
+
+interface FinalizedPathList<T extends ListedPath> {
+  paths: RankedPath<T>[];
   truncated: boolean;
 }
 
 interface ListPathsRecursivelyArgs extends PathListInclusion {
   dir: string;
-  root: string;
+  relativePrefix: string;
   includeHidden: boolean;
   excludeNames: ReadonlySet<string>;
   ignoredPaths: ReadonlySet<string>;
+  maxPaths: number;
+  results: ListedPath[];
+  signal: AbortSignal | undefined;
 }
 
 interface ListWorkspacePathsArgs extends PathListInclusion {
@@ -60,11 +76,46 @@ interface ListWorkspacePathsArgs extends PathListInclusion {
   respectGitIgnore: boolean;
 }
 
-const pendingListings = new Map<string, Promise<ListedPath[]>>();
+interface ListWorkspacePathCandidatesArgs extends ListWorkspacePathsArgs {
+  limit: number;
+  query?: string;
+}
+
+interface CachedListing {
+  completedAt: number;
+  paths: ListedPath[];
+}
+
+interface PendingListing {
+  controller: AbortController;
+  promise: Promise<ListedPath[]>;
+  callers: number;
+}
+
+const pendingListings = new Map<string, PendingListing>();
+const cachedListings = new Map<string, CachedListing>();
+
+const SLOW_LISTING_MS = 500;
+const CACHED_LISTING_REFRESH_AFTER_MS = 2_000;
+const CACHED_LISTING_MAX_AGE_MS = 30_000;
+
+const RANKING_CHUNK_SIZE = 10_000;
+const CHUNKED_RANKING_LANE = "chunked-ranking";
+const chunkedRankingLanes = new Map<string, Promise<void>>();
+
+export async function listWorkspacePathCandidates(
+  args: ListWorkspacePathCandidatesArgs,
+  signal: AbortSignal,
+): Promise<ListedPath[]> {
+  if (args.query) return listWorkspacePaths(args, signal);
+  return discoverWorkspacePaths(args, args.limit + 1, signal);
+}
 
 export function listWorkspacePaths(
   args: ListWorkspacePathsArgs,
+  signal?: AbortSignal,
 ): Promise<ListedPath[]> {
+  if (signal?.aborted) return Promise.reject(pathSearchCancelledError());
   const key = JSON.stringify([
     args.root,
     args.includeHidden,
@@ -73,47 +124,153 @@ export function listWorkspacePaths(
     args.includeFiles,
     args.includeDirectories,
   ]);
+  const cached = cachedListings.get(key);
+  const cachedAgeMs = cached ? Date.now() - cached.completedAt : null;
+  if (
+    cached === undefined ||
+    cachedAgeMs === null ||
+    cachedAgeMs >= CACHED_LISTING_MAX_AGE_MS
+  ) {
+    return waitForListing(key, refreshWorkspacePaths(key, args), signal);
+  }
+  if (cachedAgeMs >= CACHED_LISTING_REFRESH_AFTER_MS) {
+    void waitForListing(key, refreshWorkspacePaths(key, args)).catch(
+      () => undefined,
+    );
+  }
+  return Promise.resolve(cached.paths);
+}
+
+function refreshWorkspacePaths(
+  key: string,
+  args: ListWorkspacePathsArgs,
+): PendingListing {
   const existing = pendingListings.get(key);
   if (existing) return existing;
-  const listing = discoverWorkspacePaths(args).finally(() => {
-    pendingListings.delete(key);
-  });
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const promise = discoverWorkspacePaths(
+    args,
+    Number.POSITIVE_INFINITY,
+    controller.signal,
+  )
+    .then(
+      (paths) => {
+        throwIfPathSearchCancelled(controller.signal);
+        const completedAt = Date.now();
+        if (completedAt - startedAt >= SLOW_LISTING_MS) {
+          cacheListing(key, { completedAt, paths });
+        } else {
+          cachedListings.delete(key);
+        }
+        return paths;
+      },
+      (error: unknown) => {
+        if (!controller.signal.aborted) cachedListings.delete(key);
+        throw error;
+      },
+    )
+    .finally(() => {
+      if (pendingListings.get(key)?.controller === controller) {
+        pendingListings.delete(key);
+      }
+    });
+  const listing = { controller, promise, callers: 0 };
   pendingListings.set(key, listing);
   return listing;
 }
 
+function waitForListing(
+  key: string,
+  listing: PendingListing,
+  signal?: AbortSignal,
+): Promise<ListedPath[]> {
+  listing.callers++;
+  if (!signal) return listing.promise;
+
+  return new Promise((resolve, reject) => {
+    let active = true;
+    const release = () => {
+      if (!active) return false;
+      active = false;
+      signal.removeEventListener("abort", onAbort);
+      listing.callers--;
+      return true;
+    };
+    const onAbort = () => {
+      if (!release()) return;
+      if (listing.callers === 0 && pendingListings.get(key) === listing) {
+        pendingListings.delete(key);
+        listing.controller.abort();
+      }
+      reject(pathSearchCancelledError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    void listing.promise.then(
+      (paths) => {
+        if (release()) resolve(paths);
+      },
+      (error: unknown) => {
+        if (release()) reject(error);
+      },
+    );
+    if (signal.aborted) onAbort();
+  });
+}
+
+function cacheListing(key: string, listing: CachedListing): void {
+  cachedListings.set(key, listing);
+  setTimeout(() => {
+    if (cachedListings.get(key) === listing) {
+      cachedListings.delete(key);
+    }
+  }, CACHED_LISTING_MAX_AGE_MS).unref();
+}
+
 async function discoverWorkspacePaths(
   args: ListWorkspacePathsArgs,
+  maxPaths: number,
+  signal?: AbortSignal,
 ): Promise<ListedPath[]> {
   const ignoredPaths = new Set<string>();
-  if (
-    args.respectGitIgnore &&
-    (await detectGitRepo(args.root, { timeoutMs: 5_000 }))
-  ) {
-    const result = await runGit(
-      [
-        "ls-files",
-        "--others",
-        "--ignored",
-        "--exclude-standard",
-        "--directory",
-        "-z",
-      ],
-      { cwd: args.root, timeoutMs: 5_000 },
-    );
-    for (const entry of result.stdout.split("\0")) {
-      if (entry.length > 0) ignoredPaths.add(entry.replace(/\/$/, ""));
+  throwIfPathSearchCancelled(signal);
+  const gitOptions = { timeoutMs: 5_000, ...(signal ? { signal } : {}) };
+  try {
+    if (args.respectGitIgnore && (await detectGitRepo(args.root, gitOptions))) {
+      const result = await runGit(
+        [
+          "ls-files",
+          "--others",
+          "--ignored",
+          "--exclude-standard",
+          "--directory",
+          "-z",
+        ],
+        { cwd: args.root, ...gitOptions },
+      );
+      throwIfPathSearchCancelled(signal);
+      for (const entry of result.stdout.split("\0")) {
+        if (entry.length > 0) ignoredPaths.add(entry.replace(/\/$/, ""));
+      }
     }
+  } catch (error) {
+    throwIfPathSearchCancelled(signal);
+    throw error;
   }
-  return listPathsRecursively({
+  const results: ListedPath[] = [];
+  await listPathsRecursively({
     dir: args.root,
-    root: args.root,
+    relativePrefix: "",
     includeHidden: args.includeHidden,
     excludeNames: new Set(args.excludeNames),
     ignoredPaths,
     includeFiles: args.includeFiles,
     includeDirectories: args.includeDirectories,
+    maxPaths,
+    results,
+    signal,
   });
+  return results;
 }
 
 const ALWAYS_EXCLUDED_NAMES: ReadonlySet<string> = new Set([".git"]);
@@ -127,7 +284,7 @@ function shouldIncludePath(
     : inclusion.includeFiles;
 }
 
-function toFileListEntry(pathEntry: HostPathEntry): FileListEntry {
+function toFileListEntry(pathEntry: ListedPath): FileListEntry {
   return {
     path: pathEntry.path,
     name: pathEntry.name,
@@ -146,14 +303,15 @@ export function normalizeListedPath(relativePath: string): string {
   return relativePath.replace(/\\/g, "/");
 }
 
-export function finalizeListedFiles(
+export async function finalizeListedFiles(
   args: FinalizeListedFilesArgs,
-): FinalizedFileList {
-  const result = finalizeListedPaths({
+): Promise<FinalizedFileList> {
+  const result = await finalizeListedPaths({
     paths: args.filePaths.map(toListedFile),
     limit: args.limit,
     includeFiles: true,
     includeDirectories: false,
+    signal: args.signal,
     ...(args.query ? { query: args.query } : {}),
   });
 
@@ -163,28 +321,87 @@ export function finalizeListedFiles(
   };
 }
 
-export function finalizeListedPaths(
-  args: FinalizeListedPathsArgs,
-): FinalizedPathList {
-  let pathEntries = args.paths.filter((pathEntry) =>
+function matchListedPaths<T extends ListedPath>(
+  items: readonly T[],
+  query: string,
+  limit: number,
+) {
+  return fuzzyMatchPaths({
+    items,
+    query,
+    getPath: (pathEntry) => pathEntry.path,
+    limit,
+  });
+}
+
+function pathSearchCancelledError(): ExpectedCommandDispatchError {
+  return new ExpectedCommandDispatchError(
+    "cancelled",
+    "Path search was cancelled",
+  );
+}
+
+export function throwIfPathSearchCancelled(signal?: AbortSignal): void {
+  if (signal?.aborted) throw pathSearchCancelledError();
+}
+
+async function rankListedPathsInChunks<T extends ListedPath>(
+  items: readonly T[],
+  query: string,
+  limit: number,
+  signal: AbortSignal,
+) {
+  const candidates: T[] = [];
+  for (let start = 0; start < items.length; start += RANKING_CHUNK_SIZE) {
+    await yieldToEventLoop();
+    throwIfPathSearchCancelled(signal);
+    const chunk = items.slice(start, start + RANKING_CHUNK_SIZE);
+    for (const match of matchListedPaths(chunk, query, limit)) {
+      candidates.push(match.item);
+    }
+  }
+  await yieldToEventLoop();
+  throwIfPathSearchCancelled(signal);
+  return matchListedPaths(candidates, query, limit);
+}
+
+async function rankListedPaths<T extends ListedPath>(
+  items: readonly T[],
+  query: string,
+  limit: number,
+  signal: AbortSignal,
+) {
+  if (items.length <= RANKING_CHUNK_SIZE) {
+    return matchListedPaths(items, query, limit);
+  }
+  return runInSerialLane(chunkedRankingLanes, CHUNKED_RANKING_LANE, () =>
+    rankListedPathsInChunks(items, query, limit, signal),
+  );
+}
+
+export async function finalizeListedPaths<T extends ListedPath>(
+  args: FinalizeListedPathsArgs<T>,
+): Promise<FinalizedPathList<T>> {
+  throwIfPathSearchCancelled(args.signal);
+  const pathEntries = args.paths.filter((pathEntry) =>
     shouldIncludePath(pathEntry.kind, args),
   );
-  let rankedEntries: HostPathEntry[];
+  let rankedEntries: RankedPath<T>[];
 
   if (args.query) {
-    const matches = fuzzyMatchPaths({
-      items: pathEntries,
-      query: args.query,
-      getPath: (pathEntry) => pathEntry.path,
-      limit: args.limit + 1,
-    });
+    const matches = await rankListedPaths(
+      pathEntries,
+      args.query,
+      args.limit + 1,
+      args.signal,
+    );
     rankedEntries = matches.map((match) => ({
       ...match.item,
       score: match.score,
       positions: match.positions,
     }));
   } else {
-    rankedEntries = pathEntries.map((pathEntry) => ({
+    rankedEntries = pathEntries.slice(0, args.limit + 1).map((pathEntry) => ({
       ...pathEntry,
       score: 0,
       positions: [],
@@ -205,19 +422,20 @@ export function finalizeListedPaths(
 
 async function listPathsRecursively(
   args: ListPathsRecursivelyArgs,
-): Promise<ListedPath[]> {
+): Promise<void> {
+  throwIfPathSearchCancelled(args.signal);
+  if (args.results.length >= args.maxPaths) return;
   const entries = await fs.readdir(args.dir, { withFileTypes: true });
-  const results: ListedPath[] = [];
+  throwIfPathSearchCancelled(args.signal);
+  const results = args.results;
   for (const entry of entries) {
+    if (results.length >= args.maxPaths) return;
     if (ALWAYS_EXCLUDED_NAMES.has(entry.name)) continue;
     if (args.excludeNames.has(entry.name)) continue;
     if (!args.includeHidden && entry.name.startsWith(".")) continue;
     if (entry.isSymbolicLink()) continue;
 
-    const fullPath = path.join(args.dir, entry.name);
-    const relativePath = normalizeListedPath(
-      path.relative(args.root, fullPath),
-    );
+    const relativePath = args.relativePrefix + normalizeListedPath(entry.name);
     if (
       args.excludeNames.has(relativePath) ||
       args.ignoredPaths.has(relativePath)
@@ -231,11 +449,11 @@ async function listPathsRecursively(
           name: entry.name,
         });
       }
-      const childResults = await listPathsRecursively({
+      await listPathsRecursively({
         ...args,
-        dir: fullPath,
+        dir: path.join(args.dir, entry.name),
+        relativePrefix: `${relativePath}/`,
       });
-      for (const childResult of childResults) results.push(childResult);
       continue;
     }
 
@@ -247,5 +465,4 @@ async function listPathsRecursively(
       });
     }
   }
-  return results;
 }

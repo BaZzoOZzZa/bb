@@ -18,7 +18,14 @@
   "compatibility_flags": ["nodejs_compat"],
   "main": "./src/server-entry.ts",
   "workers_dev": false,
-  "observability": { "enabled": true },
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": false,
+      "head_sampling_rate": 1,
+    },
+  },
   "vars": {
     "BASE_DOMAIN": "vibecodethis.site",
     "APP_URL": "https://vibecodethis.site",
@@ -36,11 +43,11 @@
       "RESEND_API_KEY",
     ],
   },
-  "d1_databases": [
+  "hyperdrive": [
     {
-      "binding": "DB",
-      "database_name": "bb-connect-staging",
-      "database_id": "1aaa5562-457d-43a7-b11f-18b4f19bd62c",
+      "binding": "HYPERDRIVE",
+      "id": "c4123f16fa6d4ef084d4531996012f1b",
+      "localConnectionString": "postgresql://bb:bb@localhost:5432/bb_connect",
     },
   ],
   "durable_objects": {
@@ -57,6 +64,7 @@
   // The route answers 404 until the bucket exists, so this binding can land
   // before the bucket is provisioned.
   "r2_buckets": [
+    { "binding": "MODEL_CATALOG", "bucket_name": "bb-models-staging" },
     {
       "binding": "MARKETPLACE",
       "bucket_name": "bb-marketplace-staging",
@@ -77,7 +85,14 @@
     "production": {
       "name": "bb-web",
       "workers_dev": true,
-      "observability": { "enabled": true },
+      "observability": {
+        "enabled": true,
+        "logs": {
+          "enabled": true,
+          "invocation_logs": false,
+          "head_sampling_rate": 1,
+        },
+      },
       // Override the inherited staging custom domain; prod domains attach at
       // cutover. Never leave this to inheritance — a prod deploy would steal
       // vibecodethis.site from bb-web-staging.
@@ -97,11 +112,11 @@
         "PRESENCE_WRITES": "on-change",
         "RESEND_AUDIENCE_ID": "299db4ee-f3db-476d-9847-0bf4344d9c44",
       },
-      "d1_databases": [
+      "hyperdrive": [
         {
-          "binding": "DB",
-          "database_name": "bb-connect-prod",
-          "database_id": "5e37a076-93e9-4dcf-933f-761c22f7cf8b",
+          "binding": "HYPERDRIVE",
+          "id": "1645c9edadb74b8cb593218030fac7f2",
+          "localConnectionString": "postgresql://bb:bb@localhost:5432/bb_connect",
         },
       ],
       "durable_objects": {
@@ -114,6 +129,7 @@
         ],
       },
       "r2_buckets": [
+        { "binding": "MODEL_CATALOG", "bucket_name": "bb-models" },
         {
           "binding": "MARKETPLACE",
           "bucket_name": "bb-marketplace",

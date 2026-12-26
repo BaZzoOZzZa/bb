@@ -1,11 +1,12 @@
+import { experimental_selectedSkillMentions as selectedSkillMentions } from "@get-bb/plugin-sdk/provider-bridge";
 import {
   jsonValueSchema,
+  type BridgeMcpServer,
   type PermissionEscalation,
   type PromptInput,
   type ReasoningLevel,
   type RuntimePermissionPolicy,
   type ServiceTier,
-  buildShellEnvOverrides,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import fs from "node:fs";
 import path from "node:path";
@@ -46,10 +47,12 @@ export interface CodexThreadPermissionSettings {
 export type BbThreadStartParams = ThreadStartParams & {
   experimentalRawEvents?: boolean;
   dynamicTools?: DynamicToolSpec[];
+  daybreakEnabled?: boolean;
 };
 
 export type BbThreadForkParams = {
   threadId: string;
+  excludeTurns: boolean;
   lastTurnId?: string | null;
   model?: string | null;
   serviceTier?: string | null;
@@ -70,6 +73,7 @@ interface ToCodexPermissionSettingsArgs {
 }
 
 interface BuildCodexConfigArgs {
+  supportsAgentsEnabled: boolean;
   additionalWorkspaceWriteRoots: readonly string[];
   gitWritableRoots: readonly string[];
   options?: CodexSessionOptions;
@@ -486,11 +490,21 @@ export function gitWritableRootsForWorkspace(
   return [...new Set(writableRoots)];
 }
 
+function isCodexWritableRoot(candidatePath: string): boolean {
+  if (process.platform !== "linux") {
+    return true;
+  }
+  const stats = fs.statSync(candidatePath, { throwIfNoEntry: false });
+  return stats === undefined || stats.isDirectory();
+}
+
 function combineWorkspaceWriteRoots(
   roots: readonly string[],
   additionalRoots: readonly string[],
 ): string[] {
-  return [...new Set([...additionalRoots, ...roots])];
+  return [...new Set([...additionalRoots, ...roots])].filter(
+    isCodexWritableRoot,
+  );
 }
 
 export function shouldCaptureWorkspaceWriteGitRoots(
@@ -560,8 +574,40 @@ function toCodexReasoningEffort(
   return codexEffort;
 }
 
-export function toCodexUserInput(input: PromptInput[]): CodexUserInput[] {
-  return input.map((chunk): CodexUserInput => {
+interface CodexCatalogSkill {
+  name: string;
+  path: string;
+}
+
+function codexSkillDirectoryName(skill: CodexCatalogSkill): string {
+  const directory = path.basename(path.dirname(skill.path));
+  const separator = skill.name.lastIndexOf(":");
+  return separator === -1
+    ? directory
+    : `${skill.name.slice(0, separator + 1)}${directory}`;
+}
+
+export function toCodexUserInput(
+  input: PromptInput[],
+  skills: readonly CodexCatalogSkill[] = [],
+): CodexUserInput[] {
+  const selected = new Map<string, CodexUserInput>();
+  for (const chunk of input) {
+    if (chunk.type !== "text") continue;
+    for (const mention of selectedSkillMentions(chunk)) {
+      const name = mention.resource.name;
+      const skill =
+        skills.find((entry) => entry.name === name) ??
+        skills.find((entry) => codexSkillDirectoryName(entry) === name);
+      if (skill === undefined) continue;
+      selected.set(skill.path, {
+        type: "skill",
+        name: skill.name,
+        path: skill.path,
+      });
+    }
+  }
+  const chunks = input.map((chunk): CodexUserInput => {
     switch (chunk.type) {
       case "text":
         return { type: "text", text: chunk.text, text_elements: [] };
@@ -572,38 +618,37 @@ export function toCodexUserInput(input: PromptInput[]): CodexUserInput[] {
       case "localFile":
         return {
           type: "text",
-          text: `[Attached file: ${chunk.path}]`,
+          text: chunk.name
+            ? `[Attached file "${chunk.name}": ${chunk.path}]`
+            : `[Attached file: ${chunk.path}]`,
           text_elements: [],
         };
     }
   });
+  return [...chunks, ...selected.values()];
 }
 
-function buildShellEnvironmentPolicyConfig(
-  envVars?: Record<string, string>,
-): Record<string, string> | undefined {
-  if (!envVars) {
-    return undefined;
-  }
-  const config: Record<string, string> = {};
-  for (const [key, value] of Object.entries(buildShellEnvOverrides(envVars))) {
-    config[`shell_environment_policy.set.${key}`] = value;
-  }
-  return Object.keys(config).length > 0 ? config : undefined;
-}
+const BB_CONTEXT_ENV_NAMES = [
+  "BB_PROJECT_ID",
+  "BB_ENVIRONMENT_ID",
+  "BB_THREAD_STORAGE",
+  "BB_CLI",
+  "BB_SERVER_URL",
+  "BB_HOST_DAEMON_PORT",
+] as const;
 
 export function buildCodexConfig(
   args: BuildCodexConfigArgs,
 ): { [key in string]?: JsonValue } | undefined {
   const config: { [key in string]?: JsonValue } = {};
+  for (const name of BB_CONTEXT_ENV_NAMES) {
+    const value = args.options?.envVars?.[name];
+    if (value !== undefined) {
+      config[`shell_environment_policy.set.${name}`] = value;
+    }
+  }
   if (args.threadId) {
     config["shell_environment_policy.set.BB_THREAD_ID"] = args.threadId;
-  }
-  const shellEnvironmentConfig = buildShellEnvironmentPolicyConfig(
-    args.options?.envVars,
-  );
-  if (shellEnvironmentConfig) {
-    Object.assign(config, shellEnvironmentConfig);
   }
   if (args.options?.reasoningLevel) {
     config["model_reasoning_effort"] = toCodexReasoningEffort(
@@ -611,8 +656,13 @@ export function buildCodexConfig(
     );
   }
   if (args.options?.providerSubagentsEnabled === false) {
-    config["features.multi_agent"] = false;
-    config["features.multi_agent_v2.max_concurrent_threads_per_session"] = 1;
+    if (args.supportsAgentsEnabled) {
+      config["agents.enabled"] = false;
+      config["features.multi_agent_v2"] = false;
+    } else {
+      config["features.multi_agent"] = false;
+      config["features.multi_agent_v2.max_concurrent_threads_per_session"] = 1;
+    }
   }
   config["memories.use_memories"] = args.options?.memoryEnabled ?? true;
   config["memories.generate_memories"] = args.options?.memoryEnabled ?? true;
@@ -626,6 +676,61 @@ export function buildCodexConfig(
     }
   }
   return Object.keys(config).length > 0 ? config : undefined;
+}
+
+export const CONTRIBUTED_MCP_TOOL_TIMEOUT_SEC = 900;
+
+const ENV_REFERENCE = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/u;
+const BEARER_ENV_REFERENCE = /^Bearer \$\{([A-Za-z_][A-Za-z0-9_]*)\}$/u;
+
+function codexMcpHeaders(
+  headers: Readonly<Record<string, string>>,
+  envNames: Set<string>,
+): {
+  [key in string]?: JsonValue;
+} {
+  const literal: Record<string, string> = {};
+  const fromEnv: Record<string, string> = {};
+  let bearerTokenEnvVar: string | undefined;
+  for (const [name, value] of Object.entries(headers)) {
+    const bearer =
+      name.toLowerCase() === "authorization"
+        ? BEARER_ENV_REFERENCE.exec(value)
+        : null;
+    const whole = ENV_REFERENCE.exec(value);
+    if (bearer?.[1] !== undefined) {
+      bearerTokenEnvVar = bearer[1];
+      envNames.add(bearer[1]);
+    } else if (whole?.[1] !== undefined) {
+      fromEnv[name] = whole[1];
+      envNames.add(whole[1]);
+    } else literal[name] = value;
+  }
+  return {
+    http_headers: literal,
+    ...(Object.keys(fromEnv).length > 0 ? { env_http_headers: fromEnv } : {}),
+    ...(bearerTokenEnvVar === undefined
+      ? {}
+      : { bearer_token_env_var: bearerTokenEnvVar }),
+  };
+}
+
+export function buildCodexMcpServersConfig(
+  mcpServers: readonly BridgeMcpServer[] | undefined,
+): { [key in string]?: JsonValue } {
+  const config: { [key in string]?: JsonValue } = {};
+  const envNames = new Set<string>();
+  for (const server of mcpServers ?? []) {
+    config[`mcp_servers.${server.name}`] = {
+      url: server.url,
+      ...codexMcpHeaders(server.headers, envNames),
+      tool_timeout_sec: CONTRIBUTED_MCP_TOOL_TIMEOUT_SEC,
+    };
+  }
+  if (envNames.size > 0) {
+    config["shell_environment_policy.exclude"] = [...envNames].sort();
+  }
+  return config;
 }
 
 interface CodexDynamicToolInput {

@@ -4,7 +4,8 @@ import {
   readThreadCreationPlacement,
   type ThreadCreationPlacement,
 } from "./thread-creation-placement";
-import { atom, useAtom, useSetAtom } from "jotai";
+import { useMemo } from "react";
+import { atom, useAtom, useAtomValue, useSetAtom, useStore } from "jotai";
 import { atomWithStorage } from "jotai/utils";
 import { PERSONAL_PROJECT_ID } from "@bb/domain";
 import { createTabScopedStorage } from "./browser-storage";
@@ -13,37 +14,71 @@ const ROOT_COMPOSE_PROJECT_ID_STORAGE_KEY = "bb.root-compose.project-id";
 
 function parseStoredProjectId(
   storedValue: string | null,
-  initialValue: string,
-): string {
+  initialValue: string | null,
+): string | null {
   return storedValue && storedValue.length > 0 ? storedValue : initialValue;
 }
 
-const rootComposeProjectIdStorage = createTabScopedStorage<string>(
+const rootComposeProjectIdStorage = createTabScopedStorage<string | null>(
   {
     parse: parseStoredProjectId,
-    serialize: (value) => value,
+    serialize: (value) => value ?? "",
   },
   { persistInitialValue: true },
 );
 
-const rootComposeProjectIdAtom = atomWithStorage<string>(
+const rootComposeStoredProjectIdAtom = atomWithStorage<string | null>(
   ROOT_COMPOSE_PROJECT_ID_STORAGE_KEY,
-  PERSONAL_PROJECT_ID,
+  null,
   rootComposeProjectIdStorage,
   { getOnInit: true },
 );
 
+const rootComposeProjectChosenAtom = atom(false);
+const rootComposeProjectIdAtom = atom(
+  (get) => get(rootComposeStoredProjectIdAtom) ?? PERSONAL_PROJECT_ID,
+  (get, set, projectId: string) => {
+    if (get(rootComposeProjectIdAtom) !== projectId) {
+      set(rootComposeReuseEnvironmentAtom, null);
+    }
+    set(rootComposeProjectChosenAtom, true);
+    set(rootComposeStoredProjectIdAtom, projectId);
+  },
+);
+
+function createImportedProjectDefault(store: ReturnType<typeof useStore>) {
+  let lastDefault: string | null = null;
+  return (projectId: string) => {
+    if (
+      store.get(rootComposeStoredProjectIdAtom) !== lastDefault ||
+      store.get(rootComposeProjectChosenAtom)
+    )
+      return;
+    store.set(rootComposeStoredProjectIdAtom, projectId);
+    lastDefault = projectId;
+  };
+}
+
+export function useImportedProjectDefault() {
+  const store = useStore();
+  useAtomValue(rootComposeStoredProjectIdAtom);
+  return useMemo(() => createImportedProjectDefault(store), [store]);
+}
+
 const rootComposeReuseEnvironmentAtom = atomWithStorage<string | null>(
   "bb.root-compose.reuse-environment",
   null,
-  createTabScopedStorage<string | null>({
-    parse: (storedValue) =>
-      storedValue !== null &&
-      parseEnvironmentValue(storedValue)?.type === "reuse"
-        ? storedValue
-        : null,
-    serialize: (value) => value ?? "",
-  }),
+  createTabScopedStorage<string | null>(
+    {
+      parse: (storedValue) =>
+        storedValue !== null &&
+        parseEnvironmentValue(storedValue)?.type === "reuse"
+          ? storedValue
+          : null,
+      serialize: (value) => value ?? "",
+    },
+    { persistInitialValue: true },
+  ),
   { getOnInit: true },
 );
 
@@ -83,6 +118,13 @@ export function useRootComposePlacement() {
 
 export function useRootComposeProjectId() {
   return useAtom(rootComposeProjectIdAtom);
+}
+
+export function selectRootComposeProject(
+  store: ReturnType<typeof useStore>,
+  projectId: string,
+): void {
+  store.set(rootComposeProjectIdAtom, projectId);
 }
 
 export function useSetRootComposeProjectId() {

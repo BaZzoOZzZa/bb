@@ -66,7 +66,7 @@ it("isolates failed cache restores while preserving healthy caches through a rea
   );
   const env = {
     ...process.env,
-    npm_config_store_dir: join(root, "store"),
+    pnpm_config_store_dir: join(root, "store"),
     GITHUB_STEP_SUMMARY: join(root, "summary.md"),
     GITHUB_ENV: join(root, "github-env"),
     RUNNER_TEMP: root,
@@ -124,14 +124,14 @@ it("isolates failed cache restores while preserving healthy caches through a rea
         return [line.slice(0, separator), line.slice(separator + 1)];
       }),
   );
-  expect(fallback.npm_config_store_dir).not.toBe(env.npm_config_store_dir);
+  expect(fallback.pnpm_config_store_dir).not.toBe(env.pnpm_config_store_dir);
   expect(fallback.TURBO_CACHE_DIR).toBeUndefined();
-  expect(existsSync(fallback.npm_config_store_dir)).toBe(true);
+  expect(existsSync(fallback.pnpm_config_store_dir)).toBe(true);
   const nextStore = execFileSync("pnpm", ["store", "path", "--silent"], {
     ...options,
     env: { ...env, ...fallback },
   }).trim();
-  expect(nextStore.startsWith(fallback.npm_config_store_dir)).toBe(true);
+  expect(nextStore.startsWith(fallback.pnpm_config_store_dir)).toBe(true);
   execFileSync("bash", [script], {
     ...options,
     env: {
@@ -150,7 +150,11 @@ it("checks both sides of plugin renames and falls back to full coverage for shar
   const root = mkdtempSync(join(tmpdir(), "bb-ci-selection-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const git = (...args) =>
-    execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
+    execFileSync("git", args, {
+      cwd: root,
+      encoding: "utf8",
+      timeout: 30_000,
+    }).trim();
   const write = (path, value) => {
     mkdirSync(join(root, path, ".."), { recursive: true });
     writeFileSync(join(root, path), value);
@@ -180,7 +184,7 @@ it("checks both sides of plugin renames and falls back to full coverage for shar
   expect(affectedPluginForks(root, base, plugins)).toEqual(plugins);
   expect(affectedPluginForks(root, "0".repeat(40), plugins)).toEqual(plugins);
   expect(affectedPluginForks(root, undefined, plugins)).toEqual(plugins);
-});
+}, 30_000);
 
 it("partitions fork checks without losing plugins and rejects invalid shards", () => {
   const script = fileURLToPath(
@@ -193,7 +197,7 @@ it("partitions fork checks without losing plugins and rejects invalid shards", (
       }),
     );
   const plugins = list();
-  for (const count of [1, 3, plugins.length + 1]) {
+  for (const count of [1, 2, 3, plugins.length + 1]) {
     const shards = Array.from({ length: count }, (_, index) =>
       list(`--shard=${index + 1}/${count}`),
     );

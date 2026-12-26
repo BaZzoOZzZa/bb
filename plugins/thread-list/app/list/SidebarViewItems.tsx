@@ -23,6 +23,8 @@ import {
   sidebarEnvironmentGroupingAtom,
   sidebarGroupByReadStatusAtom,
   sidebarShowProviderIconsAtom,
+  sidebarShowRowMetadataAtom,
+  sidebarShowEmptyProjectsAtom,
 } from "../preferences/atoms.js";
 
 const SIDEBAR_ORGANIZE_OPTIONS = [
@@ -146,6 +148,12 @@ function SidebarViewItems({ page }: { page: SidebarViewPage }) {
   const [showProviderIcons, setShowProviderIcons] = useAtom(
     sidebarShowProviderIconsAtom,
   );
+  const [showRowMetadata, setShowRowMetadata] = useAtom(
+    sidebarShowRowMetadataAtom,
+  );
+  const [showEmptyProjects, setShowEmptyProjects] = useAtom(
+    sidebarShowEmptyProjectsAtom,
+  );
   const selectedSort = sort === "none" ? "updated" : sort;
   if (page === "filter") {
     return (
@@ -176,6 +184,21 @@ function SidebarViewItems({ page }: { page: SidebarViewPage }) {
             </DropdownMenuItem>
           );
         })}
+        {organization === "project" && (
+          <DropdownMenuItem
+            role="menuitemcheckbox"
+            aria-checked={showEmptyProjects}
+            onSelect={(event) => {
+              event.preventDefault();
+              setShowEmptyProjects(!showEmptyProjects);
+            }}
+          >
+            Empty projects
+            <span className="ml-auto inline-flex size-4 items-center justify-center">
+              {showEmptyProjects && <Icon name="Check" className="size-4" />}
+            </span>
+          </DropdownMenuItem>
+        )}
       </DropdownMenuGroup>
     );
   }
@@ -248,6 +271,20 @@ function SidebarViewItems({ page }: { page: SidebarViewPage }) {
             Provider icons
             <span className="ml-auto inline-flex size-4 shrink-0 items-center justify-center">
               {showProviderIcons && <Icon name="Check" className="size-4" />}
+            </span>
+          </DropdownMenuItem>
+
+          <DropdownMenuItem
+            role="menuitemcheckbox"
+            aria-checked={showRowMetadata}
+            onSelect={(event) => {
+              event.preventDefault();
+              setShowRowMetadata(!showRowMetadata);
+            }}
+          >
+            Metadata
+            <span className="ml-auto inline-flex size-4 shrink-0 items-center justify-center">
+              {showRowMetadata && <Icon name="Check" className="size-4" />}
             </span>
           </DropdownMenuItem>
         </DropdownMenuGroup>

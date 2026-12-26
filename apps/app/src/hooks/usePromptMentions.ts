@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useMemo } from "react";
 import type { SidebarBootstrapResponse } from "@bb/server-contract";
 import {
   buildProjectMentionSuggestions,
@@ -7,10 +7,12 @@ import {
 } from "./namedMentionSuggestions";
 import { buildPathMentionSuggestions } from "./pathMentionSuggestions";
 import { buildPluginMentionSuggestions } from "./pluginMentionSuggestions";
+import type { PluginMentionSearchEntry } from "./cache-owners/plugin-cache-owner";
 import {
   usePluginContributions,
   usePluginMentionSearch,
 } from "./queries/plugin-contribution-queries";
+import type { PluginMentionSearchGroup } from "./queries/plugin-contribution-requests";
 import { useSidebarNavigation } from "./queries/sidebar-navigation-query";
 import { useThreadMentionCandidates } from "./queries/thread-queries";
 import { buildThreadMentionSuggestions } from "./threadMentionSuggestions";
@@ -30,22 +32,23 @@ import { buildPromptMentionResults } from "./promptMentionCandidates";
 
 const PROMPT_MENTION_SOURCE_LIMIT = 8;
 
-interface UsePromptMentionsOptions {
+export interface PromptMentionSource {
+  projectId: string | undefined;
   currentThreadId?: string;
   threadStorageThreadId?: string;
   environmentId: string | null;
   hostId?: string | null;
 }
 
+interface PromptMentionQuery {
+  text: string;
+  trigger: PluginMentionTrigger;
+}
+
 interface UsePromptMentionsResult {
-  query: string | null;
-  triggers: readonly PluginMentionTrigger[];
-  setQuery: (
-    query: string | null,
-    trigger: PluginMentionTrigger | null,
-  ) => void;
   results: OrderedMentionSuggestions;
   isLoading: boolean;
+  isRefreshing: boolean;
   isError: boolean;
 }
 
@@ -102,29 +105,36 @@ function buildPluginMentionTriggers(
   );
 }
 
-export function usePromptMentions(
-  projectId: string | undefined,
-  options: UsePromptMentionsOptions,
-): UsePromptMentionsResult {
-  const [activeMention, setActiveMention] = useState<{
-    query: string;
-    trigger: PluginMentionTrigger;
-  } | null>(null);
-  const setQuery = useCallback(
-    (query: string | null, trigger: PluginMentionTrigger | null) => {
-      if (query === null) {
-        setActiveMention(null);
-        return;
-      }
-      setActiveMention({
-        query,
-        trigger: trigger ?? DEFAULT_PLUGIN_MENTION_TRIGGER,
-      });
-    },
-    [],
+function orderMentionGroups(
+  entries: readonly PluginMentionSearchEntry[],
+  providers: readonly { pluginId: string; id: string }[],
+): PluginMentionSearchGroup[] {
+  const rank = (group: PluginMentionSearchGroup) => {
+    const index = providers.findIndex(
+      (provider) =>
+        provider.pluginId === group.pluginId &&
+        provider.id === group.providerId,
+    );
+    return index === -1 ? providers.length : index;
+  };
+  return entries.map((entry) => entry.group).sort((a, b) => rank(a) - rank(b));
+}
+
+export function usePromptMentionTriggers(): readonly PluginMentionTrigger[] {
+  const mentionProviders = usePluginContributions().data?.mentionProviders;
+  return useMemo(
+    () => buildPluginMentionTriggers(mentionProviders ?? []),
+    [mentionProviders],
   );
-  const query = activeMention?.query ?? null;
-  const trigger = activeMention?.trigger ?? DEFAULT_PLUGIN_MENTION_TRIGGER;
+}
+
+export function usePromptMentions(
+  options: PromptMentionSource,
+  mention: PromptMentionQuery | null,
+): UsePromptMentionsResult {
+  const projectId = options.projectId;
+  const query = mention?.text ?? null;
+  const trigger = mention?.trigger ?? DEFAULT_PLUGIN_MENTION_TRIGGER;
   const includeBuiltInSources = trigger === DEFAULT_PLUGIN_MENTION_TRIGGER;
   const hasQuery = (query?.trim().length ?? 0) > 0;
   const trimmedQuery = query?.trim() ?? "";
@@ -137,6 +147,7 @@ export function usePromptMentions(
     hostId: options.hostId,
     currentThreadId: options.threadStorageThreadId,
     includeDirectories: true,
+    includeExtraFolders: true,
   });
   const projectNamesQuery = useSidebarNavigation({
     enabled: includeBuiltInSources && hasQuery,
@@ -149,13 +160,6 @@ export function usePromptMentions(
     pluginContributions.data?.mentionProviders.some((provider) =>
       provider.triggers.includes(trigger),
     ) ?? false;
-  const mentionTriggers = useMemo(
-    () =>
-      buildPluginMentionTriggers(
-        pluginContributions.data?.mentionProviders ?? [],
-      ),
-    [pluginContributions.data?.mentionProviders],
-  );
   const debouncedQuery = useDebouncedValue(
     trimmedQuery,
     PATH_SUGGESTION_DEBOUNCE_MS,
@@ -237,12 +241,20 @@ export function usePromptMentions(
       limit: PROMPT_MENTION_SOURCE_LIMIT,
     });
   }, [sectionCandidates, includeBuiltInSources, trimmedQuery]);
+  const mentionProviders = pluginContributions.data?.mentionProviders;
   const pluginSuggestions = useMemo(
     () =>
       hasMentionProviders && pluginSearchMatchesInput
-        ? buildPluginMentionSuggestions(pluginSearch.data ?? [])
+        ? buildPluginMentionSuggestions(
+            orderMentionGroups(pluginSearch.data ?? [], mentionProviders ?? []),
+          )
         : [],
-    [hasMentionProviders, pluginSearch.data, pluginSearchMatchesInput],
+    [
+      hasMentionProviders,
+      mentionProviders,
+      pluginSearch.data,
+      pluginSearchMatchesInput,
+    ],
   );
   const results = useMemo(
     () =>
@@ -265,33 +277,36 @@ export function usePromptMentions(
     ],
   );
 
-  const isLoading =
-    hasQuery &&
-    results.suggestions.length === 0 &&
-    ((includeBuiltInSources &&
+  const isSearching =
+    (includeBuiltInSources &&
       (pathSearch.isDebouncing ||
         pathSearch.isLoading ||
+        pathSearch.isRefreshing ||
+        projectNamesQuery.isLoading ||
+        projectNamesQuery.isFetching ||
         threadsQuery.isLoading ||
         threadsQuery.isFetching)) ||
-      (hasMentionProviders &&
-        (!pluginSearchMatchesInput ||
-          pluginSearch.isLoading ||
-          pluginSearch.isFetching)));
-  const isThreadError =
-    includeBuiltInSources &&
-    hasQuery &&
-    threadsQuery.isError &&
-    !threadsQuery.isLoading &&
-    !threadsQuery.isFetching;
+    (hasMentionProviders &&
+      (!pluginSearchMatchesInput ||
+        pluginSearch.isLoading ||
+        pluginSearch.isFetching));
+  const isLoading = hasQuery && results.suggestions.length === 0 && isSearching;
+  const isRefreshing =
+    hasQuery && results.suggestions.length > 0 && isSearching;
   const isError =
-    (includeBuiltInSources && pathSearch.isError) || isThreadError;
+    hasQuery &&
+    results.suggestions.length === 0 &&
+    !isSearching &&
+    ((includeBuiltInSources &&
+      (pathSearch.isError ||
+        threadsQuery.isError ||
+        projectNamesQuery.isError)) ||
+      (hasMentionProviders && pluginSearch.isError));
 
   return {
-    query,
-    triggers: mentionTriggers,
-    setQuery,
     results,
     isLoading,
+    isRefreshing,
     isError,
   };
 }

@@ -118,6 +118,153 @@ function findNode(
 }
 
 describe("buildProjectThreadGroups", () => {
+  it("orders completed children and grandchildren by status activity without moving roots", () => {
+    const threads = [
+      createThread({ id: "parent", createdAt: 1, latestAttentionAt: 10 }),
+      createThread({ id: "other-root", createdAt: 2, latestAttentionAt: 20 }),
+      createThread({
+        id: "older-child",
+        parentThreadId: "parent",
+        createdAt: 3,
+        latestAttentionAt: 3,
+        experimental_statusChangedAt: 50,
+      }),
+      createThread({
+        id: "newer-child",
+        parentThreadId: "parent",
+        createdAt: 4,
+        latestAttentionAt: 4,
+        experimental_statusChangedAt: 40,
+        updatedAt: 100,
+        lastReadAt: 100,
+      }),
+      createThread({
+        id: "older-grandchild",
+        parentThreadId: "older-child",
+        createdAt: 5,
+        latestAttentionAt: 5,
+        experimental_statusChangedAt: 70,
+      }),
+      createThread({
+        id: "newer-grandchild",
+        parentThreadId: "older-child",
+        createdAt: 6,
+        latestAttentionAt: 6,
+        experimental_statusChangedAt: 60,
+      }),
+    ];
+
+    expect(summarizeItems(buildProjectThreadGroups(threads))).toEqual([
+      "other-root",
+      {
+        id: "parent",
+        children: [
+          {
+            id: "older-child",
+            children: ["older-grandchild", "newer-grandchild"],
+          },
+          "newer-child",
+        ],
+      },
+    ]);
+    expect(
+      summarizeItems(
+        buildProjectThreadGroups(threads, compareByCreatedAtDescending),
+      ),
+    ).toEqual([
+      "other-root",
+      {
+        id: "parent",
+        children: [
+          "newer-child",
+          {
+            id: "older-child",
+            children: ["newer-grandchild", "older-grandchild"],
+          },
+        ],
+      },
+    ]);
+  });
+
+  it("preserves active-first ordering, attention, and deterministic activity ties", () => {
+    const children = [
+      createThread({
+        id: "active-older",
+        status: "active",
+        createdAt: 1,
+        experimental_statusChangedAt: 90,
+      }),
+      createThread({
+        id: "active-newer",
+        status: "active",
+        createdAt: 2,
+        experimental_statusChangedAt: 80,
+      }),
+      createThread({
+        id: "attention",
+        status: "error",
+        latestAttentionAt: 100,
+        experimental_statusChangedAt: 30,
+      }),
+      createThread({
+        id: "idle-a",
+        createdAt: 4,
+        experimental_statusChangedAt: 70,
+      }),
+      createThread({
+        id: "idle-b",
+        createdAt: 4,
+        experimental_statusChangedAt: 70,
+      }),
+      createThread({
+        id: "idle-older",
+        createdAt: 3,
+        experimental_statusChangedAt: 70,
+      }),
+      createThread({
+        id: "legacy",
+        latestAttentionAt: 60,
+        experimental_statusChangedAt: 0,
+      }),
+    ].map((thread) => ({ ...thread, parentThreadId: "parent" }));
+
+    expect(
+      summarizeItems(
+        buildProjectThreadGroups([
+          createThread({ id: "parent" }),
+          ...children.reverse(),
+        ]),
+      ),
+    ).toEqual([
+      {
+        id: "parent",
+        children: [
+          "active-newer",
+          "active-older",
+          "attention",
+          "idle-a",
+          "idle-b",
+          "idle-older",
+          "legacy",
+        ],
+      },
+    ]);
+    expect(
+      compareStandardThreads(
+        createThread({
+          id: "root-older",
+          latestAttentionAt: 10,
+          experimental_statusChangedAt: 100,
+        }),
+        createThread({
+          id: "root-newer",
+          latestAttentionAt: 20,
+          experimental_statusChangedAt: 50,
+        }),
+      ),
+    ).toBeGreaterThan(0);
+  });
+
   it("nests threads recursively from parentThreadId regardless of thread type", () => {
     const rootItems = buildProjectThreadGroups([
       createThread({
@@ -189,13 +336,14 @@ describe("buildProjectThreadGroups", () => {
     expect(findNode(rootItems, "thr_sidechat")).toBeNull();
   });
 
-  it("keeps orphaned children as project roots", () => {
+  it("orders orphaned children as project roots by attention", () => {
     const rootItems = buildProjectThreadGroups([
       createThread({
         id: "orphan-child",
         parentThreadId: "missing-parent",
         createdAt: 20,
-        latestAttentionAt: 20,
+        latestAttentionAt: 5,
+        experimental_statusChangedAt: 40,
       }),
       createThread({
         id: "root-thread",
@@ -204,7 +352,7 @@ describe("buildProjectThreadGroups", () => {
       }),
     ]);
 
-    expect(summarizeItems(rootItems)).toEqual(["orphan-child", "root-thread"]);
+    expect(summarizeItems(rootItems)).toEqual(["root-thread", "orphan-child"]);
   });
 
   it("cuts cycles without duplicating or dropping every cycle member", () => {
@@ -358,6 +506,50 @@ describe("buildProjectThreadGroups", () => {
     ]);
   });
 
+  it.each([false, true])(
+    "does not repeat the parent's worktree around its children (outer group: %s)",
+    (outerGroup) => {
+      const environment = makeSidebarEnvironment({
+        id: "env_shared",
+        isWorktree: true,
+      });
+      const otherEnvironment = makeSidebarEnvironment({
+        id: "env_other",
+        isWorktree: true,
+      });
+      const threads = [
+        createThread({ id: "parent", environment, createdAt: 100 }),
+        ...["child-a", "child-b"].map((id) =>
+          createThread({ id, parentThreadId: "parent", environment }),
+        ),
+        ...["other-a", "other-b"].map((id) =>
+          createThread({
+            id,
+            parentThreadId: "parent",
+            environment: otherEnvironment,
+          }),
+        ),
+      ];
+      if (outerGroup) {
+        threads.push(createThread({ id: "sibling", environment }));
+      }
+
+      const parent = {
+        id: "parent",
+        children: [
+          "child-a",
+          "child-b",
+          { env: "env_other", threads: ["other-a", "other-b"] },
+        ],
+      };
+      expect(summarizeItems(buildProjectThreadGroups(threads))).toEqual(
+        outerGroup
+          ? [{ env: "env_shared", threads: [parent, "sibling"] }]
+          : [parent],
+      );
+    },
+  );
+
   it("sorts siblings with active rows first, then inactive attention recency", () => {
     const rootItems = buildProjectThreadGroups([
       createThread({
@@ -406,7 +598,7 @@ describe("buildProjectThreadGroups", () => {
     ]);
   });
 
-  it("rolls collapsed child activity up from all descendants", () => {
+  it("hands a collapsed parent every descendant to roll up", () => {
     const rootItems = buildProjectThreadGroups([
       createThread({
         id: "parent",
@@ -428,45 +620,18 @@ describe("buildProjectThreadGroups", () => {
       }),
     ]);
 
-    expect(findNode(rootItems, "parent")?.stats).toEqual({
-      childActivity: {
-        threadIds: expect.arrayContaining([
-          "quiet-child",
-          "busy-grandchild",
-          "pending-grandchild",
-        ]),
-        pending: true,
-        working: true,
-        runtimeWorking: true,
-        workflow: false,
-        backgroundAgent: false,
-        backgroundCommand: false,
-        planMode: false,
-        goal: false,
-        unread: false,
-        unreadError: false,
-      },
-      childCount: 3,
-    });
-    expect(findNode(rootItems, "quiet-child")?.stats).toEqual({
-      childActivity: {
-        threadIds: expect.arrayContaining([
-          "busy-grandchild",
-          "pending-grandchild",
-        ]),
-        pending: true,
-        working: true,
-        runtimeWorking: true,
-        workflow: false,
-        backgroundAgent: false,
-        backgroundCommand: false,
-        planMode: false,
-        goal: false,
-        unread: false,
-        unreadError: false,
-      },
-      childCount: 2,
-    });
+    const hiddenIds = (id: string) =>
+      findNode(rootItems, id)?.stats.hiddenThreads.map((thread) => thread.id);
+    expect(hiddenIds("parent")?.sort()).toEqual([
+      "busy-grandchild",
+      "pending-grandchild",
+      "quiet-child",
+    ]);
+    expect(hiddenIds("quiet-child")?.sort()).toEqual([
+      "busy-grandchild",
+      "pending-grandchild",
+    ]);
+    expect(findNode(rootItems, "parent")?.stats.childCount).toBe(3);
   });
 
   it("orders roots by literal createdAt when given the created comparator", () => {
@@ -774,7 +939,7 @@ describe("section bucketing", () => {
     ]);
   });
 
-  it("rolls descendant count + activity up onto the section group", () => {
+  it("hands the section group its descendant count and threads", () => {
     const items = buildSectionThreadList(
       [
         createThread({
@@ -795,7 +960,10 @@ describe("section bucketing", () => {
       throw new Error("expected a section item");
     }
     expect(section.group.threadCount).toBe(2);
-    expect(section.group.activity.pending).toBe(true);
+    expect(section.group.hiddenThreads.map((thread) => thread.id)).toEqual([
+      "busy",
+      "quiet",
+    ]);
   });
 
   it("combines threads from different projects that share the same section id", () => {

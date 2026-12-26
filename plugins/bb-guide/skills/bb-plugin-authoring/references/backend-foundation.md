@@ -1,5 +1,10 @@
 # Backend foundation
 
+## Server Context preview
+
+See [Plugin SDK Next](backend-context.md) for optional server and host
+Context entries, local services, effects and typed remote calls.
+
 ## The backend factory
 
 ```ts
@@ -9,7 +14,7 @@ export default async function plugin(bb: BbPluginApi) {
   // Register surfaces here. Load-safe: settings, storage, http, rpc,
   // realtime, background, cli, agents, ui, events, status, onDispose.
   // bb.sdk works here in the real server, but prefer it in handlers/services
-  // (bind-gated — see below).
+  // (bind-gated — see backend-sdk.md).
 }
 ```
 
@@ -18,11 +23,17 @@ factory puts the plugin in `error` status with the message as the detail; a
 throwing reload candidate leaves the prior registration set running and
 reports the reload failure in its detail. `bb.pluginId` is the plugin's own id.
 
-The complete top-level factory API is `pluginId`, `log`, `settings`, `storage`,
-`http`, `rpc`, `realtime`, `background`, `cli`, `agents`, `providers`, `ui`,
-`events`, `experimental_hooks`, `experimental_environments`,
-`experimental_machines`, `experimental_serverAccess`, `status`, `server`, `hosts`,
-`experimental_aiServices`, `sdk`, `onDispose`, and `onInstall`.
+The complete top-level factory API, by reference:
+
+- this file: `pluginId`, `log`, `settings`, `storage`, `server`, `hosts`
+- backend-sdk.md: `sdk`
+- backend-events.md: `events`, `experimental_hooks`,
+  `experimental_environments`, `http`, `rpc`, `realtime`, `background`
+- backend-machines.md: `experimental_machines`, `experimental_serverAccess`
+- backend-cli-agents.md: `cli`, `agents`, `experimental_aiServices`, and
+  `ui.requestInput`
+- providers.md: `providers`
+- backend-ui-lifecycle.md: `ui`, `status`, `onDispose`, `onInstall`
 
 Keyed registrations must be unique within one factory execution: duplicate
 settings, routes, rpc methods, services, schedules, CLI registrations, tools,
@@ -34,7 +45,12 @@ Listeners are different: `bb.events.on`, settings `onChange`, `onDispose`, and
 
 `bb.log.debug|info|warn|error(message: string)` — goes to the server log
 (prefixed `[plugin:<id>]`) and to the per-plugin JSONL file behind
-`bb plugin logs <id> [-n N] [-f]`.
+`bb plugin logs <id> [-n N] [-f]`. The same file records bb's own lines
+about the plugin: load and reload failures (a factory throw included),
+`onInstall`, handler, hook, RPC and CLI throws, service crashes, a throwing
+`contributeInstructions` or `deriveProviderOptions`, and each host worker's
+stdout, stderr and unexpected exit. Lines for a thrown error carry its
+`stack`.
 
 ### bb.settings
 
@@ -81,6 +97,7 @@ const settings = bb.settings.define({
     type: "select",
     label: "Mode",
     options: ["fast", "slow"],
+    experimental_optionLabels: { fast: "Fast (default)" }, // display only
     default: "fast",
   },
   verbose: { type: "boolean", label: "Verbose", default: false },
@@ -98,6 +115,9 @@ from `get()`; without one the value is `string | number | boolean | undefined`
 — so give non-secrets defaults and handle missing secrets explicitly. Number
 descriptors accept finite numbers and render a numeric input; use
 `experimental_schema` for integer and range constraints.
+`experimental_optionLabels` maps select option values to display labels;
+stored values, defaults, `get()`, and `bb plugin config` keep using the option
+values, and a label keyed by anything outside `options` is refused.
 
 `experimental_schema` accepts a synchronous, non-transforming Standard Schema
 validator; Zod schemas qualify. It runs on the server for settings-page
@@ -107,6 +127,11 @@ to the browser. `experimental_set` accepts only the fields defined by that
 handle, accepts `null` to unset one, fires `onChange`, and returns the handle's
 effective values.
 
+Saving settings does not reload a healthy or degraded plugin; its `onChange`
+listeners receive the new values. A save retries the load of a plugin in
+`needs-configuration`. Use `bb plugin reload <id>` only when the change or
+plugin requires it.
+
 ### bb.storage
 
 - `bb.storage.kv` — namespaced JSON key-value rows in bb.db:
@@ -114,11 +139,18 @@ effective values.
   are capped at **256KB each** — kv is for cursors, links, and small state;
   caches and datasets go in the plugin database.
 - `bb.storage.database()` — the plugin's own better-sqlite3 database at
-  `<dataDir>/plugins/<id>/data.db` (WAL, busy_timeout 5000). Handles are
-  host-tracked and closed on reload; a closed handle throws.
+  `<dataDir>/plugins/<id>/data.db` (WAL, busy_timeout 5000). New files use
+  incremental auto_vacuum; run `PRAGMA incremental_vacuum` to return freed
+  pages, since bb never runs a full VACUUM on it. Handles are host-tracked
+  and closed on reload; a closed handle throws.
 - `bb.storage.migrate(db, statements)` — statement index = migration id;
   unapplied statements run in one transaction. **Append-only**: never
   reorder or edit shipped statements, only push new ones.
+- `bb.storage.experimental_directory()` — the plugin's own directory for
+  files, `<dataDir>/plugins/<id>/files`, created (mode 0700) on each call if
+  missing. Use it for files that don't fit kv or SQLite: credentials, caches,
+  exports, downloaded binaries. bb snapshots it with `data.db` before a git:
+  or npm: update, restores it on rollback, and deletes it on uninstall.
 
 ```ts
 const db = bb.storage.database();
@@ -132,17 +164,14 @@ bb.storage.migrate(db, [
 Read-only facts about the running server. `bb.server.loopbackBaseUrl` is the
 server's own loopback base URL (e.g. `http://127.0.0.1:38886`), which serves
 the SPA + `/api` + `/ws` — for plugins that proxy or relay traffic back to
-the server itself (the builtin connect plugin's tunnel is the canonical
-user). **Bind-gated** like `bb.sdk`: reading it before the server is
+the server itself. **Bind-gated** like `bb.sdk`: reading it before the server is
 listening throws, so prefer reading it from handlers, services, and timers.
 `bb.server.experimental_appUrl` gives the operator-configured public app URL,
 or `null` when `BB_APP_URL` is empty. It is not bind-gated.
-`bb.server.experimental_dataDir` gives the exact server data directory for a
-migration from BB-managed files. Do not write plugin state there. Use
-`bb.storage` for plugin-owned state.
-`bb.sdk.system.config().primaryHostId` identifies the server's local enrolled
-host, or is `null` when its identity is not initialized or its host record is
-missing or destroyed. It never falls back to a remote machine.
+`bb.server.experimental_dataDir` gives the exact server data directory. It is
+read-only: use it to migrate off files bb used to manage, or to compare
+paths. Never write under it; a plugin's own files go in
+`bb.storage.experimental_directory()`.
 
 ### bb.hosts
 
@@ -203,7 +232,7 @@ A host entry that deletes a directory it owns should first call
 directory is at or under any listed directory and SIGKILLs what survives the
 grace. Each call lists process working directories once, so pass a whole batch
 in one call rather than looping. Removing a
-workspace out from under a running process otherwise leaves it alive.
+folder out from under a running process otherwise leaves it alive.
 
 The server factory calls only its own host entry:
 
@@ -228,6 +257,11 @@ const unsubscribeChanged = host.experimental_onSignal(
 );
 ```
 
+Mark a contract method `experimental_retryable: true` when it only reads and is
+safe to run twice. If the daemon's response is lost, bb cancels the call and
+sends it once more, the retry core uses for its own read-only daemon commands.
+Leave it off for anything that changes state.
+
 Create the client and register signal handlers in the factory, but call host
 methods only after registration completes — from an RPC/event handler,
 background service, or timer. Candidate-time calls are rejected because that
@@ -251,22 +285,19 @@ Lease disposal is idempotent.
 Host signals are schema-validated, private to the plugin that owns the host
 entry, and ephemeral. Use them as invalidations or progress notifications, not
 as durable state; the server callback receives the authenticated `hostId`.
-V1 calls still target only an explicit enrolled host. If a method operates on
+Calls target only an explicit enrolled host. If a method operates on
 an environment or directory, resolve it with `bb.sdk` and put the needed id or
 absolute path in that method's typed input. Core does not infer an environment,
 cwd, or lock for host RPC.
 
-The worker is lazy and reusable; there is no short-/long-lived manifest flag.
-After five minutes with no active call, native watch, or retained lease, the
-daemon gracefully stops it. A later call starts it again. This idle stop does
-not emit `experimental_onWorkerExit`. A crash fails in-flight calls, emits
+The worker is lazy and reusable. After five minutes with no active call,
+native watch, or retained lease, the daemon gracefully stops it; a later call
+starts it again. A crash fails in-flight calls, emits
 `experimental_onWorkerExit` to the active server generation, and a later call
-starts a fresh worker. Graceful reload, disable, uninstall, and daemon shutdown
-do not emit it. The event is ephemeral, so long-lived plugins must also
-reconcile when their target host reconnects. On reconnect, the daemon keeps
-workers whose generation is still active and disposes generations disabled or
-replaced while it was offline. There is no global worker-count limit. Host code
-receives the normalized user `PATH` without daemon-owned `BB_*` variables.
+starts a fresh worker. Idle stops, graceful reload, disable, uninstall, and
+daemon shutdown do not emit it. The event is ephemeral, so long-lived plugins
+must also reconcile when their target host reconnects. Host code receives the
+normalized user `PATH` without daemon-owned `BB_*` variables.
 
 Host limits protect the daemon:
 
@@ -281,10 +312,9 @@ Host limits protect the daemon:
 - The host artifact can contain at most 256 MiB.
 - The host dispose hook has five seconds to finish.
 
-These single-worker, idle-eviction, retention, and call-timeout rules describe
-the host RPC consumer only. Another daemon subsystem may attach the same
-`bb.host` artifact through a different bootstrap and own a separate process
-lifecycle.
+These worker, idle-eviction, retention, and call-timeout rules cover host RPC
+only. A provider bridge exported from the same artifact runs in its own
+process with its own lifecycle (see providers.md).
 
 Host production code may import public `@get-bb/plugin-sdk` entrypoints, Node
 APIs, and ordinary third-party dependencies. It must not import private
@@ -304,19 +334,21 @@ artifact, including for managed Git installs, which run
 `@get-bb/plugin-sdk/provider-bridge` or a
 published `@get-bb/plugin-sdk/host` contract such as
 `experimental_nativeRootsHostContract` is bundled from the plugin's own SDK
-install, so that plugin lists the SDK under `dependencies` (see
-"bb.providers.register — agent providers" below; every provider plugin in
-bb does this). Either way the daemon never resolves the SDK or private BB
+install, so that plugin lists the SDK under `dependencies`. Every provider
+plugin does this. A server entry is the same: bb provides only the bare
+`@get-bb/plugin-sdk` at load time, so a runtime import of any SDK subpath
+needs the SDK under `dependencies`. `bb plugin types` reads the entries'
+imports and keeps or moves the SDK to the right field, and `--check` fails
+when it is in the wrong one. Either way the daemon never resolves the SDK or private BB
 packages from the plugin at runtime.
 
-Pure JavaScript dependencies are bundled. For external tools, use
-`child_process` to probe or invoke tools on `PATH`. bb V1 provides no
-privileged package installer; a plugin that invokes a system installer owns
-user consent, elevation, platform-specific behavior, and recovery.
+Pure JavaScript dependencies are bundled, and host code may use Node APIs
+such as `child_process`, `fs`, and `fetch`. For external tools, probe or
+invoke them on `PATH`. bb provides no privileged package installer; a plugin
+that invokes a system installer owns user consent, elevation,
+platform-specific behavior, and recovery.
 
-The rest of `bb.hosts` controls shared loopback port exposure.
-
-Control-plane declarations for host-local daemon behavior. Use
+The rest of `bb.hosts` controls shared loopback port exposure. Use
 `bb.hosts.declareSharedPorts(hostId, ports)` to replace this plugin's
 desired loopback port set for one host. `ports` contains integers from 1–65535;
 the server deduplicates and sorts them, owns the generation, and delivers the
@@ -333,8 +365,7 @@ send tunnel identity toward a credential-bearing daemon connection.
 
 Declarations are load-scoped: reload, disable, or shutdown clears them after
 the plugin's own dispose hooks run. Plugins do not receive daemon streaming or
-socket primitives. Add streaming only for a use case that cannot use bounded
-calls, pagination, and lossy invalidation signals.
+socket primitives; use bounded calls, pagination, and host signals.
 
 ```ts
 const tunnel = await bb.hosts.ensureSharedPortTunnel(hostId);

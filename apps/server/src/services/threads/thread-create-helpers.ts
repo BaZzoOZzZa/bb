@@ -26,7 +26,7 @@ type EnvironmentProvisionCommandInitiator =
 interface SuggestedBranchNameArgs {
   branchPrefix: string;
   title: string | null;
-  threadId: string;
+  id: string;
 }
 
 export function buildSuggestedBranchName(
@@ -35,8 +35,8 @@ export function buildSuggestedBranchName(
   const branchSlug =
     args.title === null ? null : sanitizeGeneratedBranchSlug(args.title);
   return branchSlug
-    ? `${args.branchPrefix}${branchSlug}-${args.threadId}`
-    : `${args.branchPrefix}${args.threadId}`;
+    ? `${args.branchPrefix}${branchSlug}-${args.id}`
+    : `${args.branchPrefix}${args.id}`;
 }
 
 export function requirePublicProjectForThreadCreate(
@@ -71,7 +71,6 @@ interface EnvironmentProvisionCommandArgs {
   hostId: string;
   initiator: EnvironmentProvisionCommandInitiator;
   path: string;
-  setupScriptTimeoutMs: number | null;
 }
 
 export function buildEnvironmentProvisionCommand(
@@ -79,11 +78,9 @@ export function buildEnvironmentProvisionCommand(
 ): EnvironmentProvisionCommand {
   return {
     type: "environment.attach" as const,
-    contributedEnv: [],
     environmentId: args.environmentId,
     initiator: args.initiator,
     path: args.path,
-    setupScriptTimeoutMs: args.setupScriptTimeoutMs,
   };
 }
 
@@ -103,6 +100,7 @@ export function createThreadRecord(
   try {
     const thread = createThread(deps.db, deps.hub, {
       projectId: args.request.projectId,
+      createdByUserId: args.request.createdByUserId,
       environmentId: args.environmentId,
       providerId: args.request.providerId,
       title: args.request.title ?? null,
@@ -116,6 +114,7 @@ export function createThreadRecord(
       originPluginId: args.request.originPluginId ?? null,
       pluginMetadata: args.request.pluginMetadata,
       visibility: args.request.visibility,
+      parentNotifications: args.request.parentNotifications,
       // Every thread starts `pending`, with no exception to parameterise.
       // Creation is unhooked and provisions nothing; admission happens at the
       // first message's dispatch attempt, and clearing it is what moves the

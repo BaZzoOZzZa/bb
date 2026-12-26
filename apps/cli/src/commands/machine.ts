@@ -4,11 +4,27 @@ import {
   type MachineEnrollmentOptions,
 } from "./machine-enrollment.js";
 import { Command } from "commander";
-import { jsonValueSchema, type Host, type JsonValue } from "@bb/domain";
+import {
+  jsonValueSchema,
+  MACHINE_KINDS,
+  MANUAL_MACHINE_PROVIDER_ID,
+  type Host,
+  type JsonValue,
+  type MachineKind,
+} from "@bb/domain";
 import { action, CliExitError } from "../action.js";
+import type {
+  HostEnrollmentCommandResult,
+  HostProviderCliInstallResult,
+} from "@bb/sdk";
 import { createCliBbSdk } from "../client.js";
+import {
+  outputJson,
+  printJsonResult,
+  reportCommandResult,
+  reportOperation,
+} from "../command-result.js";
 import { columnWidths, printBorderlessTable } from "../table.js";
-import { outputJson } from "./helpers.js";
 import { confirmDestructiveAction } from "./helpers.js";
 
 function enrollmentExpiryNotice(expiresAt: number | null): string {
@@ -33,6 +49,53 @@ interface MachineCreateCommandOptions extends MachineListCommandOptions {
 
 interface MachineMutationCommandOptions extends MachineListCommandOptions {
   yes?: boolean;
+}
+
+interface MachineRemoveCommandOptions extends MachineMutationCommandOptions {
+  force?: boolean;
+}
+
+interface MachineSetCommandOptions extends MachineListCommandOptions {
+  kind?: MachineKind | "detected";
+  warnWhenOffline?: "on" | "off" | "default";
+}
+
+export function parseMachineKindOption(
+  value: string,
+): MachineKind | "detected" {
+  const kind = value.trim().toLowerCase();
+  if (kind === "detected") return kind;
+  const match = MACHINE_KINDS.find((candidate) => candidate === kind);
+  if (match === undefined) {
+    throw new Error(
+      `--kind must be one of ${MACHINE_KINDS.join(", ")} or detected, not '${value}'.`,
+    );
+  }
+  return match;
+}
+
+export function parseOfflineWarningOption(
+  value: string,
+): "on" | "off" | "default" {
+  const setting = value.trim().toLowerCase();
+  switch (setting) {
+    case "on":
+    case "off":
+    case "default":
+      return setting;
+    default:
+      throw new Error(
+        `--warn-when-offline must be on, off or default, not '${value}'.`,
+      );
+  }
+}
+
+export function formatMachineSettings(host: Host): string {
+  const kind = host.kind ?? "unknown";
+  const kindSource = host.kindOverride === null ? "detected" : "set";
+  const warning = host.warnWhenOffline ? "on" : "off";
+  const warningSource = host.notifyWhenOffline === null ? "default" : "set";
+  return `Machine ${host.id}: type ${kind} (${kindSource}), warn when offline ${warning} (${warningSource})`;
 }
 
 interface MachineProviderInstallOptions extends MachineListCommandOptions {
@@ -77,6 +140,52 @@ async function waitForMachineLifecycle(args: {
     host = await args.getHost();
   }
   return host;
+}
+
+async function waitForEnrollmentCommand(args: {
+  host: Host;
+  getEnrollmentCommand: (
+    hostId: string,
+  ) => Promise<HostEnrollmentCommandResult>;
+  getHost: (hostId: string) => Promise<Host>;
+}): Promise<{ host: Host; enrollment: HostEnrollmentCommandResult }> {
+  let host = args.host;
+  const deadline = Date.now() + MACHINE_LIFECYCLE_TIMEOUT_MS;
+  while (host.lifecycle.phase === "creating") {
+    const enrollment = await args.getEnrollmentCommand(host.id);
+    if (enrollment !== null) return { host, enrollment };
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `Timed out after ${MACHINE_LIFECYCLE_TIMEOUT_MS / 1000} seconds waiting for the enrollment command of machine ${host.id}`,
+      );
+    }
+    await new Promise<void>((resolve) =>
+      setTimeout(resolve, MACHINE_LIFECYCLE_POLL_MS),
+    );
+    host = await args.getHost(host.id);
+  }
+  if (host.lifecycle.phase !== "active") {
+    throw new Error(
+      host.lifecycle.message ??
+        `Machine entered the ${host.lifecycle.phase} phase`,
+    );
+  }
+  return { host, enrollment: null };
+}
+
+export function providerCliInstallFailure(
+  events: HostProviderCliInstallResult,
+): string | null {
+  const completed = events.find((event) => event.type === "completed");
+  if (completed?.type === "completed" && completed.success) return null;
+  const errorEvent = events.find((event) => event.type === "error");
+  if (errorEvent?.type === "error") return errorEvent.message;
+  if (completed?.type === "completed") {
+    return completed.signal !== null
+      ? `The install was stopped by ${completed.signal}`
+      : `The install exited with code ${completed.exitCode ?? "unknown"}`;
+  }
+  return "The install did not report completion";
 }
 
 function parseProviderCliKey(value: string): string {
@@ -241,7 +350,10 @@ export function registerMachineCommands(
       "Reuse a stable key when retrying creation",
     )
     .option("--inputs <JSON>", "Provider inputs as JSON")
-    .option("--json", "Print machine-readable JSON output")
+    .option(
+      "--json",
+      "Print machine-readable JSON output; with --no-wait, include a manual machine's enrollment command",
+    )
     .action(
       action(async (opts: MachineCreateCommandOptions) => {
         const machineProviderId = parseProviderCliKey(opts.provider);
@@ -269,7 +381,27 @@ export function registerMachineCommands(
             signal: controller.signal,
           });
           if (!opts.wait) {
-            if (!outputJson(opts, host)) console.log(host.id);
+            if (!opts.json) {
+              console.log(host.id);
+              return;
+            }
+            const created =
+              host.machineProviderId === MANUAL_MACHINE_PROVIDER_ID
+                ? await waitForEnrollmentCommand({
+                    host,
+                    getEnrollmentCommand: (hostId) =>
+                      sdk.hosts.experimental_getEnrollmentCommand({
+                        hostId,
+                        signal: controller.signal,
+                      }),
+                    getHost: (hostId) =>
+                      sdk.hosts.get({ hostId, signal: controller.signal }),
+                  })
+                : { host, enrollment: null };
+            printJsonResult({
+              ...created.host,
+              enrollment: created.enrollment,
+            });
             return;
           }
           let enrollmentCommandShown = false;
@@ -368,6 +500,7 @@ export function registerMachineCommands(
         }
         const { primaryHostId } = await sdk.system.config();
         printMachineTable(hosts, primaryHostId);
+        printMachineRecoveryHints(hosts);
       }),
     );
 
@@ -383,8 +516,7 @@ export function registerMachineCommands(
           target,
         });
         const host = await sdk.hosts.get({ hostId });
-        if (outputJson(opts, host)) return;
-        console.log(JSON.stringify(host, null, 2));
+        printJsonResult(host);
       }),
     );
 
@@ -450,12 +582,61 @@ export function registerMachineCommands(
     );
 
   machine
+    .command("set <id-or-name>")
+    .description(
+      "Set a machine's type, or whether bb warns while it is offline",
+    )
+    .option(
+      "--kind <kind>",
+      "laptop, desktop, server or cloud; detected goes back to the type bb detected",
+      parseMachineKindOption,
+    )
+    .option(
+      "--warn-when-offline <setting>",
+      "on, off, or default (off for laptops, on for every other type)",
+      parseOfflineWarningOption,
+    )
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(async (target: string, opts: MachineSetCommandOptions) => {
+        if (opts.kind === undefined && opts.warnWhenOffline === undefined) {
+          throw new Error("Give --kind, --warn-when-offline, or both.");
+        }
+        const sdk = createCliBbSdk(getUrl());
+        const hostId = await resolveMachineHostId({
+          serverUrl: getUrl(),
+          target,
+        });
+        const host = await sdk.hosts.update({
+          hostId,
+          ...(opts.kind === undefined
+            ? {}
+            : { kindOverride: opts.kind === "detected" ? null : opts.kind }),
+          ...(opts.warnWhenOffline === undefined
+            ? {}
+            : {
+                notifyWhenOffline:
+                  opts.warnWhenOffline === "default"
+                    ? null
+                    : opts.warnWhenOffline === "on",
+              }),
+        });
+        if (outputJson(opts, host)) return;
+        console.log(formatMachineSettings(host));
+      }),
+    );
+
+  machine
     .command("remove <id-or-name>")
     .description("Revoke and remove an execution machine")
+    .option(
+      "--force",
+      "Finish removing a disconnected machine whose environment cleanup failed, leaving its files on disk",
+    )
     .option("--yes", "Skip the confirmation prompt")
     .option("--json", "Print machine-readable JSON output")
     .action(
-      action(async (target: string, opts: MachineMutationCommandOptions) => {
+      action(async (target: string, opts: MachineRemoveCommandOptions) => {
         const sdk = createCliBbSdk(getUrl());
         const hostId = await resolveMachineHostId({
           serverUrl: getUrl(),
@@ -463,12 +644,21 @@ export function registerMachineCommands(
         });
         if (
           !opts.yes &&
-          !(await confirmDestructiveAction(`Remove machine ${hostId}?`))
+          !(await confirmDestructiveAction(
+            opts.force
+              ? `Remove machine ${hostId} without cleaning up its environments? Files left on its disk are not deleted.`
+              : `Remove machine ${hostId}?`,
+          ))
         )
           return;
-        const result = await sdk.hosts.delete({ hostId });
-        if (outputJson(opts, result)) return;
-        console.log(`Machine ${hostId} removed`);
+        const result = await sdk.hosts.delete({
+          hostId,
+          force: opts.force,
+        });
+        reportOperation(opts, result, {
+          complete: `Machine ${hostId} removed`,
+          inProgress: `Machine ${hostId} is still being removed; check progress with bb machine show ${hostId}`,
+        });
       }),
     );
 
@@ -484,8 +674,10 @@ export function registerMachineCommands(
           target,
         });
         const result = await sdk.hosts.retryUpdate({ hostId });
-        if (outputJson(opts, result)) return;
-        console.log(`Machine ${hostId} update retry requested`);
+        reportOperation(opts, result, {
+          complete: `Machine ${hostId} updated`,
+          inProgress: `Machine ${hostId} update retry requested`,
+        });
       }),
     );
 
@@ -570,8 +762,10 @@ export function registerMachineCommands(
           target,
         });
         const result = await sdk.hosts.experimental_retryCleanup({ hostId });
-        if (outputJson(opts, result)) return;
-        console.log(`Machine ${hostId} cleanup retried`);
+        reportOperation(opts, result, {
+          complete: `Machine ${hostId} removed`,
+          inProgress: `Machine ${hostId} is still being removed; check progress with bb machine show ${hostId}`,
+        });
       }),
     );
 
@@ -589,9 +783,11 @@ export function registerMachineCommands(
           serverUrl: getUrl(),
           target,
         });
-        const result = await sdk.hosts.providerCliStatus({ hostId });
-        if (outputJson(opts, result)) return;
-        console.log(JSON.stringify(result, null, 2));
+        const result = await sdk.hosts.providerCliStatus({
+          hostId,
+          refresh: true,
+        });
+        printJsonResult(result);
       }),
     );
   providerCli
@@ -619,11 +815,28 @@ export function registerMachineCommands(
             provider: parseProviderCliKey(provider),
             actionKind: opts.action,
           });
-          if (outputJson(opts, events)) return;
-          for (const event of events) console.log(JSON.stringify(event));
+          const failure = providerCliInstallFailure(events);
+          reportCommandResult(opts, events, {
+            text: events.map((event) => JSON.stringify(event)),
+            failure:
+              failure === null
+                ? null
+                : {
+                    message: failure,
+                    code: "provider_cli_install_failed",
+                    hint: null,
+                  },
+          });
         },
       ),
     );
+}
+
+export function formatMachineOs(os: Host["os"]): string {
+  if (os === null) return "";
+  return [os.name ?? os.id ?? os.family, os.version]
+    .filter((part) => part !== null)
+    .join(" ");
 }
 
 function printMachineTable(hosts: Host[], serverHostId: string | null): void {
@@ -633,16 +846,43 @@ function printMachineTable(hosts: Host[], serverHostId: string | null): void {
     host.id === serverHostId ? "server" : "",
     host.id,
     host.type,
+    host.kind ?? "",
+    formatMachineOs(host.os),
     host.status,
+    host.route?.displayName ?? "",
     host.machineProviderId ?? "user-enrolled",
     formatMachineLastSeen(host.lastSeenAt, now),
   ]);
   printBorderlessTable(
     {
-      head: ["Name", "Role", "ID", "Type", "Status", "Provider", "Last seen"],
-      colWidths: columnWidths(rows, [4, 4, 2, 4, 6, 8, 9]),
+      head: [
+        "Name",
+        "Role",
+        "ID",
+        "Type",
+        "Kind",
+        "OS",
+        "Status",
+        "Route",
+        "Provider",
+        "Last seen",
+      ],
+      colWidths: columnWidths(rows, [4, 4, 2, 4, 4, 2, 6, 5, 8, 9]),
       trimTrailingWhitespace: true,
     },
     rows,
   );
+}
+
+function printMachineRecoveryHints(hosts: readonly Host[]): void {
+  for (const host of hosts) {
+    const teardown = host.lifecycle.teardown;
+    if (teardown?.needsRecovery !== true) continue;
+    const blocker = teardown.blockedByEnvironmentId;
+    console.log(
+      blocker === null
+        ? `\n${host.name} (${host.id}): ${host.lifecycle.message ?? "Needs recovery."} Inspect the machine, then run bb machine retry-cleanup ${host.id}.`
+        : `\n${host.name} (${host.id}): waiting on environment ${blocker}, whose cleanup needs recovery. Inspect its folder, then run bb environment cleanup ${blocker} --recover.`,
+    );
+  }
 }

@@ -1,6 +1,7 @@
 import {
   jsonValueSchema,
   removeCommandMentionsFromPromptInput,
+  type BridgeMcpServer,
   type DynamicTool,
   type InstructionMode,
   type PromptInput,
@@ -76,7 +77,10 @@ export type ClaudeSessionExecutionOptions = RuntimePermissionPolicy & {
   workflowsEnabled: boolean;
   chromeEnabled: boolean;
   disable1MContext: boolean;
+  artifactsEnabled: boolean;
   sandboxEnabled: boolean;
+  fullAccessApprovalsEnabled: boolean;
+  commandDescriptionsEnabled: boolean;
   memoryEnabled?: boolean | undefined;
   providerSubagentsEnabled?: boolean | undefined;
   skillRoots?: readonly ClaudeCodeSkillRoot[] | undefined;
@@ -92,6 +96,7 @@ interface BuildInternalSessionParamsArgs {
   additionalWorkspaceWriteRoots: readonly string[];
   cwd: string;
   dynamicTools?: readonly DynamicTool[] | undefined;
+  mcpServers?: readonly BridgeMcpServer[] | undefined;
   instructionMode: InstructionMode;
   options: ClaudeSessionExecutionOptions;
   threadId: string;
@@ -137,10 +142,16 @@ function buildInternalSessionParams(
     workflowsEnabled: args.options.workflowsEnabled,
     chromeEnabled: args.options.chromeEnabled,
     disable1MContext: args.options.disable1MContext,
+    artifactsEnabled: args.options.artifactsEnabled,
     sandboxEnabled: args.options.sandboxEnabled,
+    fullAccessApprovalsEnabled: args.options.fullAccessApprovalsEnabled,
+    commandDescriptionsEnabled: args.options.commandDescriptionsEnabled,
     memoryEnabled: args.options.memoryEnabled,
     providerSubagentsEnabled: args.options.providerSubagentsEnabled,
     ...(dynamicTools && dynamicTools.length > 0 ? { dynamicTools } : {}),
+    ...(args.mcpServers && args.mcpServers.length > 0
+      ? { mcpServers: [...args.mcpServers] }
+      : {}),
   };
 }
 
@@ -150,7 +161,10 @@ const claudeProviderOptionsSchema = z
     workflowsEnabled: z.boolean().optional(),
     chromeEnabled: z.boolean().optional(),
     disable1MContext: z.boolean().optional(),
+    artifactsEnabled: z.boolean().optional(),
     sandboxEnabled: z.boolean().optional(),
+    fullAccessApprovalsEnabled: z.boolean().optional(),
+    commandDescriptionsEnabled: z.boolean().optional(),
     memoryEnabled: z.boolean().optional(),
     providerSubagentsEnabled: z.boolean().optional(),
     additionalWorkspaceWriteRoots: z.array(z.string()).optional(),
@@ -172,6 +186,7 @@ interface BuildClaudeSessionParamsArgs {
   options: ClaudeCanonicalExecutionOptions;
   instructionMode: InstructionMode;
   dynamicTools?: readonly DynamicTool[] | undefined;
+  mcpServers?: readonly BridgeMcpServer[] | undefined;
   skillRoots?: readonly ClaudeCodeSkillRoot[] | undefined;
 }
 
@@ -187,6 +202,7 @@ export function buildClaudeSessionParams(
       providerOptions.additionalWorkspaceWriteRoots ?? [],
     cwd: args.cwd,
     dynamicTools: args.dynamicTools,
+    mcpServers: args.mcpServers,
     instructionMode: args.instructionMode,
     threadId: args.threadId,
     options: {
@@ -196,7 +212,12 @@ export function buildClaudeSessionParams(
       workflowsEnabled: providerOptions.workflowsEnabled ?? false,
       chromeEnabled: providerOptions.chromeEnabled ?? false,
       disable1MContext: providerOptions.disable1MContext ?? false,
+      artifactsEnabled: providerOptions.artifactsEnabled ?? false,
       sandboxEnabled: providerOptions.sandboxEnabled ?? true,
+      fullAccessApprovalsEnabled:
+        providerOptions.fullAccessApprovalsEnabled ?? false,
+      commandDescriptionsEnabled:
+        providerOptions.commandDescriptionsEnabled ?? false,
       memoryEnabled: providerOptions.memoryEnabled,
       providerSubagentsEnabled: providerOptions.providerSubagentsEnabled,
     },
@@ -251,13 +272,17 @@ export function buildClaudeTurnParams(
     workflowsEnabled: providerOptions.workflowsEnabled,
     chromeEnabled: providerOptions.chromeEnabled,
     disable1MContext: providerOptions.disable1MContext,
+    artifactsEnabled: providerOptions.artifactsEnabled,
     sandboxEnabled: providerOptions.sandboxEnabled,
+    fullAccessApprovalsEnabled: providerOptions.fullAccessApprovalsEnabled,
+    commandDescriptionsEnabled: providerOptions.commandDescriptionsEnabled,
     memoryEnabled: providerOptions.memoryEnabled,
     providerSubagentsEnabled: providerOptions.providerSubagentsEnabled,
     ...(config ? { config } : {}),
     permissionMode: toClaudePermissionMode(args.options),
     permissionScope: args.options.permissionScope,
-    additionalWorkspaceWriteRoots: providerOptions.additionalWorkspaceWriteRoots ?? [],
+    additionalWorkspaceWriteRoots:
+      providerOptions.additionalWorkspaceWriteRoots ?? [],
     permissionEscalation: args.options.permissionEscalation,
     ...(providerOptions.claudeCodePermissionMode !== undefined
       ? { claudeCodePermissionMode: providerOptions.claudeCodePermissionMode }

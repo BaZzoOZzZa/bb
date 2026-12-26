@@ -1,7 +1,8 @@
+import { outputJson } from "../../command-result.js";
 import { Command } from "commander";
 import { action } from "../../action.js";
 import { createCliBbSdk } from "../../client.js";
-import { outputJson, requireThreadIdOrSelf } from "../helpers.js";
+import { requireThreadIdOrSelf } from "../helpers.js";
 
 export function registerContextCommand(
   parent: Command,
@@ -34,8 +35,15 @@ export function registerContextCommand(
           console.log(
             `${usage.estimated ? "Estimated context" : "Context window"}: ${count(usage.usedTokens)} / ${count(usage.modelContextWindow)} tokens`,
           );
+          if (usage.cost) {
+            console.log(
+              `Session cost: ${usage.cost.amount} ${usage.cost.currency}`,
+            );
+          }
           if (!usage.snapshot) return;
-          console.log(`Captured: ${usage.snapshot.capturedAt}`);
+          console.log(
+            `Captured: ${usage.snapshot.capturedAt} at ${count(usage.snapshot.usedTokens)} tokens`,
+          );
           for (const category of usage.snapshot.categories) {
             const kind = category.kind === "used" ? "" : ` (${category.kind})`;
             console.log(`${category.label}${kind}: ${count(category.tokens)}`);

@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type HTMLAttributes,
   type ReactNode,
 } from "react";
 import { HOVER_REVEAL_NO_HOVER_VISIBLE_CLASS } from "@bb/shared-ui/hover-reveal";
@@ -13,7 +14,7 @@ import { cn } from "@bb/shared-ui/lib/utils";
 import {
   observedBorderBoxBlockSize,
   observeSharedResize,
-} from "@/lib/shared-resize-observer";
+} from "@bb/shared-ui/lib/shared-resize-observer";
 import { layoutAnimationInFlightCountAtom } from "./layoutAnimationAtoms.js";
 import { CONTROL_HOVER_TRANSITION } from "@bb/shared-ui/motion";
 
@@ -120,7 +121,14 @@ export function CollapsibleHeader({
   );
 }
 
+export type ExpandablePanelIntentHandlers = Pick<
+  HTMLAttributes<HTMLDivElement>,
+  "onFocus" | "onPointerDown" | "onPointerEnter" | "onPointerLeave"
+>;
+
 interface ExpandablePanelProps {
+  animate?: boolean;
+  intentHandlers?: ExpandablePanelIntentHandlers;
   isExpanded: boolean;
   summaryContent: ReactNode;
   headerToneClass: string;
@@ -136,6 +144,7 @@ interface ExpandablePanelProps {
 }
 
 interface AnimatedExpandablePanelContentProps {
+  animate: boolean;
   collapsedContent: ReactNode;
   contentClassName?: string;
   isBodyExpanded: boolean;
@@ -143,6 +152,7 @@ interface AnimatedExpandablePanelContentProps {
 }
 
 function AnimatedExpandablePanelContent({
+  animate,
   collapsedContent,
   contentClassName,
   isBodyExpanded,
@@ -156,16 +166,17 @@ function AnimatedExpandablePanelContent({
     if (previousBodyExpandedRef.current === isBodyExpanded) return;
     previousBodyExpandedRef.current = isBodyExpanded;
     if (typeof ResizeObserver === "undefined") return;
-    toggleAnimationDeadlineRef.current =
-      performance.now() + EXPANDABLE_PANEL_TRANSITION_MS;
+    toggleAnimationDeadlineRef.current = animate
+      ? performance.now() + EXPANDABLE_PANEL_TRANSITION_MS
+      : 0;
     const region = regionRef.current;
     const target = contentRef.current;
     if (region && target) {
       const height = target.offsetHeight;
-      region.style.transitionDuration = "";
+      region.style.transitionDuration = animate ? "" : "0s";
       region.style.height = `${height}px`;
     }
-  }, [isBodyExpanded]);
+  }, [animate, isBodyExpanded]);
 
   useBrowserLayoutEffect(() => {
     const region = regionRef.current;
@@ -227,6 +238,8 @@ function AnimatedExpandablePanelContent({
 }
 
 export function ExpandablePanel({
+  animate = true,
+  intentHandlers,
   isExpanded,
   summaryContent,
   headerToneClass,
@@ -243,7 +256,10 @@ export function ExpandablePanel({
   const hasCollapsedContent =
     collapsedContent !== undefined && collapsedContent !== null;
   const headerRootClassName = cn("px-2 py-1", headerClassName);
-  const [isClosing, setIsClosing] = useState(false);
+  const [closingBody, setClosingBody] = useState<{ body: ReactNode } | null>(
+    null,
+  );
+  const isClosing = closingBody !== null;
   const renderedBodyRef = useRef<ReactNode>(null);
   const deferredIsExpanded = useDeferredValue(isExpanded);
   const expandedBody = useMemo(() => {
@@ -263,11 +279,12 @@ export function ExpandablePanel({
       isFirstAnimationEffectRef.current = false;
       return;
     }
+    if (!animate) return;
     setLayoutAnimationInFlightCount((c) => c + 1);
-    let released = false;
+    const releaseState = { released: false };
     const release = () => {
-      if (released) return;
-      released = true;
+      if (releaseState.released) return;
+      releaseState.released = true;
       setLayoutAnimationInFlightCount((c) => Math.max(0, c - 1));
     };
     const timer = window.setTimeout(release, EXPANDABLE_PANEL_TRANSITION_MS);
@@ -275,7 +292,7 @@ export function ExpandablePanel({
       window.clearTimeout(timer);
       release();
     };
-  }, [isBodyExpanded, setLayoutAnimationInFlightCount]);
+  }, [animate, isBodyExpanded, setLayoutAnimationInFlightCount]);
 
   useBrowserLayoutEffect(() => {
     if (!deferredIsExpanded) {
@@ -288,29 +305,35 @@ export function ExpandablePanel({
     if (isExpanded) {
       return;
     }
-    if (hasCollapsedContent) {
+    if (hasCollapsedContent || !animate) {
       renderedBodyRef.current = null;
-      setIsClosing(false);
+      setClosingBody(null);
       return;
     }
     if (renderedBodyRef.current === null) {
       return;
     }
-    setIsClosing(true);
+    setClosingBody({ body: renderedBodyRef.current });
     const timeout = setTimeout(() => {
       renderedBodyRef.current = null;
-      setIsClosing(false);
+      setClosingBody(null);
     }, EXPANDABLE_PANEL_TRANSITION_MS);
     return () => clearTimeout(timeout);
-  }, [hasCollapsedContent, isExpanded]);
-  const renderedBody = deferredIsExpanded
-    ? expandedBody
-    : isClosing
-      ? renderedBodyRef.current
-      : null;
+  }, [animate, hasCollapsedContent, isExpanded]);
+  const renderedBody =
+    !isExpanded && !animate
+      ? null
+      : deferredIsExpanded
+        ? expandedBody
+        : closingBody !== null
+          ? closingBody.body
+          : null;
 
   return (
-    <div className={cn("rounded-md text-muted-foreground", className)}>
+    <div
+      className={cn("rounded-md text-muted-foreground", className)}
+      {...intentHandlers}
+    >
       {}
       <div className="group/timeline-row">
         <CollapsibleHeader
@@ -327,6 +350,7 @@ export function ExpandablePanel({
       </div>
       {hasCollapsedContent ? (
         <AnimatedExpandablePanelContent
+          animate={animate}
           collapsedContent={collapsedContent}
           contentClassName={contentClassName}
           isBodyExpanded={isBodyExpanded}
@@ -335,6 +359,7 @@ export function ExpandablePanel({
       ) : (
         <div
           aria-hidden={!isBodyExpanded}
+          style={{ transitionDuration: animate ? undefined : "0s" }}
           className={cn(
             "grid transition-[grid-template-rows,opacity] duration-200 ease-out",
             isBodyExpanded
@@ -344,6 +369,7 @@ export function ExpandablePanel({
         >
           <div className="overflow-hidden">
             <div
+              style={{ transitionDuration: animate ? undefined : "0s" }}
               className={cn(
                 "px-2 pb-1 pt-0 transition-[transform,opacity] duration-200 ease-out",
                 isBodyExpanded

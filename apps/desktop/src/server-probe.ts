@@ -104,7 +104,7 @@ async function sleep(args: SleepArgs): Promise<void> {
 }
 
 function endpointUrl(serverUrl: string, path: string): string {
-  return new URL(path, serverUrl).toString();
+  return `${serverUrl.replace(/\/+$/u, "")}${path}`;
 }
 
 async function fetchJson<TValue>(
@@ -202,6 +202,14 @@ export async function probeBbServer(
     return {
       kind: "unavailable",
       reason: `/api/v1/system/config returned ${formatFetchFailure(configResult)}`,
+      serverUrl: args.serverUrl,
+    };
+  }
+
+  if (configResult.kind === "http-error" && configResult.status === 401) {
+    return {
+      dataDir: null,
+      kind: "compatible",
       serverUrl: args.serverUrl,
     };
   }

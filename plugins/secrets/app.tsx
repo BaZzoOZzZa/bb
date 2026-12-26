@@ -1,8 +1,8 @@
-import { useMemo, useState } from "react";
-import {
-  definePluginApp,
-  type PluginPendingInteractionProps,
-} from "@get-bb/plugin-sdk/app";
+import { useState } from "react";
+import type { PendingInteractionProps } from "@get-bb/plugin/ui";
+import { Interactions } from "@get-bb/plugin";
+import { definePlugin } from "@get-bb/plugin/app";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -11,21 +11,37 @@ import ViewIcon from "@hugeicons/core-free-icons/ViewIcon";
 import ViewOffSlashIcon from "@hugeicons/core-free-icons/ViewOffSlashIcon";
 import { HugeiconsIcon } from "@hugeicons/react";
 import {
-  SECRET_REQUEST_RENDERER_ID,
-  secretRequestPayloadSchema,
+  secretRequest,
+  type SecretRequest,
   secretRequestResponseSchema,
 } from "./src/secret-request.js";
 import { reconcileDotenv } from "./src/dotenv.js";
+
+function InvalidSecretRequest({
+  cancel,
+}: Pick<PendingInteractionProps, "cancel">) {
+  return (
+    <div className="space-y-3">
+      <p className="text-sm text-muted-foreground">
+        This secret request is invalid.
+      </p>
+      <Button
+        variant="outline"
+        onClick={() => void cancel().catch(() => undefined)}
+      >
+        Cancel
+      </Button>
+    </div>
+  );
+}
 
 function SecretRequestInteraction({
   interaction,
   submit,
   cancel,
-}: PluginPendingInteractionProps) {
-  const parsed = useMemo(
-    () => secretRequestPayloadSchema.safeParse(interaction.payload),
-    [interaction.payload],
-  );
+}: Omit<PendingInteractionProps, "interaction"> & {
+  interaction: { id: string; payload: SecretRequest };
+}) {
   const [values, setValues] = useState<Record<string, string>>({});
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
   const [pendingAction, setPendingAction] = useState<
@@ -34,22 +50,7 @@ function SecretRequestInteraction({
   const busy = pendingAction !== null;
   const [formError, setFormError] = useState<string | null>(null);
 
-  if (!parsed.success) {
-    return (
-      <div className="space-y-3">
-        <p className="text-sm text-muted-foreground">
-          This secret request is invalid.
-        </p>
-        <Button
-          variant="outline"
-          onClick={() => void cancel().catch(() => undefined)}
-        >
-          Cancel
-        </Button>
-      </div>
-    );
-  }
-  const payload = parsed.data;
+  const payload = interaction.payload;
   const submitValues = async () => {
     const validated = secretRequestResponseSchema.safeParse({ values });
     if (!validated.success) {
@@ -99,6 +100,11 @@ function SecretRequestInteraction({
         ) : null}
         <p className="min-w-0 text-xs text-muted-foreground">
           Secrets will be written directly to{" "}
+          {payload.destination.machine ? (
+            <>
+              <strong>{payload.destination.machine}</strong> at{" "}
+            </>
+          ) : null}
           <code className="break-all rounded bg-surface-raised px-1.5 py-0.5 font-mono text-foreground">
             {payload.destination.path}
           </code>
@@ -181,7 +187,7 @@ function SecretRequestInteraction({
         </p>
       ) : null}
 
-      <div className="sticky -bottom-3 -mb-3 z-10 flex flex-col-reverse gap-2 border-t border-border/70 bg-surface-recessed-solid pb-3 pt-4 @min-[24rem]/secrets:flex-row @min-[24rem]/secrets:items-center @min-[24rem]/secrets:justify-end">
+      <div className="sticky -bottom-3 z-10 -mx-3 -mb-3 flex flex-col-reverse gap-2 border-t border-border/70 bg-surface-recessed-solid px-3 pb-3 pt-4 @min-[24rem]/secrets:flex-row @min-[24rem]/secrets:items-center @min-[24rem]/secrets:justify-end">
         <Button
           type="button"
           variant="ghost"
@@ -199,11 +205,9 @@ function SecretRequestInteraction({
           disabled={busy}
         >
           {pendingAction === "submit" ? (
-            <HugeiconsIcon
-              icon={Loading03Icon}
-              className="size-3 animate-spin"
-              aria-hidden="true"
-            />
+            <ActivityMotion motion="spin" className="inline-flex" aria-hidden>
+              <HugeiconsIcon icon={Loading03Icon} className="size-3" />
+            </ActivityMotion>
           ) : null}
           Add secrets
         </Button>
@@ -212,9 +216,12 @@ function SecretRequestInteraction({
   );
 }
 
-export default definePluginApp((app) => {
-  app.slots.pendingInteraction({
-    id: SECRET_REQUEST_RENDERER_ID,
-    component: SecretRequestInteraction,
-  });
+export default definePlugin({
+  inject: [Interactions],
+  apply(ctx) {
+    ctx.interactions.render(secretRequest, {
+      component: SecretRequestInteraction,
+      invalid: InvalidSecretRequest,
+    });
+  },
 });

@@ -1,24 +1,33 @@
 import {
+  getAppSettings,
   getLatestSessionForHost,
+  getOrCreateServerId,
   getHost,
   listRetiredLoadedEnvironmentIdsOnHost,
   openSession,
+  recordSessionRoute,
   upsertHost,
   updateHost,
 } from "@bb/db";
 import {
   HOST_DAEMON_PROTOCOL_VERSION,
   hostDaemonProjectAttachmentContentQuerySchema,
+  isCompatibleHostDaemonProtocolVersion,
   hostDaemonSessionOpenRequestSchema,
   SERVER_MOVED_ERROR_CODE,
   typedRoutes,
   type HostDaemonInternalSchema,
   type ServerMovedErrorDetails,
 } from "@bb/host-daemon-contract";
+import { classifyMachineKind } from "@bb/domain";
 import type { Hono } from "hono";
 import { z } from "zod";
 import type { AppDeps } from "../types.js";
-import { HEARTBEAT_INTERVAL_MS, LEASE_TIMEOUT_MS } from "../constants.js";
+import {
+  HEARTBEAT_INTERVAL_MS,
+  HOST_RECONNECT_GRACE_MS,
+  LEASE_TIMEOUT_MS,
+} from "../constants.js";
 import { ApiError } from "../errors.js";
 import { requirePublicThreadEnvironment } from "../services/lib/entity-lookup.js";
 import {
@@ -26,11 +35,20 @@ import {
   getAuthenticatedDaemon,
 } from "./auth.js";
 import { requireAuthenticatedDaemonSession } from "./session-state.js";
-import { readAttachment } from "../services/projects/attachments.js";
+import { createAttachmentContentResponse } from "../services/projects/attachments.js";
 import { handleHostSessionOpened } from "./session-owner-side-effects.js";
 import { resolveReportedConnectMachineId } from "./hosts.js";
+import { getTrustedRemoteAddress } from "../request-context.js";
+import { isLoopbackAddress } from "@bb/config/loopback";
+import { isServerMachineHost } from "../services/hosts/primary-host.js";
+import {
+  routesForHost,
+  serverAccessProviderForKind,
+} from "../services/machines/server-access.js";
+import type { HostDaemonServerRoutes } from "@bb/host-daemon-contract";
 import type { PluginService } from "../services/plugins/plugin-service.js";
 import { HostEnvironmentSync } from "../services/hosts/host-environment-sync.js";
+import { requestHostDerivedStateRefresh } from "../services/hosts/host-derived-state.js";
 
 const sessionOpenCompatibilitySchema = z
   .object({
@@ -57,13 +75,84 @@ function sessionOpenValidationMessage(error: z.ZodError): string {
   return issue?.message ?? "Invalid request";
 }
 
+const SESSION_OPEN_ROUTE_DEADLINE_MS = 3_000;
+const ROUTE_ACQUISITION_TIMEOUT_MS = 60_000;
+
 export function registerInternalSessionRoutes(
   app: Hono,
   deps: AppDeps,
   plugins: PluginService,
   serverMove: ServerMoveSessionGate,
 ): void {
-  const machineEnvironment = new HostEnvironmentSync(deps);
+  const machineEnvironment = new HostEnvironmentSync(deps, (hostId) =>
+    requestHostDerivedStateRefresh(deps, hostId),
+  );
+  const sentRoutes = new Map<string, string>();
+  const pushRoutes = (hostId: string, serverRoutes: HostDaemonServerRoutes) => {
+    const signature = JSON.stringify(serverRoutes);
+    if (sentRoutes.get(hostId) === signature) return;
+    if (!deps.hub.hasDaemonForHost(hostId)) return;
+    sentRoutes.set(hostId, signature);
+    deps.hub.sendDaemonMessage(hostId, {
+      type: "server-routes.replace",
+      serverRoutes,
+    });
+  };
+  const hostServerRoutes = async (
+    hostId: string,
+    providerDeadlineMs?: number,
+  ): Promise<HostDaemonServerRoutes> => {
+    if (isServerMachineHost(deps, hostId)) {
+      return { serverId: getOrCreateServerId(deps.db), routes: [] };
+    }
+    return routesForHost(deps, {
+      hostId,
+      signal: AbortSignal.timeout(ROUTE_ACQUISITION_TIMEOUT_MS),
+      ...(providerDeadlineMs === undefined
+        ? {}
+        : {
+            providerDeadlineMs,
+            onLateRoutes: (routes: HostDaemonServerRoutes) =>
+              pushRoutes(hostId, routes),
+          }),
+    });
+  };
+  deps.hub.onChangedMessage((message) => {
+    if (
+      message.entity === "system" &&
+      message.changes.includes("config-changed")
+    ) {
+      for (const hostId of deps.hub.listConnectedHostIds()) {
+        void hostServerRoutes(hostId).then(
+          (routes) => pushRoutes(hostId, routes),
+          (error: unknown) =>
+            deps.logger.warn(
+              { hostId, error: error instanceof Error ? error.message : error },
+              "Could not refresh server routes for machine",
+            ),
+        );
+      }
+    }
+  });
+  deps.hub.onChangedMessage((message) => {
+    const configChanged =
+      message.entity === "system" && message.changes.includes("config-changed");
+    const hostIds = configChanged
+      ? deps.hub.listConnectedHostIds()
+      : message.entity === "host" &&
+          message.id &&
+          message.changes.includes("host-connected")
+        ? [message.id]
+        : [];
+    if (hostIds.length === 0) return;
+    const { idleProviderSessionTimeoutMinutes } = getAppSettings(deps.db);
+    for (const hostId of hostIds) {
+      deps.hub.sendDaemonMessage(hostId, {
+        type: "provider-session-policy.replace",
+        idleProviderSessionTimeoutMinutes,
+      });
+    }
+  });
   const { get } = typedRoutes<HostDaemonInternalSchema>(app, {
     onValidationError: (msg) => new ApiError(400, "invalid_request", msg),
   });
@@ -101,7 +190,9 @@ export function registerInternalSessionRoutes(
       hostId: compatibility.data.hostId,
     });
 
-    if (compatibility.data.protocolVersion !== HOST_DAEMON_PROTOCOL_VERSION) {
+    if (
+      !isCompatibleHostDaemonProtocolVersion(compatibility.data.protocolVersion)
+    ) {
       updateHost(deps.db, deps.hub, daemon.hostId, {
         lastRejectedProtocolVersion: compatibility.data.protocolVersion,
       });
@@ -156,6 +247,13 @@ export function registerInternalSessionRoutes(
     });
     updateHost(deps.db, deps.hub, daemon.hostId, {
       lastRejectedProtocolVersion: null,
+      ...(payload.machine === null
+        ? {}
+        : {
+            machineKind: classifyMachineKind(payload.machine),
+            os: payload.machine.os,
+            machineModel: payload.machine.model,
+          }),
     });
     const session = openSession(deps.db, {
       hostId: daemon.hostId,
@@ -166,6 +264,19 @@ export function registerInternalSessionRoutes(
       heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS,
       leaseTimeoutMs: LEASE_TIMEOUT_MS,
     });
+    recordSessionRoute(deps.db, {
+      sessionId: session.id,
+      route:
+        payload.route ??
+        (connectMachineId !== undefined
+          ? serverAccessProviderForKind(deps, "relay")
+          : (() => {
+              const address = getTrustedRemoteAddress(context);
+              return address !== undefined && !isLoopbackAddress(address)
+                ? serverAccessProviderForKind(deps, "local-network")
+                : null;
+            })()),
+    });
     deps.hub.recordDaemonSessionPlatform(session.id, payload.platform);
     deps.hub.recordDaemonSessionLocalApiPort(session.id, payload.localApiPort);
     deps.sharedPorts.recordHostConnectCapability({
@@ -174,9 +285,11 @@ export function registerInternalSessionRoutes(
       hasMachineCredential: payload.hasMachineCredential,
     });
 
-    await handleHostSessionOpened(deps, {
+    const { endedInteractiveRequests } = await handleHostSessionOpened(deps, {
       activeThreads: payload.activeThreads,
+      openThreadWork: payload.openThreadWork,
       hostId: daemon.hostId,
+      turnCommandThreadIds: payload.turnCommandThreadIds,
       undeliveredEventThreadIds: payload.undeliveredEventThreadIds,
       openedSession: session,
       previousSession,
@@ -193,18 +306,29 @@ export function registerInternalSessionRoutes(
       },
     );
 
+    const serverRoutes = await hostServerRoutes(
+      daemon.hostId,
+      SESSION_OPEN_ROUTE_DEADLINE_MS,
+    );
+    sentRoutes.set(daemon.hostId, JSON.stringify(serverRoutes));
+
     return context.json(
       {
         sessionId: session.id,
+        serverRoutes,
         heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS,
         leaseTimeoutMs: LEASE_TIMEOUT_MS,
+        reconnectGraceMs: HOST_RECONNECT_GRACE_MS,
         watchSet: deps.watchInterests.reconcileWatchSetForHost(daemon.hostId),
         connectShares: deps.sharedPorts.reconcileSharedPortsForHost(
           daemon.hostId,
         ),
         pluginHostGenerations: plugins.listHostArtifactGenerations(),
         retiredEnvironmentIds,
+        endedInteractiveRequests,
         machineEnvironment: await machineEnvironment.snapshot(daemon.hostId),
+        idleProviderSessionTimeoutMinutes: getAppSettings(deps.db)
+          .idleProviderSessionTimeoutMinutes,
       },
       201,
     );
@@ -239,16 +363,11 @@ export function registerInternalSessionRoutes(
         );
       }
 
-      const attachment = await readAttachment(
-        deps.config.dataDir,
-        query.projectId,
-        query.path,
-      );
-      return new Response(new Uint8Array(attachment.content), {
-        status: 200,
-        headers: {
-          "content-type": attachment.mimeType ?? "application/octet-stream",
-        },
+      return createAttachmentContentResponse({
+        dataDir: deps.config.dataDir,
+        projectId: query.projectId,
+        path: query.path,
+        request: context.req.raw,
       });
     },
   );

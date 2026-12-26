@@ -1,5 +1,12 @@
-import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { spawnHostProcess as spawn } from "@bb/process-utils";
+import type { ChildProcess } from "node:child_process";
+import {
+  existsSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
@@ -89,6 +96,24 @@ function defaultNodeArgs(bootstrapPath: string, modulePath: string): string[] {
   return isTypeScriptPath(modulePath) ? ["--import", tsxSpecifier()] : [];
 }
 
+const defaultDataDirs = new Set<string>();
+
+function removeDefaultDataDirs(): void {
+  for (const dir of defaultDataDirs) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {}
+  }
+  defaultDataDirs.clear();
+}
+
+function createDefaultDataDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "bb-parity-data-"));
+  if (defaultDataDirs.size === 0) process.once("exit", removeDefaultDataDirs);
+  defaultDataDirs.add(dir);
+  return dir;
+}
+
 export function resolveProviderBridgeLaunch(
   options: ResolveProviderBridgeLaunchOptions,
 ): ProviderBridgeLaunch {
@@ -99,8 +124,7 @@ export function resolveProviderBridgeLaunch(
   }
   const bootstrapPath =
     options.bootstrapPath ?? resolveProviderBridgeBootstrapPath();
-  const dataDir =
-    options.dataDir ?? mkdtempSync(join(tmpdir(), "bb-parity-data-"));
+  const dataDir = options.dataDir ?? createDefaultDataDir();
   return {
     command: process.execPath,
     args: [
@@ -310,6 +334,20 @@ const REPLAY_CHILD_PATH = fileURLToPath(
 
 export const PARITY_INITIALIZE_ID = "parity-initialize";
 
+const BRIDGE_EXIT_STDERR_TAIL_CHARS = 2_000;
+
+function describeBridgeExit(child: ChildProcess): string {
+  if (child.pid === undefined) return "never started";
+  if (child.signalCode !== null) return `signal ${child.signalCode}`;
+  return `code ${String(child.exitCode)}`;
+}
+
+function stderrTail(stderr: string): string {
+  const trimmed = stderr.trim();
+  if (trimmed === "") return "; no stderr";
+  return `; stderr: ${trimmed.slice(-BRIDGE_EXIT_STDERR_TAIL_CHARS)}`;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 }
@@ -336,9 +374,26 @@ async function acquireReplayStartup(): Promise<() => void> {
   };
 }
 
+const BRIDGE_STARTUP_ATTEMPTS = 2;
+
 export async function replayRecording(
   options: ReplayRecordingOptions,
 ): Promise<ParityRun> {
+  for (let attempt = 1; ; attempt += 1) {
+    const { run, crashedBeforeInitialize } =
+      await replayRecordingAttempt(options);
+    if (!crashedBeforeInitialize || attempt >= BRIDGE_STARTUP_ATTEMPTS) {
+      return run;
+    }
+    process.stderr.write(
+      `parity replay of ${options.recordingDir}: retrying after a bridge startup crash: ${run.stalls.join("; ")}\n`,
+    );
+  }
+}
+
+async function replayRecordingAttempt(
+  options: ReplayRecordingOptions,
+): Promise<{ run: ParityRun; crashedBeforeInitialize: boolean }> {
   const timeoutMs = options.timeoutMs ?? 15_000;
   const orderTimeoutMs = options.orderTimeoutMs ?? 5_000;
   const settleMs = options.settleMs ?? 750;
@@ -347,45 +402,50 @@ export async function replayRecording(
   const profile = options.profile ?? DEFAULT_REPLAY_PROFILE;
   const recording = readBridgeRecording(options.recordingDir);
 
-  const stateDir = mkdtempSync(join(tmpdir(), "bb-parity-replay-"));
-  const workspaceDir = realpathSync(
-    mkdtempSync(join(tmpdir(), "bb-parity-ws-")),
-  );
-  const replayCommand = [
-    process.execPath,
-    REPLAY_CHILD_PATH,
-    "--recording",
-    resolve(options.recordingDir),
-    "--dialect",
-    profile.dialect,
-    "--state",
-    stateDir,
-  ];
-  const cursorPath = join(stateDir, "cursor");
-  const setCursor = (position: { run: number; seq: number } | "end"): void => {
-    writeFileSync(
-      cursorPath,
-      position === "end" ? "end" : `${position.run} ${position.seq}`,
-    );
-  };
-  const wrapperPath = join(stateDir, "replay-provider.mjs");
-  writeFileSync(
-    wrapperPath,
-    [
-      "#!/usr/bin/env node",
-      `process.argv.splice(2, 0, ${JSON.stringify(replayCommand.slice(2)).slice(1, -1)});`,
-      `await import(${JSON.stringify(pathToFileURL(REPLAY_CHILD_PATH).href)});`,
-      "",
-    ].join("\n"),
-    { mode: 0o755 },
-  );
-
-  profile.prepareState?.({ recording, stateDir, workspaceDir });
-  const launch = options.bridge;
-  const releaseStartup = await acquireReplayStartup();
+  const ownedDirs: string[] = [];
+  let releaseStartup = (): void => {};
   let spawnedChild: ChildProcess | undefined;
   let childEnded: Promise<void> | undefined;
   try {
+    const stateDir = mkdtempSync(join(tmpdir(), "bb-parity-replay-"));
+    ownedDirs.push(stateDir);
+    const createdWorkspaceDir = mkdtempSync(join(tmpdir(), "bb-parity-ws-"));
+    ownedDirs.push(createdWorkspaceDir);
+    const workspaceDir = realpathSync(createdWorkspaceDir);
+    const replayCommand = [
+      process.execPath,
+      REPLAY_CHILD_PATH,
+      "--recording",
+      resolve(options.recordingDir),
+      "--dialect",
+      profile.dialect,
+      "--state",
+      stateDir,
+    ];
+    const cursorPath = join(stateDir, "cursor");
+    const setCursor = (
+      position: { run: number; seq: number } | "end",
+    ): void => {
+      writeFileSync(
+        cursorPath,
+        position === "end" ? "end" : `${position.run} ${position.seq}`,
+      );
+    };
+    const wrapperPath = join(stateDir, "replay-provider.mjs");
+    writeFileSync(
+      wrapperPath,
+      [
+        "#!/usr/bin/env node",
+        `process.argv.splice(2, 0, ${JSON.stringify(replayCommand.slice(2)).slice(1, -1)});`,
+        `await import(${JSON.stringify(pathToFileURL(REPLAY_CHILD_PATH).href)});`,
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    profile.prepareState?.({ recording, stateDir, workspaceDir });
+    const launch = options.bridge;
+    releaseStartup = await acquireReplayStartup();
     const child: ChildProcess = spawn(launch.command, launch.args, {
       cwd: launch.cwd,
       env: {
@@ -443,6 +503,7 @@ export async function replayRecording(
       : null;
 
     const answeredIds = new Set<string>();
+    const sentRequestIds: string[] = [];
     const pendingBridgeRequests: { id: string | number; method: string }[] = [];
     const recordedAnswers = new Map<string, ParsedWireMessage[]>();
     for (const step of steps) {
@@ -552,12 +613,28 @@ export async function replayRecording(
       },
     });
 
+    let reportedBridgeExit = false;
+
     async function waitFor(
       label: string,
       predicate: () => boolean,
       limitMs: number = timeoutMs,
       reportStall = true,
     ): Promise<void> {
+      const diagnostic = () =>
+        JSON.stringify({
+          events: events.length,
+          plannedEvents: plannedEventCount,
+          grammarViolationCount: grammarViolations.length,
+          grammarViolations: grammarViolations.slice(-5),
+          unansweredRequests: sentRequestIds.filter(
+            (id) => !answeredIds.has(id),
+          ),
+          exitCode: child.exitCode,
+          signal: child.signalCode,
+          millisecondsSinceOutput: Date.now() - lastOutputAt,
+          stderrTail: stderr.slice(-2_000),
+        });
       const deadline = Date.now() + limitMs;
       while (!predicate()) {
         if (
@@ -565,11 +642,15 @@ export async function replayRecording(
           child.signalCode !== null ||
           child.pid === undefined
         ) {
-          stalls.push(`bridge exited while waiting for ${label}`);
+          stalls.push(
+            `bridge exited (${describeBridgeExit(child)}) while waiting for ${label}${reportedBridgeExit ? "" : stderrTail(stderr)}: ${diagnostic()}`,
+          );
+          reportedBridgeExit = true;
           return;
         }
         if (Date.now() > deadline) {
-          if (reportStall) stalls.push(`timed out waiting for ${label}`);
+          if (reportStall)
+            stalls.push(`timed out waiting for ${label}: ${diagnostic()}`);
           return;
         }
         await sleep(10);
@@ -597,6 +678,11 @@ export async function replayRecording(
     );
     await waitFor("initialize response", () => answeredIds.has(initializeId));
     const initialized = answeredIds.has(initializeId);
+    const crashedBeforeInitialize =
+      !initialized &&
+      (child.pid === undefined ||
+        child.exitCode !== null ||
+        child.signalCode !== null);
     if (!initialized) {
       if (
         child.pid !== undefined &&
@@ -607,8 +693,24 @@ export async function replayRecording(
       await childEnded;
     }
     releaseStartup();
+    if (crashedBeforeInitialize) {
+      return {
+        run: {
+          providerId,
+          recordingDir: options.recordingDir,
+          lines,
+          lineTimes,
+          lineAfter,
+          events,
+          grammarViolations,
+          stalls,
+          stderr,
+          exitCode: child.exitCode,
+        },
+        crashedBeforeInitialize,
+      };
+    }
 
-    const sentRequestIds: string[] = [];
     for (const step of initialized ? steps : []) {
       if (step.message === null || !isRequest(step.message)) {
         if (step.message !== null && !isResponse(step.message)) {
@@ -716,16 +818,19 @@ export async function replayRecording(
     clearTimeout(shutdownTimer);
 
     return {
-      providerId,
-      recordingDir: options.recordingDir,
-      lines,
-      lineTimes,
-      lineAfter,
-      events,
-      grammarViolations,
-      stalls,
-      stderr,
-      exitCode,
+      run: {
+        providerId,
+        recordingDir: options.recordingDir,
+        lines,
+        lineTimes,
+        lineAfter,
+        events,
+        grammarViolations,
+        stalls,
+        stderr,
+        exitCode,
+      },
+      crashedBeforeInitialize: false,
     };
   } finally {
     if (
@@ -738,7 +843,7 @@ export async function replayRecording(
       await childEnded;
     }
     releaseStartup();
-    for (const directory of [stateDir, workspaceDir]) {
+    for (const directory of ownedDirs) {
       await rm(directory, {
         force: true,
         maxRetries: REPLAY_CLEANUP_RETRIES,

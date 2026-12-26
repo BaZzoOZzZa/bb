@@ -1,4 +1,4 @@
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import type { DbConnection, DbQueryConnection } from "../connection.js";
 import { pluginMarketplaceIcons, pluginMarketplaces } from "../schema.js";
 
@@ -9,6 +9,7 @@ export interface PluginMarketplaceRow {
   sourceKind: PluginMarketplaceSourceKind;
   manifestUrl: string;
   sourceGitRef: string | null;
+  sourceGitSubdirectory: string | null;
   sourceGitCommit: string | null;
   manifestJson: string;
   statsJson: string | null;
@@ -17,13 +18,14 @@ export interface PluginMarketplaceRow {
   lastSuccessfulRefreshAt: number | null;
   lastAttemptedRefreshAt: number | null;
   lastError: string | null;
+  enabled: boolean;
   createdAt: number;
   updatedAt: number;
 }
 
 export type UpsertPluginMarketplaceInput = Omit<
   PluginMarketplaceRow,
-  "createdAt" | "updatedAt"
+  "enabled" | "createdAt" | "updatedAt"
 >;
 
 export interface PluginMarketplaceIconRow {
@@ -96,6 +98,18 @@ export function upsertPluginMarketplace(
   return row;
 }
 
+export function setPluginMarketplaceEnabled(
+  db: DbQueryConnection,
+  name: string,
+  enabled: boolean,
+): PluginMarketplaceRow | undefined {
+  db.update(pluginMarketplaces)
+    .set({ enabled, updatedAt: Date.now() })
+    .where(eq(pluginMarketplaces.name, name))
+    .run();
+  return getPluginMarketplace(db, name);
+}
+
 export function recordPluginMarketplaceRefreshFailure(
   db: DbConnection,
   name: string,
@@ -121,6 +135,22 @@ export function listPluginMarketplaceIcons(
     .select()
     .from(pluginMarketplaceIcons)
     .where(eq(pluginMarketplaceIcons.marketplaceName, marketplaceName))
+    .all();
+}
+
+export function listPluginMarketplaceIconMetadata(
+  db: DbQueryConnection,
+  marketplaces: readonly string[],
+) {
+  return db
+    .select({
+      marketplaceName: pluginMarketplaceIcons.marketplaceName,
+      entryId: pluginMarketplaceIcons.entryId,
+      contentHash: pluginMarketplaceIcons.contentHash,
+      contentType: pluginMarketplaceIcons.contentType,
+    })
+    .from(pluginMarketplaceIcons)
+    .where(inArray(pluginMarketplaceIcons.marketplaceName, marketplaces))
     .all();
 }
 

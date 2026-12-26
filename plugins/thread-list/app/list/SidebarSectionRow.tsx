@@ -23,28 +23,26 @@ import {
   SIDEBAR_HOVER_ACTIONS_GAP_CLASS,
   SIDEBAR_HOVER_ACTIONS_MOBILE_ALWAYS_VALUE,
   SIDEBAR_HOVER_ACTIONS_ROW_CLASS,
-} from "../ui/sidebar-hover-actions.js";
+} from "@/components/ui/sidebar-hover-actions";
 import { cn } from "@/lib/utils";
 import type { SidebarSectionId } from "../model/sidebar-section-id.js";
-import type { CollapsedChildActivity } from "../model/thread-activity.js";
-import { NO_THREAD_IDS, useThreadsHaveDraft } from "./sidebarDraftPresence.js";
+import type { SidebarThread } from "../model/sidebar-thread.js";
 import {
   SIDEBAR_ROW_BASE_CLASS,
   SIDEBAR_GROUP_TEXT_CLASS,
   getSidebarThreadRowPaddingLeft,
-} from "../rows/sidebarRowClasses.js";
+} from "@/components/ui/sidebar-row-classes";
 import { SidebarChildToggleChevron } from "../rows/SidebarChildToggleChevron.js";
-import { CollapsedThreadStatusGlyph } from "../rows/ThreadRow.js";
-import type { SidebarSortableDragBindings } from "../rows/sortableMotion.js";
-import type { ConsumeDragClickSuppression } from "../ui/use-drag-click-suppression.js";
+import { ThreadStatusGlyph } from "@get-bb/plugin/experimental-ui";
+import type { SidebarSortableDragBindings } from "@/components/ui/sortable-motion";
+import type { ConsumeDragClickSuppression } from "@/components/ui/use-drag-click-suppression";
 import {
+  NO_HIDDEN_THREADS,
+  useHiddenThreadsStatus,
+  usePluginThreadRowStatusForThreads,
   useThreadGroupSplitIndicator,
-  type ThreadSplitIndicatorTarget,
 } from "./groupRollups.js";
-import { SplitPaneMiniMap } from "../rows/SplitPaneMiniMap.js";
-import { usePluginThreadRowStatusForThreads } from "./groupRollups.js";
-
-const EMPTY_SPLIT_INDICATOR_THREADS: readonly ThreadSplitIndicatorTarget[] = [];
+import { SplitPaneMiniMap } from "@/components/ui/split-pane-mini-map";
 
 function stopActionsClick(event: MouseEvent<HTMLElement>) {
   event.stopPropagation();
@@ -56,15 +54,14 @@ interface SidebarSectionRowProps {
   label: string;
   sectionId?: SidebarSectionId;
   depth: number;
-  activity: CollapsedChildActivity;
-  collapsedThreads?: readonly ThreadSplitIndicatorTarget[];
+  collapsedThreads: readonly SidebarThread[];
   isCollapsed: boolean;
   onToggleCollapsed: () => void;
   stickyLevel?: number;
   consumeClickSuppression?: ConsumeDragClickSuppression;
   dragBindings?: SidebarSortableDragBindings;
   isDropTargetActive?: boolean;
-  onCreateThread?: () => void;
+  onCreateThread?: (split: boolean) => void;
   onRename?: () => void;
   onRenameFromMenu?: () => void;
   onCloseAutoFocus?: (event: Event) => void;
@@ -77,8 +74,7 @@ function SidebarSectionRowComponent({
   label,
   sectionId,
   depth,
-  activity,
-  collapsedThreads = EMPTY_SPLIT_INDICATOR_THREADS,
+  collapsedThreads,
   consumeClickSuppression,
   dragBindings,
   isDropTargetActive = false,
@@ -99,29 +95,26 @@ function SidebarSectionRowComponent({
   const pluginStatus = usePluginThreadRowStatusForThreads(collapsedThreads);
   const hasMenuActions = Boolean(onRename || onRemove);
   const hasActions = Boolean(onCreateThread || hasMenuActions);
-  const hiddenThreadsHaveDraft = useThreadsHaveDraft(
-    isCollapsed ? activity.threadIds : NO_THREAD_IDS,
+  const rollup = useHiddenThreadsStatus(
+    isCollapsed ? collapsedThreads : NO_HIDDEN_THREADS,
+    pluginStatus,
   );
   const showRollupIndicator =
     isCollapsed &&
     (collapsedSplitIndicator.miniMap !== null ||
-      activity.pending ||
-      activity.working ||
-      hiddenThreadsHaveDraft ||
-      activity.unread ||
-      activity.unreadError ||
+      rollup.indicator !== "none" ||
       pluginStatus !== null);
   const renderRollupIndicator = () =>
     collapsedSplitIndicator.miniMap ? (
       <SplitPaneMiniMap
         slots={collapsedSplitIndicator.miniMap}
         label={`${label} — contains a thread open in split`}
-        isWorking={activity.working || pluginStatus?.tone === "running"}
+        isWorking={rollup.isWorking}
       />
     ) : (
-      <CollapsedThreadStatusGlyph
-        activity={activity}
-        pluginStatus={pluginStatus}
+      <ThreadStatusGlyph
+        indicator={rollup.indicator}
+        rowStatus={rollup.rowStatus}
       />
     );
   const className = cn(

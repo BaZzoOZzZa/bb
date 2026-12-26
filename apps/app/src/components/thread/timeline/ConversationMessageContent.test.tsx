@@ -3,7 +3,7 @@
 import { LazyMarkdownHtml } from "@/components/ui/lazy-markdown-html";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import type { ThreadListEntry } from "@bb/domain";
-import { beforeAll, afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { ThreadTitleMentionResourcesProvider } from "@/components/thread/ThreadTitleMentions";
 import { RouteNavigationProvider } from "@/components/ui/app-route-anchor";
@@ -12,13 +12,22 @@ import {
   type MessageDirectiveRegistry,
 } from "@/components/ui/markdown-message-directives";
 import { ConversationMessageContent } from "./ConversationMessageContent";
+import { ThreadTimelineNavigationProvider } from "./ThreadTimelineNavigationContext";
 import { USER_MESSAGE_CHAR_CAP } from "@bb/client-core";
-import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
+import {
+  TestQueryClientProvider,
+  createQueryClientTestHarness,
+} from "@/test/queryClientTestHarness";
 import { makeThreadListEntry as makeThreadListEntryFixture } from "@bb/test-helpers/domain-fixtures";
+import { stubResizeObserverDeliveries } from "@/test/resize-observer-deliveries";
 
-beforeAll(() => LazyMarkdownHtml.preload());
+await LazyMarkdownHtml.preload();
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 function threadListEntry(
   overrides: Partial<ThreadListEntry> = {},
@@ -56,6 +65,7 @@ describe("ConversationMessageContent assistant images", () => {
           />
         </RouteNavigationProvider>
       </MemoryRouter>,
+      { wrapper: TestQueryClientProvider },
     );
 
     expect(
@@ -74,28 +84,37 @@ describe("ConversationMessageContent user images", () => {
     render(
       <MemoryRouter>
         <RouteNavigationProvider>
-          <ConversationMessageContent
-            role="user"
-            attachments={null}
-            initiator="user"
-            mentions={[]}
-            senderThreadId={null}
-            senderThreadTitle={null}
-            senderIsPluginSideChat={false}
-            systemMessageKind="unlabeled"
-            systemMessageSubject={null}
-            text="![diagram](output/diagram.png)"
-            timestamp={0}
+          <ThreadTimelineNavigationProvider
+            environmentId={null}
+            hostId={null}
+            onOpenLocalFileLink={() => false}
+            resolveMentionLink={() => null}
             threadId="thr_image"
-            turnRequest={{
-              isGrouped: false,
-              kind: "message",
-              status: "accepted",
-            }}
             workspaceRootPath="/workspace"
-          />
+          >
+            <ConversationMessageContent
+              role="user"
+              attachments={null}
+              initiator="user"
+              mentions={[]}
+              senderThreadId={null}
+              senderThreadTitle={null}
+              senderIsPluginSideChat={false}
+              systemMessageKind="unlabeled"
+              systemMessageSubject={null}
+              text="![diagram](output/diagram.png)"
+              timestamp={0}
+              threadId="thr_image"
+              turnRequest={{
+                isGrouped: false,
+                kind: "message",
+                status: "accepted",
+              }}
+            />
+          </ThreadTimelineNavigationProvider>
         </RouteNavigationProvider>
       </MemoryRouter>,
+      { wrapper: TestQueryClientProvider },
     );
 
     expect(
@@ -129,10 +148,10 @@ describe("ConversationMessageContent user HTML", () => {
               kind: "message",
               status: "accepted",
             }}
-            workspaceRootPath="/workspace"
           />
         </RouteNavigationProvider>
       </MemoryRouter>,
+      { wrapper: TestQueryClientProvider },
     );
 
     expect(container.querySelector("details, b")).toBeNull();
@@ -150,12 +169,15 @@ describe("ConversationMessageContent assistant thread mentions", () => {
       projectId: "proj_personal",
       title: "Plugin composer support on root new-thread page",
     });
-    const messageDirectiveRegistry: MessageDirectiveRegistry = new Map([
-      [
-        "inline-vis",
-        { status: "collision", pluginIds: ["plugin-a", "plugin-b"] },
-      ],
-    ]);
+    const messageDirectiveRegistry: MessageDirectiveRegistry = {
+      directives: new Map([
+        [
+          "inline-vis",
+          { status: "collision", pluginIds: ["plugin-a", "plugin-b"] },
+        ],
+      ]),
+      unclaimed: "literal",
+    };
 
     render(
       <MemoryRouter>
@@ -184,6 +206,7 @@ describe("ConversationMessageContent assistant thread mentions", () => {
           </ThreadTitleMentionResourcesProvider>
         </RouteNavigationProvider>
       </MemoryRouter>,
+      { wrapper: TestQueryClientProvider },
     );
 
     const mentionLink = screen.getByRole("link", {
@@ -264,6 +287,7 @@ describe("ConversationMessageContent long user messages", () => {
           />
         </RouteNavigationProvider>
       </MemoryRouter>,
+      { wrapper: TestQueryClientProvider },
     );
 
     expect(screen.queryByText(hiddenTail)).toBeNull();
@@ -424,6 +448,7 @@ describe("ConversationMessageContent user thread mentions", () => {
           </ThreadTitleMentionResourcesProvider>
         </RouteNavigationProvider>
       </MemoryRouter>,
+      { wrapper: TestQueryClientProvider },
     );
 
     expect(
@@ -463,6 +488,7 @@ describe("ConversationMessageContent automation messages", () => {
           />
         </RouteNavigationProvider>
       </MemoryRouter>,
+      { wrapper: TestQueryClientProvider },
     );
 
     expect(container.textContent).not.toContain("[bb automation due:");
@@ -482,36 +508,55 @@ describe("ConversationMessageContent automation messages", () => {
   });
 });
 
-describe("ConversationMessageContent undelivered automation messages", () => {
-  it("names a rejected automation steer in the collapsed row", () => {
-    render(
-      <MemoryRouter>
-        <RouteNavigationProvider>
-          <ConversationMessageContent
-            role="user"
-            attachments={null}
-            initiator="user"
-            mentions={[]}
-            senderThreadId={null}
-            senderThreadTitle={null}
-            senderIsPluginSideChat={false}
-            systemMessageKind="unlabeled"
-            systemMessageSubject={null}
-            text={
-              "[bb automation due:auto_zto0dtbcxme]\n\nWeekday unread digest."
-            }
-            timestamp={0}
-            threadId="thr_automation"
-            turnRequest={{
-              isGrouped: false,
-              kind: "steer",
-              status: "rejected",
-            }}
-          />
-        </RouteNavigationProvider>
-      </MemoryRouter>,
-    );
-
-    expect(screen.getByText("Steer failed")).toBeTruthy();
-  });
+describe("user message overflow", () => {
+  it.each([
+    { label: "horizontal", width: 500, height: 40, expandable: false },
+    { label: "vertical", width: 100, height: 400, expandable: true },
+  ])(
+    "uses vertical clipping to decide expansion ($label overflow)",
+    ({ width, height, expandable }) => {
+      const deliverResizes = stubResizeObserverDeliveries();
+      vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(
+        100,
+      );
+      vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockReturnValue(
+        width,
+      );
+      vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(
+        40,
+      );
+      vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(
+        height,
+      );
+      render(
+        <MemoryRouter>
+          <RouteNavigationProvider>
+            <ConversationMessageContent
+              role="user"
+              initiator="user"
+              attachments={null}
+              mentions={[]}
+              senderThreadId={null}
+              senderThreadTitle={null}
+              senderIsPluginSideChat={false}
+              systemMessageKind="unlabeled"
+              systemMessageSubject={null}
+              text="What does this mean?"
+              timestamp={0}
+              turnRequest={{
+                isGrouped: false,
+                kind: "message",
+                status: "accepted",
+              }}
+            />
+          </RouteNavigationProvider>
+        </MemoryRouter>,
+        { wrapper: TestQueryClientProvider },
+      );
+      deliverResizes();
+      expect(screen.queryByRole("button", { name: "Show more" }) !== null).toBe(
+        expandable,
+      );
+    },
+  );
 });

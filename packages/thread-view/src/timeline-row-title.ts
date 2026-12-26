@@ -1,5 +1,6 @@
 import {
   formatToolCallCommand,
+  isAbsoluteHostPath,
   isBackgroundAgentTaskType,
   isBackgroundCommandTaskType,
   isSettledWorkflowAgentState,
@@ -25,9 +26,9 @@ import type {
 } from "@bb/server-contract";
 import { assertNever } from "./assert-never.js";
 import { OWNERSHIP_CHANGE_VERBS } from "./family-a-verbs.js";
+import { getFileChangeAction } from "@bb/text-utils";
 import {
   formatFileChangePath,
-  getFileChangeAction,
   getFileChangeActionInfinitive,
   getFileChangeActionPastTense,
   getFileChangeActionPresentTense,
@@ -47,8 +48,10 @@ import {
   fileNameFromPath,
   formatTimelinePath,
 } from "./timeline-path-display.js";
+import { extractThinkingStatusLine } from "./thinking-status-line.js";
 import {
   buildTimelineWorkSummaryLabelParts,
+  currentRollUpChild,
   type ThreadTimelineViewRow,
   type TimelineWorkSummaryRow,
   type TimelineViewDelegationWorkRow,
@@ -58,7 +61,7 @@ import {
   type TimelineViewWorkflowWorkRow,
 } from "./timeline-view.js";
 
-export type TimelineTitleTone = "default" | "summary";
+export type TimelineTitleTone = "default" | "summary" | "warning";
 type TimelineStatusDecorationStatus = "denied" | "error" | "interrupted";
 
 export type TimelineTitleLink = { kind: "thread"; threadId: string };
@@ -108,6 +111,10 @@ export type TimelineTitleAction =
       path: string;
     }
   | {
+      kind: "open-local-file";
+      path: string;
+    }
+  | {
       kind: "open-plugin-side-chat";
       threadId: string;
     };
@@ -124,6 +131,7 @@ export interface BuildTimelineRowTitleOptions {
   summaryStyle: "bundle" | "background";
   workStyle: "default" | "summary";
   isActiveLatestBundle?: boolean;
+  rollUpIdleLabel?: string;
 }
 
 export interface TimelineActivityIntentTitle {
@@ -423,16 +431,39 @@ function presentedTitle({
       }),
     );
   }
-  const durationMs = completedAt !== null ? completedAt - startedAt : null;
   const decorations: TimelineTitleDecoration[] = [
     ...badgeDecorations({ presentation }),
-    ...(status === "error"
-      ? [statusDecoration("error", durationMs)]
-      : status === "interrupted"
-        ? [statusDecoration("interrupted", durationMs)]
-        : filterNull([durationDecoration(startedAt, completedAt)])),
+    ...outcomeDecorations(status, startedAt, completedAt),
   ];
   return makeTitle({ segments, decorations });
+}
+
+function outcomeDecorations(
+  status: TimelineRowStatus,
+  startedAt: number,
+  completedAt: number | null,
+): TimelineTitleDecoration[] {
+  const durationMs = completedAt !== null ? completedAt - startedAt : null;
+  if (status === "error" || status === "interrupted") {
+    return [statusDecoration(status, durationMs)];
+  }
+  return filterNull([durationDecoration(startedAt, completedAt)]);
+}
+
+function describedCommandTitle(
+  row: TimelineCommandWorkRow,
+  description: string,
+  status: TimelineRowStatus,
+): TimelineTitle {
+  return makeTitle({
+    segments: [
+      segment(description, { shimmer: status === "pending", truncate: true }),
+    ],
+    decorations: [
+      ...badgeDecorations(row),
+      ...outcomeDecorations(status, row.startedAt, row.completedAt),
+    ],
+  });
 }
 
 function mapExecutionTitle(row: TimelineExecutionWorkRow): TimelineTitle {
@@ -441,27 +472,28 @@ function mapExecutionTitle(row: TimelineExecutionWorkRow): TimelineTitle {
     status: row.status,
   });
   const isCommand = row.workKind === "command";
-  if (
-    row.presentation &&
-    status !== "waiting" &&
-    status !== "denied" &&
-    !isCommand
-  ) {
-    return presentedTitle({
-      presentation: row.presentation,
-      status,
-      startedAt: row.startedAt,
-      completedAt: row.completedAt,
-    });
+  const explorationTitle = isCommand
+    ? mapSingleExplorationIntentTitle(row)
+    : null;
+  if (explorationTitle !== null) {
+    return explorationTitle;
+  }
+  if (status !== "waiting" && status !== "denied") {
+    if (isCommand && row.description !== null) {
+      return describedCommandTitle(row, row.description, status);
+    }
+    if (!isCommand && row.presentation) {
+      return presentedTitle({
+        presentation: row.presentation,
+        status,
+        startedAt: row.startedAt,
+        completedAt: row.completedAt,
+      });
+    }
   }
   const content = isCommand
     ? row.command
     : formatToolCallCommand(row.toolName, row.toolArgs);
-  const explorationTitle =
-    row.workKind === "command" ? mapSingleExplorationIntentTitle(row) : null;
-  if (explorationTitle !== null) {
-    return explorationTitle;
-  }
   const badges = badgeDecorations(row);
   switch (status) {
     case "waiting":
@@ -647,9 +679,12 @@ function mapFileChangeTitle(row: TimelineFileChangeWorkRow): TimelineTitle {
     mode: "compact",
   });
   const fullPath = formatFileChangePath({ change: row.change, mode: "full" });
+  const changedPath = row.change.movePath ?? row.change.path;
   const titleAction: TimelineTitleAction = {
-    kind: "open-file-diff",
-    path: row.change.movePath ?? row.change.path,
+    kind: isAbsoluteHostPath(changedPath)
+      ? "open-local-file"
+      : "open-file-diff",
+    path: changedPath,
   };
   const pathSegment = segment(compactPath, {
     em: true,
@@ -819,57 +854,20 @@ function mapWebFetchTitle(row: TimelineWebFetchWorkRow): TimelineTitle {
   }
 }
 
+const IMAGE_VIEW_PRESENTATION: TimelineRowPresentation = {
+  label: { pending: "Viewing image", completed: "Viewed image" },
+  icon: { glyph: "Eye" },
+};
+
 function mapImageViewTitle(row: TimelineImageViewWorkRow): TimelineTitle {
-  if (row.presentation) {
-    return presentedTitle({
-      presentation: row.presentation,
-      status: row.status,
-      startedAt: row.startedAt,
-      completedAt: row.completedAt,
-      content: fileNameFromPath(row.path),
-      plainContent: row.path,
-    });
-  }
-  const pathSegment = segment(fileNameFromPath(row.path), {
-    em: false,
-    plainText: row.path,
-    truncate: true,
+  return presentedTitle({
+    presentation: row.presentation ?? IMAGE_VIEW_PRESENTATION,
+    status: row.status,
+    startedAt: row.startedAt,
+    completedAt: row.completedAt,
+    content: fileNameFromPath(row.path),
+    plainContent: row.path,
   });
-  switch (row.status) {
-    case "pending":
-      return makeTitle({
-        segments: [segment("Viewing image:", { shimmer: true }), pathSegment],
-      });
-    case "completed":
-      return makeTitle({
-        segments: [segment("Viewed image:"), pathSegment],
-        decorations: filterNull([
-          durationDecoration(row.startedAt, row.completedAt),
-        ]),
-      });
-    case "error":
-      return makeTitle({
-        segments: [segment("Viewed image:"), pathSegment],
-        decorations: [
-          statusDecoration(
-            "error",
-            row.completedAt !== null ? row.completedAt - row.startedAt : null,
-          ),
-        ],
-      });
-    case "interrupted":
-      return makeTitle({
-        segments: [segment("Interrupted image view:"), pathSegment],
-        decorations: [
-          statusDecoration(
-            "interrupted",
-            row.completedAt !== null ? row.completedAt - row.startedAt : null,
-          ),
-        ],
-      });
-    default:
-      return assertNever(row.status);
-  }
 }
 
 function mapImageGenerationTitle(
@@ -926,7 +924,104 @@ function delegationVerbForStatus(status: TimelineRowStatus): {
   }
 }
 
+function toolWithCallsVerbForStatus(status: TimelineRowStatus): {
+  text: string;
+  shimmer: boolean;
+} {
+  switch (status) {
+    case "pending":
+      return { text: "Running tool:", shimmer: true };
+    case "completed":
+      return { text: "Ran tool:", shimmer: false };
+    case "error":
+      return { text: "Failed tool:", shimmer: false };
+    case "interrupted":
+      return { text: "Interrupted tool:", shimmer: false };
+    default:
+      return assertNever(status);
+  }
+}
+
+function mapToolWithCallsTitle(
+  row: TimelineViewDelegationWorkRow,
+): TimelineTitle {
+  if (row.presentation) {
+    return presentedTitle({
+      presentation: row.presentation,
+      status: row.status,
+      startedAt: row.startedAt,
+      completedAt: row.completedAt,
+      content: row.presentation.title ?? "",
+    });
+  }
+  const verb = toolWithCallsVerbForStatus(row.status);
+  return makeTitle({
+    segments: [
+      segment(verb.text, { shimmer: verb.shimmer }),
+      segment(row.toolName, { em: true, truncate: true }),
+    ],
+    decorations: filterNull([
+      durationDecoration(row.startedAt, row.completedAt),
+    ]),
+  });
+}
+
+export const RUNNING_IN_BACKGROUND_LABEL = "Running in background:";
+
+/**
+ * A call that went on as a background script: its row reads as running in
+ * the background until the script ends, then as the call would have read
+ * had it waited, with the script's own end and outcome.
+ */
+function mapBackgroundScriptCallTitle(
+  row: TimelineViewDelegationWorkRow,
+  script: NonNullable<TimelineViewDelegationWorkRow["backgroundScript"]>,
+): TimelineTitle {
+  if (script.status === "pending") {
+    // A presenter that says everything in its label has no title: the label
+    // is then what the script is about.
+    const about =
+      row.presentation === undefined
+        ? (row.description ?? row.toolName)
+        : (row.presentation.title ??
+          presentationLabel(row.presentation, "pending"));
+    return makeTitle({
+      segments: [
+        segment(RUNNING_IN_BACKGROUND_LABEL, { shimmer: true }),
+        segment(about, { em: true, truncate: true }),
+      ],
+      decorations: filterNull([durationDecoration(row.startedAt, null)]),
+    });
+  }
+  if (row.presentation) {
+    return presentedTitle({
+      presentation: row.presentation,
+      status: script.status,
+      startedAt: row.startedAt,
+      completedAt: script.completedAt,
+    });
+  }
+  const verb = toolWithCallsVerbForStatus(script.status);
+  return makeTitle({
+    segments: [
+      segment(verb.text, { shimmer: verb.shimmer }),
+      segment(row.description ?? row.toolName, { em: true, truncate: true }),
+    ],
+    decorations: outcomeDecorations(
+      script.status,
+      row.startedAt,
+      script.completedAt,
+    ),
+  });
+}
+
 function mapDelegationTitle(row: TimelineViewDelegationWorkRow): TimelineTitle {
+  if (row.backgroundScript !== null) {
+    return mapBackgroundScriptCallTitle(row, row.backgroundScript);
+  }
+  if (row.toolArgs !== undefined) {
+    return mapToolWithCallsTitle(row);
+  }
   const description = row.description ?? (row.output.trim() || row.toolName);
   if (row.presentation) {
     return presentedTitle({
@@ -1468,6 +1563,24 @@ function mapWorkSummaryTitle(
 ): TimelineTitle {
   const isActive =
     row.kind === "bundle-summary" && options.isActiveLatestBundle === true;
+  const current =
+    isActive && row.kind === "bundle-summary" && row.rollUp === true
+      ? currentRollUpChild(row)
+      : null;
+  if (
+    current !== null &&
+    current.status !== "pending" &&
+    options.rollUpIdleLabel !== undefined
+  ) {
+    return makeTitle({
+      segments: [
+        segment(options.rollUpIdleLabel, { shimmer: true, truncate: true }),
+      ],
+    });
+  }
+  if (current !== null) {
+    return mapWorkTitle(current, { ...options, workStyle: "default" });
+  }
   const { verb, rest } = buildTimelineWorkSummaryLabelParts(row, {
     active: isActive,
   });
@@ -1631,7 +1744,7 @@ function mapSystemTitle(row: TimelineSystemViewRow): TimelineTitle {
     row.systemKind === "operation" && row.operationKind === "compaction";
   const titleText = isReasoning
     ? row.status === "pending"
-      ? "Thinking…"
+      ? (extractThinkingStatusLine(row.detail) ?? "Thinking…")
       : "Thought"
     : isCompaction && row.status === "pending"
       ? `${row.title}…`
@@ -1644,9 +1757,13 @@ function mapSystemTitle(row: TimelineSystemViewRow): TimelineTitle {
       ? filterNull([durationDecoration(row.startedAt, row.completedAt)])
       : [];
   const shimmer = row.status === "pending";
+  const isWarning =
+    row.systemKind === "operation" &&
+    (row.operationKind === "warning" || row.operationKind === "deprecation");
   return makeTitle({
     segments: [segment(titleText, { shimmer, truncate: true })],
     decorations,
+    tone: isWarning ? "warning" : "default",
   });
 }
 

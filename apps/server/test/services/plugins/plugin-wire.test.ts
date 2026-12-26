@@ -1,10 +1,22 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { cp, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
+import { setExperiments, setRequireSignIn, upsertHost } from "@bb/db";
 import WebSocket, { type ClientOptions, type RawData } from "ws";
 import {
   createTestAppHarness,
+  createTestDaemonHostKey,
   startTestServer,
+  localAuthorization,
   type RunningTestServer,
   type TestAppHarness,
 } from "../../helpers/test-app.js";
@@ -14,12 +26,17 @@ const BASE = "http://127.0.0.1:3334";
 const EVIL_ORIGIN = "https://evil.example";
 
 const WIRE_SOURCE = `
-  import { defineRpcContract } from "@get-bb/plugin-sdk";
+  import { defineRpcContract, experimental_PluginRpcRefusal } from "@get-bb/plugin-sdk";
   import { z } from "zod";
   const rpcContract = defineRpcContract({
     echo: {
       input: z.object({ x: z.number().optional(), kept: z.boolean().optional() }),
       output: z.object({ echoed: z.unknown() }),
+    },
+    refuse: {
+      input: z.enum(["forbidden", "not_found", "conflict", "invalid"]),
+      output: z.null(),
+      invalidates: () => ["private"],
     },
     boom: { input: z.record(z.string(), z.unknown()), output: z.null() },
     publish: {
@@ -32,11 +49,20 @@ const WIRE_SOURCE = `
     cyclicResult: { input: z.null(), output: z.any() },
     nonFiniteResult: { input: z.null(), output: z.any() },
     validated: { input: z.object({ value: z.string().min(1) }), output: z.string() },
+    tagged: {
+      input: z.object({ id: z.string() }),
+      output: z.record(z.string(), z.number()),
+      tags: (input: any) => ["item:" + input.id],
+      keyTags: (key: string) => ["row:" + key],
+      invalidates: (input: any) => ["item:" + input.id],
+    },
   });
   export default function plugin(bb: any) {
+    bb.http.route("GET", "/caller", (c: any) => c.json(bb.http.experimental_caller(c)), { auth: "none" });
     bb.http.route("GET", "/hello", (c: any) => c.json({ message: "hello v1" }));
     bb.http.route("POST", "/echo", async (c: any) =>
       c.json({ echoed: await c.req.json() }));
+    bb.http.route("DELETE", "/echo", (c: any) => c.json({ deleted: true }));
     bb.http.route("POST", "/socket", async (c: any) =>
       c.json({ http: await c.req.json() }));
     bb.http.route("GET", "/guarded", (c: any) => c.json({ guarded: true }), {
@@ -45,11 +71,13 @@ const WIRE_SOURCE = `
     bb.http.route("GET", "/open", (c: any) => c.json({ open: true }), {
       auth: "none",
     });
+    bb.http.route("GET", "/scoped", (c: any) => c.json({ scoped: true }), {
+      auth: "local",
+      experimental_oauthScope: "bb",
+    });
     bb.http.route("GET", "/boom", () => {
       throw new Error("route boom");
     });
-    // A structurally valid Response whose prototype is not this realm's
-    // Response, as a handler running in another realm would return (#1661).
     bb.http.route("GET", "/foreign", () => {
       const real = new Response(JSON.stringify({ foreign: true }), {
         status: 201,
@@ -65,8 +93,6 @@ const WIRE_SOURCE = `
         clone: () => real.clone(),
       };
     });
-    // Streams two chunks; the second is only produced after the test releases
-    // it, so buffering the whole body would hang the first read.
     bb.http.route("GET", "/foreign-stream", () => {
       const encoder = new TextEncoder();
       const stream = new ReadableStream({
@@ -119,7 +145,11 @@ const WIRE_SOURCE = `
       },
     }), { auth: "none" });
     bb.rpc.register(rpcContract, {
+      refuse: async (code: any) => {
+        throw new experimental_PluginRpcRefusal({ code, message: "Cannot change this item", issues: [{ path: ["id"], message: "Unavailable" }] });
+      },
       echo: async (input: any) => ({ echoed: input }),
+      tagged: async () => ({ a: 1 }),
       boom: async () => {
         throw new Error("rpc boom");
       },
@@ -169,6 +199,37 @@ async function writePlugin(
   return rootDir;
 }
 
+let wireFixture: TestAppHarness;
+let wireRoot: string;
+
+beforeAll(async () => {
+  wireFixture = await createTestAppHarness({ devAppPort: 5173 });
+  wireRoot = await writePlugin(join(wireFixture.config.dataDir, "fixtures"), {
+    name: "bb-plugin-wire",
+    serverSource: WIRE_SOURCE,
+  });
+  const entry = await wireFixture.pluginService.installPath(wireRoot);
+  expect(entry.status).toBe("running");
+  await wireFixture.pluginService.stop();
+});
+
+afterAll(async () => {
+  await wireFixture.cleanup();
+});
+
+async function installWireFixture(harness: TestAppHarness): Promise<string> {
+  await writeFile(join(wireRoot, "server.ts"), WIRE_SOURCE);
+  await mkdir(join(harness.config.dataDir, "plugins", "runtime"), {
+    recursive: true,
+  });
+  await cp(
+    join(wireFixture.config.dataDir, "plugins", "runtime", "server"),
+    join(harness.config.dataDir, "plugins", "runtime", "server"),
+    { recursive: true },
+  );
+  return wireRoot;
+}
+
 async function rpc(
   harness: TestAppHarness,
   method: string,
@@ -196,10 +257,9 @@ describe("plugin wire surfaces (http/rpc dispatcher + realtime)", () => {
 
   beforeEach(async () => {
     harness = await createTestAppHarness({ devAppPort: 5173 });
-    rootDir = await writePlugin(join(harness.config.dataDir, "fixtures"), {
-      name: "bb-plugin-wire",
-      serverSource: WIRE_SOURCE,
-    });
+    setExperiments(harness.deps.db, { serverRoutes: true });
+    setRequireSignIn(harness.deps.db, true);
+    rootDir = await installWireFixture(harness);
     const entry = await harness.pluginService.installPath(rootDir);
     expect(entry.status).toBe("running");
   });
@@ -229,7 +289,69 @@ describe("plugin wire surfaces (http/rpc dispatcher + realtime)", () => {
     expect(appOrigin.status).toBe(200);
   });
 
-  it("local auth rejects foreign origins but accepts LAN and configured proxy serving", async () => {
+  it("reports only the authenticated caller and maps a Connect machine to its bb host", async () => {
+    const caller = async (headers: Record<string, string>) => {
+      const response = await harness.app.fetch(
+        new Request(`${BASE}/api/v1/plugins/wire/http/caller`, { headers }),
+        { incoming: { socket: { remoteAddress: "127.0.0.1" } } },
+      );
+      expect(response.status).toBe(200);
+      return response.json();
+    };
+    const gate = {
+      "x-bb-gate-auth": "machine",
+      "x-bb-gate-machine-id": "cloud-machine",
+    };
+    const trusted = {
+      ...gate,
+      "x-bb-tunnel-marker": harness.deps.access.tunnelMarker,
+    };
+    expect(await caller(gate)).toEqual({ kind: "other" });
+    expect(
+      await caller({
+        ...gate,
+        authorization: await localAuthorization(harness.config.dataDir),
+      }),
+    ).toEqual({ kind: "owner", serverHostId: null });
+    await writeFile(
+      join(harness.config.dataDir, "host-id"),
+      "server-local-host\n",
+    );
+    expect(
+      await caller({
+        authorization: await localAuthorization(harness.config.dataDir),
+      }),
+    ).toEqual({ kind: "owner", serverHostId: "server-local-host" });
+    expect(
+      await caller({
+        ...gate,
+        authorization: `Bearer ${createTestDaemonHostKey({ hostId: "direct-host" })}`,
+      }),
+    ).toEqual({ kind: "machine", hostId: "direct-host" });
+    expect(await caller(trusted)).toEqual({ kind: "machine", hostId: null });
+    for (const id of ["first-host", "second-host"]) {
+      upsertHost(harness.deps.db, harness.deps.hub, {
+        id,
+        name: id,
+        connectMachineId: "cloud-machine",
+      });
+      expect(await caller(trusted)).toEqual({
+        kind: "machine",
+        hostId: id === "first-host" ? id : null,
+      });
+    }
+  });
+
+  it("local auth rejects foreign origins but accepts signed-in LAN and configured proxy serving", async () => {
+    const authorization = await localAuthorization(harness.config.dataDir);
+    const anonymousLan = await harness.app.fetch(
+      new Request("http://100.64.158.8:3334/api/v1/plugins/wire/http/hello", {
+        headers: { origin: "http://100.64.158.8:3334" },
+      }),
+      { incoming: { socket: { remoteAddress: "100.64.158.8" } } },
+    );
+    expect(anonymousLan.status).toBe(401);
+
     const foreignOrigin = await harness.app.request(
       `${BASE}/api/v1/plugins/wire/http/hello`,
       { headers: { origin: EVIL_ORIGIN } },
@@ -248,19 +370,19 @@ describe("plugin wire surfaces (http/rpc dispatcher + realtime)", () => {
 
     const sameOriginLan = await harness.app.request(
       "http://100.64.158.8:3334/api/v1/plugins/wire/http/hello",
-      { headers: { origin: "http://100.64.158.8:3334" } },
+      { headers: { authorization, origin: "http://100.64.158.8:3334" } },
     );
     expect(sameOriginLan.status).toBe(200);
 
     const sameOriginReverseProxy = await harness.app.request(
       "https://bb.example.test/api/v1/plugins/wire/http/hello",
-      { headers: { origin: "https://bb.example.test" } },
+      { headers: { authorization, origin: "https://bb.example.test" } },
     );
     expect(sameOriginReverseProxy.status).toBe(200);
 
     const directDev = await harness.app.request(
       "http://100.64.158.8:3334/api/v1/plugins/wire/http/hello",
-      { headers: { origin: "http://100.64.158.8:5173" } },
+      { headers: { authorization, origin: "http://100.64.158.8:5173" } },
     );
     expect(directDev.status).toBe(200);
 
@@ -268,6 +390,7 @@ describe("plugin wire surfaces (http/rpc dispatcher + realtime)", () => {
       `${BASE}/api/v1/plugins/wire/http/hello`,
       {
         headers: {
+          authorization,
           origin: "http://100.64.158.8:5173",
           "x-forwarded-host": "100.64.158.8:5173",
         },
@@ -293,6 +416,31 @@ describe("plugin wire surfaces (http/rpc dispatcher + realtime)", () => {
     );
     expect(json.status).toBe(200);
     expect(await json.json()).toEqual({ echoed: { a: 1 } });
+  });
+
+  it("local auth lets a DELETE through without a content type, as it carries no body", async () => {
+    const bodyless = await harness.app.request(
+      `${BASE}/api/v1/plugins/wire/http/echo`,
+      { method: "DELETE" },
+    );
+    expect(bodyless.status).toBe(200);
+    expect(await bodyless.json()).toEqual({ deleted: true });
+
+    const notJson = await harness.app.request(
+      `${BASE}/api/v1/plugins/wire/http/echo`,
+      {
+        method: "DELETE",
+        headers: { "content-type": "text/plain" },
+        body: "x",
+      },
+    );
+    expect(notJson.status).toBe(415);
+
+    const hostile = await harness.app.request(
+      `${BASE}/api/v1/plugins/wire/http/echo`,
+      { method: "DELETE", headers: { origin: EVIL_ORIGIN } },
+    );
+    expect(hostile.status).toBe(403);
   });
 
   it("guards plugin install while preserving missing-Origin JSON clients", async () => {
@@ -417,6 +565,43 @@ describe("plugin wire surfaces (http/rpc dispatcher + realtime)", () => {
     expect(await response.json()).toEqual({ open: true });
   });
 
+  it("admits gate OAuth clients only on routes that ask for their scope", async () => {
+    const tunnelled = (path: string, scope: string) =>
+      harness.app.request(`${BASE}/api/v1/plugins/wire/http/${path}`, {
+        headers: {
+          "x-bb-tunnel-marker": harness.deps.access.tunnelMarker,
+          "x-bb-gate-auth": "oauth",
+          "x-bb-gate-oauth-scope": scope,
+        },
+      });
+    const granted = await tunnelled("scoped", "openid bb");
+    expect(granted.status).toBe(200);
+    expect(await granted.json()).toEqual({ scoped: true });
+    expect((await tunnelled("scoped", "openid")).status).toBe(403);
+    expect((await tunnelled("hello", "bb")).status).toBe(401);
+
+    const forged = await harness.app.fetch(
+      new Request(`http://100.64.158.8:3334/api/v1/plugins/wire/http/scoped`, {
+        headers: {
+          "x-bb-gate-auth": "oauth",
+          "x-bb-gate-oauth-scope": "bb",
+        },
+      }),
+      { incoming: { socket: { remoteAddress: "100.64.158.8" } } },
+    );
+    expect(forged.status).toBe(401);
+
+    const signedIn = await harness.app.request(
+      "http://100.64.158.8:3334/api/v1/plugins/wire/http/scoped",
+      {
+        headers: {
+          authorization: await localAuthorization(harness.config.dataDir),
+        },
+      },
+    );
+    expect(signedIn.status).toBe(200);
+  });
+
   it("maps unknown route → 404, unknown plugin → 404, disabled plugin → 503", async () => {
     const unknownRoute = await harness.app.request(
       `${BASE}/api/v1/plugins/wire/http/nope`,
@@ -454,6 +639,14 @@ describe("plugin wire surfaces (http/rpc dispatcher + realtime)", () => {
     const entry = harness.pluginService.list().find((p) => p.id === "wire");
     expect(entry?.handlerStats.errorCount).toBe(1);
     expect(entry?.statusDetail).toContain("http GET /boom failed");
+
+    const other = await harness.app.request(
+      `${BASE}/api/v1/plugins/wire/http/hello`,
+    );
+    expect(other.status).toBe(200);
+    expect(
+      harness.pluginService.list().find((p) => p.id === "wire")?.statusDetail,
+    ).toBe(entry?.statusDetail);
   });
 
   it("adopts a structurally valid Response from another realm (#1661)", async () => {
@@ -572,7 +765,10 @@ describe("plugin wire surfaces (http/rpc dispatcher + realtime)", () => {
   it("rpc: happy path, handler error → 500 envelope, unknown method → 404", async () => {
     const ok = await rpc(harness, "echo", { x: 1 });
     expect(ok.status).toBe(200);
-    expect(await ok.json()).toEqual({ ok: true, result: { echoed: { x: 1 } } });
+    expect(await ok.json()).toEqual({
+      ok: true,
+      result: { echoed: { x: 1 } },
+    });
 
     const boom = await rpc(harness, "boom", {});
     expect(boom.status).toBe(500);
@@ -581,6 +777,12 @@ describe("plugin wire surfaces (http/rpc dispatcher + realtime)", () => {
       error: { code: "handler_error", message: "rpc boom" },
     });
 
+    expect(
+      harness.pluginService.list().find((p) => p.id === "wire"),
+    ).toMatchObject({
+      handlerStats: { errorCount: 1 },
+      statusDetail: "rpc boom failed: rpc boom",
+    });
     const missing = await rpc(harness, "missing", {});
     expect(missing.status).toBe(404);
     expect(await missing.json()).toMatchObject({
@@ -591,6 +793,47 @@ describe("plugin wire surfaces (http/rpc dispatcher + realtime)", () => {
       },
     });
   });
+
+  it("rpc: a built plugin still declaring the retired invalidates returns only ok and result and still broadcasts its tags", async () => {
+    const changed = vi.spyOn(harness.hub, "notifyPluginChanged");
+    const response = await rpc(harness, "tagged", { id: "x" });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, result: { a: 1 } });
+    expect(changed).toHaveBeenCalledWith("wire", ["item:x"]);
+  });
+
+  it.each([
+    ["forbidden", 403],
+    ["not_found", 404],
+    ["conflict", 409],
+    ["invalid", 422],
+  ])(
+    "rpc refusal %s returns %s without crash accounting or invalidation",
+    async (code, status) => {
+      const changed = vi.spyOn(harness.hub, "notifyPluginChanged");
+      const before = harness.pluginService.list().find((p) => p.id === "wire");
+      const response = await rpc(harness, "refuse", code);
+      expect(response.status).toBe(status);
+      expect(await response.json()).toEqual({
+        ok: false,
+        error: {
+          code,
+          message: "Cannot change this item",
+          issues: [{ path: ["id"], message: "Unavailable" }],
+        },
+      });
+      const after = harness.pluginService.list().find((p) => p.id === "wire");
+      expect(after?.handlerStats.count).toBe(
+        (before?.handlerStats.count ?? 0) + 1,
+      );
+      expect(after?.handlerStats.errorCount).toBe(
+        before?.handlerStats.errorCount,
+      );
+      expect(after?.statusDetail).toBe(before?.statusDetail);
+      expect(changed).not.toHaveBeenCalled();
+      changed.mockRestore();
+    },
+  );
 
   it("rpc rejects invalid input before invocation and rejects invalid output", async () => {
     delete (globalThis as Record<string, unknown>).__validatedRpcCalls;
@@ -659,6 +902,65 @@ describe("plugin wire surfaces (http/rpc dispatcher + realtime)", () => {
     });
   });
 
+  it.each([
+    {
+      name: "unknown plugin",
+      request: () => ({ pluginId: "ghost", headers: {} }),
+      status: 404,
+      code: "plugin_not_found",
+      message: 'unknown plugin "ghost"',
+    },
+    {
+      name: "plugin not running",
+      before: (harness: TestAppHarness) =>
+        harness.pluginService.setEnabled("wire", false),
+      request: () => ({ pluginId: "wire", headers: {} }),
+      status: 503,
+      code: "plugin_not_running",
+      message: 'plugin "wire" is not running (status: disabled)',
+    },
+    {
+      name: "bad caller token",
+      request: () => ({
+        pluginId: "wire",
+        headers: { "x-bb-plugin-caller": "not-a-caller-token" },
+      }),
+      status: 403,
+      code: "invalid_caller",
+      message:
+        "the x-bb-plugin-caller token isn't a running plugin's caller token",
+    },
+    {
+      name: "non-JSON body",
+      request: () => ({
+        pluginId: "wire",
+        headers: { "content-type": "text/plain" },
+      }),
+      status: 415,
+      code: "unsupported_media_type",
+      message: "content-type must be application/json",
+    },
+  ])(
+    "rpc: $name fails with a structured { code, message } error",
+    async ({ before, request, status, code, message }) => {
+      await before?.(harness);
+      const { pluginId, headers } = request();
+      const response = await harness.app.request(
+        `${BASE}/api/v1/plugins/${pluginId}/rpc/echo`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", ...headers },
+          body: "{}",
+        },
+      );
+      expect(response.status).toBe(status);
+      expect(await response.json()).toEqual({
+        ok: false,
+        error: { code, message },
+      });
+    },
+  );
+
   it("bb.realtime.publish broadcasts a plugin-signal WS frame to connected clients", async () => {
     const systemSocket = createMockHubSocket();
     const threadSocket = createMockHubSocket();
@@ -673,7 +975,10 @@ describe("plugin wire surfaces (http/rpc dispatcher + realtime)", () => {
       payload: { count: 42 },
     });
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ ok: true, result: "published" });
+    expect(await response.json()).toEqual({
+      ok: true,
+      result: "published",
+    });
 
     for (const socket of [systemSocket, threadSocket]) {
       expect(socket.messages).toHaveLength(1);
@@ -828,10 +1133,9 @@ describe("plugin WebSocket routes", () => {
 
   beforeEach(async () => {
     server = await startTestServer({ devAppPort: 5173 });
-    rootDir = await writePlugin(join(server.config.dataDir, "fixtures"), {
-      name: "bb-plugin-wire",
-      serverSource: WIRE_SOURCE,
-    });
+    setExperiments(server.db, { serverRoutes: true });
+    setRequireSignIn(server.db, true);
+    rootDir = await installWireFixture(server);
     const entry = await server.pluginService.installPath(rootDir);
     expect(entry.status).toBe("running");
   });
@@ -857,7 +1161,10 @@ describe("plugin WebSocket routes", () => {
       `${server.baseUrl}/api/v1/plugins/wire/http/socket`,
       {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          authorization: server.localAuthorization,
+          "content-type": "application/json",
+        },
         body: JSON.stringify({ value: 42 }),
       },
     );
@@ -865,7 +1172,12 @@ describe("plugin WebSocket routes", () => {
 
     const connection = await openPluginWebSocketWithFirstMessage(
       pluginWebSocketUrl(server.baseUrl, "/socket"),
-      { headers: { "x-test-marker": "connected" } },
+      {
+        headers: {
+          authorization: server.localAuthorization,
+          "x-test-marker": "connected",
+        },
+      },
     );
     const { socket } = connection;
     sockets.add(socket);
@@ -891,9 +1203,17 @@ describe("plugin WebSocket routes", () => {
     await expect(
       rejectedPluginWebSocketStatus(
         pluginWebSocketUrl(server.baseUrl, "/socket"),
-        { origin: EVIL_ORIGIN },
+        {
+          origin: EVIL_ORIGIN,
+          headers: { authorization: server.localAuthorization },
+        },
       ),
     ).resolves.toBe(403);
+    await expect(
+      rejectedPluginWebSocketStatus(
+        pluginWebSocketUrl(server.baseUrl, "/socket"),
+      ),
+    ).resolves.toBe(401);
 
     const guardedUrl = pluginWebSocketUrl(server.baseUrl, "/guarded-socket");
     await expect(rejectedPluginWebSocketStatus(guardedUrl)).resolves.toBe(401);
@@ -952,6 +1272,7 @@ describe("plugin WebSocket routes", () => {
   it("closes sockets from the replaced generation with code 1012", async () => {
     const connection = await openPluginWebSocketWithFirstMessage(
       pluginWebSocketUrl(server.baseUrl, "/socket"),
+      { headers: { authorization: server.localAuthorization } },
     );
     const { socket } = connection;
     sockets.add(socket);

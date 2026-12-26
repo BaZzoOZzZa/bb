@@ -3,7 +3,9 @@ import {
   hostDaemonServerWsMessageSchema,
   type HostDaemonOnlineRpcRequestMessage,
   type HostDaemonOnlineRpcResponseMessage,
+  type HostDaemonOnlineRpcResult,
   type HostDaemonRpcResultForCommand,
+  type HostDaemonServerWsMessage,
 } from "@bb/host-daemon-contract";
 import type { AvailableModel } from "@bb/domain";
 import type { TestAppHarness } from "./test-app.js";
@@ -11,6 +13,15 @@ import {
   registerTestHostRpcCapture,
   type TestHostRpcSocket,
 } from "./commands.js";
+
+export const EMPTY_WORKSPACE_AGENT_CONTEXT: HostDaemonOnlineRpcResult<"host.read_workspace_agent_context"> =
+  {
+    agentInstructions: null,
+    projectSkills: [],
+    projectSkillsTruncated: false,
+    sharedSkills: [],
+    folders: [],
+  };
 
 interface ProviderModelResponse {
   models: AvailableModel[];
@@ -52,6 +63,12 @@ export interface RegisterHostRpcResponderArgs {
   handle: (
     request: HostDaemonOnlineRpcRequestMessage,
   ) => HostRpcHandlerResult | Promise<HostRpcHandlerResult>;
+  onMachineEnvironment?: (
+    message: Extract<
+      HostDaemonServerWsMessage,
+      { type: "machine-environment.replace" }
+    >,
+  ) => void;
   hostId: string;
   sessionId: string;
   restoreCommandCaptureAfterResponse?: boolean;
@@ -75,7 +92,12 @@ function buildTestFailureResponse(
     requestId: request.requestId,
     commandType: request.command.type,
     ok: false,
-    errorCode: "test_rpc_error",
+    errorCode:
+      error instanceof Error &&
+      "code" in error &&
+      typeof error.code === "string"
+        ? error.code
+        : "test_rpc_error",
     errorMessage: toErrorMessage(error),
   };
 }
@@ -137,6 +159,18 @@ export function registerHostRpcResponder(
     close() {},
     send(data) {
       const message = hostDaemonServerWsMessageSchema.parse(JSON.parse(data));
+      if (
+        message.type === "provider-session-policy.replace" ||
+        message.type === "server-routes.replace"
+      )
+        return;
+      if (
+        message.type === "machine-environment.replace" &&
+        args.onMachineEnvironment
+      ) {
+        args.onMachineEnvironment(message);
+        return;
+      }
       if (message.type !== "host-rpc.request") {
         throw new Error(`Unexpected daemon websocket message ${message.type}`);
       }

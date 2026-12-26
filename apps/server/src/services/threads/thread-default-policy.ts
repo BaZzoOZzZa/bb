@@ -3,8 +3,9 @@ import type {
   PermissionMode,
   ProjectExecutionDefaults,
   RecordedPermissionMode,
+  RecordedThreadExecutionOptions,
   ReasoningLevel,
-  Thread,
+  ServiceTier,
 } from "@bb/domain";
 import { getEnvironment } from "@bb/db";
 import { DEFAULT_ENVIRONMENT_PROVIDER_ID } from "../environments/environment-provider-ids.js";
@@ -19,8 +20,12 @@ import type { ProviderRegistryService } from "../providers/provider-registry.js"
 import { ApiError } from "../../errors.js";
 import { callHostRetryableOnlineRpc } from "../hosts/online-rpc.js";
 import { requireConnectedPrimaryHostId } from "../hosts/primary-host.js";
-import { resolveProjectWorkspaceTarget } from "../projects/project-workspace.js";
-import { resolveDefaultWorktreeBaseBranch } from "../projects/worktree-base-branch.js";
+import { ensureHostSessionReadyForWork } from "../hosts/host-lifecycle.js";
+import type { GitCheckoutInspector } from "../environments/provider-availability.js";
+import {
+  findProjectDefaultSourceHostId,
+  resolveProjectWorkspaceTarget,
+} from "../projects/project-workspace.js";
 import {
   checkoutProviderInputs,
   worktreeProviderInputs,
@@ -67,36 +72,33 @@ interface ResolveCreateThreadExecutionDefaultsArgs {
 }
 
 interface CreateThreadExecutionDefaultsResolved {
-  executionDefaults: ProjectExecutionDefaults | null;
   providerId: string;
   providerFallbackCandidates: readonly string[];
 }
 
-interface IsManagedChildThreadArgs {
-  parentThread?: ParentThread | null;
-  thread: Pick<Thread, "parentThreadId" | "projectId">;
+export interface ThreadParentExecution {
+  execution: RecordedThreadExecutionOptions;
+  providerId: string;
 }
 
-interface ResolveThreadDefaultPermissionModeArgs {
-  thread: Pick<Thread, "providerId">;
+export interface ThreadExecutionDefaults {
+  model: string | null;
+  permissionMode: PermissionMode;
+  reasoningLevel: ReasoningLevel;
+  serviceTier: ServiceTier;
 }
 
-interface ResolveThreadExecutionPermissionModeArgs {
-  lastExecutionPermissionMode?: RecordedPermissionMode;
-  parentThread?: ParentThread | null;
-  parentThreadExecutionPermissionMode?: RecordedPermissionMode;
-  projectExecutionPermissionMode?: PermissionMode;
-  requestedPermissionMode?: PermissionMode;
-  thread: Pick<
-    Thread,
-    "originKind" | "parentThreadId" | "projectId" | "providerId"
-  >;
+interface ResolveThreadExecutionDefaultsArgs {
+  parent: ThreadParentExecution | null;
+  projectDefaults: ProjectExecutionDefaults | null;
+  providerId: string;
 }
 
 interface ResolveCreateThreadEnvironmentArgs {
   parentThread: ParentThread | null;
   projectId: string;
   requestedEnvironment: CreateThreadEnvironment;
+  inspectGitCheckout: GitCheckoutInspector;
 }
 
 interface ResolveSupportedPermissionModeArgs {
@@ -152,14 +154,6 @@ function requireHostEnvironmentId(
   throw new Error("Host environment is missing hostId");
 }
 
-function isManagedChildThread(args: IsManagedChildThreadArgs): boolean {
-  if (args.thread.parentThreadId === null) {
-    return false;
-  }
-
-  return isLiveParentThread({ parentThread: args.parentThread ?? null });
-}
-
 function resolveSupportedPermissionMode(
   registry: ProviderRegistryService,
   args: ResolveSupportedPermissionModeArgs,
@@ -188,7 +182,8 @@ export function resolveCreateThreadExecutionDefaults(
   const disabled = registry.disabledProviderIds();
   const storedProviderId =
     args.storedDefaults !== null &&
-    !disabled.has(args.storedDefaults.providerId)
+    !disabled.has(args.storedDefaults.providerId) &&
+    registry.get(args.storedDefaults.providerId) !== null
       ? args.storedDefaults.providerId
       : undefined;
   const isProductDefault =
@@ -208,7 +203,18 @@ export function resolveCreateThreadExecutionDefaults(
     );
   }
   const registration = registry.get(providerId);
-  if (registration !== null && !registration.info.available) {
+  if (registration === null) {
+    const registeredProviderIds = registry
+      .list()
+      .map((provider) => provider.info.id)
+      .join(", ");
+    throw new ApiError(
+      400,
+      "invalid_request",
+      `Unknown provider "${providerId}". Registered provider ids: ${registeredProviderIds || "(none)"}.`,
+    );
+  }
+  if (!registration.info.available) {
     throw new ApiError(
       409,
       "provider_unavailable",
@@ -216,10 +222,7 @@ export function resolveCreateThreadExecutionDefaults(
     );
   }
 
-  const storedDefaults =
-    args.storedDefaults?.providerId === providerId ? args.storedDefaults : null;
   return {
-    executionDefaults: storedDefaults,
     providerId,
     providerFallbackCandidates: defaultCandidates.filter(
       (id) => id !== providerId,
@@ -227,22 +230,37 @@ export function resolveCreateThreadExecutionDefaults(
   };
 }
 
-export function buildProviderThreadExecutionDefaults(
+export function resolveThreadExecutionDefaults(
   registry: ProviderRegistryService,
-  args: {
-    model: string;
-    providerId: string;
-  },
-): ProjectExecutionDefaults {
+  args: ResolveThreadExecutionDefaultsArgs,
+): ThreadExecutionDefaults {
+  const project =
+    args.projectDefaults?.providerId === args.providerId
+      ? args.projectDefaults
+      : null;
+  const parent =
+    args.parent?.providerId === args.providerId ? args.parent.execution : null;
   return {
-    providerId: args.providerId,
-    model: args.model,
-    reasoningLevel: DEFAULT_REASONING_LEVEL,
-    permissionMode: resolveSupportedPermissionMode(registry, {
-      providerId: args.providerId,
-      preferredPermissionMode: DEFAULT_PERMISSION_MODE,
-    }),
-    serviceTier: DEFAULT_SERVICE_TIER,
+    model: parent?.model ?? project?.model ?? null,
+    permissionMode:
+      args.parent !== null
+        ? resolveSupportedPermissionMode(registry, {
+            providerId: args.providerId,
+            preferredPermissionMode: normalizeRecordedPermissionMode(
+              args.parent.execution.permissionMode,
+            ),
+          })
+        : (project?.permissionMode ??
+          resolveSupportedPermissionMode(registry, {
+            providerId: args.providerId,
+            preferredPermissionMode: DEFAULT_PERMISSION_MODE,
+          })),
+    reasoningLevel:
+      parent?.reasoningLevel ??
+      project?.reasoningLevel ??
+      DEFAULT_REASONING_LEVEL,
+    serviceTier:
+      parent?.serviceTier ?? project?.serviceTier ?? DEFAULT_SERVICE_TIER,
   };
 }
 
@@ -257,9 +275,41 @@ function requireDefaultEnvironmentProvider(id: string): string {
   return id;
 }
 
+async function resolveProjectDefaultHostId(
+  deps: WorkSessionDeps,
+  projectId: string,
+): Promise<string> {
+  const sourceHostId = findProjectDefaultSourceHostId(deps, projectId);
+  if (sourceHostId !== null) {
+    await ensureHostSessionReadyForWork(deps, { hostId: sourceHostId });
+    return sourceHostId;
+  }
+  return requireConnectedPrimaryHostId(deps);
+}
+
+async function projectSourceHasWorktreeBase(
+  deps: WorkSessionDeps,
+  inspectGitCheckout: GitCheckoutInspector,
+  hostId: string,
+  path: string,
+): Promise<boolean> {
+  const { checkout } = await inspectGitCheckout({ hostId, path });
+  if (checkout.kind === "branch") return true;
+  const inspection = await callHostRetryableOnlineRpc(deps, {
+    hostId,
+    timeoutMs: COMMAND_TIMEOUT_MS,
+    command: {
+      type: "host.inspect_git_source",
+      path,
+      remoteRefresh: "background",
+    },
+  });
+  return inspection.defaultWorktreeBaseBranch !== null;
+}
+
 export async function resolveProjectDefaultThreadEnvironment(
   deps: WorkSessionDeps,
-  args: { projectId: string },
+  args: { projectId: string; inspectGitCheckout: GitCheckoutInspector },
 ): Promise<ResolvedCreateThreadEnvironment> {
   if (args.projectId === PERSONAL_PROJECT_ID) {
     return {
@@ -275,22 +325,19 @@ export async function resolveProjectDefaultThreadEnvironment(
     };
   }
 
-  const hostId = requireConnectedPrimaryHostId(deps);
+  const hostId = await resolveProjectDefaultHostId(deps, args.projectId);
   const source = resolveProjectWorkspaceTarget(deps, {
     hostId,
     projectId: args.projectId,
   });
-  const checkout = await callHostRetryableOnlineRpc(deps, {
-    hostId,
-    timeoutMs: COMMAND_TIMEOUT_MS,
-    command: {
-      type: "host.inspect_git_source",
-      path: source.path,
-      remoteRefresh: "background",
-    },
-  });
-  const baseBranch = resolveDefaultWorktreeBaseBranch(checkout);
-  if (baseBranch === null) {
+  if (
+    !(await projectSourceHasWorktreeBase(
+      deps,
+      args.inspectGitCheckout,
+      hostId,
+      source.path,
+    ))
+  ) {
     return {
       type: "provider",
       environmentProviderId: requireDefaultEnvironmentProvider(
@@ -307,7 +354,7 @@ export async function resolveProjectDefaultThreadEnvironment(
       DEFAULT_ENVIRONMENT_PROVIDER_ID.gitWorktree,
     ),
     machine: { type: "existing", hostId },
-    inputs: worktreeProviderInputs({ kind: "named", name: baseBranch }),
+    inputs: worktreeProviderInputs({ kind: "default" }),
   };
 }
 
@@ -319,24 +366,59 @@ export async function resolveCreateThreadEnvironment(
   const hasLiveParent = isLiveParentThread({ parentThread });
   if (
     hasLiveParent &&
+    parentThread?.projectId === args.projectId &&
+    parentThread.environmentId &&
+    args.projectId !== PERSONAL_PROJECT_ID &&
+    (args.requestedEnvironment.type === "project-default" ||
+      isImplicitHostDefaultEnvironment(args.requestedEnvironment))
+  ) {
+    const parentEnvironment = getEnvironment(
+      deps.db,
+      parentThread.environmentId,
+    );
+    if (
+      parentEnvironment?.status === "ready" &&
+      parentEnvironment.projectId === args.projectId &&
+      parentEnvironment.path !== null &&
+      !parentEnvironment.isGitRepo &&
+      !parentEnvironment.providerOwnsPath &&
+      (args.requestedEnvironment.type === "project-default" ||
+        args.requestedEnvironment.hostId === undefined ||
+        args.requestedEnvironment.hostId === parentEnvironment.hostId)
+    )
+      return { type: "reuse", environmentId: parentEnvironment.id };
+  }
+  if (
+    hasLiveParent &&
     parentThread?.projectId === PERSONAL_PROJECT_ID &&
+    parentThread.environmentId !== null &&
     args.projectId === PERSONAL_PROJECT_ID &&
     isPersonalWorkspaceEnvironment(args.requestedEnvironment)
   ) {
-    if (!parentThread.environmentId) {
-      throw new Error("Personal parent thread is missing an environment");
+    const requestedEnvironment = args.requestedEnvironment;
+    const requestedMachine: ProviderEnvironmentArgs["machine"] =
+      requestedEnvironment.type === "provider"
+        ? requestedEnvironment.machine
+        : requestedEnvironment.type === "host" &&
+            requestedEnvironment.hostId !== undefined
+          ? { type: "existing", hostId: requestedEnvironment.hostId }
+          : undefined;
+    if (
+      requestedMachine === undefined ||
+      (requestedMachine.type === "existing" &&
+        getEnvironment(deps.db, parentThread.environmentId)?.hostId ===
+          requestedMachine.hostId)
+    ) {
+      return { type: "reuse", environmentId: parentThread.environmentId };
     }
-    return { type: "reuse", environmentId: parentThread.environmentId };
   }
   if (
     hasLiveParent &&
     parentThread?.projectId === args.projectId &&
+    parentThread.environmentId !== null &&
     args.projectId !== PERSONAL_PROJECT_ID &&
     args.requestedEnvironment.type === "project-default"
   ) {
-    if (!parentThread.environmentId) {
-      throw new Error("Parent thread is missing an environment");
-    }
     const parentEnvironment = getEnvironment(
       deps.db,
       parentThread.environmentId,
@@ -357,6 +439,7 @@ export async function resolveCreateThreadEnvironment(
     args.requestedEnvironment.type === "project-default"
       ? await resolveProjectDefaultThreadEnvironment(deps, {
           projectId: args.projectId,
+          inspectGitCheckout: args.inspectGitCheckout,
         })
       : args.requestedEnvironment;
 
@@ -410,46 +493,7 @@ export async function resolveCreateThreadEnvironment(
   return environment;
 }
 
-export function resolveThreadDefaultPermissionMode(
-  registry: ProviderRegistryService,
-  args: ResolveThreadDefaultPermissionModeArgs,
-): PermissionMode {
-  return resolveSupportedPermissionMode(registry, {
-    providerId: args.thread.providerId,
-    preferredPermissionMode: DEFAULT_PERMISSION_MODE,
-  });
-}
-
-export function resolveThreadExecutionPermissionMode(
-  registry: ProviderRegistryService,
-  args: ResolveThreadExecutionPermissionModeArgs,
-): PermissionMode {
-  if (args.requestedPermissionMode) {
-    return args.requestedPermissionMode;
-  }
-  if (args.lastExecutionPermissionMode) {
-    return normalizeRecordedPermissionMode(args.lastExecutionPermissionMode);
-  }
-
-  if (
-    isManagedChildThread(args) &&
-    args.parentThreadExecutionPermissionMode !== undefined
-  ) {
-    return resolveSupportedPermissionMode(registry, {
-      providerId: args.thread.providerId,
-      preferredPermissionMode: normalizeRecordedPermissionMode(
-        args.parentThreadExecutionPermissionMode,
-      ),
-    });
-  }
-
-  const defaultPermissionMode = resolveThreadDefaultPermissionMode(registry, {
-    thread: args.thread,
-  });
-  return args.projectExecutionPermissionMode ?? defaultPermissionMode;
-}
-
-function normalizeRecordedPermissionMode(
+export function normalizeRecordedPermissionMode(
   permissionMode: RecordedPermissionMode,
 ): PermissionMode {
   switch (permissionMode) {

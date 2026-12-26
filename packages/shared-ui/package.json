@@ -4,6 +4,22 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./expandable-text": {
+      "source": "./src/components/ui/expandable-text.tsx",
+      "types": "./src/components/ui/expandable-text.tsx",
+      "default": "./src/components/ui/expandable-text.tsx"
+    },
+    "./activity-motion": {
+      "source": "./src/components/ui/activity-motion.tsx",
+      "types": "./src/components/ui/activity-motion.tsx",
+      "default": "./src/components/ui/activity-motion.tsx"
+    },
+    "./activity-motion.css": "./src/styles/activity-motion.css",
+    "./activity-row": {
+      "source": "./src/components/ui/activity-row.tsx",
+      "types": "./src/components/ui/activity-row.tsx",
+      "default": "./src/components/ui/activity-row.tsx"
+    },
     "./activity-row-styles": {
       "source": "./src/components/ui/activity-row-styles.ts",
       "types": "./src/components/ui/activity-row-styles.ts",
@@ -13,6 +29,11 @@
       "source": "./src/components/ui/avatar.tsx",
       "types": "./src/components/ui/avatar.tsx",
       "default": "./src/components/ui/avatar.tsx"
+    },
+    "./bb-mark": {
+      "source": "./src/components/ui/bb-mark.tsx",
+      "types": "./src/components/ui/bb-mark.tsx",
+      "default": "./src/components/ui/bb-mark.tsx"
     },
     "./badge": {
       "source": "./src/components/ui/badge.tsx",
@@ -89,6 +110,16 @@
       "types": "./src/components/ui/hover-card.tsx",
       "default": "./src/components/ui/hover-card.tsx"
     },
+    "./info-list-more-row": {
+      "source": "./src/components/ui/info-list-more-row.tsx",
+      "types": "./src/components/ui/info-list-more-row.tsx",
+      "default": "./src/components/ui/info-list-more-row.tsx"
+    },
+    "./option-picker": {
+      "source": "./src/components/ui/option-picker.tsx",
+      "types": "./src/components/ui/option-picker.tsx",
+      "default": "./src/components/ui/option-picker.tsx"
+    },
     "./plugin-icon": {
       "source": "./src/components/ui/plugin-icon.tsx",
       "types": "./src/components/ui/plugin-icon.tsx",
@@ -103,6 +134,11 @@
       "source": "./src/components/ui/icon.tsx",
       "types": "./src/components/ui/icon.tsx",
       "default": "./src/components/ui/icon.tsx"
+    },
+    "./machine-icon": {
+      "source": "./src/components/ui/machine-icon.tsx",
+      "types": "./src/components/ui/machine-icon.tsx",
+      "default": "./src/components/ui/machine-icon.tsx"
     },
     "./icon-extended": {
       "source": "./src/components/ui/icon-extended.tsx",
@@ -129,6 +165,11 @@
       "types": "./src/components/ui/menu-item-hover.tsx",
       "default": "./src/components/ui/menu-item-hover.tsx"
     },
+    "./message-time": {
+      "source": "./src/components/ui/message-time.tsx",
+      "types": "./src/components/ui/message-time.tsx",
+      "default": "./src/components/ui/message-time.tsx"
+    },
     "./motion": {
       "source": "./src/components/ui/motion.ts",
       "types": "./src/components/ui/motion.ts",
@@ -154,25 +195,20 @@
       "types": "./src/components/ui/popover.tsx",
       "default": "./src/components/ui/popover.tsx"
     },
-    "./resource-route-label": {
-      "source": "./src/components/ui/resource-route-label.ts",
-      "types": "./src/components/ui/resource-route-label.ts",
-      "default": "./src/components/ui/resource-route-label.ts"
-    },
     "./resource-list": {
       "source": "./src/components/ui/resource-list.tsx",
       "types": "./src/components/ui/resource-list.tsx",
       "default": "./src/components/ui/resource-list.tsx"
     },
-    "./resource-edit-prompt": {
-      "source": "./src/components/ui/resource-edit-prompt.ts",
-      "types": "./src/components/ui/resource-edit-prompt.ts",
-      "default": "./src/components/ui/resource-edit-prompt.ts"
-    },
     "./resource-pagination": {
       "source": "./src/components/ui/resource-pagination.tsx",
       "types": "./src/components/ui/resource-pagination.tsx",
       "default": "./src/components/ui/resource-pagination.tsx"
+    },
+    "./prompt-banner-actions": {
+      "source": "./src/components/ui/prompt-banner-actions.tsx",
+      "types": "./src/components/ui/prompt-banner-actions.tsx",
+      "default": "./src/components/ui/prompt-banner-actions.tsx"
     },
     "./prompt-stack-disclosure": {
       "source": "./src/components/ui/prompt-stack-disclosure.tsx",
@@ -188,6 +224,16 @@
       "source": "./src/components/ui/responsive-overlay.tsx",
       "types": "./src/components/ui/responsive-overlay.tsx",
       "default": "./src/components/ui/responsive-overlay.tsx"
+    },
+    "./right-panel-file-visuals": {
+      "source": "./src/components/ui/right-panel-file-visuals.ts",
+      "types": "./src/components/ui/right-panel-file-visuals.ts",
+      "default": "./src/components/ui/right-panel-file-visuals.ts"
+    },
+    "./schedule-time-fields": {
+      "source": "./src/components/ui/schedule-time-fields.tsx",
+      "types": "./src/components/ui/schedule-time-fields.tsx",
+      "default": "./src/components/ui/schedule-time-fields.tsx"
     },
     "./select": {
       "source": "./src/components/ui/select.tsx",
@@ -214,6 +260,16 @@
       "types": "./src/components/ui/textarea.tsx",
       "default": "./src/components/ui/textarea.tsx"
     },
+    "./thread-storage-tree": {
+      "source": "./src/components/ui/thread-storage-tree.ts",
+      "types": "./src/components/ui/thread-storage-tree.ts",
+      "default": "./src/components/ui/thread-storage-tree.ts"
+    },
+    "./thread-unarchive-button": {
+      "source": "./src/components/ui/thread-unarchive-button.tsx",
+      "types": "./src/components/ui/thread-unarchive-button.tsx",
+      "default": "./src/components/ui/thread-unarchive-button.tsx"
+    },
     "./toggle-group": {
       "source": "./src/components/ui/toggle-group.tsx",
       "types": "./src/components/ui/toggle-group.tsx",
@@ -224,35 +280,80 @@
       "types": "./src/components/ui/tooltip.tsx",
       "default": "./src/components/ui/tooltip.tsx"
     },
+    "./truncate-path-middle": {
+      "source": "./src/components/ui/truncate-path-middle.tsx",
+      "types": "./src/components/ui/truncate-path-middle.tsx",
+      "default": "./src/components/ui/truncate-path-middle.tsx"
+    },
+    "./use-thread-storage-browser": {
+      "source": "./src/components/ui/use-thread-storage-browser.ts",
+      "types": "./src/components/ui/use-thread-storage-browser.ts",
+      "default": "./src/components/ui/use-thread-storage-browser.ts"
+    },
     "./workflow-progress": {
       "source": "./src/components/ui/workflow-progress.tsx",
       "types": "./src/components/ui/workflow-progress.tsx",
       "default": "./src/components/ui/workflow-progress.tsx"
+    },
+    "./hooks/use-browser-dimming-modal": {
+      "source": "./src/hooks/useBrowserDimmingModal.ts",
+      "types": "./src/hooks/useBrowserDimmingModal.ts",
+      "default": "./src/hooks/useBrowserDimmingModal.ts"
     },
     "./hooks/use-compact-viewport": {
       "source": "./src/components/ui/hooks/use-compact-viewport.tsx",
       "types": "./src/components/ui/hooks/use-compact-viewport.tsx",
       "default": "./src/components/ui/hooks/use-compact-viewport.tsx"
     },
+    "./hooks/use-countdown": {
+      "source": "./src/components/ui/hooks/use-countdown.ts",
+      "types": "./src/components/ui/hooks/use-countdown.ts",
+      "default": "./src/components/ui/hooks/use-countdown.ts"
+    },
     "./hooks/use-media-query": {
       "source": "./src/components/ui/hooks/use-media-query.ts",
       "types": "./src/components/ui/hooks/use-media-query.ts",
       "default": "./src/components/ui/hooks/use-media-query.ts"
+    },
+    "./hooks/use-measured-value": {
+      "source": "./src/components/ui/hooks/use-measured-value.ts",
+      "types": "./src/components/ui/hooks/use-measured-value.ts",
+      "default": "./src/components/ui/hooks/use-measured-value.ts"
     },
     "./hooks/use-pointer-coarse": {
       "source": "./src/components/ui/hooks/use-pointer-coarse.ts",
       "types": "./src/components/ui/hooks/use-pointer-coarse.ts",
       "default": "./src/components/ui/hooks/use-pointer-coarse.ts"
     },
+    "./lib/date-format": {
+      "source": "./src/lib/date-format.ts",
+      "types": "./src/lib/date-format.ts",
+      "default": "./src/lib/date-format.ts"
+    },
+    "./lib/schedule-time": {
+      "source": "./src/lib/schedule-time.ts",
+      "types": "./src/lib/schedule-time.ts",
+      "default": "./src/lib/schedule-time.ts"
+    },
     "./lib/utils": {
       "source": "./src/lib/utils.ts",
       "types": "./src/lib/utils.ts",
       "default": "./src/lib/utils.ts"
     },
+    "./lib/ime-keyboard": {
+      "source": "./src/lib/ime-keyboard.ts",
+      "types": "./src/lib/ime-keyboard.ts",
+      "default": "./src/lib/ime-keyboard.ts"
+    },
     "./lib/portal-scope": {
       "source": "./src/lib/portal-scope.ts",
       "types": "./src/lib/portal-scope.ts",
       "default": "./src/lib/portal-scope.ts"
+    },
+    "./lib/shared-resize-observer": {
+      "source": "./src/lib/shared-resize-observer.ts",
+      "types": "./src/lib/shared-resize-observer.ts",
+      "default": "./src/lib/shared-resize-observer.ts"
     },
     "./question-form": {
       "source": "./src/components/ui/question-form.tsx",
@@ -273,11 +374,289 @@
       "source": "./src/components/ui/voice-input-textarea.tsx",
       "types": "./src/components/ui/voice-input-textarea.tsx",
       "default": "./src/components/ui/voice-input-textarea.tsx"
+    },
+    "./action-menu-items": {
+      "source": "./src/components/ui/action-menu-items.tsx",
+      "types": "./src/components/ui/action-menu-items.tsx",
+      "default": "./src/components/ui/action-menu-items.tsx"
+    },
+    "./compact-long-press-menu": {
+      "source": "./src/components/ui/compact-long-press-menu.tsx",
+      "types": "./src/components/ui/compact-long-press-menu.tsx",
+      "default": "./src/components/ui/compact-long-press-menu.tsx"
+    },
+    "./confirm-delete-dialog": {
+      "source": "./src/components/ui/confirm-delete-dialog.tsx",
+      "types": "./src/components/ui/confirm-delete-dialog.tsx",
+      "default": "./src/components/ui/confirm-delete-dialog.tsx"
+    },
+    "./context-selection": {
+      "source": "./src/components/ui/context-selection.ts",
+      "types": "./src/components/ui/context-selection.ts",
+      "default": "./src/components/ui/context-selection.ts"
+    },
+    "./inline-rename": {
+      "source": "./src/components/ui/inline-rename.tsx",
+      "types": "./src/components/ui/inline-rename.tsx",
+      "default": "./src/components/ui/inline-rename.tsx"
+    },
+    "./inline-rename-presentation-cases": {
+      "source": "./src/components/ui/inline-rename-presentation-cases.ts",
+      "types": "./src/components/ui/inline-rename-presentation-cases.ts",
+      "default": "./src/components/ui/inline-rename-presentation-cases.ts"
+    },
+    "./inline-rename-editor": {
+      "source": "./src/components/ui/inline-rename-editor.tsx",
+      "types": "./src/components/ui/inline-rename-editor.tsx",
+      "default": "./src/components/ui/inline-rename-editor.tsx"
+    },
+    "./rename-dialog": {
+      "source": "./src/components/ui/rename-dialog.tsx",
+      "types": "./src/components/ui/rename-dialog.tsx",
+      "default": "./src/components/ui/rename-dialog.tsx"
+    },
+    "./rename-session-dialog": {
+      "source": "./src/components/ui/rename-session-dialog.tsx",
+      "types": "./src/components/ui/rename-session-dialog.tsx",
+      "default": "./src/components/ui/rename-session-dialog.tsx"
+    },
+    "./sidebar-customize-panel": {
+      "source": "./src/components/ui/sidebar-customize-panel.tsx",
+      "types": "./src/components/ui/sidebar-customize-panel.tsx",
+      "default": "./src/components/ui/sidebar-customize-panel.tsx"
+    },
+    "./sidebar-row-classes": {
+      "source": "./src/components/ui/sidebar-row-classes.ts",
+      "types": "./src/components/ui/sidebar-row-classes.ts",
+      "default": "./src/components/ui/sidebar-row-classes.ts"
+    },
+    "./sidebar-hover-actions": {
+      "source": "./src/components/ui/sidebar-hover-actions.ts",
+      "types": "./src/components/ui/sidebar-hover-actions.ts",
+      "default": "./src/components/ui/sidebar-hover-actions.ts"
+    },
+    "./sidebar-visibility-customize": {
+      "source": "./src/components/ui/sidebar-visibility-customize.tsx",
+      "types": "./src/components/ui/sidebar-visibility-customize.tsx",
+      "default": "./src/components/ui/sidebar-visibility-customize.tsx"
+    },
+    "./sortable-motion": {
+      "source": "./src/components/ui/sortable-motion.ts",
+      "types": "./src/components/ui/sortable-motion.ts",
+      "default": "./src/components/ui/sortable-motion.ts"
+    },
+    "./thread-list-empty-state": {
+      "source": "./src/components/ui/thread-list-empty-state.tsx",
+      "types": "./src/components/ui/thread-list-empty-state.tsx",
+      "default": "./src/components/ui/thread-list-empty-state.tsx"
+    },
+    "./use-scroll-overflow-state": {
+      "source": "./src/components/ui/use-scroll-overflow-state.ts",
+      "types": "./src/components/ui/use-scroll-overflow-state.ts",
+      "default": "./src/components/ui/use-scroll-overflow-state.ts"
+    },
+    "./use-dialog-state": {
+      "source": "./src/components/ui/use-dialog-state.ts",
+      "types": "./src/components/ui/use-dialog-state.ts",
+      "default": "./src/components/ui/use-dialog-state.ts"
+    },
+    "./use-drag-click-suppression": {
+      "source": "./src/components/ui/use-drag-click-suppression.ts",
+      "types": "./src/components/ui/use-drag-click-suppression.ts",
+      "default": "./src/components/ui/use-drag-click-suppression.ts"
+    },
+    "./use-reorder-dnd": {
+      "source": "./src/components/ui/use-reorder-dnd.ts",
+      "types": "./src/components/ui/use-reorder-dnd.ts",
+      "default": "./src/components/ui/use-reorder-dnd.ts"
+    },
+    "./use-sidebar-reorder-dnd": {
+      "source": "./src/components/ui/use-sidebar-reorder-dnd.ts",
+      "types": "./src/components/ui/use-sidebar-reorder-dnd.ts",
+      "default": "./src/components/ui/use-sidebar-reorder-dnd.ts"
+    },
+    "./overflow-fade": {
+      "source": "./src/components/ui/overflow-fade.tsx",
+      "types": "./src/components/ui/overflow-fade.tsx",
+      "default": "./src/components/ui/overflow-fade.tsx"
+    },
+    "./shortcut-pill": {
+      "source": "./src/components/ui/shortcut-pill.tsx",
+      "types": "./src/components/ui/shortcut-pill.tsx",
+      "default": "./src/components/ui/shortcut-pill.tsx"
+    },
+    "./split-pane-mini-map": {
+      "source": "./src/components/ui/split-pane-mini-map.tsx",
+      "types": "./src/components/ui/split-pane-mini-map.tsx",
+      "default": "./src/components/ui/split-pane-mini-map.tsx"
+    },
+    "./truncate-start": {
+      "source": "./src/components/ui/truncate-start.tsx",
+      "types": "./src/components/ui/truncate-start.tsx",
+      "default": "./src/components/ui/truncate-start.tsx"
+    },
+    "./video": {
+      "source": "./src/components/ui/video.tsx",
+      "types": "./src/components/ui/video.tsx",
+      "default": "./src/components/ui/video.tsx"
+    },
+    "./video-thumbnail": {
+      "source": "./src/components/ui/video-thumbnail.tsx",
+      "types": "./src/components/ui/video-thumbnail.tsx",
+      "default": "./src/components/ui/video-thumbnail.tsx"
+    },
+    "./copy-button": {
+      "source": "./src/components/ui/copy-button.tsx",
+      "types": "./src/components/ui/copy-button.tsx",
+      "default": "./src/components/ui/copy-button.tsx"
+    },
+    "./sdk-clipboard-copy": {
+      "source": "./src/components/ui/sdk-clipboard-copy.ts",
+      "types": "./src/components/ui/sdk-clipboard-copy.ts",
+      "default": "./src/components/ui/sdk-clipboard-copy.ts"
+    },
+    "./diff-loading-skeleton": {
+      "source": "./src/components/ui/diff-loading-skeleton.tsx",
+      "types": "./src/components/ui/diff-loading-skeleton.tsx",
+      "default": "./src/components/ui/diff-loading-skeleton.tsx"
+    },
+    "./diff-stats-tally": {
+      "source": "./src/components/ui/diff-stats-tally.tsx",
+      "types": "./src/components/ui/diff-stats-tally.tsx",
+      "default": "./src/components/ui/diff-stats-tally.tsx"
+    },
+    "./info-list-row": {
+      "source": "./src/components/ui/info-list-row.tsx",
+      "types": "./src/components/ui/info-list-row.tsx",
+      "default": "./src/components/ui/info-list-row.tsx"
+    },
+    "./mobile-platform-icon": {
+      "source": "./src/components/ui/mobile-platform-icon.tsx",
+      "types": "./src/components/ui/mobile-platform-icon.tsx",
+      "default": "./src/components/ui/mobile-platform-icon.tsx"
+    },
+    "./setup-option-row": {
+      "source": "./src/components/ui/setup-option-row.tsx",
+      "types": "./src/components/ui/setup-option-row.tsx",
+      "default": "./src/components/ui/setup-option-row.tsx"
+    },
+    "./sign-in-panel": {
+      "source": "./src/components/ui/sign-in-panel.tsx",
+      "types": "./src/components/ui/sign-in-panel.tsx",
+      "default": "./src/components/ui/sign-in-panel.tsx"
+    },
+    "./file-path-link": {
+      "source": "./src/components/ui/file-path-link.tsx",
+      "types": "./src/components/ui/file-path-link.tsx",
+      "default": "./src/components/ui/file-path-link.tsx"
+    },
+    "./open-in-editor-button": {
+      "source": "./src/components/ui/open-in-editor-button.tsx",
+      "types": "./src/components/ui/open-in-editor-button.tsx",
+      "default": "./src/components/ui/open-in-editor-button.tsx"
+    },
+    "./git-diff/parsing": {
+      "source": "./src/components/git-diff/git-diff-parsing.ts",
+      "types": "./src/components/git-diff/git-diff-parsing.ts",
+      "default": "./src/components/git-diff/git-diff-parsing.ts"
+    },
+    "./git-diff/patch-text": {
+      "source": "./src/components/git-diff/git-diff-patch-text.ts",
+      "types": "./src/components/git-diff/git-diff-patch-text.ts",
+      "default": "./src/components/git-diff/git-diff-patch-text.ts"
+    },
+    "./git-diff/card-body": {
+      "source": "./src/components/git-diff/GitDiffCardBody.tsx",
+      "types": "./src/components/git-diff/GitDiffCardBody.tsx",
+      "default": "./src/components/git-diff/GitDiffCardBody.tsx"
+    },
+    "./git-diff/card-header": {
+      "source": "./src/components/git-diff/GitDiffCardHeader.tsx",
+      "types": "./src/components/git-diff/GitDiffCardHeader.tsx",
+      "default": "./src/components/git-diff/GitDiffCardHeader.tsx"
+    },
+    "./git-diff/renderers": {
+      "source": "./src/components/git-diff/renderers.tsx",
+      "types": "./src/components/git-diff/renderers.tsx",
+      "default": "./src/components/git-diff/renderers.tsx"
+    },
+    "./lib/absolute-file-path": {
+      "source": "./src/lib/absolute-file-path.ts",
+      "types": "./src/lib/absolute-file-path.ts",
+      "default": "./src/lib/absolute-file-path.ts"
+    },
+    "./lib/format-byte-size": {
+      "source": "./src/lib/format-byte-size.ts",
+      "types": "./src/lib/format-byte-size.ts",
+      "default": "./src/lib/format-byte-size.ts"
+    },
+    "./lib/image-preview": {
+      "source": "./src/lib/image-preview.ts",
+      "types": "./src/lib/image-preview.ts",
+      "default": "./src/lib/image-preview.ts"
+    },
+    "./lib/workspace-checkout-display": {
+      "source": "./src/lib/workspace-checkout-display.ts",
+      "types": "./src/lib/workspace-checkout-display.ts",
+      "default": "./src/lib/workspace-checkout-display.ts"
+    },
+    "./branch-picker": {
+      "source": "./src/components/pickers/BranchPicker.tsx",
+      "types": "./src/components/pickers/BranchPicker.tsx",
+      "default": "./src/components/pickers/BranchPicker.tsx"
+    },
+    "./picker-layout": {
+      "source": "./src/components/ui/picker-layout.ts",
+      "types": "./src/components/ui/picker-layout.ts",
+      "default": "./src/components/ui/picker-layout.ts"
+    },
+    "./hooks/use-reset-picker-scroll": {
+      "source": "./src/components/ui/use-reset-picker-scroll.ts",
+      "types": "./src/components/ui/use-reset-picker-scroll.ts",
+      "default": "./src/components/ui/use-reset-picker-scroll.ts"
+    },
+    "./list-loading-placeholder": {
+      "source": "./src/components/ui/list-loading-placeholder.tsx",
+      "types": "./src/components/ui/list-loading-placeholder.tsx",
+      "default": "./src/components/ui/list-loading-placeholder.tsx"
+    },
+    "./settings-section": {
+      "source": "./src/components/ui/settings-section.tsx",
+      "types": "./src/components/ui/settings-section.tsx",
+      "default": "./src/components/ui/settings-section.tsx"
+    },
+    "./settings-choice-dropdown": {
+      "source": "./src/components/ui/settings-choice-dropdown.tsx",
+      "types": "./src/components/ui/settings-choice-dropdown.tsx",
+      "default": "./src/components/ui/settings-choice-dropdown.tsx"
+    },
+    "./plugin-browse-controls": {
+      "source": "./src/components/ui/plugin-browse-controls.tsx",
+      "types": "./src/components/ui/plugin-browse-controls.tsx",
+      "default": "./src/components/ui/plugin-browse-controls.tsx"
+    },
+    "./hooks/use-latest-ref": {
+      "source": "./src/hooks/useLatestRef.ts",
+      "types": "./src/hooks/useLatestRef.ts",
+      "default": "./src/hooks/useLatestRef.ts"
+    },
+    "./lib/plugin-browse": {
+      "source": "./src/lib/plugin-browse.ts",
+      "types": "./src/lib/plugin-browse.ts",
+      "default": "./src/lib/plugin-browse.ts"
+    },
+    "./archive-icon": {
+      "source": "./src/components/ui/archive-icon.ts",
+      "types": "./src/components/ui/archive-icon.ts",
+      "default": "./src/components/ui/archive-icon.ts"
     }
   },
   "scripts": {
     "clean": "rimraf tsconfig.tsbuildinfo",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsrs --noEmit",
+    "lint": "oxlint src",
+    "lint:type-aware": "oxlint -c ../../.oxlintrc.type-aware.json",
+    "test": "vitest run --config vitest.config.ts"
   },
   "bb": {
     "pluginTailwindContent": [
@@ -285,61 +664,82 @@
     ]
   },
   "dependencies": {
-    "@hugeicons/core-free-icons": "^4.3.4",
-    "@hugeicons/react": "^1.1.6",
+    "@bb/domain": "workspace:*",
+    "@bb/fuzzy-match": "workspace:*",
+    "@bb/thread-view": "workspace:*",
+    "@get-bb/plugin-sdk": "workspace:*",
+    "@hugeicons/core-free-icons": "~4.4.0",
+    "@hugeicons/react": "^1.1.10",
+    "@pierre/diffs": "~1.7.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
-    "tailwind-merge": "^3.4.0"
+    "tailwind-merge": "^3.7.3",
+    "usehooks-ts": "^3.1.1"
   },
   "peerDependencies": {
+    "@dnd-kit/core": "^6.3.1",
+    "@dnd-kit/sortable": "^10.0.0",
+    "@dnd-kit/utilities": "^3.2.2",
     "@radix-ui/react-dialog": "^1.1.15",
     "@radix-ui/react-dropdown-menu": "^2.1.16",
     "@radix-ui/react-slot": "^1.2.4",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
+    "sonner": "^2.0.8",
     "vaul": "^1.1.2"
   },
   "devDependencies": {
+    "@bb/test-helpers": "workspace:*",
     "@bb/tsconfig": "workspace:*",
-    "@radix-ui/react-accordion": "^1.2.16",
-    "@radix-ui/react-alert-dialog": "^1.1.19",
-    "@radix-ui/react-aspect-ratio": "^1.1.11",
-    "@radix-ui/react-avatar": "^1.2.2",
-    "@radix-ui/react-checkbox": "^1.3.7",
-    "@radix-ui/react-collapsible": "^1.1.16",
-    "@radix-ui/react-context-menu": "^2.3.3",
-    "@radix-ui/react-dialog": "^1.1.19",
-    "@radix-ui/react-dropdown-menu": "^2.1.20",
-    "@radix-ui/react-hover-card": "^1.1.19",
-    "@radix-ui/react-label": "^2.1.11",
-    "@radix-ui/react-menubar": "^1.1.20",
-    "@radix-ui/react-navigation-menu": "^1.2.18",
-    "@radix-ui/react-popover": "^1.1.19",
-    "@radix-ui/react-progress": "^1.1.12",
-    "@radix-ui/react-radio-group": "^1.4.3",
-    "@radix-ui/react-scroll-area": "^1.2.14",
-    "@radix-ui/react-select": "^2.3.3",
-    "@radix-ui/react-separator": "^1.1.11",
-    "@radix-ui/react-slider": "^1.4.3",
-    "@radix-ui/react-slot": "^1.3.0",
-    "@radix-ui/react-tabs": "^1.1.17",
-    "@radix-ui/react-toggle": "^1.1.14",
-    "@radix-ui/react-toggle-group": "^1.1.15",
-    "@radix-ui/react-tooltip": "^1.2.12",
-    "@types/node": "^22.0.0",
-    "@types/react": "^19.0.0",
-    "@types/react-dom": "^19.0.0",
+    "@dnd-kit/core": "^6.3.1",
+    "@dnd-kit/sortable": "^10.0.0",
+    "@dnd-kit/utilities": "^3.2.2",
+    "@radix-ui/react-accordion": "^1.3.2",
+    "@radix-ui/react-alert-dialog": "^1.2.2",
+    "@radix-ui/react-aspect-ratio": "^1.2.1",
+    "@radix-ui/react-avatar": "^1.3.2",
+    "@radix-ui/react-checkbox": "^1.4.2",
+    "@radix-ui/react-collapsible": "^1.2.2",
+    "@radix-ui/react-context-menu": "^2.4.2",
+    "@radix-ui/react-dialog": "^1.3.2",
+    "@radix-ui/react-dropdown-menu": "^2.2.2",
+    "@radix-ui/react-hover-card": "^1.2.2",
+    "@radix-ui/react-label": "^2.1.18",
+    "@radix-ui/react-menubar": "^1.2.2",
+    "@radix-ui/react-navigation-menu": "^1.4.2",
+    "@radix-ui/react-popover": "^1.3.2",
+    "@radix-ui/react-progress": "^1.2.2",
+    "@radix-ui/react-radio-group": "^1.5.2",
+    "@radix-ui/react-scroll-area": "^1.4.1",
+    "@radix-ui/react-select": "^2.4.2",
+    "@radix-ui/react-separator": "^1.2.1",
+    "@radix-ui/react-slider": "^1.6.2",
+    "@radix-ui/react-slot": "^1.5.1",
+    "@radix-ui/react-tabs": "^1.2.2",
+    "@radix-ui/react-toggle": "^1.2.2",
+    "@radix-ui/react-toggle-group": "^1.2.2",
+    "@radix-ui/react-tooltip": "^1.4.2",
+    "@rolldown/plugin-babel": "^0.3.2",
+    "@testing-library/react": "^16.3.3",
+    "@types/node": "^22.20.5",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "babel-plugin-react-compiler": "^1.0.0",
     "cmdk": "^1.1.1",
     "embla-carousel-react": "^8.6.0",
-    "input-otp": "^1.4.2",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0",
-    "react-day-picker": "^10.0.1",
-    "react-hook-form": "^7.80.0",
-    "react-resizable-panels": "^2.1.7",
-    "recharts": "^2.15.4",
+    "input-otp": "^1.5.0",
+    "jsdom": "^29.1.1",
+    "react": "^19.3.1",
+    "react-day-picker": "^10.0.2",
+    "react-dom": "^19.3.1",
+    "react-hook-form": "^7.92.0",
+    "react-resizable-panels": "^4.27.1",
+    "recharts": "^3.11.3",
+    "sonner": "^2.0.8",
+    "tsrs": "0.18.0-ts7.1.0-dev.20260929",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "typescript-7": "npm:typescript@^7.0.2",
-    "vaul": "^1.1.2"
+    "vaul": "^1.1.2",
+    "vitest": "^5.1.2"
   }
 }

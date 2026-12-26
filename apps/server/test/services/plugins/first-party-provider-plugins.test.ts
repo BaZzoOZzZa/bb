@@ -48,19 +48,6 @@ const FIRST_PARTY_PROVIDER_DECLARATIONS = [
   {
     builtinName: "provider-acp",
     pluginId: "provider-acp",
-    providerId: "acp-cursor",
-    displayName: "Cursor",
-    supportsThreadArchive: false,
-    supportsThreadRename: false,
-    fork: "none",
-    supportsManualCompaction: false,
-    supportsUsage: true,
-    visibility: "always",
-    hasLogo: true,
-  },
-  {
-    builtinName: "provider-acp",
-    pluginId: "provider-acp",
     providerId: "acp-opencode",
     displayName: "opencode",
     supportsThreadArchive: false,
@@ -93,8 +80,8 @@ const FIRST_PARTY_PROVIDER_DECLARATIONS = [
     supportsThreadRename: false,
     fork: "none",
     supportsManualCompaction: true,
-    supportsUsage: false,
-    visibility: "installed",
+    supportsUsage: true,
+    visibility: "always",
     hasLogo: true,
   },
   {
@@ -105,6 +92,32 @@ const FIRST_PARTY_PROVIDER_DECLARATIONS = [
     supportsThreadArchive: false,
     supportsThreadRename: false,
     fork: "tip",
+    supportsManualCompaction: false,
+    supportsUsage: false,
+    visibility: "installed",
+    hasLogo: true,
+  },
+  {
+    builtinName: "provider-acp",
+    pluginId: "provider-acp",
+    providerId: "acp-antigravity",
+    displayName: "Antigravity",
+    supportsThreadArchive: false,
+    supportsThreadRename: false,
+    fork: "tip",
+    supportsManualCompaction: true,
+    supportsUsage: true,
+    visibility: "installed",
+    hasLogo: true,
+  },
+  {
+    builtinName: "provider-acp",
+    pluginId: "provider-acp",
+    providerId: "acp-fx",
+    displayName: "fx",
+    supportsThreadArchive: false,
+    supportsThreadRename: false,
+    fork: "none",
     supportsManualCompaction: false,
     supportsUsage: false,
     visibility: "installed",
@@ -147,7 +160,7 @@ async function installFirstPartyProviderPlugins(
 }
 
 describe("first-party provider plugins", () => {
-  it("are the sole source of the built-in providers", async () => {
+  it("registers the built-in providers with their client fields and restores their position after re-enabling", async () => {
     await withTestHarness(
       { seedFirstPartyProviders: false },
       async (harness) => {
@@ -211,15 +224,7 @@ describe("first-party provider plugins", () => {
             (plugin) => plugin.visibility === "always",
           ).map((plugin) => [plugin.providerId, plugin.fork !== "none"]),
         );
-      },
-    );
-  }, 60_000);
 
-  it("pins the client-read ProviderInfo fields of the four core providers", async () => {
-    await withTestHarness(
-      { seedFirstPartyProviders: false },
-      async (harness) => {
-        await installFirstPartyProviderPlugins(harness);
         const clientFields = (providerId: string) => {
           const info = harness.deps.providerRegistry.get(providerId)?.info;
           if (info === undefined) throw new Error(`${providerId} missing`);
@@ -310,10 +315,10 @@ describe("first-party provider plugins", () => {
           },
           composerActions: [skills, explicitSkills],
         });
-        expect(clientFields("acp-cursor")).toStrictEqual({
-          id: "acp-cursor",
-          displayName: "Cursor",
-          logoUrl: expectedLogoUrl(harness.deps.providerRegistry, "acp-cursor"),
+        expect(clientFields("acp-grok")).toStrictEqual({
+          id: "acp-grok",
+          displayName: "Grok Build",
+          logoUrl: expectedLogoUrl(harness.deps.providerRegistry, "acp-grok"),
           available: true,
           maintenance: { health: true, usage: true, installation: true },
           capabilities: {
@@ -353,16 +358,7 @@ describe("first-party provider plugins", () => {
             .get("codex")
             ?.info.serviceTiers?.map((tier) => tier.id),
         ).toEqual(["default", "fast", "ultrafast"]);
-      },
-    );
-  }, 60_000);
 
-  it("disabling a provider plugin removes its provider, and re-enabling restores its position", async () => {
-    await withTestHarness(
-      { seedFirstPartyProviders: false },
-      async (harness) => {
-        const registry = harness.deps.providerRegistry;
-        await installFirstPartyProviderPlugins(harness);
         expect(registry.get("pi")?.pluginId).toBe("provider-pi");
 
         await harness.pluginService.setEnabled("provider-pi", false);
@@ -375,14 +371,15 @@ describe("first-party provider plugins", () => {
         expect(registry.list().map((entry) => entry.info.id)).toEqual([
           "codex",
           "claude-code",
-          "acp-cursor",
           "acp-opencode",
           "acp-omp",
           "acp-grok",
           "acp-hermes-agent",
+          "acp-antigravity",
+          "acp-fx",
         ]);
-        const infos = await listSystemProviderInfos(harness.deps, {});
-        expect(infos.find((info) => info.id === "pi")).toBeUndefined();
+        const remainingInfos = await listSystemProviderInfos(harness.deps, {});
+        expect(remainingInfos.find((info) => info.id === "pi")).toBeUndefined();
 
         await harness.pluginService.setEnabled("provider-pi", true);
         expect(registry.get("pi")?.pluginId).toBe("provider-pi");

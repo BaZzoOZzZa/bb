@@ -7,7 +7,6 @@ import {
   PROJECT_CHANGE_KINDS,
   SYSTEM_CHANGE_KINDS,
   THREAD_CHANGE_KINDS,
-  threadChangeMetadataSchema,
   type ChangedMessage,
   type ThreadChangeMetadata,
 } from "../src/change-kinds.js";
@@ -41,15 +40,15 @@ const maximalThreadMetadata: ThreadChangeMetadata = {
   projectId: "proj_1",
   statusChange: {
     status: "active",
-    runtime: { displayStatus: "active" },
+    runtime: { displayStatus: "active", failure: null },
     activity: {
       activeBackgroundAgentCount: 1,
       activeBackgroundCommandCount: 1,
-      activeGoalCount: 1,
       activePlanModeCount: 1,
       activeWorkflowCount: 1,
     },
     latestAttentionAt: 1_000,
+    statusChangedAt: 2_000,
     updatedAt: 2_000,
   },
 };
@@ -84,6 +83,12 @@ const maximalChangedMessages: ChangedMessage[] = [
     type: "changed",
     entity: "system",
     changes: [...SYSTEM_CHANGE_KINDS],
+  },
+  {
+    type: "changed",
+    entity: "plugin",
+    pluginId: "push-notifications",
+    tags: null,
   },
 ];
 
@@ -129,11 +134,11 @@ describe("lenient changed-message schema parity", () => {
           activity: {
             activeBackgroundAgentCount: 0,
             activeBackgroundCommandCount: 0,
-            activeGoalCount: 0,
             activePlanModeCount: 0,
             activeWorkflowCount: 0,
           },
           latestAttentionAt: 1_000,
+          statusChangedAt: 2_000,
           updatedAt: 2_000,
         },
       },
@@ -147,23 +152,39 @@ describe("lenient changed-message schema parity", () => {
       changes: ["status-changed"],
     });
   });
+});
 
-  it("keeps the maximal fixtures covering every declared strict field", () => {
-    const strictOptions = strictOptionsByEntity();
-    expect(maximalChangedMessages.map((message) => message.entity)).toEqual([
-      ...strictOptions.keys(),
-    ]);
-    for (const message of maximalChangedMessages) {
-      const strictOption = strictOptions.get(message.entity);
-      if (!strictOption) {
-        throw new Error(`Missing strict schema for entity ${message.entity}`);
-      }
-      expect(Object.keys(message).sort(), message.entity).toEqual(
-        Object.keys(strictOption.shape).sort(),
-      );
-    }
-    expect(Object.keys(maximalThreadMetadata).sort()).toEqual(
-      Object.keys(threadChangeMetadataSchema.shape).sort(),
-    );
-  });
+it("canonicalizes watched read identities and caps their UTF-8 encoded read at 16 KiB", async () => {
+  const { pluginReadSubscriptionTargetSchema, realtimeSubscriptionTargetKey } =
+    await import("../src/change-kinds.js");
+  const target = {
+    kind: "plugin-read",
+    pluginId: "demo",
+    method: "status",
+    read: { input: { a: 1, b: 2 } },
+  } as const;
+  expect(realtimeSubscriptionTargetKey(target)).toBe(
+    realtimeSubscriptionTargetKey({
+      ...target,
+      read: { input: { b: 2, a: 1 } },
+    }),
+  );
+  expect(
+    pluginReadSubscriptionTargetSchema.safeParse({
+      ...target,
+      read: { key: "x".repeat(16_374) },
+    }).success,
+  ).toBe(true);
+  expect(
+    pluginReadSubscriptionTargetSchema.safeParse({
+      ...target,
+      read: { key: "x".repeat(16_375) },
+    }).success,
+  ).toBe(false);
+  expect(
+    pluginReadSubscriptionTargetSchema.safeParse({
+      ...target,
+      read: { input: "é".repeat(8192) },
+    }).success,
+  ).toBe(false);
 });

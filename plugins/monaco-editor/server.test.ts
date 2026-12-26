@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost, startPlugin } from "@get-bb/plugin/testing";
 import plugin from "./server";
 
 const source = {
@@ -11,8 +11,8 @@ const source = {
 const storageRootPath = "/remote-storage/thread-editor-test";
 const hostId = "remote-editor-host";
 
-async function setup() {
-  const storageLocation = vi.fn(() => ({ hostId, storageRootPath }));
+async function setup(root = storageRootPath) {
+  const storageLocation = vi.fn(() => ({ hostId, storageRootPath: root }));
   const read = vi.fn(() => ({
     content: "saved text",
     contentEncoding: "utf8",
@@ -32,7 +32,7 @@ async function setup() {
       files: { read, listPaths, write },
     },
   });
-  await plugin(bb);
+  await startPlugin(plugin, { bb });
   return { harness, storageLocation, read, listPaths, write };
 }
 
@@ -47,8 +47,12 @@ describe("thread storage host routing", () => {
       hostId,
       rootPath: storageRootPath,
       path: `${storageRootPath}/notes/document.txt`,
+      signal: expect.any(AbortSignal),
     });
-    expect(storageLocation).toHaveBeenCalledWith({ threadId: source.threadId });
+    expect(storageLocation).toHaveBeenCalledWith({
+      threadId: source.threadId,
+      signal: expect.any(AbortSignal),
+    });
     expect(result).toMatchObject({
       kind: "text",
       content: "saved text",
@@ -57,9 +61,38 @@ describe("thread storage host routing", () => {
     });
   });
 
+  it.each([
+    [
+      "//server/share/storage",
+      "\\\\server\\share\\storage\\notes\\document.txt",
+    ],
+    ["C:", "C:\\notes\\document.txt"],
+  ])("reads and names files under %s", async (root, expected) => {
+    const { harness, read } = await setup(root);
+    try {
+      expect(
+        await harness.callRpc("read", { source, path: "notes/document.txt" }),
+      ).toMatchObject({
+        absolutePath: expected,
+        relativePath: "notes/document.txt",
+      });
+      expect(read).toHaveBeenCalledWith({
+        hostId,
+        rootPath: root,
+        path: expected,
+        signal: expect.any(AbortSignal),
+      });
+    } finally {
+      await harness.lifecycle.dispose();
+    }
+  });
+
   it("lists the thread's storage host and root", async () => {
     const { harness, listPaths } = await setup();
-    const result = await harness.callRpc("tree", { source });
+    const result = await harness.callRpc("tree", {
+      source,
+      path: "notes/document.txt",
+    });
     expect(listPaths).toHaveBeenCalledWith({
       hostId,
       path: storageRootPath,
@@ -67,6 +100,7 @@ describe("thread storage host routing", () => {
       includeDirectories: true,
       includeHidden: true,
       limit: 10_000,
+      signal: expect.any(AbortSignal),
     });
     expect(result).toEqual({
       root: storageRootPath,

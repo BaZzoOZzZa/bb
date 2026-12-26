@@ -16,6 +16,7 @@ import {
 } from "./FilePreview";
 import { SOURCE_CODE_MAX_LINES } from "@/components/code/source-code-budget";
 import { SecondaryPanelFilePreview } from "./ThreadStorageFilePreview";
+import { FilePreviewRenderPreviewContext } from "./filePreviewRenderPreviewContext";
 import { CompactViewportOverrideProvider } from "@bb/shared-ui/hooks/use-compact-viewport";
 import { HttpError } from "@/lib/api";
 import { BbHttpError } from "@bb/sdk/browser";
@@ -23,6 +24,7 @@ import {
   PierreWorkerPoolGateContext,
   type PierreWorkerPoolGate,
 } from "@/lib/pierre-worker-pool-gate";
+import { settleLazyModules } from "@/test/lazy-modules";
 
 interface MockPierreFileProps {
   file: {
@@ -72,6 +74,10 @@ const pierreMock = vi.hoisted(() => {
     lastFile: null as MockPierreFileProps["file"] | null,
     mountCount: 0,
     renderCount: 0,
+    scrolledIntoView: [] as Array<{
+      lineNumber: number;
+      options: boolean | ScrollIntoViewOptions | undefined;
+    }>,
     statsCallback: null as StatsCallback | null,
     unsubscribe: vi.fn(),
   };
@@ -133,7 +139,8 @@ vi.mock("@pierre/diffs/react", async () => {
               y: 700 + index * 18,
               toJSON: () => ({}),
             });
-            line.scrollIntoView = () => {
+            line.scrollIntoView = (options) => {
+              pierreMock.state.scrolledIntoView.push({ lineNumber, options });
               code.scrollLeft = 0;
             };
             if (
@@ -178,10 +185,20 @@ function renderWithWorkerPool(ui: ReactElement) {
 }
 
 const CSV_TEST_ROW_HEIGHT_PX = 29;
+const CSV_TEST_VIEWPORT_HEIGHT_PX = 400;
 function mockCsvTableLayout() {
   vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(
     function (this: HTMLElement) {
-      return this.tagName === "TR" ? CSV_TEST_ROW_HEIGHT_PX : 400;
+      return this.tagName === "TR"
+        ? CSV_TEST_ROW_HEIGHT_PX
+        : CSV_TEST_VIEWPORT_HEIGHT_PX;
+    },
+  );
+  vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(
+    function (this: Element) {
+      return this.tagName === "TR"
+        ? CSV_TEST_ROW_HEIGHT_PX
+        : CSV_TEST_VIEWPORT_HEIGHT_PX;
     },
   );
 }
@@ -193,6 +210,7 @@ describe("FilePreview", () => {
     pierreMock.state.lastFile = null;
     pierreMock.state.mountCount = 0;
     pierreMock.state.renderCount = 0;
+    pierreMock.state.scrolledIntoView = [];
     pierreMock.state.statsCallback = null;
     pierreMock.state.unsubscribe.mockClear();
     pierreMock.workerPool.subscribeToStatChanges.mockClear();
@@ -203,46 +221,6 @@ describe("FilePreview", () => {
     cleanup();
     vi.useRealTimers();
     vi.restoreAllMocks();
-  });
-
-  it("offers a manual file refresh action", () => {
-    const onRefresh = vi.fn();
-
-    render(
-      <FilePreview
-        path="README.md"
-        onRefresh={onRefresh}
-        state={{
-          kind: "ready",
-          file: { name: "README.md", contents: "# Preview" },
-          lineRange: null,
-          textPreviewKind: "markdown",
-        }}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "Refresh file" }));
-
-    expect(onRefresh).toHaveBeenCalledOnce();
-  });
-
-  it("disables the manual refresh action while a refresh is running", () => {
-    render(
-      <FilePreview
-        path="README.md"
-        onRefresh={() => undefined}
-        isRefreshing
-        state={{ kind: "loading" }}
-      />,
-    );
-
-    expect(
-      (
-        screen.getByRole("button", {
-          name: "Refreshing file",
-        }) as HTMLButtonElement
-      ).disabled,
-    ).toBe(true);
   });
 
   it("rerenders the code view when the Pierre worker pool advances", async () => {
@@ -262,7 +240,8 @@ describe("FilePreview", () => {
       />,
     );
 
-    await waitFor(() => expect(pierreMock.state.statsCallback).not.toBeNull());
+    await settleLazyModules();
+    expect(pierreMock.state.statsCallback).not.toBeNull();
     const renderCountBeforeStatsChange = Number(
       screen.getByTestId("pierre-file").dataset.renderCount,
     );
@@ -325,6 +304,11 @@ describe("FilePreview", () => {
   });
 
   it("scrolls vertically to a target line without changing the horizontal offset", async () => {
+    vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(
+      function (this: Element) {
+        return this.hasAttribute("data-bb-source-code-viewport") ? 2000 : 0;
+      },
+    );
     const scrollViewport = document.createElement("div");
     scrollViewport.style.overflowY = "auto";
     scrollViewport.scrollTop = 100;
@@ -376,6 +360,90 @@ describe("FilePreview", () => {
         ?.querySelector('[data-line="2"]')
         ?.hasAttribute("data-bb-source-code-target-line"),
     ).toBe(true);
+  });
+
+  it("scrolls a target line into view through the caller's scroll box when the source viewport does not scroll", async () => {
+    render(
+      <FilePreview
+        headerMode="none"
+        path="src/wrapped.ts"
+        state={{
+          kind: "ready",
+          file: {
+            name: "wrapped.ts",
+            contents: ["first", "second", "third"].join("\n"),
+          },
+          lineRange: { startLineNumber: 3, endLineNumber: 3 },
+          textPreviewKind: null,
+        }}
+      />,
+    );
+
+    await screen.findByTestId("pierre-file");
+    await waitFor(() => {
+      expect(pierreMock.state.scrolledIntoView).toEqual([
+        { lineNumber: 3, options: { block: "nearest" } },
+      ]);
+    });
+    const codeViewport = document.querySelector<HTMLElement>(
+      "[data-bb-source-code-viewport]",
+    );
+    expect(codeViewport?.scrollTop).toBe(0);
+  });
+
+  it("reapplies the target line marker after a tail-only edit remounts a capped preview", async () => {
+    const prefixLines = Array.from(
+      { length: SOURCE_CODE_MAX_LINES },
+      (_, index) => `line ${index + 1}`,
+    );
+    const firstContents = [...prefixLines, "tail version 1"].join("\n");
+    const secondContents = [...prefixLines, "tail version 2"].join("\n");
+
+    const view = render(
+      <FilePreview
+        headerMode="none"
+        path="src/generated.ts"
+        state={{
+          kind: "ready",
+          file: { name: "generated.ts", contents: firstContents },
+          lineRange: { startLineNumber: 2, endLineNumber: 2 },
+          textPreviewKind: null,
+        }}
+      />,
+    );
+
+    const firstMount = await screen.findByTestId("pierre-file");
+    const firstInstanceId = firstMount.dataset.instanceId;
+    await waitFor(() => {
+      expect(
+        firstMount.shadowRoot
+          ?.querySelector('[data-line="2"]')
+          ?.hasAttribute("data-bb-source-code-target-line"),
+      ).toBe(true);
+    });
+
+    view.rerender(
+      <FilePreview
+        headerMode="none"
+        path="src/generated.ts"
+        state={{
+          kind: "ready",
+          file: { name: "generated.ts", contents: secondContents },
+          lineRange: { startLineNumber: 2, endLineNumber: 2 },
+          textPreviewKind: null,
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      const remounted = screen.getByTestId("pierre-file");
+      expect(remounted.dataset.instanceId).not.toBe(firstInstanceId);
+      expect(
+        remounted.shadowRoot
+          ?.querySelector('[data-line="2"]')
+          ?.hasAttribute("data-bb-source-code-target-line"),
+      ).toBe(true);
+    });
   });
 
   it("keeps a single code view mount when the highlighted file cache resolves", async () => {
@@ -520,6 +588,49 @@ describe("FilePreview", () => {
     expect(screen.queryByRole("button", { name: "Load full file" })).toBeNull();
   });
 
+  it("draws a supplied Preview body under BB's header and keeps Raw as BB's code view", async () => {
+    const renderPreview = vi.fn(({ content, url }) => (
+      <div data-testid="plugin-preview" data-url={url}>
+        {content}
+      </div>
+    ));
+    render(
+      <FilePreviewRenderPreviewContext.Provider value={renderPreview}>
+        <FilePreview
+          path="reports/page.html"
+          download={{
+            url: "/api/v1/threads/thr_1/thread-storage/files/reports/page.html",
+            fileName: "page.html",
+          }}
+          state={{
+            kind: "html",
+            file: { name: "page.html", contents: "<h1>Page</h1>" },
+            iframe: {
+              sandbox: "allow-scripts",
+              title: "reports/page.html",
+              url: "/api/v1/threads/thr_1/thread-storage/files/reports/page.html",
+            },
+            lineRange: null,
+          }}
+        />
+      </FilePreviewRenderPreviewContext.Provider>,
+    );
+
+    const body = screen.getByTestId("plugin-preview");
+    expect(body.textContent).toBe("<h1>Page</h1>");
+    expect(body.getAttribute("data-url")).toBe(
+      `${window.location.origin}/api/v1/threads/thr_1/thread-storage/files/reports/page.html`,
+    );
+    expect(document.querySelector("iframe")).toBeNull();
+    await act(() => new Promise((resolve) => setTimeout(resolve, 200)));
+    expect(screen.queryByText("Loading preview…")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Raw" }));
+    expect(screen.queryByTestId("plugin-preview")).toBeNull();
+    await screen.findByTestId("pierre-file");
+    expect(pierreMock.state.lastFile?.contents).toBe("<h1>Page</h1>");
+  });
+
   it("opens a rendered HTML preview in the external browser", () => {
     const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
 
@@ -549,108 +660,6 @@ describe("FilePreview", () => {
       "noopener,noreferrer",
     );
     openSpy.mockRestore();
-  });
-
-  it("keeps compact file actions available without crowding the preview controls", async () => {
-    const onRefresh = vi.fn();
-    const onOpenInEditor = vi.fn();
-    const view = render(
-      <CompactViewportOverrideProvider isCompactViewport>
-        <FilePreview
-          path="reports/gallery.html"
-          onRefresh={onRefresh}
-          onOpenInEditor={onOpenInEditor}
-          state={{
-            kind: "html",
-            file: { name: "gallery.html", contents: "<h1>Gallery</h1>" },
-            iframe: {
-              sandbox: "allow-scripts",
-              title: "Gallery",
-              url: "/gallery.html",
-            },
-            lineRange: null,
-          }}
-        />
-      </CompactViewportOverrideProvider>,
-    );
-    expect(screen.getByRole("button", { name: "Preview" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Raw" })).toBeTruthy();
-    expect(
-      screen.queryByRole("button", { name: "Copy HTML source" }),
-    ).toBeNull();
-    expect(screen.queryByRole("button", { name: "Refresh file" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "File actions" }));
-    const refresh = await screen.findByRole("menuitem", {
-      name: "Refresh file",
-    });
-    expect(
-      screen.getByRole("menuitem", { name: "Copy HTML source" }),
-    ).toBeTruthy();
-    expect(
-      screen.getByRole("menuitem", { name: "Copy file path" }),
-    ).toBeTruthy();
-    expect(
-      screen.getByRole("menuitem", { name: "Open in external browser" }),
-    ).toBeTruthy();
-    expect(view.container.closest('[inert], [aria-hidden="true"]')).toBeNull();
-    fireEvent.click(refresh);
-    expect(onRefresh).toHaveBeenCalledOnce();
-    fireEvent.click(screen.getByRole("button", { name: "File actions" }));
-    fireEvent.click(
-      await screen.findByRole("menuitem", { name: "Open in editor" }),
-    );
-    expect(onOpenInEditor).toHaveBeenCalledWith("reports/gallery.html");
-    fireEvent.click(screen.getByRole("button", { name: "Raw" }));
-    fireEvent.click(screen.getByRole("button", { name: "File actions" }));
-    const wrap = await screen.findByRole("menuitemcheckbox", {
-      name: "Wrap lines",
-    });
-    expect(wrap.getAttribute("aria-checked")).toBe("false");
-    fireEvent.click(wrap);
-    fireEvent.click(screen.getByRole("button", { name: "File actions" }));
-    expect(
-      (
-        await screen.findByRole("menuitemcheckbox", { name: "Wrap lines" })
-      ).getAttribute("aria-checked"),
-    ).toBe("true");
-  });
-
-  it("enlarges the HTML file actions for narrow coarse pointers", () => {
-    render(
-      <FilePreview
-        path="docs/progress-vis.html"
-        onOpenInEditor={vi.fn()}
-        state={{
-          kind: "html",
-          file: { name: "progress-vis.html", contents: "<p>chart</p>" },
-          iframe: {
-            sandbox: "allow-scripts",
-            title: "docs/progress-vis.html",
-            url: "/api/v1/threads/thread-1/thread-storage/files/docs/progress-vis.html",
-          },
-          lineRange: null,
-        }}
-      />,
-    );
-
-    const actionButtons = [
-      screen.getByRole("button", { name: "Copy HTML source" }),
-      screen.getByRole("button", { name: /Open in editor/ }),
-    ];
-
-    for (const actionButton of actionButtons) {
-      expect(actionButton.classList.contains("max-md:pointer-coarse:h-9")).toBe(
-        true,
-      );
-      expect(actionButton.classList.contains("max-md:pointer-coarse:w-9")).toBe(
-        true,
-      );
-      expect(
-        actionButton.classList.contains(
-          "max-md:pointer-coarse:[&_[data-icon-root]]:size-5",
-        ),
-      ).toBe(true);
-    }
   });
 
   it("hands the desktop shell an absolute preview url", () => {
@@ -686,57 +695,6 @@ describe("FilePreview", () => {
     } finally {
       delete (window as unknown as { bbDesktop?: unknown }).bbDesktop;
     }
-  });
-
-  it("offers no external browser action for a preview with no rendered page", () => {
-    render(
-      <FilePreview
-        path="README.md"
-        state={{
-          kind: "ready",
-          file: { name: "README.md", contents: "# Preview" },
-          lineRange: null,
-          textPreviewKind: "markdown",
-        }}
-      />,
-    );
-
-    expect(
-      screen.queryByRole("button", { name: "Open in external browser" }),
-    ).toBeNull();
-  });
-
-  it("toggles source line wrap from the header button", async () => {
-    render(
-      <FilePreview
-        path="apps/app/src/lib/thread-read-state.ts"
-        state={{
-          kind: "ready",
-          file: {
-            name: "thread-read-state.ts",
-            contents: "export const marker = true;",
-          },
-          lineRange: null,
-          textPreviewKind: null,
-        }}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "Wrap lines" }));
-    await waitFor(() => {
-      expect(
-        screen
-          .getByRole("button", { name: "Disable line wrap" })
-          .getAttribute("aria-pressed"),
-      ).toBe("true");
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Disable line wrap" }));
-    expect(
-      screen
-        .getByRole("button", { name: "Wrap lines" })
-        .getAttribute("aria-pressed"),
-    ).toBe("false");
   });
 
   it("opens line-linked HTML files in rendered preview mode", () => {
@@ -798,30 +756,6 @@ describe("FilePreview", () => {
     expect(screen.queryByTestId("pierre-file")).toBeNull();
   });
 
-  it("toggles CSV previews back to raw source", async () => {
-    render(
-      <FilePreview
-        path="reports/customers.csv"
-        state={{
-          kind: "ready",
-          file: {
-            name: "customers.csv",
-            contents: "Name,Score\nAda,10\n",
-          },
-          lineRange: null,
-          textPreviewKind: "csv",
-        }}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: "Raw" }));
-
-    await screen.findByTestId("pierre-file");
-    expect(
-      screen.queryByRole("table", { name: "customers.csv CSV preview" }),
-    ).toBeNull();
-  });
-
   it("does not report truncation for a CSV exactly at the row cap", () => {
     const lines = ["name"];
     for (let rowIndex = 0; rowIndex < 500; rowIndex += 1) {
@@ -869,7 +803,9 @@ describe("FilePreview", () => {
     if (!(scrollBox instanceof HTMLElement)) throw new Error("no scroll box");
     scrollBox.scrollTop = 499 * CSV_TEST_ROW_HEIGHT_PX;
     fireEvent.scroll(scrollBox);
-    act(() => vi.runOnlyPendingTimers());
+    act(() => {
+      vi.runOnlyPendingTimers();
+    });
     expect(screen.getByText("r499c0")).not.toBeNull();
     expect(screen.queryByText("r0c0")).toBeNull();
     expect(table.querySelectorAll("tbody tr[data-index]").length).toBeLessThan(
@@ -880,33 +816,10 @@ describe("FilePreview", () => {
     ).not.toBeNull();
   });
 
-  it("uses the CSV table preview for loaded CSV text files", () => {
-    mockCsvTableLayout();
-    render(
-      <SecondaryPanelFilePreview
-        activePath="exports/scores.csv"
-        filePreview={{
-          kind: "text",
-          content: "Name,Score\nAda,10\n",
-          mimeType: "application/octet-stream",
-          name: "scores.csv",
-          path: "exports/scores.csv",
-          url: "/api/v1/preview/scores",
-        }}
-        isLoading={false}
-      />,
-    );
-
-    expect(
-      screen.getByRole("table", { name: "scores.csv CSV preview" }),
-    ).not.toBeNull();
-    expect(screen.getByRole("cell", { name: "Ada" })).not.toBeNull();
-    expect(screen.getByRole("cell", { name: "10" })).not.toBeNull();
-  });
-
   it("states the reason a file preview failed", () => {
     render(
       <SecondaryPanelFilePreview
+        contentUpdatedAt={0}
         activePath="docs/huge.bin"
         error={
           new HttpError({
@@ -932,6 +845,7 @@ describe("FilePreview", () => {
   it("states the reason an SDK-sourced file preview failed", () => {
     render(
       <SecondaryPanelFilePreview
+        contentUpdatedAt={0}
         activePath="docs/notes.md"
         error={
           new BbHttpError({
@@ -957,6 +871,7 @@ describe("FilePreview", () => {
     (cached) => {
       render(
         <SecondaryPanelFilePreview
+          contentUpdatedAt={0}
           activePath="does-not-exist.md"
           error={new HttpError({ status: 404, message: "Not found" })}
           filePreview={
@@ -981,6 +896,7 @@ describe("FilePreview", () => {
   it("keeps the dedicated not-found message for a 404 from the SDK", () => {
     render(
       <SecondaryPanelFilePreview
+        contentUpdatedAt={0}
         activePath="does-not-exist.md"
         error={
           new BbHttpError({
@@ -1001,23 +917,52 @@ describe("FilePreview", () => {
     expect(screen.getByRole("alert").textContent).toBe("File not found.");
   });
 
-  it("falls back to the generic failure message when the error carries none", () => {
-    render(
+  it("renders .htm files with the existing Preview and Raw controls", async () => {
+    const path = "reports/report.HTM";
+    const url = "/preview/reports/report.HTM";
+    const view = render(
       <SecondaryPanelFilePreview
-        activePath="does-not-exist.md"
-        error={new Error("   ")}
-        filePreview={undefined}
+        contentUpdatedAt={0}
+        activePath={path}
+        filePreview={{
+          kind: "text",
+          content: "<!doctype html><h1>Report</h1>",
+          mimeType: "text/html",
+          path,
+          url,
+        }}
+        htmlPreviewUrl={url}
         isLoading={false}
       />,
     );
 
-    expect(screen.getByRole("alert").textContent).toBe("Failed to load file");
+    expect(view.container.querySelector("iframe")?.getAttribute("src")).toBe(
+      url,
+    );
+    expect(
+      screen
+        .getByRole("button", { name: "Preview" })
+        .getAttribute("aria-pressed"),
+    ).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "Raw" }));
+    expect(
+      screen.getByRole("button", { name: "Raw" }).getAttribute("aria-pressed"),
+    ).toBe("true");
+    await settleLazyModules();
+    expect(
+      view.container.querySelector("diffs-container")?.shadowRoot?.textContent,
+    ).toBe("<!doctype html><h1>Report</h1>");
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    expect(view.container.querySelector("iframe")?.getAttribute("src")).toBe(
+      url,
+    );
   });
 
   it("renders HTML over the preview render limit as source instead of an iframe", () => {
     const content = `<html>${"a".repeat(5 * 1024 * 1024)}</html>`;
     const view = render(
       <SecondaryPanelFilePreview
+        contentUpdatedAt={0}
         activePath="reports/large.html"
         filePreview={{
           kind: "text",
@@ -1037,6 +982,7 @@ describe("FilePreview", () => {
   it("offers Download instead of rendering HTML too large to preview", () => {
     const view = render(
       <SecondaryPanelFilePreview
+        contentUpdatedAt={0}
         activePath="reports/huge.html"
         filePreview={{
           kind: "unsupported",
@@ -1060,9 +1006,111 @@ describe("FilePreview", () => {
     ).toBe("/api/v1/threads/thread-1/thread-storage/files/reports/huge.html");
   });
 
+  it.each([
+    {
+      name: "README.md",
+      kind: "text",
+      content: "# Original\r\n",
+      mimeType: "text/markdown",
+    },
+    {
+      name: "package.json",
+      kind: "text",
+      content: '{"name":"original"}',
+      mimeType: "application/json",
+    },
+    {
+      name: "report.html",
+      kind: "text",
+      content: "<h1>Original</h1>",
+      mimeType: "text/html",
+    },
+    {
+      name: "data.csv",
+      kind: "text",
+      content: "name,value\nAda,1",
+      mimeType: "text/csv",
+    },
+    { name: "empty.txt", kind: "text", content: "", mimeType: "text/plain" },
+    { name: "image.png", kind: "image", mimeType: "image/png" },
+    { name: "video.mp4", kind: "video", mimeType: "video/mp4" },
+  ] as const)(
+    "downloads original $name from both header layouts",
+    async (file) => {
+      const path = `reports/${file.name}`;
+      const url = `/api/v1/threads/thread-1/worktree/files/${path}?ref=HEAD`;
+      const downloads: Array<{ href: string | null; name: string }> = [];
+      const click = vi
+        .spyOn(HTMLAnchorElement.prototype, "click")
+        .mockImplementation(function (this: HTMLAnchorElement) {
+          downloads.push({
+            href: this.getAttribute("href"),
+            name: this.download,
+          });
+        });
+      try {
+        for (const compact of [false, true]) {
+          const view = render(
+            <CompactViewportOverrideProvider isCompactViewport={compact}>
+              <SecondaryPanelFilePreview
+                contentUpdatedAt={0}
+                activePath={path}
+                filePreview={{ ...file, path, url }}
+                htmlPreviewUrl={file.name.endsWith(".html") ? url : null}
+                isLoading={false}
+              />
+            </CompactViewportOverrideProvider>,
+          );
+          if (compact) {
+            fireEvent.click(
+              screen.getByRole("button", { name: "File actions" }),
+            );
+            fireEvent.click(
+              await screen.findByRole("menuitem", { name: "Download" }),
+            );
+          } else {
+            fireEvent.click(screen.getByRole("button", { name: "Download" }));
+          }
+          expect(downloads.at(-1)).toEqual({ href: url, name: file.name });
+          view.unmount();
+        }
+        expect(downloads).toHaveLength(2);
+      } finally {
+        click.mockRestore();
+      }
+    },
+  );
+
+  it("hides Download when the loaded file no longer matches the active preview", () => {
+    const preview = (activePath: string, error?: Error) => (
+      <SecondaryPanelFilePreview
+        contentUpdatedAt={0}
+        activePath={activePath}
+        error={error}
+        filePreview={{
+          kind: "text",
+          content: "old",
+          path: "old.txt",
+          mimeType: "text/plain",
+          url: "/files/old.txt",
+        }}
+        isLoading={false}
+      />
+    );
+    const view = render(preview("old.txt"));
+    expect(screen.getByRole("button", { name: "Download" })).toBeTruthy();
+    view.rerender(preview("new.txt"));
+    expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
+    view.rerender(
+      preview("old.txt", new HttpError({ status: 404, message: "Not found" })),
+    );
+    expect(screen.queryByRole("button", { name: "Download" })).toBeNull();
+  });
+
   it("links Download to the file's raw URL under its basename", () => {
     render(
       <SecondaryPanelFilePreview
+        contentUpdatedAt={0}
         activePath="qa/report-with-images.zip"
         filePreview={{
           kind: "unsupported",
@@ -1098,6 +1146,7 @@ describe("FilePreview", () => {
     };
     const view = render(
       <SecondaryPanelFilePreview
+        contentUpdatedAt={0}
         activePath={firstPreview.path}
         filePreview={firstPreview}
         isLoading={false}
@@ -1111,6 +1160,7 @@ describe("FilePreview", () => {
 
     view.rerender(
       <SecondaryPanelFilePreview
+        contentUpdatedAt={0}
         activePath={firstPreview.path}
         filePreview={{
           ...firstPreview,
@@ -1152,7 +1202,9 @@ describe("FilePreview", () => {
       />,
     );
     expect(screen.queryByRole("status")).toBeNull();
-    act(() => vi.advanceTimersByTime(200));
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
     const loadingStatus = screen.getByRole("status");
     expect(loadingStatus.textContent).toBe("Loading preview…");
     view.rerender(preview("first"));
@@ -1162,18 +1214,24 @@ describe("FilePreview", () => {
     expect(screen.queryByRole("status")).toBeNull();
     fireEvent.load(frame);
     fireEvent.click(screen.getByRole("button", { name: "Preview" }));
-    act(() => vi.advanceTimersByTime(200));
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
     expect(screen.queryByRole("status")).toBeNull();
     expect(screen.getByTitle("Gallery")).toBe(frame);
 
     view.rerender(preview("second"));
-    act(() => vi.advanceTimersByTime(200));
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
     expect(screen.getByRole("status")).toBeTruthy();
     fireEvent.load(screen.getByTitle("Gallery"));
     expect(screen.queryByRole("status")).toBeNull();
 
     view.rerender(preview("second", "/gallery.html?retry=1"));
-    act(() => vi.advanceTimersByTime(200));
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
     expect(screen.getByRole("status")).toBeTruthy();
     fireEvent.load(screen.getByTitle("Gallery"));
     expect(screen.queryByRole("status")).toBeNull();
@@ -1193,6 +1251,7 @@ describe("FilePreview", () => {
     };
     const view = render(
       <SecondaryPanelFilePreview
+        contentUpdatedAt={0}
         activePath={path}
         filePreview={firstPreview}
         htmlPreviewUrl={htmlPreviewUrl}
@@ -1204,6 +1263,7 @@ describe("FilePreview", () => {
 
     view.rerender(
       <SecondaryPanelFilePreview
+        contentUpdatedAt={0}
         activePath={path}
         filePreview={{ ...firstPreview }}
         htmlPreviewUrl={htmlPreviewUrl}
@@ -1214,6 +1274,7 @@ describe("FilePreview", () => {
 
     view.rerender(
       <SecondaryPanelFilePreview
+        contentUpdatedAt={0}
         activePath={path}
         filePreview={{
           ...firstPreview,

@@ -1,18 +1,55 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { dispatchOnlineRpcCommand } from "../../src/command-dispatch.js";
+import { makeTempDir } from "@bb/test-helpers";
 import {
-  cleanupTempDirs,
-  createHarness,
-  makeTempDir,
-  runGitCommand,
-} from "./dispatch-helpers.js";
-
-afterEach(cleanupTempDirs);
+  DEFAULT_BRANCH_REF_CASES,
+  createBranchRefFixture,
+} from "bb-environment-provider-host/testing/branch-ref-cases";
+import { describe, expect, it } from "vitest";
+import { dispatchOnlineRpcCommand } from "../../src/command-dispatch.js";
+import { createHarness, runGitCommand } from "./dispatch-helpers.js";
 
 function gitShellPath(filePath: string): string {
   return filePath.replaceAll("\\", "/");
+}
+
+interface DelayedUploadPack {
+  refreshStartedPath: string;
+  releaseRefreshPath: string;
+}
+
+async function installDelayedUploadPack(
+  repoPath: string,
+  options: { releaseDelaySeconds?: number } = {},
+): Promise<DelayedUploadPack> {
+  const refreshStartedPath = path.join(repoPath, "refresh-started");
+  const releaseRefreshPath = path.join(repoPath, "release-refresh");
+  const uploadPackPath = path.join(repoPath, "delayed-upload-pack.sh");
+  const quote = (filePath: string) => JSON.stringify(gitShellPath(filePath));
+  const script = [
+    "#!/bin/sh",
+    `touch ${quote(refreshStartedPath)}`,
+    "polls=0",
+    `while [ ! -f ${quote(releaseRefreshPath)} ]; do`,
+    `  if [ ! -d ${quote(repoPath)} ] || [ "$polls" -ge 3000 ]; then exit 1; fi`,
+    "  polls=$((polls + 1))",
+    "  sleep 0.01",
+    "done",
+    ...(options.releaseDelaySeconds === undefined
+      ? []
+      : [`sleep ${options.releaseDelaySeconds}`]),
+    'exec git-upload-pack "$@"',
+    "",
+  ].join("\n");
+  await fs.writeFile(uploadPackPath, script, {
+    encoding: "utf8",
+    mode: 0o755,
+  });
+  await runGitCommand(
+    ["config", "remote.origin.uploadpack", gitShellPath(uploadPackPath)],
+    { cwd: repoPath },
+  );
+  return { refreshStartedPath, releaseRefreshPath };
 }
 
 async function initBranchRepo(): Promise<string> {
@@ -68,18 +105,8 @@ async function initStaleOriginMainRepo(): Promise<StaleOriginMainRepo> {
   });
   await runGitCommand(["push", "origin", "main"], { cwd: clonePath });
 
-  const refreshStartedPath = path.join(repoPath, "refresh-started");
-  const releaseRefreshPath = path.join(repoPath, "release-refresh");
-  const uploadPackPath = path.join(repoPath, "delayed-upload-pack.sh");
-  await fs.writeFile(
-    uploadPackPath,
-    `#!/bin/sh\ntouch ${JSON.stringify(gitShellPath(refreshStartedPath))}\nwhile [ ! -f ${JSON.stringify(gitShellPath(releaseRefreshPath))} ]; do sleep 0.01; done\nsleep 0.2\nexec git-upload-pack "$@"\n`,
-    { encoding: "utf8", mode: 0o755 },
-  );
-  await runGitCommand(
-    ["config", "remote.origin.uploadpack", gitShellPath(uploadPackPath)],
-    { cwd: repoPath },
-  );
+  const { refreshStartedPath, releaseRefreshPath } =
+    await installDelayedUploadPack(repoPath, { releaseDelaySeconds: 0.2 });
   return { releaseRefreshPath, refreshStartedPath, repoPath };
 }
 
@@ -112,7 +139,10 @@ async function readUploadPackInvocations(
   sshLogPath: string,
 ): Promise<string[]> {
   const log = await fs.readFile(sshLogPath, "utf8").catch(() => "");
-  return log.split("--\n").filter((entry) => entry.includes("git-upload-pack"));
+  return log
+    .split("--\n")
+    .slice(0, -1)
+    .filter((entry) => entry.includes("git-upload-pack"));
 }
 
 async function waitForUploadPackInvocations(
@@ -178,7 +208,68 @@ async function waitForFile(filePath: string): Promise<void> {
   throw new Error(`File did not appear within 2000ms: ${filePath}`);
 }
 
+describe("host.inspect_git_checkout dispatch", () => {
+  it("reports the checkout without contacting the remote", async () => {
+    const { repoPath, sshLogPath } = await initSshRemoteRepo();
+    const harness = createHarness();
+
+    const result = await dispatchOnlineRpcCommand(
+      { type: "host.inspect_git_checkout", path: repoPath },
+      harness.dispatchOptions(),
+      new AbortController().signal,
+    );
+
+    expect(result).toEqual({
+      checkout: {
+        kind: "branch",
+        branchName: "develop",
+        headSha: expect.stringMatching(/^[0-9a-f]{40}$/),
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(await readUploadPackInvocations(sshLogPath)).toEqual([]);
+  });
+
+  it("reports a path outside any repository as unknown", async () => {
+    const plainPath = await makeTempDir("bb-host-branches-plain-");
+    const harness = createHarness();
+
+    const result = await dispatchOnlineRpcCommand(
+      { type: "host.inspect_git_checkout", path: plainPath },
+      harness.dispatchOptions(),
+      new AbortController().signal,
+    );
+
+    expect(result).toEqual({
+      checkout: { kind: "unknown", reason: "Path is not a git repository" },
+    });
+  });
+});
+
 describe("host.inspect_git_source dispatch", () => {
+  it.each(DEFAULT_BRANCH_REF_CASES)(
+    "resolves the default worktree base: $name",
+    async (testCase) => {
+      const fixture = await createBranchRefFixture(
+        await makeTempDir("bb-host-branches-base-ref-"),
+        testCase,
+        { originHead: true },
+      );
+      const result = await dispatchOnlineRpcCommand(
+        {
+          type: "host.inspect_git_source",
+          path: fixture.path,
+          remoteRefresh: "background",
+        },
+        createHarness().dispatchOptions(),
+        new AbortController().signal,
+      );
+      expect(result).toMatchObject({
+        defaultWorktreeBaseBranch: testCase.expected.ref,
+      });
+    },
+  );
+
   it("reports checkout and default-ref metadata without branch pages", async () => {
     const repoPath = await initBranchRepo();
     const harness = createHarness();
@@ -190,6 +281,7 @@ describe("host.inspect_git_source dispatch", () => {
         remoteRefresh: "blocking",
       },
       harness.dispatchOptions(),
+      new AbortController().signal,
     );
 
     expect(result).toMatchObject({
@@ -199,6 +291,7 @@ describe("host.inspect_git_source dispatch", () => {
       hasUncommittedChanges: false,
       operation: { kind: "none" },
       originDefaultBranch: null,
+      defaultWorktreeBaseBranch: "main",
     });
   });
 
@@ -217,6 +310,7 @@ describe("host.inspect_git_source dispatch", () => {
             remoteRefresh: "background",
           },
           harness.dispatchOptions(),
+          new AbortController().signal,
         ),
         2_000,
       );
@@ -224,6 +318,7 @@ describe("host.inspect_git_source dispatch", () => {
         defaultBranch: "main",
         defaultBranchRelation: "equal",
         originDefaultBranch: "origin/main",
+        defaultWorktreeBaseBranch: "origin/main",
       });
       await waitForFile(refreshStartedPath);
     } finally {
@@ -235,6 +330,7 @@ describe("host.inspect_git_source dispatch", () => {
           remoteRefresh: "blocking",
         },
         harness.dispatchOptions(),
+        new AbortController().signal,
       );
     }
 
@@ -242,6 +338,7 @@ describe("host.inspect_git_source dispatch", () => {
       defaultBranch: "main",
       defaultBranchRelation: "local-behind",
       originDefaultBranch: "origin/main",
+      defaultWorktreeBaseBranch: "origin/main",
     });
   });
 
@@ -256,6 +353,7 @@ describe("host.inspect_git_source dispatch", () => {
         remoteRefresh: "blocking",
       },
       harness.dispatchOptions(),
+      new AbortController().signal,
     );
     let result: Awaited<typeof resultPromise>;
 
@@ -271,6 +369,7 @@ describe("host.inspect_git_source dispatch", () => {
       defaultBranch: "main",
       defaultBranchRelation: "local-behind",
       originDefaultBranch: "origin/main",
+      defaultWorktreeBaseBranch: "origin/main",
     });
   });
 
@@ -285,6 +384,7 @@ describe("host.inspect_git_source dispatch", () => {
         remoteRefresh: "background",
       },
       harness.dispatchOptions(),
+      new AbortController().signal,
     );
 
     const invocations = await waitForUploadPackInvocations(sshLogPath, 1);
@@ -303,6 +403,7 @@ describe("host.inspect_git_source dispatch", () => {
         remoteRefresh: "blocking",
       },
       harness.dispatchOptions(),
+      new AbortController().signal,
     );
 
     const invocations = await readUploadPackInvocations(sshLogPath);
@@ -321,6 +422,7 @@ describe("host.inspect_git_source dispatch", () => {
         remoteRefresh: "background",
       },
       harness.dispatchOptions(),
+      new AbortController().signal,
     );
     await waitForUploadPackInvocations(sshLogPath, 1);
     await dispatchOnlineRpcCommand(
@@ -330,6 +432,7 @@ describe("host.inspect_git_source dispatch", () => {
         remoteRefresh: "blocking",
       },
       harness.dispatchOptions(),
+      new AbortController().signal,
     );
 
     const invocations = await readUploadPackInvocations(sshLogPath);
@@ -350,6 +453,7 @@ describe("host.inspect_git_source dispatch", () => {
         remoteRefresh: "blocking",
       },
       harness.dispatchOptions(),
+      new AbortController().signal,
     );
 
     expect(result.hasUncommittedChanges).toBe(true);
@@ -371,6 +475,7 @@ describe("host.inspect_git_source dispatch", () => {
         remoteRefresh: "blocking",
       },
       harness.dispatchOptions(),
+      new AbortController().signal,
     );
 
     expect(result.checkout).toMatchObject({
@@ -380,30 +485,6 @@ describe("host.inspect_git_source dispatch", () => {
     expect(result.defaultBranch).toBe("main");
     expect(result.hasUncommittedChanges).toBe(false);
     expect(result.operation).toEqual({ kind: "none" });
-  });
-
-  it("reports non-git directories", async () => {
-    const dirPath = await makeTempDir("bb-host-branches-nongit-");
-    const harness = createHarness();
-
-    const result = await dispatchOnlineRpcCommand(
-      {
-        type: "host.inspect_git_source",
-        path: dirPath,
-        remoteRefresh: "blocking",
-      },
-      harness.dispatchOptions(),
-    );
-
-    expect(result).toEqual({
-      checkout: { kind: "unknown", reason: "Path is not a git repository" },
-      defaultBranch: null,
-      defaultBranchRelation: null,
-      isWorktree: false,
-      hasUncommittedChanges: false,
-      operation: { kind: "none" },
-      originDefaultBranch: null,
-    });
   });
 
   it("reports missing paths", async () => {
@@ -417,6 +498,7 @@ describe("host.inspect_git_source dispatch", () => {
         remoteRefresh: "blocking",
       },
       harness.dispatchOptions(),
+      new AbortController().signal,
     );
 
     expect(result).toEqual({
@@ -427,6 +509,7 @@ describe("host.inspect_git_source dispatch", () => {
       hasUncommittedChanges: false,
       operation: { kind: "none" },
       originDefaultBranch: null,
+      defaultWorktreeBaseBranch: null,
     });
   });
 });
@@ -441,9 +524,10 @@ describe("host.list_branch_options dispatch", () => {
         type: "host.list_branch_options",
         path: repoPath,
         limit: 50,
-        remoteRefresh: "none",
+        remoteRefresh: "background",
       },
       harness.dispatchOptions(),
+      new AbortController().signal,
     );
 
     expect(result.branches).toEqual(["main", "develop", "release/1.2"]);
@@ -468,9 +552,10 @@ describe("host.list_branch_options dispatch", () => {
         type: "host.list_branch_options",
         path: repoPath,
         limit: 50,
-        remoteRefresh: "none",
+        remoteRefresh: "background",
       },
       harness.dispatchOptions(),
+      new AbortController().signal,
     );
 
     expect(result.remoteBranches).toEqual([
@@ -491,9 +576,10 @@ describe("host.list_branch_options dispatch", () => {
         path: repoPath,
         query: "release",
         limit: 1,
-        remoteRefresh: "none",
+        remoteRefresh: "background",
       },
       harness.dispatchOptions(),
+      new AbortController().signal,
     );
 
     expect(result.branches).toEqual(["release/1.2"]);
@@ -520,9 +606,10 @@ describe("host.list_branch_options dispatch", () => {
         type: "host.list_branch_options",
         path: repoPath,
         limit: 1,
-        remoteRefresh: "none",
+        remoteRefresh: "background",
       },
       harness.dispatchOptions(),
+      new AbortController().signal,
     );
 
     expect(result.branches).toEqual(["main"]);
@@ -531,7 +618,7 @@ describe("host.list_branch_options dispatch", () => {
     expect(result.remoteBranchesTruncated).toBe(true);
   });
 
-  it("returns cached refs while a remote refresh continues in the background", async () => {
+  it("returns cached refs during a background refresh and waits for it when blocking", async () => {
     const repoPath = await initBranchRepo();
     const remotePath = await makeTempDir("bb-host-branch-options-remote-");
     await runGitCommand(["init", "--bare"], { cwd: remotePath });
@@ -560,21 +647,12 @@ describe("host.list_branch_options dispatch", () => {
       cwd: clonePath,
     });
 
-    const refreshStartedPath = path.join(repoPath, "refresh-started");
-    const releaseRefreshPath = path.join(repoPath, "release-refresh");
-    const uploadPackPath = path.join(repoPath, "delayed-upload-pack.sh");
-    await fs.writeFile(
-      uploadPackPath,
-      `#!/bin/sh\ntouch ${JSON.stringify(gitShellPath(refreshStartedPath))}\nwhile [ ! -f ${JSON.stringify(gitShellPath(releaseRefreshPath))} ]; do sleep 0.01; done\nexec git-upload-pack "$@"\n`,
-      { encoding: "utf8", mode: 0o755 },
-    );
-    await runGitCommand(
-      ["config", "remote.origin.uploadpack", gitShellPath(uploadPackPath)],
-      {
-        cwd: repoPath,
-      },
-    );
+    const { refreshStartedPath, releaseRefreshPath } =
+      await installDelayedUploadPack(repoPath);
     const harness = createHarness();
+    let refreshedPromise:
+      | ReturnType<typeof dispatchOnlineRpcCommand<"host.list_branch_options">>
+      | undefined;
 
     const resultPromise = dispatchOnlineRpcCommand(
       {
@@ -586,6 +664,7 @@ describe("host.list_branch_options dispatch", () => {
         remoteRefresh: "background",
       },
       harness.dispatchOptions(),
+      new AbortController().signal,
     );
 
     try {
@@ -601,29 +680,23 @@ describe("host.list_branch_options dispatch", () => {
         },
       });
       await waitForFile(refreshStartedPath);
-    } finally {
-      await fs.writeFile(releaseRefreshPath, "release\n", "utf8");
-      await dispatchOnlineRpcCommand(
+      refreshedPromise = dispatchOnlineRpcCommand(
         {
-          type: "host.inspect_git_source",
+          type: "host.list_branch_options",
           path: repoPath,
+          query: "remote-only",
+          limit: 50,
           remoteRefresh: "blocking",
         },
         harness.dispatchOptions(),
+        new AbortController().signal,
       );
+    } finally {
+      await fs.writeFile(releaseRefreshPath, "release\n", "utf8");
     }
 
-    const refreshed = await dispatchOnlineRpcCommand(
-      {
-        type: "host.list_branch_options",
-        path: repoPath,
-        query: "remote-only",
-        limit: 50,
-        remoteRefresh: "none",
-      },
-      harness.dispatchOptions(),
-    );
-    expect(refreshed.remoteBranches).toContain("origin/feature/remote-only");
+    const refreshed = await refreshedPromise;
+    expect(refreshed?.remoteBranches).toContain("origin/feature/remote-only");
   });
 
   it("classifies selected refs before filtering and pagination", async () => {
@@ -646,9 +719,10 @@ describe("host.list_branch_options dispatch", () => {
         query: "release",
         selectedBranch: "upstream/main",
         limit: 1,
-        remoteRefresh: "none",
+        remoteRefresh: "background",
       },
       harness.dispatchOptions(),
+      new AbortController().signal,
     );
 
     expect(result.branches).toEqual(["release/1.2"]);
@@ -671,9 +745,10 @@ describe("host.list_branch_options dispatch", () => {
         type: "host.list_branch_options",
         path: root,
         limit: 50,
-        remoteRefresh: "none",
+        remoteRefresh: "background",
       },
       harness.dispatchOptions(),
+      new AbortController().signal,
     );
 
     expect(result.branches).toEqual(
@@ -692,9 +767,10 @@ describe("host.list_branch_options dispatch", () => {
           path: sourcePath,
           selectedBranch: "main",
           limit: 50,
-          remoteRefresh: "none",
+          remoteRefresh: "background",
         },
         harness.dispatchOptions(),
+        new AbortController().signal,
       );
 
       expect(result).toEqual({
@@ -706,28 +782,150 @@ describe("host.list_branch_options dispatch", () => {
       });
     }
   });
+});
 
-  it("does not start a remote refresh when the caller opts out", async () => {
+async function settleWithin(
+  promise: Promise<unknown>,
+  timeoutMs: number,
+): Promise<unknown> {
+  return expectResolvesWithin(
+    promise.then(
+      () => null,
+      (error: unknown) => error,
+    ),
+    timeoutMs,
+  );
+}
+
+async function installSlowStatusHook(repoPath: string) {
+  const hookDir = await makeTempDir("bb-host-branches-fsmonitor-");
+  const startedPath = path.join(hookDir, "started");
+  const finishedPath = path.join(hookDir, "finished");
+  const hookPath = path.join(hookDir, "fsmonitor.sh");
+  const quote = (filePath: string) => JSON.stringify(gitShellPath(filePath));
+  await fs.writeFile(
+    hookPath,
+    [
+      "#!/bin/sh",
+      `touch ${quote(startedPath)}`,
+      "sleep 2",
+      `touch ${quote(finishedPath)}`,
+      "exit 1",
+      "",
+    ].join("\n"),
+    { encoding: "utf8", mode: 0o755 },
+  );
+  await runGitCommand(["config", "core.fsmonitor", gitShellPath(hookPath)], {
+    cwd: repoPath,
+  });
+  return { startedPath, finishedPath };
+}
+
+describe("cancelling branch and source inspection", () => {
+  it("rejects a branch listing that is already cancelled", async () => {
     const repoPath = await initBranchRepo();
-    const harness = createHarness();
 
-    const result = await dispatchOnlineRpcCommand(
+    await expect(
+      dispatchOnlineRpcCommand(
+        {
+          type: "host.list_branch_options",
+          path: repoPath,
+          limit: 50,
+          remoteRefresh: "background",
+        },
+        createHarness().dispatchOptions(),
+        AbortSignal.abort(),
+      ),
+    ).rejects.toMatchObject({ code: "cancelled" });
+  });
+
+  it("rejects a source inspection that is already cancelled", async () => {
+    const repoPath = await initBranchRepo();
+
+    await expect(
+      dispatchOnlineRpcCommand(
+        {
+          type: "host.inspect_git_source",
+          path: repoPath,
+          remoteRefresh: "background",
+        },
+        createHarness().dispatchOptions(),
+        AbortSignal.abort(),
+      ),
+    ).rejects.toMatchObject({ code: "cancelled" });
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "stops a running git status when the inspection is cancelled",
+    async () => {
+      const repoPath = await initBranchRepo();
+      const { startedPath, finishedPath } =
+        await installSlowStatusHook(repoPath);
+      const controller = new AbortController();
+      const inspection = dispatchOnlineRpcCommand(
+        {
+          type: "host.inspect_git_source",
+          path: repoPath,
+          remoteRefresh: "background",
+        },
+        createHarness().dispatchOptions(),
+        controller.signal,
+      );
+
+      await waitForFile(startedPath);
+      controller.abort();
+
+      expect(await settleWithin(inspection, 1_000)).toMatchObject({
+        code: "cancelled",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 2_500));
+      await expect(fs.access(finishedPath)).rejects.toThrow();
+    },
+  );
+
+  it("stops only the cancelled caller's wait for a shared blocking refresh", async () => {
+    const { releaseRefreshPath, refreshStartedPath, repoPath } =
+      await initStaleOriginMainRepo();
+    const harness = createHarness();
+    const controller = new AbortController();
+    const cancelled = dispatchOnlineRpcCommand(
       {
         type: "host.list_branch_options",
         path: repoPath,
-        selectedBranch: "main",
-        limit: 1,
-        remoteRefresh: "none",
+        limit: 50,
+        remoteRefresh: "blocking",
       },
       harness.dispatchOptions(),
+      controller.signal,
     );
+    let survivor:
+      | ReturnType<typeof dispatchOnlineRpcCommand<"host.inspect_git_source">>
+      | undefined;
 
-    expect(result).toEqual({
-      branches: ["main"],
-      branchesTruncated: true,
-      remoteBranches: [],
-      remoteBranchesTruncated: false,
-      selectedBranch: { kind: "local", name: "main" },
+    try {
+      await waitForFile(refreshStartedPath);
+      survivor = dispatchOnlineRpcCommand(
+        {
+          type: "host.inspect_git_source",
+          path: repoPath,
+          remoteRefresh: "blocking",
+        },
+        harness.dispatchOptions(),
+        new AbortController().signal,
+      );
+      controller.abort();
+
+      expect(await settleWithin(cancelled, 1_000)).toMatchObject({
+        code: "cancelled",
+      });
+      await expectRemainsPending(survivor);
+    } finally {
+      await fs.writeFile(releaseRefreshPath, "release\n", "utf8");
+    }
+
+    await expect(survivor).resolves.toMatchObject({
+      defaultBranchRelation: "local-behind",
+      originDefaultBranch: "origin/main",
     });
   });
 });

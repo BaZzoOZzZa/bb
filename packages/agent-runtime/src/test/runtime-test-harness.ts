@@ -45,6 +45,9 @@ export const scriptedEchoBridgeModulePath = join(
 export interface ScriptedEchoLaunchScript {
   startDelayMs?: number;
   turnStartResponseDelayMs?: number;
+  turnStartErrorAfterMs?: number;
+  steerResponseDelayMs?: number;
+  steerFindsNewTurn?: boolean;
   answerStartWithoutIdentity?: boolean;
   identityAfterResponse?: boolean;
   identityNotificationsBeforeTurn?: {
@@ -77,6 +80,8 @@ export interface ScriptedEchoLaunchScript {
   identifyProcess?: boolean;
   failStopForThreadIds?: string[];
   emitIdentityOnSigterm?: boolean;
+  reconfiguresSkills?: boolean;
+  acceptsHttpMcpServers?: boolean;
 }
 
 export interface CreateScriptedEchoLaunchOptions {
@@ -129,11 +134,13 @@ export function scriptedEchoProcessEnv(
   return { SCRIPTED_ECHO_OPTIONS: JSON.stringify(script) };
 }
 
-type LaunchBearingMethod =
-  | "ensureProvider"
+type SessionStartMethod =
   | "startThread"
   | "prepareThreadRewind"
-  | "resumeThread"
+  | "resumeThread";
+
+type LaunchBearingMethod =
+  | "ensureProvider"
   | "archiveThread"
   | "unarchiveThread"
   | "listModels"
@@ -148,13 +155,35 @@ type WithDefaultBridgeLaunch<TMethod extends (args: never) => unknown> = (
   },
 ) => ReturnType<TMethod>;
 
+type WithDefaultSessionStart<TMethod extends (args: never) => unknown> = (
+  args: Omit<
+    Parameters<TMethod>[0],
+    "bridgeLaunch" | "additionalDirectories" | "additionalWorkspaceWriteRoots"
+  > & {
+    bridgeLaunch?: AgentRuntimeBridgeLaunch;
+    additionalDirectories?: readonly string[];
+    additionalWorkspaceWriteRoots?: readonly string[];
+  },
+) => ReturnType<TMethod>;
+
 export type LaunchBoundAgentRuntime = Omit<
   AgentRuntime,
-  LaunchBearingMethod
+  LaunchBearingMethod | SessionStartMethod
 > & {
   [TMethod in LaunchBearingMethod]: WithDefaultBridgeLaunch<
     AgentRuntime[TMethod]
   >;
+} & {
+  [
+    TMethod in Exclude<SessionStartMethod, "resumeThread">
+  ]: WithDefaultSessionStart<AgentRuntime[TMethod]>;
+} & {
+  resumeThread: (
+    args: Omit<
+      Parameters<WithDefaultSessionStart<AgentRuntime["resumeThread"]>>[0],
+      "providerThreadPrompted"
+    > & { providerThreadPrompted?: boolean },
+  ) => ReturnType<AgentRuntime["resumeThread"]>;
 };
 
 export function withBridgeLaunch(
@@ -164,10 +193,28 @@ export function withBridgeLaunch(
   return {
     ...runtime,
     ensureProvider: (args) => runtime.ensureProvider({ bridgeLaunch, ...args }),
-    startThread: (args) => runtime.startThread({ bridgeLaunch, ...args }),
+    startThread: (args) =>
+      runtime.startThread({
+        bridgeLaunch,
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
+        ...args,
+      }),
     prepareThreadRewind: (args) =>
-      runtime.prepareThreadRewind({ bridgeLaunch, ...args }),
-    resumeThread: (args) => runtime.resumeThread({ bridgeLaunch, ...args }),
+      runtime.prepareThreadRewind({
+        bridgeLaunch,
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
+        ...args,
+      }),
+    resumeThread: (args) =>
+      runtime.resumeThread({
+        bridgeLaunch,
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
+        providerThreadPrompted: true,
+        ...args,
+      }),
     archiveThread: (args) => runtime.archiveThread({ bridgeLaunch, ...args }),
     unarchiveThread: (args) =>
       runtime.unarchiveThread({ bridgeLaunch, ...args }),

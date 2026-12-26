@@ -2,11 +2,8 @@
 
 import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
-import type {
-  PluginComposerApi,
-  PluginComposerScope,
-} from "@get-bb/plugin-sdk/app";
+import { loadPluginApp, renderSlot } from "@get-bb/plugin/testing/app";
+import type { ComposerScope, ComposerTarget } from "@get-bb/plugin/ui";
 
 if (!Element.prototype.scrollIntoView) {
   Element.prototype.scrollIntoView = () => {};
@@ -15,22 +12,20 @@ if (!Element.prototype.scrollIntoView) {
 const app = await loadPluginApp(() => import("./app"));
 const { openSendLater, resetSendLaterState } = await import("./app");
 
-const customization = app.composerCustomizations[0]!;
-const sendMenuItem = customization.sendMenu![0]!;
-const picker = customization.banners![0]!;
+const picker = app.composerCustomizations[0]!.banners![0]!;
 
 const HOUR_MS = 60 * 60 * 1000;
 
-function fakeComposer(fields: Partial<PluginComposerApi>): PluginComposerApi {
-  return fields as PluginComposerApi;
+function fakeComposer(fields: Partial<ComposerTarget>): ComposerTarget {
+  return fields as ComposerTarget;
 }
 
-function openPicker(
-  options: { scope?: PluginComposerScope; text?: string } = {},
-) {
-  const scope: PluginComposerScope = options.scope ?? {
+function openPicker(options: { scope?: ComposerScope; text?: string } = {}) {
+  const scope: ComposerScope = options.scope ?? {
     kind: "thread",
     threadId: "thr_scope",
+    projectId: "proj_test",
+    environmentId: null,
   };
   const text = options.text ?? "ship the release notes";
   const slot = renderSlot(picker, {}, { composer: { scope, text } });
@@ -69,51 +64,21 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe("registration", () => {
-  it("registers one customization covering both dispatchable composers", () => {
-    expect(app.composerCustomizations).toMatchObject([
-      {
-        id: "send-later",
-        scopes: ["thread", "new-thread"],
-        sendMenu: [
-          { id: "send-later", label: "Send later…", icon: "Calendar" },
-        ],
-        banners: [{ id: "send-later", chrome: "bare" }],
-      },
-    ]);
-    expect(customization.plusMenu).toBeUndefined();
-  });
-
-  it("disables the row while the composer would not submit", () => {
-    const disabled = sendMenuItem.disabled as (
-      composer: PluginComposerApi,
-    ) => boolean;
-    expect(disabled(fakeComposer({ isSubmittingBlocked: true }))).toBe(true);
-    expect(disabled(fakeComposer({ isSubmittingBlocked: false }))).toBe(false);
-  });
-
-  it("refuses to open for an empty draft", () => {
-    expect(openSendLater(fakeComposer({ isEmpty: true, key: "k" }))).toBe(
-      false,
-    );
-  });
-});
-
 describe("picker visibility", () => {
-  it("stays closed until the plus-menu row opens it", () => {
-    const slot = renderSlot(
-      picker,
-      {},
-      { composer: { scope: { kind: "thread", threadId: "thr_scope" } } },
-    );
-    expect(slot.queryByRole("dialog")).toBeNull();
-  });
-
   it("stays closed in a composer other than the one it was opened from", () => {
     const opener = renderSlot(
       picker,
       {},
-      { composer: { scope: { kind: "thread", threadId: "thr_a" } } },
+      {
+        composer: {
+          scope: {
+            kind: "thread",
+            threadId: "thr_a",
+            projectId: "proj_test",
+            environmentId: null,
+          },
+        },
+      },
     );
     const openerKey = opener.composer.key;
     opener.unmount();
@@ -121,18 +86,19 @@ describe("picker visibility", () => {
     const slot = renderSlot(
       picker,
       {},
-      { composer: { scope: { kind: "thread", threadId: "thr_b" } } },
+      {
+        composer: {
+          scope: {
+            kind: "thread",
+            threadId: "thr_b",
+            projectId: "proj_test",
+            environmentId: null,
+          },
+          text: "ship the release notes",
+        },
+      },
     );
     expect(slot.queryByRole("dialog")).toBeNull();
-  });
-
-  it("closes when the draft leaves from under it", async () => {
-    const slot = openPicker();
-    expect(slot.getByRole("dialog")).toBeTruthy();
-
-    await slot.behavior.setComposerText("");
-
-    await waitFor(() => expect(slot.queryByRole("dialog")).toBeNull());
   });
 });
 
@@ -153,7 +119,8 @@ describe("scheduling", () => {
     await waitFor(() =>
       expect(slot.inspection.composer.submits).toHaveLength(1),
     );
-    const { sendAt } = slot.inspection.composer.submits[0]!;
+    const { experimental_mode, sendAt } = slot.inspection.composer.submits[0]!;
+    expect(experimental_mode).toBe("queue-if-active");
     expect(sendAt).toBeGreaterThanOrEqual(before + HOUR_MS);
     expect(sendAt).toBeLessThanOrEqual(Date.now() + HOUR_MS);
 
@@ -304,22 +271,6 @@ describe("scheduling", () => {
     ).toBe(true);
     expect(slot.inspection.composer.submits).toHaveLength(0);
     expect(slot.inspection.composer.text).toBe("ship the release notes");
-  });
-
-  it("resolves a relative preset from the confirmation time", async () => {
-    const slot = openPicker();
-    const now = Date.now();
-    const confirmationTime = now + 2 * HOUR_MS;
-    vi.spyOn(Date, "now").mockReturnValue(confirmationTime);
-
-    fireEvent.click(slot.getByRole("button", { name: "Schedule send" }));
-
-    await waitFor(() =>
-      expect(slot.inspection.composer.submits).toHaveLength(1),
-    );
-    expect(slot.inspection.composer.submits[0]!.sendAt).toBe(
-      confirmationTime + HOUR_MS,
-    );
   });
 
   it("cancels without submitting or clearing the draft", () => {

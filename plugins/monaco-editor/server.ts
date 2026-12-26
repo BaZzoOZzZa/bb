@@ -1,8 +1,18 @@
 import path from "node:path";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
-import { z } from "zod";
+import { Environments, Files, Projects, Threads } from "@get-bb/plugin";
+import { Lifecycle } from "@get-bb/plugin/experimental";
+import {
+  definePlugin,
+  joinHostPath,
+  getHostPathDirname,
+  getHostPathBasename,
+  getRelativeHostPath,
+  type ServerContext,
+} from "@get-bb/plugin/server";
+import type { z } from "zod";
+import { MonacoEditor, type sourceSchema } from "./contract.js";
 
 const MAX_EDITABLE_BYTES = 8 * 1024 * 1024;
 
@@ -12,68 +22,16 @@ const ASSET_LEASE_TTL_MS = 60 * 60 * 1000;
 
 const ASSET_LEASE_REFRESH_MARGIN_MS = 5 * 60 * 1000;
 
-const sourceSchema = z
-  .object({
-    kind: z.enum(["workspace", "host", "thread-storage"]),
-    threadId: z.string().nullable(),
-    environmentId: z.string().nullable(),
-    projectId: z.string().nullable(),
-    experimental_hostId: z.string().optional(),
-  })
-  .strict();
+function workspacePath(rootPath: string, relativePath: string): string {
+  const path = joinHostPath({ rootPath, relativePath });
+  if (path === null) throw new Error("Folder path must be absolute");
+  return path;
+}
 
-const fileSchema = z
-  .object({ path: z.string().min(1), source: sourceSchema })
-  .strict();
-
-export const rpcContract = defineRpcContract({
-  assets: {
-    input: z.null(),
-    output: z.object({ baseUrl: z.string(), expiresAtMs: z.number() }),
-  },
-  read: {
-    input: fileSchema,
-    output: z.discriminatedUnion("kind", [
-      z.object({
-        kind: z.literal("text"),
-        content: z.string(),
-        sha256: z.string(),
-        absolutePath: z.string(),
-        relativePath: z.string(),
-      }),
-      z.object({ kind: z.literal("unsupported"), reason: z.string() }),
-    ]),
-  },
-  tree: {
-    input: z.object({ source: sourceSchema }).strict(),
-    output: z.object({
-      root: z.string(),
-      entries: z.array(
-        z.object({
-          path: z.string(),
-          kind: z.enum(["file", "directory"]),
-        }),
-      ),
-      truncated: z.boolean(),
-    }),
-  },
-  write: {
-    input: fileSchema.extend({
-      content: z.string(),
-      expectedSha256: z.string().nullable(),
-    }),
-    output: z.discriminatedUnion("outcome", [
-      z.object({ outcome: z.literal("written"), sha256: z.string() }),
-      z.object({
-        outcome: z.literal("conflict"),
-        currentSha256: z.string().nullable(),
-      }),
-    ]),
-  },
-});
-
-function hostPathApi(hostPath: string): path.PlatformPath {
-  return /^(?:[A-Za-z]:[\\/]|\\\\)/.test(hostPath) ? path.win32 : path.posix;
+function hostFileTarget(filePath: string, hostId: string | null | undefined) {
+  const rootPath = getHostPathDirname(filePath);
+  if (rootPath === null) throw new Error("Host file paths must be absolute");
+  return { path: filePath, rootPath, ...(hostId ? { hostId } : {}) };
 }
 
 function isBundleStale(moduleDir: string, bundleDir: string): boolean {
@@ -123,7 +81,10 @@ async function ensureMonacoBundleDir(
   return staged;
 }
 
-export default async function plugin(bb: BbPluginApi) {
+const inject = [Environments, Files, Lifecycle, Projects, Threads] as const;
+const provides = [MonacoEditor] as const;
+export default definePlugin({ inject, provides, apply });
+function apply(ctx: ServerContext<typeof inject, typeof provides>) {
   let assetLease: { baseUrl: string; expiresAtMs: number } | null = null;
 
   async function assets() {
@@ -133,9 +94,9 @@ export default async function plugin(bb: BbPluginApi) {
       assetLease.expiresAtMs - now < ASSET_LEASE_REFRESH_MARGIN_MS
     ) {
       const bundleDir = await ensureMonacoBundleDir((message) =>
-        bb.log.info(message),
+        ctx.log.info(message),
       );
-      assetLease = await bb.sdk.files.createPreview({
+      assetLease = await ctx.files.defaultHost().createPreview({
         rootPath: bundleDir,
         ttlMs: ASSET_LEASE_TTL_MS,
       });
@@ -151,11 +112,11 @@ export default async function plugin(bb: BbPluginApi) {
       if (source.threadId === null) {
         throw new Error("This thread-storage file has no thread");
       }
-      const { hostId, storageRootPath } = await bb.sdk.threads.storageLocation({
-        threadId: source.threadId,
-      });
+      const { hostId, storageRootPath } = await ctx.threads.storage.location(
+        source.threadId,
+      );
       return {
-        path: hostPathApi(storageRootPath).join(storageRootPath, filePath),
+        path: workspacePath(storageRootPath, filePath),
         rootPath: storageRootPath,
         hostId,
       };
@@ -164,9 +125,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (source.projectId === null) {
         throw new Error("This file has no environment or project");
       }
-      const project = await bb.sdk.projects.get({
-        projectId: source.projectId,
-      });
+      const project = await ctx.projects.get(source.projectId);
       const sources = project.sources;
       const checkout =
         source.experimental_hostId === undefined
@@ -178,48 +137,55 @@ export default async function plugin(bb: BbPluginApi) {
         throw new Error("This project has no matching source checkout");
       }
       return {
-        path: hostPathApi(checkout.path).join(checkout.path, filePath),
+        path: workspacePath(checkout.path, filePath),
         rootPath: checkout.path,
         hostId: checkout.hostId,
       };
     }
     if (source.environmentId === null) {
+      if (source.kind === "host" && source.experimental_hostId) {
+        return hostFileTarget(filePath, source.experimental_hostId);
+      }
       throw new Error("This file has no environment to resolve it against");
     }
-    const environment = await bb.sdk.environments.get({
-      environmentId: source.environmentId,
-    });
+    const environment = await ctx.environments.get(source.environmentId);
 
     if (source.kind === "host") {
-      const api = path.win32.isAbsolute(filePath) ? path.win32 : path.posix;
-      return {
-        path: filePath,
-        rootPath: api.dirname(filePath),
-        ...(environment.hostId ? { hostId: environment.hostId } : {}),
-      };
+      return hostFileTarget(filePath, environment.hostId);
     }
 
     if (!environment.path) {
-      throw new Error("This environment has no workspace path");
+      throw new Error("This environment has no folder path");
     }
     return {
-      path: hostPathApi(environment.path).join(environment.path, filePath),
+      path: workspacePath(environment.path, filePath),
       rootPath: environment.path,
       ...(environment.hostId ? { hostId: environment.hostId } : {}),
     };
   }
 
   function relativeTo(root: string, target: string): string {
-    const api = hostPathApi(root);
-    return api.relative(root, target) || api.basename(target);
+    const relative = getRelativeHostPath({
+      rootPath: root,
+      candidatePath: target,
+    });
+    const name = relative === "" ? getHostPathBasename(target) : relative;
+    if (name === null) throw new Error("File must stay inside its root");
+    return name;
   }
 
-  bb.rpc.register(rpcContract, {
+  function filesOn(hostId: string | undefined) {
+    return hostId === undefined
+      ? ctx.files.defaultHost()
+      : ctx.files.onHost(hostId);
+  }
+
+  ctx.provide(MonacoEditor, {
     assets: () => assets(),
 
     async read({ path: filePath, source }) {
-      const target = await resolveTarget(source, filePath);
-      const file = await bb.sdk.files.read(target);
+      const { hostId, ...target } = await resolveTarget(source, filePath);
+      const file = await filesOn(hostId).read(target);
 
       if (file.contentEncoding !== "utf8") {
         return {
@@ -242,15 +208,14 @@ export default async function plugin(bb: BbPluginApi) {
       };
     },
 
-    async tree({ source }) {
-      const target = await resolveTarget(source, ".");
-      const result = await bb.sdk.files.listPaths({
+    async tree({ path: filePath, source }) {
+      const target = await resolveTarget(source, filePath);
+      const result = await filesOn(target.hostId).listPaths({
         path: target.rootPath,
         includeFiles: true,
         includeDirectories: true,
         includeHidden: true,
         limit: MAX_TREE_ENTRIES,
-        ...(target.hostId !== undefined ? { hostId: target.hostId } : {}),
       });
       return {
         root: target.rootPath,
@@ -263,13 +228,14 @@ export default async function plugin(bb: BbPluginApi) {
     },
 
     async write({ path: filePath, source, content, expectedSha256 }) {
-      const target = await resolveTarget(source, filePath);
-      const result = await bb.sdk.files.write({
+      const { hostId, ...target } = await resolveTarget(source, filePath);
+      const result = await filesOn(hostId).write({
         ...target,
         content,
         contentEncoding: "utf8",
         expectedSha256,
       });
+      if (result.outcome === "written") ctx.lifecycle.recordUse();
       return result.outcome === "written"
         ? { outcome: "written" as const, sha256: result.sha256 }
         : { outcome: "conflict" as const, currentSha256: result.currentSha256 };

@@ -13,6 +13,7 @@ import {
   ROOT_PLUGIN_SOURCE_SELECTION,
   type PluginSourceSelection,
 } from "@bb/server-contract";
+import type { InstalledPluginRow } from "@bb/db";
 import semver from "semver";
 import { z } from "zod";
 import {
@@ -523,30 +524,68 @@ export function entryIconName(entry: MarketplaceEntry): string | null {
   return typeof entry.icon === "string" ? entry.icon : null;
 }
 
+export type MarketplaceScreenshotLocation =
+  | { kind: "remote"; position: number; url: string }
+  | { kind: "local"; position: number; path: string; relativePath: string };
+
+export function resolveEntryScreenshots(
+  entry: MarketplaceEntry,
+  base: MarketplaceIconBase,
+): MarketplaceScreenshotLocation[] {
+  if (!("screenshots" in entry) || entry.screenshots === undefined) return [];
+  return entry.screenshots.map((declared, position) => {
+    const absolute = /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(declared);
+    if (base.kind === "url" || absolute) {
+      const resolved = new URL(
+        declared,
+        base.kind === "url" ? base.manifestUrl : "https://marketplace.invalid/",
+      );
+      if (resolved.protocol !== "https:") {
+        throw new Error(
+          `screenshot URL ${JSON.stringify(declared)} resolves to a non-https URL`,
+        );
+      }
+      return { kind: "remote", position, url: resolved.toString() };
+    }
+    const resolved = new URL(declared, "https://marketplace.invalid/");
+    const relativePath = normalizePluginSubdirectory(
+      decodeURIComponent(resolved.pathname).replace(/^\/+/u, ""),
+    );
+    return {
+      kind: "local",
+      position,
+      path: join(base.root, ...relativePath.split("/")),
+      relativePath,
+    };
+  });
+}
+
+export function entryScreenshotAssetUrl(
+  marketplace: string,
+  entryId: string,
+  position: number,
+  contentHash: string,
+): string {
+  return `/api/v1/plugin-catalog/screenshots/${encodeURIComponent(marketplace)}/${encodeURIComponent(entryId)}/${position}?h=${contentHash}`;
+}
+
 export function entryScreenshotUrls(
   entry: MarketplaceEntry,
   base: MarketplaceIconBase,
-  warn?: (message: string) => void,
+  stored?: ReadonlyMap<number, { contentHash: string }>,
 ): string[] {
-  if (!("screenshots" in entry) || entry.screenshots === undefined) return [];
-  return entry.screenshots.flatMap((declared) => {
-    const absolute = /^[A-Za-z][A-Za-z0-9+.-]*:/u.test(declared);
-    if (!absolute && base.kind !== "url") {
-      warn?.(
-        `marketplace entry "${entry.id}" screenshot ${JSON.stringify(declared)} was skipped because relative screenshots require an https marketplace manifest`,
-      );
-      return [];
-    }
-    const resolved = new URL(
-      declared,
-      base.kind === "url" ? base.manifestUrl : "https://marketplace.invalid/",
-    );
-    if (resolved.protocol !== "https:") {
-      throw new Error(
-        `screenshot URL ${JSON.stringify(declared)} resolves to a non-https URL`,
-      );
-    }
-    return [resolved.toString()];
+  return resolveEntryScreenshots(entry, base).flatMap((screenshot) => {
+    if (screenshot.kind === "remote") return [screenshot.url];
+    const copy = stored?.get(screenshot.position);
+    if (copy === undefined) return [];
+    return [
+      entryScreenshotAssetUrl(
+        base.kind === "dir" ? base.marketplaceName : "",
+        entry.id,
+        screenshot.position,
+        copy.contentHash,
+      ),
+    ];
   });
 }
 
@@ -580,7 +619,7 @@ export function catalogEntryMetadata(args: {
   manifest: MarketplaceManifest;
   entry: MarketplaceEntry;
   base: MarketplaceIconBase;
-  warn?: (message: string) => void;
+  storedScreenshots?: ReadonlyMap<number, { contentHash: string }>;
 }): {
   categoryId?: string;
   category?: string;
@@ -596,7 +635,7 @@ export function catalogEntryMetadata(args: {
       : category === undefined
         ? {}
         : { categoryId: category.id, category: category.displayName }),
-    screenshots: entryScreenshotUrls(entry, args.base, args.warn),
+    screenshots: entryScreenshotUrls(entry, args.base, args.storedScreenshots),
     ...("publishedAt" in entry && typeof entry.publishedAt === "string"
       ? { publishedAt: entry.publishedAt }
       : {}),
@@ -612,15 +651,16 @@ export function entryIconTinted(contentType: string): boolean {
 
 export type MarketplaceIconBase =
   | { kind: "url"; manifestUrl: string }
-  | { kind: "dir"; root: string };
+  | { kind: "dir"; root: string; marketplaceName: string };
 
 export function marketplaceRowIconBase(row: {
+  name: string;
   sourceKind: string;
   manifestUrl: string;
 }): MarketplaceIconBase {
   return row.sourceKind === "https"
     ? { kind: "url", manifestUrl: row.manifestUrl }
-    : { kind: "dir", root: row.manifestUrl };
+    : { kind: "dir", root: row.manifestUrl, marketplaceName: row.name };
 }
 
 export type MarketplaceIconLocation =
@@ -732,4 +772,33 @@ export function resolvedEntrySource(
         ? ROOT_PLUGIN_SOURCE_SELECTION
         : { kind: "subdirectory", path: git.subdir },
   };
+}
+
+export function catalogRangeForInstalledSource(
+  entry: MarketplaceEntry,
+  row: Pick<
+    InstalledPluginRow,
+    | "sourceKind"
+    | "sourceNpmPackage"
+    | "sourceGitUrl"
+    | "sourceGitSubdirectory"
+    | "sourceGitTagPrefix"
+  >,
+): string | null {
+  if ("npm" in entry.source) {
+    return row.sourceKind === "npm" &&
+      entry.source.npm.package === row.sourceNpmPackage
+      ? (entry.source.npm.range ?? null)
+      : null;
+  }
+  if (!("git" in entry.source) || row.sourceKind !== "git") return null;
+  const git = entry.source.git;
+  if (!("range" in git)) return null;
+  const subdirectory =
+    git.subdir === undefined ? null : normalizePluginSubdirectory(git.subdir);
+  return git.url === row.sourceGitUrl &&
+    subdirectory === row.sourceGitSubdirectory &&
+    (git.tagPrefix ?? "") === row.sourceGitTagPrefix
+    ? git.range
+    : null;
 }

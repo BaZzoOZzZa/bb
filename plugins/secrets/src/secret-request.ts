@@ -1,14 +1,16 @@
 import { z } from "zod";
 
-export const SECRET_REQUEST_RENDERER_ID = "secret-request";
-
 const SECRET_VALUE_MAX_LENGTH = 16 * 1024;
 
 export const secretNameSchema = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/u);
 
 export const secretRequestPayloadSchema = z.object({
   purpose: z.string().min(1).nullable(),
-  destination: z.object({ kind: z.literal("dotenv"), path: z.string().min(1) }),
+  destination: z.object({
+    kind: z.literal("dotenv"),
+    path: z.string().min(1),
+    machine: z.string().min(1).optional(),
+  }),
   fields: z
     .array(
       z.object({
@@ -18,6 +20,8 @@ export const secretRequestPayloadSchema = z.object({
     )
     .min(1),
 });
+
+export type SecretRequest = z.infer<typeof secretRequestPayloadSchema>;
 
 const secretValueSchema = z
   .string()
@@ -33,3 +37,9 @@ const secretValueSchema = z
 export const secretRequestResponseSchema = z.object({
   values: z.record(secretNameSchema, secretValueSchema),
 });
+
+export const secretRequest = {
+  id: "secret-request",
+  input: secretRequestPayloadSchema,
+  output: secretRequestResponseSchema,
+} as const;

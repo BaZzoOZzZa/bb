@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createFakePluginHost,
+  startPlugin,
   type FakePluginHost,
-} from "@get-bb/plugin-sdk/testing";
+} from "@get-bb/plugin/testing";
 import { isAllowedBaseUrl, resolveDefaultBaseUrl } from "./base-url.js";
 import {
   ADOPT_CONNECT_CREDENTIAL_METHOD,
@@ -54,7 +55,7 @@ async function loadAccount(
   const host = createFakePluginHost({ pluginId: "bb-account" });
   hosts.push(host);
   await seed?.(host);
-  await createBbAccountPlugin(TEST_OPTIONS)(host.bb);
+  await startPlugin(createBbAccountPlugin(TEST_OPTIONS), { bb: host.bb });
   return host;
 }
 
@@ -424,6 +425,35 @@ describe("bb-account.v1.fetch", () => {
     expect(JSON.stringify([gate, api])).not.toContain(credential);
   });
 
+  it("lets only the MCP server plugin call the account's MCP paths", async () => {
+    const host = await loadAccount();
+    await signInWithCode(host);
+    stub.route("GET", "/api/mcp/grants", () => ({
+      status: 200,
+      body: { grants: [] },
+    }));
+    const request = {
+      target: "api",
+      method: "GET",
+      path: "/api/mcp/grants",
+      body: null,
+    };
+
+    await expect(host.harness.callRpc(FETCH_METHOD, request)).rejects.toThrow(
+      "only the MCP server plugin",
+    );
+    await expect(
+      host.harness.callRpc(FETCH_METHOD, request, AS_CONNECT),
+    ).rejects.toThrow("only the MCP server plugin");
+    expect(stub.requestsTo("/api/mcp/grants")).toEqual([]);
+
+    expect(
+      await host.harness.callRpc(FETCH_METHOD, request, {
+        experimental_caller: { kind: "plugin", pluginId: "bb--mcp" },
+      }),
+    ).toEqual({ status: 200, body: { grants: [] } });
+  });
+
   it.each([
     "/api/../admin",
     "/api//evil.test/x",
@@ -555,30 +585,12 @@ describe("bb-account.v1.waitForStatusChange", () => {
     await expect(waiting).resolves.toMatchObject({ state: "signed-in" });
   });
 
-  it("answers with the unchanged status after 25 seconds", async () => {
-    const host = await loadAccount();
-    const current = await status(host);
-    vi.useFakeTimers();
-    const waiting = host.harness.callRpc(WAIT_FOR_STATUS_CHANGE_METHOD, {
-      afterRevision: current.revision,
-    });
-    await vi.advanceTimersByTimeAsync(24_000);
-    let settled = false;
-    void waiting.then(() => {
-      settled = true;
-    });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(settled).toBe(false);
-    await vi.advanceTimersByTimeAsync(1_000);
-    await expect(waiting).resolves.toEqual(current);
-  });
-
   it("keeps revisions increasing across reloads", async () => {
     const host = await loadAccount();
     const first = await status(host);
-    const reloaded = await host.harness.reload(
-      createBbAccountPlugin(TEST_OPTIONS),
-    );
+    const reloaded = await host.harness.reload(async (bb) => {
+      await startPlugin(createBbAccountPlugin(TEST_OPTIONS), { bb });
+    });
     hosts.push(reloaded);
     const second = (await reloaded.harness.callRpc(
       STATUS_METHOD,
@@ -717,7 +729,7 @@ describe("sign-out, profile refresh, and adoption", () => {
     expect(stub.revokedCredentials).toEqual([]);
   });
 
-  it("hands the raw server credential to connect and to no one else", async () => {
+  it("hands the raw server credential to the connect plugins and to no one else", async () => {
     const host = await loadAccount();
     await expect(
       host.harness.callRpc(CONNECT_CREDENTIAL_METHOD, {}, AS_CONNECT),
@@ -746,8 +758,30 @@ describe("sign-out, profile refresh, and adoption", () => {
     ]) {
       await expect(
         host.harness.callRpc(CONNECT_CREDENTIAL_METHOD, {}, caller),
-      ).rejects.toThrow("only the connect plugin");
+      ).rejects.toThrow("only the connect plugin can read");
     }
+  });
+
+  it("keeps adoption and refusal reports to connect alone", async () => {
+    const host = await loadAccount();
+    await signInWithCode(host);
+    const asOther = {
+      experimental_caller: { kind: "plugin", pluginId: "bb-ai" },
+    } as const;
+    await expect(
+      host.harness.callRpc(
+        CONFIRM_REFUSED_CREDENTIAL_METHOD,
+        { credential: "bbcred_x" },
+        asOther,
+      ),
+    ).rejects.toThrow("only the connect plugin");
+    await expect(
+      host.harness.callRpc(
+        ADOPT_CONNECT_CREDENTIAL_METHOD,
+        { credential: "bbcred_x", baseUrl: stub.apexUrl, replaces: null },
+        asOther,
+      ),
+    ).rejects.toThrow("only the connect plugin");
   });
 
   it("signs out when connect reports a refused credential that getbb.app no longer accepts", async () => {
@@ -1083,7 +1117,7 @@ describe("base URL overrides", () => {
   it("refuses to sign in to another origin before any request", async () => {
     const host = createFakePluginHost({ pluginId: "bb-account" });
     hosts.push(host);
-    await createBbAccountPlugin()(host.bb);
+    await startPlugin(createBbAccountPlugin(), { bb: host.bb });
 
     const cli = await host.harness.runCli([
       "login",

@@ -1,17 +1,28 @@
 import {
   createContext,
   useContext,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
-  type PointerEvent as ReactPointerEvent,
+  useState,
   type ReactNode,
 } from "react";
-import { useLocation, useNavigate } from "react-router-dom";
+import { useStore } from "jotai";
+import { useOpenNewThread } from "@/hooks/useOpenNewThread";
+import { splitLayoutAtom } from "@/lib/split-layout/atoms";
+import { matchPath, useLocation, useNavigate } from "react-router-dom";
+import type {
+  ExperimentalSidebarNavigationActions,
+  ExperimentalSidebarNavigationIcon,
+  ExperimentalSidebarNavigationItem,
+  ExperimentalSidebarNavigationState,
+} from "@get-bb/plugin-sdk";
 import { Icon, type IconName } from "@bb/shared-ui/icon";
 import {
   useAppCommandRunner,
   useAppCommandShortcut,
+  useIsAppCommandAvailable,
   useIsAppCommandModifierHeld,
 } from "@/components/commands/AppCommandProvider";
 import { PluginItemIcon } from "@/components/plugin/PluginIcon";
@@ -25,26 +36,27 @@ import { usePluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
 import {
   getPluginDetailRoutePath,
   getPluginPanelRoutePath,
+  getPluginPanelRoutePluginId,
+  getRootComposeRoutePath,
+  SETTINGS_ROUTE_PATH,
 } from "@/lib/route-paths";
 import type { PaneContent } from "@/lib/split-layout";
+import {
+  NavigationBadgeSources,
+  type NavigationBadges,
+} from "./navigationBadges";
 import {
   createSidebarNavigationRows,
   getResourceNavigationRoutePath,
   getSidebarNavigationRowContent,
   isSameSidebarNavigationItem,
+  NEW_THREAD_NAVIGATION_ITEM_ID,
   resolveActiveSidebarNavigationItemId,
   SIDEBAR_NAVIGATION_LEADING_KEYS,
   toSidebarNavigationItem,
-  type SidebarNavigationActions,
-  type SidebarNavigationItem,
-  type SidebarNavigationItemIcon,
   type SidebarNavigationRow,
-  type SidebarNavigationState,
 } from "./sidebarNavigationItems";
-import {
-  usePaneContentSplitActions,
-  usePaneContentSplitDrag,
-} from "./usePaneContentSplitDrag";
+import { usePaneContentSplitActions } from "./usePaneContentSplitDrag";
 import {
   useSidebarNavigationArrangement,
   type SidebarNavigationArrangement,
@@ -54,11 +66,12 @@ export interface SidebarNavigationHostOptions {
   onNavigate?: () => void;
   onNewChat?: () => void;
   onSearchThreads?: () => void;
+  onOpenCustomize?: () => void;
   splitEnabled: boolean;
 }
 
 export interface SidebarNavigationModel {
-  state: SidebarNavigationState;
+  state: ExperimentalSidebarNavigationState;
   arrangement: SidebarNavigationArrangement<SidebarNavigationRow>;
   rowsById: ReadonlyMap<string, SidebarNavigationRow>;
   splitEnabled: boolean;
@@ -69,7 +82,7 @@ const SidebarNavigationModelContext =
   createContext<SidebarNavigationModel | null>(null);
 
 const HOST_ICON_NAMES: Record<
-  Extract<SidebarNavigationItemIcon, { kind: "host" }>["name"],
+  Extract<ExperimentalSidebarNavigationIcon, { kind: "host" }>["name"],
   IconName
 > = {
   "new-thread": "MessageSquarePlus",
@@ -82,7 +95,7 @@ export function SidebarNavigationIcon({
   icon,
   className,
 }: {
-  icon: SidebarNavigationItemIcon;
+  icon: ExperimentalSidebarNavigationIcon;
   className?: string;
 }) {
   if (icon.kind === "host") {
@@ -103,36 +116,62 @@ export function SidebarNavigationIcon({
   );
 }
 
+function stabilizeItems(
+  previous: readonly ExperimentalSidebarNavigationItem[],
+  items: readonly ExperimentalSidebarNavigationItem[],
+): readonly ExperimentalSidebarNavigationItem[] {
+  const previousById = new Map(previous.map((item) => [item.id, item]));
+  const list = items.map((item) => {
+    const prior = previousById.get(item.id);
+    return prior && isSameSidebarNavigationItem(prior, item) ? prior : item;
+  });
+  const unchanged =
+    list.length === previous.length &&
+    list.every((item, index) => item === previous[index]);
+  return unchanged ? previous : list;
+}
+
 function useStableItems(
-  items: readonly SidebarNavigationItem[],
-): readonly SidebarNavigationItem[] {
-  const previousRef = useRef<{
-    byId: Map<string, SidebarNavigationItem>;
-    list: readonly SidebarNavigationItem[];
-  }>({ byId: new Map(), list: [] });
-  return useMemo(() => {
-    const previous = previousRef.current;
-    const byId = new Map<string, SidebarNavigationItem>();
-    const list = items.map((item) => {
-      const prior = previous.byId.get(item.id);
-      const stable =
-        prior && isSameSidebarNavigationItem(prior, item) ? prior : item;
-      byId.set(item.id, stable);
-      return stable;
+  items: readonly ExperimentalSidebarNavigationItem[],
+): readonly ExperimentalSidebarNavigationItem[] {
+  const [stable, setStable] = useState(() => ({ source: items, list: items }));
+  if (stable.source !== items) {
+    const next = { source: items, list: stabilizeItems(stable.list, items) };
+    setStable(next);
+    return next.list;
+  }
+  return stable.list;
+}
+
+async function disableNavigationPlugin({
+  disable,
+  label,
+}: {
+  disable: () => Promise<unknown>;
+  label: string;
+}): Promise<void> {
+  try {
+    await disable();
+    appToast.success(`${label} disabled`);
+  } catch (error) {
+    appToast.error(`Failed to disable ${label}`, {
+      description: error instanceof Error ? error.message : String(error),
     });
-    const unchanged =
-      list.length === previous.list.length &&
-      list.every((item, index) => item === previous.list[index]);
-    const next = unchanged ? previous.list : list;
-    previousRef.current = { byId, list: next };
-    return next;
-  }, [items]);
+    throw error;
+  } finally {
+    await invalidatePluginList({ queryClient: appQueryClient });
+  }
+}
+
+function isSettingsPathname(pathname: string): boolean {
+  return matchPath(`${SETTINGS_ROUTE_PATH}/*`, pathname) !== null;
 }
 
 export function SidebarNavigationModelProvider({
   children,
   ...host
 }: SidebarNavigationHostOptions & { children: ReactNode }) {
+  const store = useStore();
   const panelEntries = usePluginNavPanelChrome();
   const rows = useMemo(
     () => createSidebarNavigationRows(panelEntries),
@@ -146,17 +185,24 @@ export function SidebarNavigationModelProvider({
     () => new Map(rows.map((row) => [getPluginNavPanelKey(row), row])),
     [rows],
   );
+  const [badges, setBadges] = useState<NavigationBadges>(() => new Map());
+  const badgedPanels = useMemo(
+    () =>
+      rows.flatMap((row) => {
+        const panel = row.panelEntry?.panel;
+        return panel ? [{ itemId: getPluginNavPanelKey(row), panel }] : [];
+      }),
+    [rows],
+  );
   const location = useLocation();
   const navigate = useNavigate();
   const commandRunner = useAppCommandRunner();
   const splitActions = usePaneContentSplitActions();
+  const openNewThread = useOpenNewThread();
   const setPluginEnabled = useSetPluginEnabled();
   const newThreadShortcut = useAppCommandShortcut("thread.new");
   const threadSearchShortcut = useAppCommandShortcut("thread.search");
-  const searchThreadsDisabled = !commandRunner.isCommandAvailable(
-    "thread.search",
-    null,
-  );
+  const searchThreadsDisabled = !useIsAppCommandAvailable("thread.search");
   const newThreadDisabled = host.onNewChat === undefined;
 
   const rawItems = useMemo(() => {
@@ -183,11 +229,13 @@ export function SidebarNavigationModelProvider({
                   ariaKeyShortcuts: threadSearchShortcut.ariaKeyshortcuts,
                 }
               : null,
+        badge: badges.get(key) ?? null,
       });
     });
   }, [
     arrangement.ordered,
     arrangement.visibleKeys,
+    badges,
     newThreadDisabled,
     newThreadShortcut,
     searchThreadsDisabled,
@@ -199,13 +247,26 @@ export function SidebarNavigationModelProvider({
     rows,
     pathname: location.pathname,
   });
+  const isHomeActive =
+    !isSettingsPathname(location.pathname) &&
+    getPluginPanelRoutePluginId(location.pathname) === null &&
+    (activeItemId === null || activeItemId === NEW_THREAD_NAVIGATION_ITEM_ID);
+  const currentRoutePath = `${location.pathname}${location.search}${location.hash}`;
+  const homeRoutePathRef = useRef(
+    isHomeActive ? currentRoutePath : getRootComposeRoutePath(),
+  );
+  useEffect(() => {
+    if (isHomeActive) homeRoutePathRef.current = currentRoutePath;
+  }, [currentRoutePath, isHomeActive]);
 
   const latest = useRef({
     arrangement,
     commandRunner,
     host,
+    isHomeActive,
     items,
     navigate,
+    openNewThread,
     rowsById,
     setPluginEnabled,
     splitActions,
@@ -215,15 +276,17 @@ export function SidebarNavigationModelProvider({
       arrangement,
       commandRunner,
       host,
+      isHomeActive,
       items,
       navigate,
+      openNewThread,
       rowsById,
       setPluginEnabled,
       splitActions,
     };
   });
 
-  const actions = useMemo<SidebarNavigationActions>(() => {
+  const actions = useMemo<ExperimentalSidebarNavigationActions>(() => {
     const lookup = (itemId: string) => {
       const current = latest.current;
       const row = current.rowsById.get(itemId);
@@ -241,16 +304,35 @@ export function SidebarNavigationModelProvider({
         label,
         onNavigate: current.host.onNavigate,
       });
+    const openInBrowserTab = (routePath: string) => {
+      window.open(routePath, "_blank", "noopener,noreferrer");
+    };
     return {
       activate(itemId, options) {
         const found = lookup(itemId);
-        if (!found || found.item.isDisabled || found.item.isLoading) return;
+        if (!found || found.item.isDisabled) return;
         const { current, row, item } = found;
         const content = getSidebarNavigationRowContent(row);
+        const legacySplit =
+          "openInSplit" in options && options.openInSplit === true;
+        const requestedTarget =
+          options.target ?? (legacySplit ? "split" : "current");
+        const canSplit =
+          content !== null &&
+          current.host.splitEnabled &&
+          !current.splitActions.isCompact &&
+          store.get(splitLayoutAtom) !== null;
+        const target =
+          requestedTarget === "split" && !canSplit ? "tab" : requestedTarget;
         switch (row.action.kind) {
           case "new-thread":
-            if (options.openInSplit && content) {
-              openInSplit(current, content, item.label);
+            if (target === "split") {
+              current.host.onNavigate?.();
+              current.openNewThread({ split: true });
+              return;
+            }
+            if (target === "tab") {
+              openInBrowserTab(getRootComposeRoutePath());
               return;
             }
             current.host.onNewChat?.();
@@ -259,32 +341,54 @@ export function SidebarNavigationModelProvider({
             current.host.onSearchThreads?.();
             current.commandRunner.dispatch("thread.search", null);
             return;
-          case "open-extensions":
-          case "open-skills": {
+          case "open-extensions": {
             const routePath = getResourceNavigationRoutePath(row.action);
             if (routePath === null) return;
+            if (target === "tab") {
+              openInBrowserTab(routePath);
+              return;
+            }
             void current.navigate(routePath);
             return;
           }
+          case "open-skills":
           case "open-plugin-panel": {
             const chrome = row.panelEntry?.chrome;
             if (!chrome) return;
-            if (options.openInSplit && content) {
-              openInSplit(current, content, item.label);
+            if (target === "split") {
+              if (content) openInSplit(current, content, item.label);
+              return;
+            }
+            const routePath = getPluginPanelRoutePath({
+              pluginId: chrome.pluginId,
+              path: chrome.path,
+            });
+            if (target === "tab") {
+              openInBrowserTab(routePath);
               return;
             }
             current.host.onNavigate?.();
-            void current.navigate(
-              getPluginPanelRoutePath({
-                pluginId: chrome.pluginId,
-                path: chrome.path,
-              }),
-            );
+            void current.navigate(routePath);
           }
         }
       },
+      goHome(options) {
+        const current = latest.current;
+        if (options?.target === "tab") {
+          openInBrowserTab(getRootComposeRoutePath());
+          return;
+        }
+        if (current.isHomeActive) return;
+        void current.navigate(homeRoutePathRef.current);
+      },
       setVisible(itemId, isVisible) {
         latest.current.arrangement.setVisible(itemId, isVisible);
+      },
+      setOrder(itemIds) {
+        latest.current.arrangement.setOrder(itemIds);
+      },
+      openCustomize() {
+        latest.current.host.onOpenCustomize?.();
       },
       openDetails(itemId) {
         const found = lookup(itemId);
@@ -303,28 +407,24 @@ export function SidebarNavigationModelProvider({
         const pluginId = found?.row.ownerPluginId;
         if (!found || !pluginId) return;
         const { current, item } = found;
-        try {
-          await current.setPluginEnabled(
-            pluginId,
-            false,
-            current.host.onNavigate,
-          );
-          appToast.success(`${item.label} disabled`);
-        } catch (error) {
-          appToast.error(`Failed to disable ${item.label}`, {
-            description: error instanceof Error ? error.message : String(error),
-          });
-          throw error;
-        } finally {
-          await invalidatePluginList({ queryClient: appQueryClient });
-        }
+        await disableNavigationPlugin({
+          disable: () =>
+            current.setPluginEnabled(pluginId, false, current.host.onNavigate),
+          label: item.label,
+        });
       },
     };
-  }, []);
+  }, [store]);
 
-  const state = useMemo<SidebarNavigationState>(
-    () => ({ items, activeItemId, isShortcutModifierHeld, actions }),
-    [actions, activeItemId, isShortcutModifierHeld, items],
+  const state = useMemo<ExperimentalSidebarNavigationState>(
+    () => ({
+      items,
+      activeItemId,
+      isHomeActive,
+      isShortcutModifierHeld,
+      actions,
+    }),
+    [actions, activeItemId, isHomeActive, isShortcutModifierHeld, items],
   );
   const model = useMemo<SidebarNavigationModel>(
     () => ({
@@ -338,56 +438,22 @@ export function SidebarNavigationModelProvider({
   );
   return (
     <SidebarNavigationModelContext.Provider value={model}>
+      <NavigationBadgeSources panels={badgedPanels} setBadges={setBadges} />
       {children}
     </SidebarNavigationModelContext.Provider>
   );
 }
 
+export function useOptionalSidebarNavigationModel(): SidebarNavigationModel | null {
+  return useContext(SidebarNavigationModelContext);
+}
+
 export function useSidebarNavigationModel(): SidebarNavigationModel {
-  const model = useContext(SidebarNavigationModelContext);
+  const model = useOptionalSidebarNavigationModel();
   if (model === null) {
     throw new Error(
       "useSidebarNavigationModel must be used within a SidebarNavigationModelProvider.",
     );
   }
   return model;
-}
-
-export function useSidebarNavigation(): SidebarNavigationState {
-  return useSidebarNavigationModel().state;
-}
-
-const PLACEHOLDER_SPLIT_CONTENT = { kind: "new-thread" } as const;
-
-export function useSidebarNavigationSplit(itemId: string): {
-  splitProps: {
-    onPointerDown?: (event: ReactPointerEvent<HTMLElement>) => void;
-  };
-  isAvailable: boolean;
-} {
-  const model = useSidebarNavigationModel();
-  const row = model.rowsById.get(itemId);
-  const target = useMemo(() => {
-    const content = row ? getSidebarNavigationRowContent(row) : null;
-    return row && content ? { content, label: row.label } : null;
-  }, [row]);
-  const enabled = target !== null && model.splitEnabled;
-  const onNavigate = model.onNavigate;
-  const options = useMemo(
-    () => ({
-      content: target?.content ?? PLACEHOLDER_SPLIT_CONTENT,
-      enabled,
-      label: target?.label ?? "",
-      ...(onNavigate ? { onNavigate } : {}),
-    }),
-    [enabled, onNavigate, target],
-  );
-  const { onPointerDown } = usePaneContentSplitDrag(options);
-  return useMemo(
-    () => ({
-      splitProps: onPointerDown ? { onPointerDown } : {},
-      isAvailable: onPointerDown !== undefined,
-    }),
-    [onPointerDown],
-  );
 }

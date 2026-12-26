@@ -1,43 +1,79 @@
 import { useEffect, useRef, useState } from "react";
-import {
-  definePluginApp,
-  useBbNavigate,
-  useRealtime,
-  useRpc,
-  useSettings,
-} from "@get-bb/plugin-sdk/app";
-import {
-  CLIENT_NOTIFICATION_CHANNEL,
-  type pushNotificationsRpcContract,
-} from "./contract.js";
+import { useBbContext, useSettings } from "@get-bb/plugin/ui";
+import { Navigate, Shell, ThreadsView } from "@get-bb/plugin";
+import { definePlugin, useEvent, useService } from "@get-bb/plugin/app";
+import { Notifications } from "./contract.js";
 import {
   clientChannel,
   createClientDelivery,
+  createPresenceReporter,
   notificationPermission,
+  presenceChannel,
 } from "./client.js";
+import { notificationsThreadAction } from "./notificationsAction.js";
 
 function NotificationDelivery() {
-  const navigate = useBbNavigate();
+  const navigate = useService(Navigate);
+  const client = useService(Notifications);
   const { values } = useSettings();
+  const { threadId } = useBbContext();
+  const currentThreadId = useRef(threadId);
   const delivery = useRef<ReturnType<typeof createClientDelivery> | null>(null);
   useEffect(() => {
-    const next = createClientDelivery((id) => navigate.toThread(id));
+    const next = createClientDelivery(
+      (id) => navigate.toThread(id),
+      () => currentThreadId.current,
+    );
     delivery.current = next;
     return () => {
       delivery.current = null;
       next.dispose();
     };
   }, [navigate]);
-  useRealtime(CLIENT_NOTIFICATION_CHANNEL, (payload) => {
+  useEffect(() => {
+    currentThreadId.current = threadId;
+    delivery.current?.syncFocus();
+  }, [threadId]);
+  useEffect(
+    () =>
+      createPresenceReporter(() => {
+        const channel = presenceChannel();
+        if (channel !== "mobile" && notificationPermission() !== "granted") {
+          return;
+        }
+        void client.touch({ channel }).catch(() => undefined);
+      }),
+    [client],
+  );
+  useEvent(Notifications, "received", (payload) => {
     const channel = clientChannel();
     const enabled = channel !== null && values?.[`${channel}Enabled`] === true;
-    void delivery.current?.deliver(payload, enabled).catch(() => undefined);
+    const current = delivery.current;
+    if (current === null) return;
+
+    void current
+      .deliver(payload, enabled)
+      .then(() => {
+        if (
+          !enabled ||
+          channel === null ||
+          !payload.channels.includes(channel) ||
+          notificationPermission() !== "granted"
+        ) {
+          return;
+        }
+        return client.acknowledge({ id: payload.id });
+      })
+      .catch(() => undefined);
   });
+  useEvent(Notifications, "dismissed", (payload) =>
+    delivery.current?.dismiss(payload),
+  );
   return null;
 }
 
 function NotificationSettings() {
-  const rpc = useRpc<typeof pushNotificationsRpcContract>();
+  const client = useService(Notifications);
   const { values } = useSettings();
   const channel = clientChannel();
   const [permission, setPermission] = useState(notificationPermission);
@@ -80,7 +116,7 @@ function NotificationSettings() {
     setBusy(true);
     setMessage(null);
     try {
-      await rpc.call("notifications.test", { channel });
+      await client.test({ channel });
       setMessage(
         `Test sent to connected ${channel} clients with notification permission.`,
       );
@@ -137,10 +173,17 @@ function NotificationSettings() {
   );
 }
 
-export default definePluginApp((app) => {
-  app.slots.experimental_appOverlay({
-    id: "delivery",
-    component: NotificationDelivery,
-  });
-  app.slots.settingsSection({ id: "device", component: NotificationSettings });
+export default definePlugin({
+  inject: [Navigate, Notifications, Shell, ThreadsView],
+  apply(ctx) {
+    ctx.shell.appOverlay.add({
+      id: "delivery",
+      component: NotificationDelivery,
+    });
+    ctx.shell.settingsSection.add({
+      id: "device",
+      component: NotificationSettings,
+    });
+    ctx.threadsView.action.add(notificationsThreadAction);
+  },
 });

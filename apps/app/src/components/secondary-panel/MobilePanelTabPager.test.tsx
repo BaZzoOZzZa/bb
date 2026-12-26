@@ -112,8 +112,8 @@ describe("MobilePanelTabPager", () => {
     vi.stubGlobal(
       "ResizeObserver",
       class {
-        constructor(callback: () => void) {
-          measure = callback;
+        constructor(callback: (entries: ResizeObserverEntry[]) => void) {
+          measure = () => callback([]);
         }
         observe() {}
         disconnect = disconnect;
@@ -221,25 +221,6 @@ describe("MobilePanelTabPager", () => {
     expect(screen.queryByRole("button", { name: "package.json" })).toBeNull();
   });
 
-  it("leaves fixed views and add available when there are no content tabs", () => {
-    render(
-      <MobilePanelTabPager
-        activeTabId="Info"
-        fixedTabs={createFixedTabs()}
-        tabs={[]}
-        newTabControl={<button>Add tab</button>}
-      />,
-    );
-    expect(screen.getByRole("button", { name: "Info" })).toBeDefined();
-    expect(screen.getByRole("button", { name: "Diff" })).toBeDefined();
-    expect(screen.getByRole("button", { name: "Add tab" })).toBeDefined();
-    for (const name of ["Previous tab", "Next tab"]) {
-      expect(
-        screen.getByRole("button", { name }).hasAttribute("disabled"),
-      ).toBe(true);
-    }
-  });
-
   it("advances once for a horizontal swipe and suppresses the resulting close click", () => {
     const tabs = createTabs();
     render(
@@ -295,5 +276,65 @@ describe("MobilePanelTabPager", () => {
     }
     expect(tabs[0].onSelect).not.toHaveBeenCalled();
     expect(tabs[2].onSelect).not.toHaveBeenCalled();
+  });
+
+  it("swipes tabs with a stuck ghost touch after resize while still ignoring a real second finger", () => {
+    const createTouch = (
+      clientX: number,
+      clientY: number,
+      identifier: number,
+    ): Touch => ({ identifier, clientX, clientY }) as Touch;
+    const createTouchList = (...touches: Touch[]): TouchList =>
+      Object.assign(touches, {
+        item: (index: number) => touches[index] ?? null,
+        length: touches.length,
+      }) as unknown as TouchList;
+    const fireMultiTouch = (
+      target: Element | Window,
+      type: "touchstart" | "touchend",
+      touches: Touch[],
+      changedTouches: Touch[],
+    ) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperties(event, {
+        touches: { value: createTouchList(...touches) },
+        changedTouches: { value: createTouchList(...changedTouches) },
+      });
+      fireEvent(target, event);
+    };
+
+    const tabs = createTabs();
+    render(
+      <MobilePanelTabPager
+        activeTabId="package.json"
+        fixedTabs={createFixedTabs()}
+        tabs={tabs}
+        newTabControl={null}
+      />,
+    );
+    const viewport = screen.getByTestId("mobile-panel-tab-viewport");
+    const ghost = createTouch(10, 10, 0);
+    fireMultiTouch(viewport, "touchstart", [ghost], [ghost]);
+    fireEvent(window, new Event("resize"));
+
+    const start = createTouch(160, 20, 1);
+    const end = createTouch(80, 25, 1);
+    fireMultiTouch(viewport, "touchstart", [ghost, start], [start]);
+    fireMultiTouch(viewport, "touchend", [ghost], [end]);
+    expect(tabs[2].onSelect).toHaveBeenCalledOnce();
+
+    const realFirst = createTouch(40, 20, 2);
+    const realSecondStart = createTouch(160, 20, 3);
+    const realSecondEnd = createTouch(80, 25, 3);
+    fireMultiTouch(viewport, "touchstart", [ghost, realFirst], [realFirst]);
+    fireMultiTouch(
+      viewport,
+      "touchstart",
+      [ghost, realFirst, realSecondStart],
+      [realSecondStart],
+    );
+    fireMultiTouch(viewport, "touchend", [ghost, realFirst], [realSecondEnd]);
+    expect(tabs[2].onSelect).toHaveBeenCalledOnce();
+    fireMultiTouch(viewport, "touchend", [ghost], [realFirst]);
   });
 });

@@ -69,14 +69,38 @@ function normalize(path: string): string {
   return path.replace(/^\.?\//, "").replace(/\/+$/, "");
 }
 
+const nameCollator = new Intl.Collator(undefined, { sensitivity: "base" });
+
 function sortRecursively(node: TreeNode): void {
   node.children.sort((left, right) => {
     if (left.kind !== right.kind) return left.kind === "directory" ? -1 : 1;
-    return left.name.localeCompare(right.name, undefined, {
-      sensitivity: "base",
-    });
+    return nameCollator.compare(left.name, right.name);
   });
   for (const child of node.children) sortRecursively(child);
+}
+
+export function absoluteTreePath(root: string, path: string): string {
+  if (root === "") return path;
+  const separator = rootSeparator(root);
+  return `${rootPrefix(root)}${path.split("/").join(separator)}`;
+}
+
+export function treeRelativePath(
+  root: string,
+  absolutePath: string,
+): string | null {
+  const prefix = rootPrefix(root);
+  if (!absolutePath.startsWith(prefix)) return null;
+  return absolutePath.slice(prefix.length).split(rootSeparator(root)).join("/");
+}
+
+function rootSeparator(root: string): string {
+  return root.includes("\\") ? "\\" : "/";
+}
+
+function rootPrefix(root: string): string {
+  const separator = rootSeparator(root);
+  return root.endsWith(separator) ? root : `${root}${separator}`;
 }
 
 export function ancestorsOf(path: string): string[] {

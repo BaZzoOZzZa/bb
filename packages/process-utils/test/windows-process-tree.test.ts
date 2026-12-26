@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { ChildProcess, execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { stopWindowsProcessTree } from "../src/windows-process-tree.js";
@@ -18,6 +18,13 @@ vi.mock("node:child_process", async (importOriginal) => {
     }),
   };
 });
+
+function useDeadlineClock() {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+}
 
 async function startChild() {
   const child = spawn(
@@ -55,19 +62,28 @@ it("falls back within a deadline when taskkill never completes", async () => {
     killer.kill("SIGKILL");
   });
   vi.mocked(execFile).mockReturnValueOnce(killer);
-  await expect(stopWindowsProcessTree(child)).resolves.toEqual({
-    treeTermination: "unverified",
-  });
+  useDeadlineClock();
+  const stopped = stopWindowsProcessTree(child);
+  await vi.advanceTimersByTimeAsync(1_999);
+  expect(killer.killed).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(killer.killed).toBe(true);
+  await expect(stopped).resolves.toEqual({ treeTermination: "unverified" });
   expect(child.signalCode).toBe("SIGKILL");
 });
 
 it("rejects within a deadline when taskkill and root termination both fail", async () => {
   const child = await startChild();
   vi.spyOn(child, "kill").mockReturnValue(false);
-  await expect(stopWindowsProcessTree(child)).rejects.toThrow(
+  useDeadlineClock();
+  const stopped = stopWindowsProcessTree(child);
+  const rejected = expect(stopped).rejects.toThrow(
     "Process did not exit after termination",
   );
-}, 3_000);
+  await vi.advanceTimersByTimeAsync(5_000);
+  await rejected;
+  expect(child.kill).toHaveBeenCalledWith("SIGKILL");
+});
 
 it("does not target a recycled PID after the root has exited", async () => {
   const child = await startChild();
@@ -78,4 +94,32 @@ it("does not target a recycled PID after the root has exited", async () => {
     treeTermination: "unverified",
   });
   expect(execFile).not.toHaveBeenCalled();
+});
+
+it("keeps the root's process handle open until taskkill finishes, so its PID cannot be reused", async () => {
+  const child = await startChild();
+  const handle: unknown = Reflect.get(child, "_handle");
+  if (typeof handle !== "object" || handle === null) {
+    throw new Error("child has no process handle");
+  }
+  const close = vi.spyOn(Object.getPrototypeOf(handle), "close");
+  let finishTaskkill: ((error: Error | null) => void) | undefined;
+  vi.mocked(execFile).mockImplementationOnce((...args: unknown[]) => {
+    const callback = args.at(-1);
+    if (typeof callback === "function") {
+      finishTaskkill = (error) => callback(error, "", "");
+    }
+    return new ChildProcess();
+  });
+  const stopped = stopWindowsProcessTree(child);
+  const exited = once(child, "exit");
+  child.kill("SIGKILL");
+  await exited;
+  expect(close.mock.contexts).not.toContain(handle);
+
+  finishTaskkill?.(null);
+  await expect(stopped).resolves.toEqual({ treeTermination: "confirmed" });
+  expect(
+    close.mock.contexts.filter((context) => context === handle),
+  ).toHaveLength(1);
 });

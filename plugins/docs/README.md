@@ -20,12 +20,26 @@ provider, and directive are all Docs.
   hidden until requested.
 - **Safe host-routed operations:** all list/read/write/mkdir/move/remove calls
   go through `bb.sdk.files` with an explicit vault root. Saves retain SHA-256
-  compare-and-swap conflict handling. Local vaults use native filesystem
-  watching for immediate UI refreshes; remote or unwatchable vaults fall back
-  to polling.
+  compare-and-swap conflict handling. While a vault's tree or one of its
+  documents is on screen, local vaults are watched natively and remote or
+  unwatchable vaults are polled every 10 seconds; nothing is watched otherwise.
+- **Live documents:** an open document shows saves from other windows, the CLI,
+  agents, and external editors as they land. A change that arrives while you
+  have unsaved typing keeps your text and offers Keep mine or Use theirs. A
+  document moved or deleted elsewhere stops saving and offers Save a copy
+  instead of recreating the old file.
+- **Stable file names:** a document's title is its first heading (or
+  frontmatter `title`), and editing it never renames the file, so thread cards,
+  tabs, and links keep working. A new note starts as `Untitled.md` and takes its
+  first heading as its file name when it is saved from the Docs panel.
+- **Clickable links:** click a relative `.md`, `.mdx`, or `.markdown` link in a
+  vault document to open it in Docs, relative to the current document's folder.
+  HTTP and HTTPS links use bb's normal URL-opening behavior.
+  This also works in document thread panels and inline document cards. Relative
+  links with query strings or fragments are not handled by the editor.
 - **Default Markdown editor:** Docs registers for `.md`, `.mdx`, and
-  `.markdown` files, so it can be selected under Settings → File openers or
-  chosen from a file link's Open with menu. Workspace, absolute host, and
+  `.markdown` files, so it can be selected under Settings → Files → File openers
+  or chosen from a file link's Open with menu. Folder, absolute host, and
   thread-storage files retain compare-and-swap saves even when they are outside
   a Docs vault.
 - **YAML frontmatter:** an opening fenced block that parses as a YAML mapping
@@ -40,6 +54,10 @@ provider, and directive are all Docs.
 - **Images:** paste or drop PNG, JPEG, GIF, WebP, or SVG files into a document.
   Attachments are stored beside it under `_attachments/` and serialized as
   portable relative Markdown image links.
+- **Raw HTML:** Docs never strips HTML. Blocks you do not edit are saved
+  byte for byte. Inline tags Docs renders, such as `<strong>` and `<a>`, show
+  as formatting; other HTML shows as editable text and is saved as typed,
+  including tags you type. HTML is not executed in the editor.
 - **Embedded HTML:** a Markdown block directive renders a sibling HTML file in
   an opaque-origin iframe:
 
@@ -99,10 +117,10 @@ bb docs push ./docs-work --dry-run --diff
 bb docs push ./docs-work --delete
 ```
 
-### Sync workspace contract
+### Sync directory contract
 
 - **Layout and identity:** the destination keeps exact vault-relative paths
-  beneath one workspace root and stores a versioned `.bb-docs-state.json`
+  beneath one directory root and stores a versioned `.bb-docs-state.json`
   manifest at that root. Manifest entries map `vault id + remote path` to a
   local path and retain the pulled SHA-256, byte size, content encoding, MIME
   type, and modification time. A single-file pull still keeps its vault path,
@@ -115,7 +133,7 @@ bb docs push ./docs-work --delete
   included, not only Markdown/HTML. UTF-8 stays UTF-8; other bytes use base64
   across the host RPC and are written back byte-for-byte. Empty accessible
   directories are retained.
-- **Safe refresh:** pulling into an existing valid workspace performs a
+- **Safe refresh:** pulling into an existing valid directory performs a
   three-way comparison between manifest, local bytes, and current vault bytes.
   It updates only locally unchanged files, preserves local-only edits and new
   files, removes remotely deleted files only when their local copy is
@@ -124,7 +142,7 @@ bb docs push ./docs-work --delete
 - **Safe push:** push preflights the entire scope. Existing writes use their
   pulled SHA-256 as a compare-and-swap guard and new files use create-only
   writes. Remote additions, remote deletions, or concurrent edits are
-  conflicts until the workspace is pulled and reconciled.
+  conflicts until the directory is pulled and reconciled.
 - **Deletion:** missing local files and empty directories produce warnings and
   are ignored by default. `--delete` removes only paths tracked by the manifest;
   files additionally require the remote SHA to still match, and directories
@@ -148,7 +166,7 @@ bb docs push ./docs-work --delete
 - **Malformed state:** invalid, duplicate, out-of-scope, or wrong-version
   manifests fail closed. Move the directory aside for inspection and pull into
   a clean destination; the CLI never guesses or repairs identity metadata.
-- **Workspace host:** agent invocations resolve the workspace host from the
+- **Directory host:** agent invocations resolve the directory's host from the
   current thread environment. Standalone multi-host callers can pass
   `--workspace-host <id>`; omission intentionally targets the server machine.
 
@@ -195,7 +213,7 @@ service. `sync/snapshot` returns a validated file/folder/all snapshot including
 content and version metadata. `sync/apply` requires `writes`, `deletes`,
 `directories`, `deleteDirectories`, and `dryRun`; it rejects colliding paths,
 preflights every expected SHA, reports only directories actually created, and
-returns `applied`, `conflict`, or `partial`. Callers must keep local workspace
+returns `applied`, `conflict`, or `partial`. Callers must keep local directory
 state client-side.
 
 ## Install
@@ -218,7 +236,7 @@ bb docs propose letter.md --vault personal --file ./candidate.md --expected-sha2
 ```
 
 Use the returned proposal version instead of `none` when replacing a previous
-proposal. `--file` is read on the thread's workspace host; `--workspace-host`
+proposal. `--file` is read on the thread's host; `--workspace-host`
 overrides that host. The expected hash must come from the document used to
 write the candidate. Every proposal mutation checks its version, including
 replacement after rejection, so a delayed response cannot restore stale work.
@@ -234,10 +252,14 @@ not a revision history. Failed writes leave the candidate available to retry.
 Proposals follow file and folder moves made through Docs and are cleared when
 their document, folder, or vault is removed.
 
-The RPC equivalents are `readProposal`, `proposeNote`, `updateProposal`, and
-`resolveProposal`. `proposal-changed` signals carry `vaultId`, `path`, and
-`version`. `vault-changed` can include `path` for a single-document change and
-`proposalOnly: true` when the matching `proposal-changed` signal covers it.
-Events without a path still invalidate the whole vault (or all vaults when
-`vaultId` is absent), including external filesystem changes. Existing file
-read, save, and sync APIs remain supported.
+Other plugins can inject the `Docs` service from `contract.ts`; its members
+also answer as plugin RPC methods with the same names. The proposal members are
+`readProposal`, `proposeNote`, `updateProposal`, and `resolveProposal`. The app
+reads a document, its proposal, and its preview link together through
+`readDocument`, and saves through `saveDocument`, which can also give an
+`Untitled` note its first heading as its file name. Every write, from the app,
+CLI, HTTP API, sync, or the vault watcher, invalidates the tags of the
+documents, folders, and trees it changed (`doc:<vault>:<path>`,
+`folder:<vault>:<path>`, `tree:<vault>`, `vault:<vault>`, and `vaults`), so
+only the reads on screen that show them refresh. Existing file read, save, and
+sync APIs remain supported.

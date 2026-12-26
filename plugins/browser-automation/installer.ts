@@ -1,4 +1,7 @@
-import { spawn } from "node:child_process";
+import {
+  experimental_hostToolchain as hostToolchain,
+  experimental_spawnHostProcess as spawn,
+} from "@get-bb/plugin-sdk/process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   constants,
@@ -22,10 +25,11 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { delimiter, join } from "node:path";
+import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
+import { experimental_sliceUtf16Tail as sliceUtf16Tail } from "@get-bb/plugin-sdk/host";
 
 export const runtimePlatforms = [
   "linux-x64",
@@ -160,6 +164,8 @@ function installEnvironment(
     "no_proxy",
     "SSL_CERT_FILE",
     "NODE_EXTRA_CA_CERTS",
+    "NODE_USE_SYSTEM_CA",
+    "NODE_USE_ENV_PROXY",
   ]) {
     if (base[key]) env[key] = base[key];
   }
@@ -176,13 +182,8 @@ function installEnvironment(
 }
 
 export async function findNpm(env: NodeJS.ProcessEnv): Promise<string> {
-  for (const dir of (env.PATH ?? "").split(delimiter).filter(Boolean)) {
-    const candidate = join(dir, "npm");
-    try {
-      await access(candidate, constants.X_OK);
-      return candidate;
-    } catch {}
-  }
+  const command = hostToolchain.resolve("npm", { env });
+  if (command !== null) return command;
   throw new Error(
     "npm is not available on this browser host's PATH; install Node.js with npm on the selected host so the DevBrowser runtime can be installed there.",
   );
@@ -242,7 +243,9 @@ async function runCommand(
 
 function tail(text: string): string {
   const trimmed = text.trim();
-  return trimmed.length > 1_500 ? `…${trimmed.slice(-1_500)}` : trimmed;
+  return trimmed.length > 1_500
+    ? `…${sliceUtf16Tail(trimmed, 1_500)}`
+    : trimmed;
 }
 
 const signaturesSchema = z
@@ -472,9 +475,11 @@ export async function acquireLock(
       };
     } catch (error) {
       await unlink(claim).catch(() => {});
-      if (
-        !(error instanceof Error && "code" in error && error.code === "EEXIST")
-      )
+      if (!(
+        error instanceof Error &&
+        "code" in error &&
+        error.code === "EEXIST"
+      ))
         throw error;
     }
     let stale = false;

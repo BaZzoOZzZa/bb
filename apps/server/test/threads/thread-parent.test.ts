@@ -1,23 +1,23 @@
 import {
-  createConnection,
   createProject,
   createThread,
-  migrate,
   noopNotifier,
   upsertHost,
+  getOwnerUserId,
 } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import { describe, expect, it } from "vitest";
 import { ApiError } from "../../src/errors.js";
 import {
   assertValidParentThread,
   isParentNotifiableChildThread,
+  type ParentNotificationOutcome,
 } from "../../src/services/threads/thread-parent.js";
 
 type ThrowingCallback = () => void;
 
 function setup() {
-  const db = createConnection(":memory:");
-  migrate(db);
+  const db = createMigratedConnection();
   const host = upsertHost(db, noopNotifier, {
     name: "test-host",
   });
@@ -56,6 +56,7 @@ describe("thread parent validation", () => {
       },
     });
     const parentThread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: otherProject.id,
       providerId: "codex",
     });
@@ -71,6 +72,7 @@ describe("thread parent validation", () => {
   it("rejects self-parenting", () => {
     const { db, project } = setup();
     const thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       providerId: "codex",
     });
@@ -94,15 +96,18 @@ describe("thread parent validation", () => {
   it("rejects parent assignments that would create a cycle", () => {
     const { db, project } = setup();
     const rootThread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       providerId: "codex",
     });
     const childThread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       parentThreadId: rootThread.id,
       projectId: project.id,
       providerId: "codex",
     });
     const grandchildThread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       parentThreadId: childThread.id,
       projectId: project.id,
       providerId: "codex",
@@ -127,15 +132,18 @@ describe("thread parent validation", () => {
   it("allows nesting up to the configured depth cap", () => {
     const { db, project } = setup();
     const rootThread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       providerId: "codex",
     });
     const level2Thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       parentThreadId: rootThread.id,
       projectId: project.id,
       providerId: "codex",
     });
     const level3Thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       parentThreadId: level2Thread.id,
       projectId: project.id,
       providerId: "codex",
@@ -154,20 +162,24 @@ describe("thread parent validation", () => {
   it("rejects new children beyond the configured depth cap", () => {
     const { db, project } = setup();
     const rootThread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       providerId: "codex",
     });
     const level2Thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       parentThreadId: rootThread.id,
       projectId: project.id,
       providerId: "codex",
     });
     const level3Thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       parentThreadId: level2Thread.id,
       projectId: project.id,
       providerId: "codex",
     });
     const level4Thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       parentThreadId: level3Thread.id,
       projectId: project.id,
       providerId: "codex",
@@ -191,24 +203,29 @@ describe("thread parent validation", () => {
   it("rejects moves whose existing descendants would exceed the depth cap", () => {
     const { db, project } = setup();
     const rootThread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       providerId: "codex",
     });
     const level2Thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       parentThreadId: rootThread.id,
       projectId: project.id,
       providerId: "codex",
     });
     const level3Thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       parentThreadId: level2Thread.id,
       projectId: project.id,
       providerId: "codex",
     });
     const movingThread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       providerId: "codex",
     });
     createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       parentThreadId: movingThread.id,
       projectId: project.id,
       providerId: "codex",
@@ -232,30 +249,58 @@ describe("thread parent validation", () => {
 });
 
 describe("isParentNotifiableChildThread", () => {
-  it("is true for a hidden delegated child", () => {
-    expect(
-      isParentNotifiableChildThread({
-        originKind: null,
-        parentThreadId: "thr_parent",
-      }),
-    ).toBe(true);
-  });
-
   it("is false for a fork that kept a parent id", () => {
     expect(
-      isParentNotifiableChildThread({
-        originKind: "fork",
-        parentThreadId: "thr_parent",
-      }),
+      isParentNotifiableChildThread(
+        {
+          originKind: "fork",
+          parentNotifications: "auto",
+          parentThreadId: "thr_parent",
+        },
+        "failed",
+      ),
     ).toBe(false);
   });
 
   it("is false for a root thread", () => {
     expect(
-      isParentNotifiableChildThread({
-        originKind: null,
-        parentThreadId: null,
-      }),
+      isParentNotifiableChildThread(
+        {
+          originKind: null,
+          parentNotifications: "auto",
+          parentThreadId: null,
+        },
+        "failed",
+      ),
     ).toBe(false);
   });
+
+  const outcomes: ParentNotificationOutcome[] = [
+    "completed",
+    "failed",
+    "interrupted",
+    "needs-attention",
+  ];
+
+  it.each([
+    ["auto", outcomes],
+    ["stuck", ["failed", "interrupted", "needs-attention"]],
+    ["off", []],
+  ] as const)(
+    "notifies the parent for exactly the %s outcomes",
+    (policy, notifying) => {
+      expect(
+        outcomes.filter((outcome) =>
+          isParentNotifiableChildThread(
+            {
+              originKind: null,
+              parentNotifications: policy,
+              parentThreadId: "thr_parent",
+            },
+            outcome,
+          ),
+        ),
+      ).toEqual(notifying);
+    },
+  );
 });

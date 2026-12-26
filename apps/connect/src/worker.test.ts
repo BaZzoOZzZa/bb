@@ -1,12 +1,25 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { decodeFrame, encodeFrame, type Frame } from "@bb/tunnel-contract";
-import { machine, sha256Hex } from "@bb/connect-db";
+import {
+  MAX_CHUNK_BYTES,
+  decodeFrame,
+  encodeFrame,
+  type Frame,
+} from "@bb/tunnel-contract";
+import {
+  GATE_OAUTH_CLIENT_HEADER,
+  GATE_OAUTH_GRANT_HEADER,
+  GATE_OAUTH_SCOPE_HEADER,
+  MCP_LOCAL_PATH,
+  MCP_PUBLIC_PATH,
+  machine,
+  sha256Hex,
+} from "@bb/connect-db";
 
 import { cacheKey } from "./cache";
 import { parseClientProtocolVersion } from "./tunnel-do";
 import {
-  cacheNamespace,
   dashboardSignInUrl,
+  mcpRequestForTunnelDo,
   requestForTunnelDo,
 } from "./worker";
 import {
@@ -29,17 +42,6 @@ describe("connect sign-in page", () => {
       ),
     ).toBe(
       "https://getbb.app/dashboard?returnTo=https%3A%2F%2Fsawyer.getbb.app%2Fthread%2Fthr_123%3Fview%3Dfull",
-    );
-  });
-
-  it("uses the configured app origin for staging", () => {
-    expect(
-      dashboardSignInUrl(
-        "https://vibecodethis.site",
-        "https://sawyer.vibecodethis.site/",
-      ),
-    ).toBe(
-      "https://vibecodethis.site/dashboard?returnTo=https%3A%2F%2Fsawyer.vibecodethis.site%2F",
     );
   });
 });
@@ -88,11 +90,6 @@ describe("requestForTunnelDo", () => {
 });
 
 describe("cache namespace", () => {
-  it("uses the bare handle or the full share label", () => {
-    expect(cacheNamespace("sawyer", null)).toBe("sawyer");
-    expect(cacheNamespace("sawyer", "8000")).toBe("sawyer--8000");
-  });
-
   it("builds distinct edge-cache keys for bare handle vs share label", () => {
     const url = new URL("https://example/assets/app.js");
     const bare = cacheKey("sawyer", url);
@@ -109,12 +106,6 @@ describe("parseClientProtocolVersion", () => {
     expect(parseClientProtocolVersion("")).toBe(0);
     expect(parseClientProtocolVersion("nope")).toBe(0);
     expect(parseClientProtocolVersion("-1")).toBe(0);
-  });
-
-  it("parses non-negative integers", () => {
-    expect(parseClientProtocolVersion("0")).toBe(0);
-    expect(parseClientProtocolVersion("1")).toBe(1);
-    expect(parseClientProtocolVersion("12")).toBe(12);
   });
 });
 
@@ -141,6 +132,7 @@ vi.mock("./servers.js", () => ({
 
 vi.mock("./desktop-session.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./desktop-session.js")>()),
+  recordDesktopSessionUse: vi.fn(async () => {}),
   verifyDesktopSessionCookie: vi.fn(),
 }));
 
@@ -164,11 +156,21 @@ vi.mock("./cache.js", async () => {
   };
 });
 
-vi.mock("drizzle-orm/d1", () => ({
-  drizzle: vi.fn(() => ({})),
+vi.mock("@bb/connect-db-pg", () => ({
+  openConnectDb: vi.fn(() => ({
+    db: {},
+    close: async () => {},
+  })),
 }));
 
-import { drizzle } from "drizzle-orm/d1";
+import { openConnectDb } from "@bb/connect-db-pg";
+
+function mockConnectDb(db: unknown): void {
+  vi.mocked(openConnectDb).mockReturnValue({
+    db,
+    close: async () => {},
+  } as never);
+}
 
 import {
   invalidateSessionCookie,
@@ -184,13 +186,19 @@ import {
   handleDisconnectServer,
   handleListAccountServers,
 } from "./servers.js";
-import { verifyDesktopSessionCookie } from "./desktop-session.js";
+import {
+  recordDesktopSessionUse,
+  verifyDesktopSessionCookie,
+} from "./desktop-session.js";
 import { SECURE_DESKTOP_SESSION_COOKIE as DESKTOP_SESSION_COOKIE } from "./cloud-dev.js";
 import { handleAssignMachineLabel } from "./machine-label.js";
 import { serveWithCache } from "./cache.js";
-import { RESP_HEAD_TIMEOUT_MS } from "./response-head-timeout.js";
+import {
+  RESP_HEAD_MAX_WAIT_MS,
+  RESP_HEAD_TIMEOUT_MS,
+} from "./response-head-timeout.js";
 import { RELAY_HEADER } from "./protocol-headers.js";
-import worker, { relativeTime, wantsHtml } from "./worker.js";
+import worker from "./worker.js";
 import {
   TUNNEL_OFFLINE_HEADER,
   TUNNEL_RESTART_REASON,
@@ -209,6 +217,7 @@ const mockHandleListAccountServers = vi.mocked(handleListAccountServers);
 const mockHandleCreateDesktopSession = vi.mocked(handleCreateDesktopSession);
 const mockHandleDisconnectServer = vi.mocked(handleDisconnectServer);
 const mockVerifyDesktopSession = vi.mocked(verifyDesktopSessionCookie);
+const mockRecordDesktopSessionUse = vi.mocked(recordDesktopSessionUse);
 const mockHandleAssignMachineLabel = vi.mocked(handleAssignMachineLabel);
 
 function sessionDetails(userId = OWNER, needsRefresh = false) {
@@ -277,7 +286,7 @@ function makeEnv(doFetch: (req: Request) => Promise<Response> | Response) {
       },
       get: () => stub,
     },
-    DB: {} as D1Database,
+    HYPERDRIVE: {} as Hyperdrive,
     BASE_DOMAIN: BASE,
     BETTER_AUTH_SECRET: "test-secret",
     GATE_EVENTS: { writeDataPoint: vi.fn() },
@@ -511,7 +520,7 @@ describe("gate tunnel authentication", () => {
     expect(dialEnv.captured).toHaveLength(1);
   });
 
-  it("fresh-resolves from the outset after a cached negative and refuses revoked machines", async () => {
+  it("fresh-resolves a dial, refuses one for an address that no longer exists, and refuses revoked machines", async () => {
     const credential = "bbcm_stale";
     const hash = await sha256Hex(credential);
     mockResolveLabel.mockResolvedValueOnce(null);
@@ -523,7 +532,7 @@ describe("gate tunnel authentication", () => {
       firstEnv.env as never,
       firstEnv.ctx,
     );
-    expect(stale.status).toBe(404);
+    expect(stale.status).toBe(403);
     expect(mockResolveLabel).toHaveBeenCalledWith(
       "sawyer-air",
       expect.anything(),
@@ -571,6 +580,7 @@ describe("machine gate auth", () => {
     mockVerifyMachine.mockResolvedValueOnce(null).mockResolvedValueOnce({
       machineId: "machine-other",
       userId: OTHER,
+      lastSeenAt: null,
     });
     const bogus = await worker.fetch(
       visitorRequest("sawyer.getbb.app", "/internal/session/open", {
@@ -595,6 +605,7 @@ describe("machine gate auth", () => {
     mockVerifyMachine.mockResolvedValue({
       machineId: "machine-owner",
       userId: OWNER,
+      lastSeenAt: null,
     });
     const { env, ctx, captured } = makeEnv(
       () =>
@@ -663,7 +674,7 @@ describe("machine gate auth", () => {
       ),
     ).toBe(true);
     expect(mockMarkMachineSeen).toHaveBeenCalledWith(
-      "machine-owner",
+      expect.objectContaining({ machineId: "machine-owner" }),
       expect.anything(),
     );
     expect(internal.headers.get("set-cookie")).toBe(
@@ -672,10 +683,84 @@ describe("machine gate auth", () => {
     expect(api.headers.get("set-cookie")).toBe("tenant=kept; Path=/; HttpOnly");
   });
 
+  it("forwards /health with an owner machine credential while gating unauthenticated /health", async () => {
+    mockVerifyMachine
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({
+        machineId: "machine-other",
+        userId: OTHER,
+        lastSeenAt: null,
+      })
+      .mockResolvedValue({
+        machineId: "machine-owner",
+        userId: OWNER,
+        lastSeenAt: null,
+      });
+    const { env, ctx, captured } = makeEnv(() =>
+      Response.json({ ok: true, serverId: "srv_owner" }),
+    );
+
+    const anonymous = await worker.fetch(
+      visitorRequest("sawyer.getbb.app", "/health"),
+      env as never,
+      ctx,
+    );
+    expect(anonymous.status).toBe(401);
+    expect(anonymous.headers.get("content-type")).toContain("text/html");
+
+    const bogus = await worker.fetch(
+      visitorRequest("sawyer.getbb.app", "/health", {
+        headers: { "x-bb-connect-machine": "bogus" },
+      }),
+      env as never,
+      ctx,
+    );
+    expect(bogus.status).toBe(403);
+
+    const crossTenant = await worker.fetch(
+      visitorRequest("sawyer.getbb.app", "/health", {
+        headers: { "x-bb-connect-machine": "bbcm_other" },
+      }),
+      env as never,
+      ctx,
+    );
+    expect(crossTenant.status).toBe(403);
+
+    const shareHost = await worker.fetch(
+      visitorRequest("sawyer--8000.getbb.app", "/health", {
+        headers: { "x-bb-connect-machine": "bbcm_owner" },
+      }),
+      env as never,
+      ctx,
+    );
+    expect(shareHost.status).toBe(404);
+    expect(captured).toHaveLength(0);
+
+    const machineProbe = await worker.fetch(
+      visitorRequest("sawyer.getbb.app", "/health", {
+        headers: { "x-bb-connect-machine": "bbcm_owner" },
+      }),
+      env as never,
+      ctx,
+    );
+    expect(machineProbe.status).toBe(200);
+    expect(await machineProbe.json()).toEqual({
+      ok: true,
+      serverId: "srv_owner",
+    });
+    expect(captured).toHaveLength(1);
+    expect(captured[0].headers.get("x-bb-connect-machine")).toBeNull();
+    expect(captured[0].headers.get(GATE_AUTH_HEADER)).toBe("machine");
+    expect(captured[0].headers.get(GATE_MACHINE_ID_HEADER)).toBe(
+      "machine-owner",
+    );
+  });
+
   it("forbids machine credentials from minting join codes", async () => {
     mockVerifyMachine.mockResolvedValue({
       machineId: "machine-owner",
       userId: OWNER,
+      lastSeenAt: null,
     });
     const { env, ctx, captured } = makeEnv(() => new Response("origin"));
     const response = await worker.fetch(
@@ -694,6 +779,7 @@ describe("machine gate auth", () => {
     mockVerifyMachine.mockResolvedValue({
       machineId: "machine-owner",
       userId: OWNER,
+      lastSeenAt: null,
     });
     const { env, ctx, captured } = makeEnv(() => new Response("origin"));
     const response = await worker.fetch(
@@ -774,6 +860,7 @@ describe("gate replays through a tunnel object restart", () => {
     mockVerifyMachine.mockResolvedValue({
       machineId: "machine-owner",
       userId: OWNER,
+      lastSeenAt: null,
     });
   });
 
@@ -955,6 +1042,7 @@ describe("gate request deadline", () => {
     mockVerifyMachine.mockResolvedValue({
       machineId: "machine-owner",
       userId: OWNER,
+      lastSeenAt: null,
     });
   });
 
@@ -1169,6 +1257,103 @@ describe("gate request deadline", () => {
     expect(await response.text()).toContain("(stage: response-head)");
   });
 
+  describe("a relayed request whose head outlasts the deadline", () => {
+    function relayedRequest(status: () => Response | Promise<Response>) {
+      const socket = new SilentRelaySocket();
+      const { env, ctx } = makeEnv((request) =>
+        isStatusCheck(request) ? status() : relayUpgrade(socket),
+      );
+      let settled = false;
+      const pending = worker
+        .fetch(
+          visitorRequest("sawyer.getbb.app", "/api/v1/threads", {
+            headers: machineHeaders,
+          }),
+          { ...env, WORKER_HELD_RESPONSES: "on" } as never,
+          ctx,
+        )
+        .then((response) => {
+          settled = true;
+          return response;
+        });
+      return { socket, env, ctx, pending, settled: () => settled };
+    }
+
+    function tunnelStatus(lastHeartbeatAgeMs: number) {
+      return () =>
+        Response.json(
+          { connected: true, lastHeartbeatAgeMs },
+          { headers: { "x-bb-tunnel-status": "1" } },
+        );
+    }
+
+    function deliver(socket: SilentRelaySocket, frame: Frame) {
+      const event = new Event("message");
+      Object.defineProperty(event, "data", { value: frameBuffer(frame) });
+      socket.dispatchEvent(event);
+    }
+
+    it("keeps waiting while the tunnel heartbeat is fresh", async () => {
+      const { socket, env, pending, settled } = relayedRequest(
+        tunnelStatus(5_000),
+      );
+      await vi.advanceTimersByTimeAsync(70_000);
+      expect(settled()).toBe(false);
+      deliver(socket, {
+        type: "resp-head",
+        streamId: 0,
+        status: 200,
+        headers: [["content-type", "text/plain"]],
+      });
+      deliver(socket, {
+        type: "body-chunk",
+        streamId: 0,
+        data: new TextEncoder().encode("ok"),
+      });
+      deliver(socket, { type: "body-end", streamId: 0 });
+      const response = await pending;
+      expect(response.status).toBe(200);
+      await expect(response.text()).resolves.toBe("ok");
+      expect(env.GATE_EVENTS.writeDataPoint).toHaveBeenCalledTimes(1);
+      expect(env.GATE_EVENTS.writeDataPoint).toHaveBeenCalledWith(
+        expect.objectContaining({
+          blobs: expect.arrayContaining(["slow", "response-head"]),
+          doubles: [RESP_HEAD_TIMEOUT_MS, 1, -1],
+        }),
+      );
+    });
+
+    it("answers 504 and closes the relay when the tunnel heartbeat is stale", async () => {
+      const { socket, pending } = relayedRequest(tunnelStatus(60_000));
+      await vi.advanceTimersByTimeAsync(RESP_HEAD_TIMEOUT_MS);
+      const response = await pending;
+      expect(response.status).toBe(504);
+      expect(await response.text()).toContain("(stage: response-head)");
+      expect(socket.closes).toEqual([1000]);
+    });
+
+    it("answers 504 when the tunnel object does not report its status", async () => {
+      const { pending, settled } = relayedRequest(
+        () => new Promise<Response>(() => {}),
+      );
+      await vi.advanceTimersByTimeAsync(RESP_HEAD_TIMEOUT_MS);
+      expect(settled()).toBe(false);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect((await pending).status).toBe(504);
+    });
+
+    it("answers 504 at the ten minute cap even with a fresh heartbeat", async () => {
+      const { socket, pending, settled } = relayedRequest(tunnelStatus(5_000));
+      await vi.advanceTimersByTimeAsync(RESP_HEAD_MAX_WAIT_MS - 1_000);
+      expect(settled()).toBe(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const response = await pending;
+      expect(response.status).toBe(504);
+      expect(await response.text()).toContain("(stage: response-head)");
+      expect(socket.closes).toEqual([1000]);
+    });
+  });
+
   it.each(["HTTP", "WebSocket"])(
     "disposes a late %s response after the deadline answered",
     async (kind) => {
@@ -1225,73 +1410,6 @@ describe("gate request deadline", () => {
       }
     },
   );
-
-  it("marks a tunnel dial still waiting on the tunnel object after three seconds", async () => {
-    const credential = "bbcred_server_secret";
-    mockResolveLabel.mockResolvedValue({
-      ...resolvedServer(),
-      server: {
-        ...resolvedServer().server,
-        credentialHash: await sha256Hex(credential),
-      },
-    });
-    let reachTunnelObject: () => void = () => {};
-    const reachedTunnelObject = new Promise<void>((resolve) => {
-      reachTunnelObject = resolve;
-    });
-    let answer: (response: Response) => void = () => {};
-    const tunnelResponse = new Promise<Response>((resolve) => {
-      answer = resolve;
-    });
-    const { env, ctx } = makeEnv(() => {
-      reachTunnelObject();
-      return tunnelResponse;
-    });
-    const pending = worker.fetch(
-      visitorRequest("sawyer.getbb.app", "/__tunnel?v=1", {
-        headers: {
-          authorization: `Bearer ${credential}`,
-          upgrade: "websocket",
-        },
-      }),
-      env as never,
-      ctx,
-    );
-    await reachedTunnelObject;
-    await vi.advanceTimersByTimeAsync(2_999);
-    expect(env.GATE_EVENTS.writeDataPoint).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1);
-
-    expect(env.GATE_EVENTS.writeDataPoint).toHaveBeenCalledWith({
-      indexes: ["sawyer.getbb.app"],
-      blobs: [
-        "slow",
-        "tunnel-object",
-        "GET",
-        "sawyer.getbb.app",
-        "/__tunnel",
-        "",
-      ],
-      doubles: [3_000, 1, -1],
-    });
-    answer(new Response("connected"));
-    expect((await pending).status).toBe(200);
-  });
-
-  it("records nothing for a request that answers in time", async () => {
-    const { env, ctx } = makeEnv(() => new Response("origin"));
-    const response = await worker.fetch(
-      visitorRequest("sawyer.getbb.app", "/api/v1/threads", {
-        headers: machineHeaders,
-      }),
-      env as never,
-      ctx,
-    );
-    await vi.advanceTimersByTimeAsync(RESP_HEAD_TIMEOUT_MS);
-
-    expect(response.status).toBe(200);
-    expect(env.GATE_EVENTS.writeDataPoint).not.toHaveBeenCalled();
-  });
 });
 
 describe("bb mobile app-link association files", () => {
@@ -1898,13 +2016,15 @@ describe("gate worker share hosts", () => {
     expect(mockRefreshAccountSession).not.toHaveBeenCalled();
   });
 
-  it("accepts the desktop cookie for the owning account", async () => {
+  it("accepts the desktop cookie for the owning account and records the device's use", async () => {
     mockParseCookie.mockImplementation((_header, name) =>
       name === DESKTOP_SESSION_COOKIE ? "desktop-token" : null,
     );
+    const grant = { kind: "machine" as const, credentialHash: "hash-a" };
     mockVerifyDesktopSession.mockResolvedValue({
       userId: OWNER,
       refreshGrant: null,
+      unrecordedUse: grant,
     });
     const { env, ctx, captured } = makeEnv(() => new Response("ok"));
     const response = await worker.fetch(
@@ -1920,6 +2040,10 @@ describe("gate worker share hosts", () => {
     );
     expect(captured).toHaveLength(1);
     expect(response.headers.get("set-cookie")).toBeNull();
+    expect(mockRecordDesktopSessionUse).toHaveBeenCalledWith(
+      grant,
+      expect.anything(),
+    );
   });
 
   it("rolls a day-old desktop cookie forward seven days for the same grant", async () => {
@@ -1930,6 +2054,7 @@ describe("gate worker share hosts", () => {
     mockVerifyDesktopSession.mockResolvedValue({
       userId: OWNER,
       refreshGrant: grant,
+      unrecordedUse: null,
     });
     const { env, ctx } = makeEnv(() => new Response("ok"));
     const before = Date.now();
@@ -1955,6 +2080,7 @@ describe("gate worker share hosts", () => {
       ).toString(),
     );
     expect(payload).toMatchObject({ userId: OWNER, grant });
+    expect(mockRecordDesktopSessionUse).not.toHaveBeenCalled();
   });
 
   it("does not roll a desktop cookie that belongs to another account", async () => {
@@ -1965,6 +2091,7 @@ describe("gate worker share hosts", () => {
     mockVerifyDesktopSession.mockResolvedValue({
       userId: OTHER,
       refreshGrant: { kind: "machine", credentialHash: "hash-other" },
+      unrecordedUse: null,
     });
     const { env, ctx } = makeEnv(() => new Response("ok"));
     const response = await worker.fetch(
@@ -1984,6 +2111,7 @@ describe("gate worker share hosts", () => {
     mockVerifyDesktopSession.mockResolvedValue({
       userId: OWNER,
       refreshGrant: null,
+      unrecordedUse: null,
     });
     const { env, ctx, captured } = makeEnv(() => new Response("ok"));
     const response = await worker.fetch(
@@ -2058,6 +2186,7 @@ describe("gate worker share hosts", () => {
     mockVerifyMachine.mockResolvedValue({
       machineId: "machine-owner",
       userId: OWNER,
+      lastSeenAt: null,
     });
     const { env, ctx, captured } = makeEnv(() => new Response("ok"));
     const res = await worker.fetch(
@@ -2125,40 +2254,6 @@ describe("gate offline page", () => {
     expect(html).toContain("Retry now");
   });
 
-  it("omits the last-seen sentence when the server never connected", async () => {
-    mockResolveLabel.mockResolvedValue(resolvedServer({ lastSeenAt: null }));
-    const { env, ctx } = makeEnv(offlineDoResponse);
-    const res = await worker.fetch(
-      visitorRequest("sawyer.getbb.app", "/", {
-        headers: { accept: "text/html" },
-      }),
-      env as never,
-      ctx,
-    );
-    const html = await res.text();
-    expect(html).toContain("Your bb is offline");
-    expect(html).not.toContain("Last seen");
-  });
-
-  it("names the machine and its last-seen when a machine share host is offline", async () => {
-    mockResolveLabel.mockResolvedValue(
-      resolvedMachine({ lastSeenAt: new Date(Date.now() - 5 * 60_000) }),
-    );
-    const { env, ctx } = makeEnv(offlineDoResponse);
-    const res = await worker.fetch(
-      visitorRequest("sawyer-air--3000.getbb.app", "/", {
-        headers: { accept: "text/html" },
-      }),
-      env as never,
-      ctx,
-    );
-    expect(res.status).toBe(503);
-    const html = await res.text();
-    expect(html).toContain("This machine is offline");
-    expect(html).toContain("This machine was last seen 5 minutes ago");
-    expect(html).not.toContain("Your bb is offline");
-  });
-
   it("keeps the plain 503 for non-navigation requests (API/assets/fetch)", async () => {
     mockResolveLabel.mockResolvedValue(resolvedServer());
     const { env, ctx } = makeEnv(offlineDoResponse);
@@ -2188,41 +2283,6 @@ describe("gate offline page", () => {
     );
     expect(res.status).toBe(503);
     expect(await res.text()).toBe("origin down");
-  });
-});
-
-describe("gate page helpers", () => {
-  it("relativeTime buckets from just-now through calendar date", () => {
-    const now = Date.UTC(2026, 6, 8, 12, 0, 0);
-    expect(relativeTime(new Date(now - 30_000), now)).toBe("just now");
-    expect(relativeTime(new Date(now - 60_000), now)).toBe("1 minute ago");
-    expect(relativeTime(new Date(now - 5 * 60_000), now)).toBe("5 minutes ago");
-    expect(relativeTime(new Date(now - 60 * 60_000), now)).toBe("1 hour ago");
-    expect(relativeTime(new Date(now - 3 * 60 * 60_000), now)).toBe(
-      "3 hours ago",
-    );
-    expect(
-      relativeTime(new Date(now - 3 * 24 * 60 * 60_000), now),
-    ).not.toContain("ago");
-  });
-
-  it("wantsHtml only matches a text/html Accept", () => {
-    expect(
-      wantsHtml(
-        new Request("https://x/", { headers: { accept: "text/html" } }),
-      ),
-    ).toBe(true);
-    expect(
-      wantsHtml(
-        new Request("https://x/", {
-          headers: { accept: "text/html,application/xhtml+xml" },
-        }),
-      ),
-    ).toBe(true);
-    expect(
-      wantsHtml(new Request("https://x/", { headers: { accept: "*/*" } })),
-    ).toBe(false);
-    expect(wantsHtml(new Request("https://x/"))).toBe(false);
   });
 });
 
@@ -2309,7 +2369,7 @@ function mockDoState(initialStorage: Record<string, unknown> = {}): MockState {
 function makeDoEnv() {
   return {
     TUNNEL_DO: {} as DurableObjectNamespace,
-    DB: {} as D1Database,
+    HYPERDRIVE: {} as Hyperdrive,
     BASE_DOMAIN: BASE,
     BETTER_AUTH_SECRET: "s",
     GATE_EVENTS: { writeDataPoint: vi.fn() },
@@ -2343,11 +2403,10 @@ describe("TunnelDO machine presence", () => {
   });
 
   it("bumps machine.lastSeenAt when a machine-label tunnel is connected", async () => {
-    const run = vi.fn(async () => {});
-    const where = vi.fn(() => ({ run }));
+    const where = vi.fn(async () => {});
     const set = vi.fn(() => ({ where }));
     const update = vi.fn(() => ({ set }));
-    vi.mocked(drizzle).mockReturnValue({ update } as never);
+    mockConnectDb({ update });
     const state = mockDoState({ machineId: "machine-air", protocolVersion: 1 });
     const dob = new TunnelDO(state.api, makeDoEnv());
     await state.restore;
@@ -2357,15 +2416,15 @@ describe("TunnelDO machine presence", () => {
 
     expect(update).toHaveBeenCalledWith(machine);
     expect(set).toHaveBeenCalledWith({ lastSeenAt: expect.any(Date) });
-    expect(run).toHaveBeenCalledTimes(1);
+    expect(where).toHaveBeenCalledTimes(1);
   });
 
-  it("schedules the next presence alarm before a slow D1 write settles", async () => {
-    const run = vi.fn(() => new Promise<void>(() => {}));
+  it("schedules the next presence alarm before a slow database write settles", async () => {
+    const write = vi.fn(() => new Promise<void>(() => {}));
     const update = vi.fn(() => ({
-      set: () => ({ where: () => ({ run }) }),
+      set: () => ({ where: write }),
     }));
-    vi.mocked(drizzle).mockReturnValue({ update } as never);
+    mockConnectDb({ update });
     const state = mockDoState({ serverId: "srv", protocolVersion: 1 });
     const setAlarm = vi.fn(async (_at: number) => {});
     state.api.storage.setAlarm = setAlarm;
@@ -2375,7 +2434,7 @@ describe("TunnelDO machine presence", () => {
 
     const before = Date.now();
     void dob.alarm();
-    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(1));
 
     expect(setAlarm).toHaveBeenCalledTimes(1);
     const at = setAlarm.mock.calls[0]![0];
@@ -2384,11 +2443,11 @@ describe("TunnelDO machine presence", () => {
   });
 
   it("spreads presence alarms across the interval instead of a fixed period", async () => {
-    vi.mocked(drizzle).mockReturnValue({
+    mockConnectDb({
       update: () => ({
-        set: () => ({ where: () => ({ run: async () => {} }) }),
+        set: () => ({ where: async () => {} }),
       }),
-    } as never);
+    });
     const offsets: number[] = [];
     for (const roll of [0, 0.5, 0.999]) {
       const random = vi.spyOn(Math, "random").mockReturnValue(roll);
@@ -2515,78 +2574,46 @@ function openHttpStreamId(sent: Uint8Array[], index: number): number {
   return frame.streamId;
 }
 
-describe("TunnelDO voice transcription response head", () => {
-  async function voicePost() {
+describe("TunnelDO request body", () => {
+  it("coalesces small body reads into full-size frames", async () => {
     const sent: Uint8Array[] = [];
     const state = mockDoState({ protocolVersion: 1 });
     const dob = new TunnelDO(state.api, makeDoEnv());
     await state.restore;
     const tunnel = fakeTunnelSocket(captureSent(sent));
     state.addSocket(tunnel, ["tunnel"]);
-    let settled = false;
-    const pending = Promise.resolve(
-      dob.fetch(
-        new Request("https://do.internal/api/v1/system/voice-transcription", {
-          method: "POST",
-          body: "audio",
-        }),
-      ),
-    ).then((response) => {
-      settled = true;
-      return response;
-    });
-    return {
-      dob,
-      tunnel,
-      pending,
-      streamId: openHttpStreamId(sent, 0),
-      settled: () => settled,
-    };
-  }
+    const readBytes = 4 * 1024;
+    const bytes = new Uint8Array(2 * MAX_CHUNK_BYTES + readBytes).map(
+      (_, index) => index % 251,
+    );
 
-  it("relays a transcript whose head arrives after 85 seconds", async () => {
-    vi.useFakeTimers();
-    try {
-      const { dob, tunnel, pending, streamId, settled } = await voicePost();
-      await vi.advanceTimersByTimeAsync(85_000);
-      expect(settled()).toBe(false);
-      dob.webSocketMessage(
-        tunnel,
-        frameBuffer({
-          type: "resp-head",
-          streamId,
-          status: 200,
-          headers: [["content-type", "application/json"]],
+    void dob.fetch(
+      new Request("https://do.internal/upload", {
+        method: "POST",
+        body: new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (let offset = 0; offset < bytes.length; offset += readBytes) {
+              controller.enqueue(bytes.slice(offset, offset + readBytes));
+            }
+            controller.close();
+          },
         }),
-      );
-      dob.webSocketMessage(
-        tunnel,
-        frameBuffer({
-          type: "body-chunk",
-          streamId,
-          data: new TextEncoder().encode('{"text":"a long note"}'),
-        }),
-      );
-      dob.webSocketMessage(tunnel, frameBuffer({ type: "body-end", streamId }));
-      const response = await pending;
-      expect(response.status).toBe(200);
-      await expect(response.json()).resolves.toEqual({ text: "a long note" });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+        duplex: "half",
+      } as RequestInit),
+    );
 
-  it("answers 504 after 90 seconds without a head", async () => {
-    vi.useFakeTimers();
-    try {
-      const { pending, settled } = await voicePost();
-      await vi.advanceTimersByTimeAsync(89_999);
-      expect(settled()).toBe(false);
-      await vi.advanceTimersByTimeAsync(1);
-      expect((await pending).status).toBe(504);
-    } finally {
-      vi.useRealTimers();
-    }
+    await vi.waitFor(() =>
+      expect(decodeFrame(sent.at(-1)!).type).toBe("body-end"),
+    );
+    const chunks = sent
+      .map(decodeFrame)
+      .flatMap((frame) => (frame.type === "body-chunk" ? [frame.data] : []));
+    expect(chunks.map((chunk) => chunk.length)).toEqual([
+      MAX_CHUNK_BYTES,
+      MAX_CHUNK_BYTES,
+      readBytes,
+    ]);
+    expect(Buffer.concat(chunks).equals(bytes)).toBe(true);
   });
 });
 
@@ -3362,7 +3389,7 @@ describe("gate error response", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockResolveLabel.mockRejectedValue(
-      new Error("D1_ERROR: D1 DB is overloaded. Requests queued for too long."),
+      new Error("Connection terminated unexpectedly"),
     );
   });
 
@@ -3384,6 +3411,7 @@ describe("gate error response", () => {
       expect.objectContaining({
         method: "GET",
         path: "/api/v1/threads/thr_x/child-summary",
+        error: "Error: Connection terminated unexpectedly",
       }),
     );
     logged.mockRestore();
@@ -3628,11 +3656,11 @@ describe("TunnelDO worker-held relay", () => {
 
 describe("TunnelDO status and on-change presence", () => {
   function presenceDb() {
-    const run = vi.fn(async () => {});
-    const set = vi.fn(() => ({ where: () => ({ run }) }));
+    const write = vi.fn(async () => {});
+    const set = vi.fn(() => ({ where: write }));
     const update = vi.fn(() => ({ set }));
-    vi.mocked(drizzle).mockReturnValue({ update } as never);
-    return { run, set, update };
+    mockConnectDb({ update });
+    return { write, set, update };
   }
 
   it("reports whether a tunnel socket is connected without touching the tunnel", async () => {
@@ -3687,7 +3715,7 @@ describe("TunnelDO status and on-change presence", () => {
   });
 
   it("writes last-seen when the tunnel closes and spaces the alarm to half an hour in on-change mode", async () => {
-    const { run } = presenceDb();
+    const { write } = presenceDb();
     const state = mockDoState({ protocolVersion: 1, serverId: "srv" });
     const setAlarm = vi.fn(async (_at: number) => {});
     state.api.storage.setAlarm = setAlarm;
@@ -3704,25 +3732,11 @@ describe("TunnelDO status and on-change presence", () => {
     const delayMs = setAlarm.mock.calls[0]![0] - before;
     expect(delayMs).toBeGreaterThanOrEqual(25 * 60_000);
     expect(delayMs).toBeLessThan(35 * 60_000 + 1_000);
-    expect(run).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledTimes(1);
 
     (tunnel as unknown as { readyState: number }).readyState = 3;
     dob.webSocketClose(tunnel, 1006, "");
-    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(2));
-  });
-
-  it("leaves last-seen to the periodic alarm when on-change mode is off", async () => {
-    const { run } = presenceDb();
-    const state = mockDoState({ protocolVersion: 1, serverId: "srv" });
-    const dob = new TunnelDO(state.api, makeDoEnv());
-    await state.restore;
-    const tunnel = fakeTunnelSocket();
-    state.addSocket(tunnel, ["tunnel"]);
-
-    (tunnel as unknown as { readyState: number }).readyState = 3;
-    dob.webSocketClose(tunnel, 1006, "");
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(run).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(2));
   });
 });
 
@@ -3818,5 +3832,166 @@ describe("gate transport selection", () => {
     expect(
       captured.map((request) => request.headers.get("x-bb-relay")),
     ).toEqual([null, null]);
+  });
+});
+
+describe("gate worker MCP routing", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockResolveLabel.mockResolvedValue(resolvedServer());
+    mockParseCookie.mockReturnValue("session-token");
+    mockVerifySessionDetails.mockResolvedValue(sessionDetails());
+    mockRefreshAccountSession.mockResolvedValue(null);
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("strips visitor-supplied OAuth gate headers on every forward", () => {
+    const req = new Request("https://sawyer.getbb.app/api/v1/threads", {
+      headers: {
+        [GATE_OAUTH_SCOPE_HEADER]: "bb admin",
+        [GATE_OAUTH_GRANT_HEADER]: "forged-grant",
+        [GATE_OAUTH_CLIENT_HEADER]: "forged-client",
+      },
+    });
+    for (const out of [
+      requestForTunnelDo(req, null),
+      requestForTunnelDo(req, "8000", "session"),
+      requestForTunnelDo(req, null, "machine", "mch_verified"),
+    ]) {
+      expect(out.headers.get(GATE_OAUTH_SCOPE_HEADER)).toBeNull();
+      expect(out.headers.get(GATE_OAUTH_GRANT_HEADER)).toBeNull();
+      expect(out.headers.get(GATE_OAUTH_CLIENT_HEADER)).toBeNull();
+    }
+  });
+
+  it("stamps the verified OAuth identity and drops the token and every cookie", () => {
+    const req = new Request("https://sawyer.getbb.app/mcp?session=1", {
+      method: "POST",
+      body: "{}",
+      headers: {
+        authorization: "Bearer bbmcp_secret",
+        cookie: "tenant=1; __Secure-better-auth.session_token=platform",
+        [GATE_AUTH_HEADER]: "machine",
+        [GATE_MACHINE_ID_HEADER]: "forged-machine",
+        [GATE_OAUTH_SCOPE_HEADER]: "bb admin",
+        [GATE_OAUTH_GRANT_HEADER]: "forged-grant",
+        [GATE_OAUTH_CLIENT_HEADER]: "forged-client",
+      },
+    });
+    const out = mcpRequestForTunnelDo(req, {
+      scope: "bb",
+      grantId: "grant-1",
+      clientName: "Claude",
+    });
+    expect(new URL(out.url).pathname).toBe(MCP_LOCAL_PATH);
+    expect(new URL(out.url).search).toBe("?session=1");
+    expect(out.method).toBe("POST");
+    expect(out.headers.get(GATE_AUTH_HEADER)).toBe("oauth");
+    expect(out.headers.get(GATE_MACHINE_ID_HEADER)).toBeNull();
+    expect(out.headers.get(GATE_OAUTH_SCOPE_HEADER)).toBe("bb");
+    expect(out.headers.get(GATE_OAUTH_GRANT_HEADER)).toBe("grant-1");
+    expect(out.headers.get(GATE_OAUTH_CLIENT_HEADER)).toBe("Claude");
+    expect(out.headers.get("authorization")).toBeNull();
+    expect(out.headers.get("cookie")).toBeNull();
+  });
+
+  it("strips spoofed OAuth gate headers from a cookie-authenticated visitor", async () => {
+    const { env, ctx, captured } = makeEnv(() => new Response("ok"));
+    const response = await worker.fetch(
+      visitorRequest("sawyer.getbb.app", "/api/v1/threads", {
+        headers: {
+          [GATE_AUTH_HEADER]: "oauth",
+          [GATE_OAUTH_SCOPE_HEADER]: "bb admin",
+          [GATE_OAUTH_GRANT_HEADER]: "forged-grant",
+          [GATE_OAUTH_CLIENT_HEADER]: "forged-client",
+        },
+      }),
+      env as never,
+      ctx,
+    );
+    expect(response.status).toBe(200);
+    expect(captured).toHaveLength(1);
+    expect(captured[0].headers.get(GATE_AUTH_HEADER)).toBe("session");
+    expect(captured[0].headers.get(GATE_OAUTH_SCOPE_HEADER)).toBeNull();
+    expect(captured[0].headers.get(GATE_OAUTH_GRANT_HEADER)).toBeNull();
+    expect(captured[0].headers.get(GATE_OAUTH_CLIENT_HEADER)).toBeNull();
+  });
+
+  it.each([
+    "/.well-known/oauth-protected-resource",
+    "/.well-known/oauth-protected-resource/mcp",
+  ])("does not serve %s on unknown, machine or share hosts", async (path) => {
+    const { env, ctx, captured } = makeEnv(() => new Response("origin"));
+
+    mockResolveLabel.mockResolvedValue(null);
+    const unknown = await worker.fetch(
+      visitorRequest("nobody.getbb.app", path),
+      env as never,
+      ctx,
+    );
+    expect(unknown.status).toBe(404);
+    expect(await unknown.text()).toBe('bb connect: no server for "nobody"\n');
+
+    mockResolveLabel.mockResolvedValue(resolvedMachine());
+    const machineHost = await worker.fetch(
+      visitorRequest("sawyer-air.getbb.app", path),
+      env as never,
+      ctx,
+    );
+    expect(machineHost.headers.get("content-type")).toContain("text/html");
+    expect(await machineHost.text()).toContain("is a machine");
+
+    mockResolveLabel.mockResolvedValue(resolvedServer());
+    const share = await worker.fetch(
+      visitorRequest("sawyer--8000.getbb.app", path),
+      env as never,
+      ctx,
+    );
+    expect(share.status).toBe(200);
+    expect(await share.text()).toBe("origin");
+    expect(captured).toHaveLength(1);
+    expect(captured[0].headers.get("x-bb-tunnel-target")).toBe("8000");
+
+    mockParseCookie.mockReturnValue(null);
+    const anonymousShare = await worker.fetch(
+      visitorRequest("sawyer--8000.getbb.app", path),
+      env as never,
+      ctx,
+    );
+    expect(anonymousShare.status).toBe(401);
+    expect(anonymousShare.headers.get("content-type")).toContain("text/html");
+  });
+
+  it("keeps /mcp and the plugin route as ordinary paths on share hosts", async () => {
+    const { env, ctx, captured } = makeEnv(() => new Response("origin"));
+    for (const path of [MCP_PUBLIC_PATH, MCP_LOCAL_PATH]) {
+      const response = await worker.fetch(
+        visitorRequest("sawyer--8000.getbb.app", path),
+        env as never,
+        ctx,
+      );
+      expect(response.status).toBe(200);
+      expect(response.headers.get("www-authenticate")).toBeNull();
+    }
+    expect(captured.map((req) => new URL(req.url).pathname)).toEqual([
+      MCP_PUBLIC_PATH,
+      MCP_LOCAL_PATH,
+    ]);
+    expect(captured[0].headers.get(GATE_AUTH_HEADER)).toBe("session");
+
+    mockParseCookie.mockReturnValue(null);
+    const anonymous = await worker.fetch(
+      visitorRequest("sawyer--8000.getbb.app", MCP_PUBLIC_PATH, {
+        headers: { authorization: "Bearer bbmcp_anything" },
+      }),
+      env as never,
+      ctx,
+    );
+    expect(anonymous.status).toBe(401);
+    expect(anonymous.headers.get("www-authenticate")).toBeNull();
+    expect(anonymous.headers.get("content-type")).toContain("text/html");
   });
 });

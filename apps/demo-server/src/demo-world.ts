@@ -27,6 +27,7 @@ import {
   type ThreadQueuedMessageListResponse,
   type ThreadTabsResponse,
   type SystemAppUpdateStatus,
+  type SystemCliCommandStatus,
   type ServerMoveStatusResponse,
   type UiPreferencesResponse,
   type ThreadTimelineResponse,
@@ -56,26 +57,43 @@ import {
   threadResponse,
   type DemoThreadView,
 } from "./fixtures/world.js";
+import { sliceUtf16Head } from "@bb/text-utils";
 
 const SYSTEM_CONFIG = systemConfigResponseSchema.parse({
   ...configFixture,
   performanceDiagnosticsAvailable: false,
   generalSettings: defaultAppSettings,
   experiments: { ...defaultExperiments },
+  requireSignIn: false,
   appearance: defaultAppTheme,
   featureFlags: defaultFeatureFlags,
   serverUrl: "https://demo.invalid",
+  serverId: "srv_demo",
+  routes: [
+    {
+      providerId: "direct",
+      kind: "custom",
+      displayName: "Manual",
+      url: "https://demo.invalid",
+    },
+  ],
   serverAccess: {
     effectiveUrl: "https://demo.invalid",
     urlSource: "setting",
-    defaultProviderId: "direct",
+    localNetwork: { bindHost: "127.0.0.1", addresses: [], listenerError: null },
     providers: [
       {
         id: "direct",
-        displayName: "Direct URL",
-        description: "Connect machines directly to this server URL.",
+        displayName: "Manual",
+        description: "Use your own domain or network address.",
         pluginId: null,
-        availability: null,
+        routeKind: "custom",
+        enabled: true,
+        availability: {
+          status: "available",
+          serverUrl: "https://demo.invalid",
+        },
+        urls: ["https://demo.invalid"],
       },
     ],
   },
@@ -86,6 +104,11 @@ export const REPLY_DELAY_MS = 1_800;
 export const MAX_MESSAGE_CHARS = 4_000;
 
 export const MAX_TURNS_PER_THREAD = 20;
+
+const THREAD_LIST_LAYOUT_PATHS = new Set([
+  "/plugins/thread-list/rpc/svc.thread-list.layout.current",
+  "/plugins/thread-list/rpc/listPreferences",
+]);
 
 const THREAD_PATH =
   /^\/threads\/(thr_[a-z0-9]+)(?:\/([a-z-]+(?:\/[a-z0-9_-]+)*))?$/u;
@@ -146,10 +169,12 @@ async function readJson(request: Request): Promise<unknown> {
 }
 
 function promptText(input: readonly PromptInput[]): string {
-  return input
-    .flatMap((part) => (part.type === "text" ? [part.text] : []))
-    .join("\n")
-    .slice(0, MAX_MESSAGE_CHARS);
+  return sliceUtf16Head(
+    input
+      .flatMap((part) => (part.type === "text" ? [part.text] : []))
+      .join("\n"),
+    MAX_MESSAGE_CHARS,
+  );
 }
 
 function uiPreferenceEntry<Key extends UiPreferenceKey>(key: Key) {
@@ -172,27 +197,43 @@ function createUiPreferences(): UiPreferenceEntries {
       "sidebar.machineSectionOrder",
     ),
     "sidebar.hiddenGroups": uiPreferenceEntry("sidebar.hiddenGroups"),
-    "sidebar.collapsedSections": uiPreferenceEntry("sidebar.collapsedSections"),
-    "sidebar.collapsedProjects": uiPreferenceEntry("sidebar.collapsedProjects"),
-    "sidebar.collapsedThreads": uiPreferenceEntry("sidebar.collapsedThreads"),
-    "sidebar.collapsedEnvironments": uiPreferenceEntry(
-      "sidebar.collapsedEnvironments",
-    ),
-    "sidebar.collapsedThreadSections": uiPreferenceEntry(
-      "sidebar.collapsedThreadSections",
-    ),
-    "sidebar.collapsedMachines": uiPreferenceEntry("sidebar.collapsedMachines"),
     "sidebar.footerOrder": uiPreferenceEntry("sidebar.footerOrder"),
     "sidebar.hiddenFooterItems": uiPreferenceEntry("sidebar.hiddenFooterItems"),
     "sidebar.pluginPanelOrder": uiPreferenceEntry("sidebar.pluginPanelOrder"),
     "sidebar.visiblePluginPanels": uiPreferenceEntry(
       "sidebar.visiblePluginPanels",
     ),
+    "sidebar.navigationProvider": uiPreferenceEntry(
+      "sidebar.navigationProvider",
+    ),
     "sidebar.threadListProvider": uiPreferenceEntry(
       "sidebar.threadListProvider",
     ),
+    "sidebar.updates.providerCli": uiPreferenceEntry(
+      "sidebar.updates.providerCli",
+    ),
+    "sidebar.updates.skipped": uiPreferenceEntry("sidebar.updates.skipped"),
+    "composer.provider": uiPreferenceEntry("composer.provider"),
+    "diff.provider": uiPreferenceEntry("diff.provider"),
+    "sourceCode.provider": uiPreferenceEntry("sourceCode.provider"),
+    "terminal.provider": uiPreferenceEntry("terminal.provider"),
+    "threadHeader.titleProvider": uiPreferenceEntry(
+      "threadHeader.titleProvider",
+    ),
+    "threadRail.outlineProvider": uiPreferenceEntry(
+      "threadRail.outlineProvider",
+    ),
+    "fileOpener.byExtension": uiPreferenceEntry("fileOpener.byExtension"),
+    "fileOpener.byFilename": uiPreferenceEntry("fileOpener.byFilename"),
+    "codeFence.byLanguage": uiPreferenceEntry("codeFence.byLanguage"),
+    "messageDirective.byName": uiPreferenceEntry("messageDirective.byName"),
+    "pluginPart.byName": uiPreferenceEntry("pluginPart.byName"),
     "infoPanel.collapsedSections": uiPreferenceEntry(
       "infoPanel.collapsedSections",
+    ),
+    "threadContextCard.pinned": uiPreferenceEntry("threadContextCard.pinned"),
+    "threadContextCard.collapsedSections": uiPreferenceEntry(
+      "threadContextCard.collapsedSections",
     ),
   };
 }
@@ -267,13 +308,30 @@ export class DemoWorld {
         case "/system/app-update":
           return json({
             activity: { phase: "idle" },
+            autoUpdate: false,
             available: null,
+            availableSkipped: false,
             blocked: null,
             current: { commit: null, version: SYSTEM_VERSION.currentVersion },
             lastResult: null,
             runningThreadCount: 0,
+            scheduled: null,
             support: { kind: "unsupported", reason: "unmanaged" },
           } satisfies SystemAppUpdateStatus);
+        case "/system/cli-command":
+          return json({
+            installedPath: null,
+            onPath: false,
+            shadowedBy: null,
+            supported: false,
+          } satisfies SystemCliCommandStatus);
+        case "/system/cli-command":
+          return json({
+            installedPath: null,
+            onPath: false,
+            shadowedBy: null,
+            supported: false,
+          } satisfies SystemCliCommandStatus);
         case "/system/version":
           return json(SYSTEM_VERSION);
         case "/system/execution-options":
@@ -302,10 +360,7 @@ export class DemoWorld {
       return this.updateUiPreference(request, key);
     }
 
-    if (
-      request.method === "POST" &&
-      api === "/plugins/thread-list/rpc/listPreferences"
-    ) {
+    if (request.method === "POST" && THREAD_LIST_LAYOUT_PATHS.has(api)) {
       await request.arrayBuffer();
       return json({ ok: true, result: { preferences: {} } });
     }
@@ -535,12 +590,16 @@ export class DemoWorld {
       contextBoundarySeq: null,
       completedTurnDisplay: "flat",
       maxSeq: seq,
+      tag: `demo:${threadId}:${seq}`,
       activePromptMode: null,
       activeThinking: null,
       activeWorkflows: [],
       activeBackgroundCommands: [],
+      pendingSteers: [],
       pendingTodos: null,
-      goal: null,
+      extensionStates: {},
+      providerCommands: null,
+      sessionOptions: null,
       modelFallback: null,
       contextWindowUsage: {
         estimated: false,
@@ -548,11 +607,10 @@ export class DemoWorld {
         usedTokens: 12_400,
       },
       timelinePage: {
-        kind: "latest",
-        segmentLimit: 20,
         returnedSegmentCount: 1,
-        hasOlderRows: false,
         olderCursor: null,
+        historySnapshot: "demo",
+        olderRowsSourceSeqEnd: null,
       },
     };
   }

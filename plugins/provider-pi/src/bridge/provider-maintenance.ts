@@ -1,12 +1,12 @@
-import { execFile } from "node:child_process";
+import { experimental_execHostFile } from "@get-bb/plugin-sdk/process";
 import { open, realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 import {
   type ProviderHealthResult,
   type ProviderInstallationCommand,
   type ProviderInstallationRunResult,
+  type ProviderInstallationSource,
   type ProviderInstallationStatus,
   experimental_commandOutput as commandOutput,
   experimental_compareVersions as compareVersions,
@@ -19,10 +19,11 @@ import {
   experimental_resolveExecutablePath as resolveExecutablePath,
   experimental_versionFrom as versionFrom,
 } from "@get-bb/plugin-sdk/provider-bridge";
+import { resolvePiManagedInstallRoot } from "./pi-managed-install.js";
 import { resolvePiLaunch } from "./rpc-child.js";
 
-const execFileAsync = promisify(execFile);
-export const PI_MINIMUM_SUPPORTED_VERSION = "0.84.0";
+const execFileAsync = experimental_execHostFile;
+export const PI_MINIMUM_SUPPORTED_VERSION = "0.84.3";
 export const PI_NPM_PACKAGE = "@earendil-works/pi-coding-agent";
 const VERSION_PROBE_TIMEOUT_MS = 15_000;
 const INSTALL_GATE_TTL_MS = 30_000;
@@ -87,10 +88,13 @@ async function shellExecTarget(executablePath: string): Promise<string | null> {
   }
 }
 
-async function isBunManagedPi(executablePath: string | null): Promise<boolean> {
+async function isBunManagedPi(
+  executablePath: string | null,
+  env: NodeJS.ProcessEnv,
+): Promise<boolean> {
   if (executablePath === null) return false;
   const bunBin = firstOutputLine(
-    await commandOutput(bunCommand(), ["pm", "bin", "-g"]),
+    await commandOutput(bunCommand(), ["pm", "bin", "-g"], env),
   );
   if (bunBin === null) return false;
   if (pathIsInside(executablePath, bunBin)) return true;
@@ -121,25 +125,52 @@ async function isBunManagedPi(executablePath: string | null): Promise<boolean> {
   );
 }
 
-async function piGlobalInstallCommand(
-  executablePath: string | null,
-): Promise<ProviderInstallationCommand> {
-  return (await isBunManagedPi(executablePath))
-    ? bunGlobalInstallCommand(PI_NPM_PACKAGE)
-    : npmGlobalInstallCommand(PI_NPM_PACKAGE);
+function piSelfUpdateCommand(
+  env: NodeJS.ProcessEnv,
+): ProviderInstallationCommand {
+  const launch = resolvePiLaunch(env);
+  const args = [...launch.args, "update", "--self"];
+  return {
+    command: launch.command,
+    args,
+    displayCommand: formatCommand(launch.command, args),
+  };
 }
 
-export async function probePiVersion(): Promise<PiVersionProbe> {
-  const launch = resolvePiLaunch(process.env);
+function isPiManagedInstall(executablePath: string | null): boolean {
+  return (
+    executablePath !== null &&
+    resolvePiManagedInstallRoot(executablePath) !== null
+  );
+}
+
+async function piInstallationCommand(
+  action: "install" | "update",
+  executablePath: string | null,
+  installSource: ProviderInstallationSource,
+  env: NodeJS.ProcessEnv,
+): Promise<ProviderInstallationCommand> {
+  if (action === "install") return npmGlobalInstallCommand(PI_NPM_PACKAGE);
+  if (isPiManagedInstall(executablePath)) return piSelfUpdateCommand(env);
+  if (await isBunManagedPi(executablePath, env)) {
+    return bunGlobalInstallCommand(PI_NPM_PACKAGE);
+  }
+  return installSource === "npmGlobal"
+    ? npmGlobalInstallCommand(PI_NPM_PACKAGE)
+    : piSelfUpdateCommand(env);
+}
+
+export async function probePiVersion(
+  env: NodeJS.ProcessEnv,
+): Promise<PiVersionProbe> {
+  const launch = resolvePiLaunch(env);
   const display = formatCommand(launch.command, [...launch.args, "--version"]);
   let stdout: string;
   try {
     ({ stdout } = await execFileAsync(
       launch.command,
       [...launch.args, "--version"],
-      {
-        timeout: VERSION_PROBE_TIMEOUT_MS,
-      },
+      { env, timeout: VERSION_PROBE_TIMEOUT_MS },
     ));
   } catch (error) {
     return {
@@ -171,16 +202,17 @@ export function describePiVersionProbeFailure(error: unknown): string {
 }
 
 export async function getPiProviderInstallationStatus(
-  checkUpdates = true,
+  env: NodeJS.ProcessEnv,
+  checkUpdates: boolean,
 ): Promise<ProviderInstallationStatus> {
-  const launch = resolvePiLaunch(process.env);
+  const launch = resolvePiLaunch(env);
   const [resolvedExecutable, probe, latestVersion, npmGlobal] =
     await Promise.all([
-      resolveExecutablePath(launch.command),
-      probePiVersion(),
-      checkUpdates ? npmLatestVersion(PI_NPM_PACKAGE) : null,
+      resolveExecutablePath(launch.command, env),
+      probePiVersion(env),
+      checkUpdates ? npmLatestVersion(PI_NPM_PACKAGE, env) : null,
       checkUpdates
-        ? probeNpmGlobalPackage(PI_NPM_PACKAGE)
+        ? probeNpmGlobalPackage(PI_NPM_PACKAGE, env)
         : { npmBin: null, npmGlobalPackageVersion: null },
     ]);
   const currentVersion = probe.version;
@@ -199,25 +231,32 @@ export async function getPiProviderInstallationStatus(
     : needsUpdate || versionUnsupported
       ? "update"
       : null;
+  const installSource = npmGlobalInstallSource({
+    installed,
+    executablePath: resolvedExecutable,
+    npmBin: npmGlobal.npmBin,
+  });
   const installAction: ProviderInstallationStatus["installAction"] =
     actionKind === null || !checkUpdates
       ? null
       : {
           kind: actionKind,
           label: actionKind === "install" ? "Install" : "Update",
-          command: (await piGlobalInstallCommand(resolvedExecutable))
-            .displayCommand,
+          command: (
+            await piInstallationCommand(
+              actionKind,
+              resolvedExecutable,
+              installSource,
+              env,
+            )
+          ).displayCommand,
         };
 
   return {
     executableName: "pi",
     executablePath: resolvedExecutable,
     installed,
-    installSource: npmGlobalInstallSource({
-      installed,
-      executablePath: resolvedExecutable,
-      npmBin: npmGlobal.npmBin,
-    }),
+    installSource,
     currentVersion,
     latestVersion,
     minimumSupportedVersion: PI_MINIMUM_SUPPORTED_VERSION,
@@ -230,9 +269,10 @@ export async function getPiProviderInstallationStatus(
 }
 
 export async function getPiProviderInstallationRun(
+  env: NodeJS.ProcessEnv,
   action: "install" | "update",
 ): Promise<ProviderInstallationRunResult> {
-  const status = await getPiProviderInstallationStatus();
+  const status = await getPiProviderInstallationStatus(env, true);
   if (status.installAction?.kind !== action) {
     return {
       available: false,
@@ -241,7 +281,12 @@ export async function getPiProviderInstallationRun(
   }
   return {
     available: true,
-    command: await piGlobalInstallCommand(status.executablePath),
+    command: await piInstallationCommand(
+      action,
+      status.executablePath,
+      status.installSource,
+      env,
+    ),
     verification: installationVerification(status, action),
   };
 }
@@ -283,11 +328,21 @@ export type PiInstallGate =
       result: ProviderHealthResult;
     };
 
-const INSTALL_GUIDANCE = `Install ${PI_NPM_PACKAGE} ${PI_MINIMUM_SUPPORTED_VERSION} or newer: ${npmGlobalInstallCommand(PI_NPM_PACKAGE).displayCommand}`;
+function installGuidance(
+  executablePath: string,
+  env: NodeJS.ProcessEnv,
+): string {
+  return isPiManagedInstall(executablePath)
+    ? `Update Pi to ${PI_MINIMUM_SUPPORTED_VERSION} or newer: ${piSelfUpdateCommand(env).displayCommand}`
+    : `Install ${PI_NPM_PACKAGE} ${PI_MINIMUM_SUPPORTED_VERSION} or newer: ${npmGlobalInstallCommand(PI_NPM_PACKAGE).displayCommand}`;
+}
 
-async function probePiInstallGate(): Promise<PiInstallGate> {
-  const launch = resolvePiLaunch(process.env);
-  if ((await resolveExecutablePath(launch.command)) === null) {
+async function probePiInstallGate(
+  env: NodeJS.ProcessEnv,
+): Promise<PiInstallGate> {
+  const launch = resolvePiLaunch(env);
+  const executablePath = await resolveExecutablePath(launch.command, env);
+  if (executablePath === null) {
     return {
       ok: false,
       status: "not_installed",
@@ -295,9 +350,9 @@ async function probePiInstallGate(): Promise<PiInstallGate> {
       result: piHealthResult("not_installed"),
     };
   }
-  const probe = await probePiVersion();
+  const probe = await probePiVersion(env);
   if (probe.version === null) {
-    const statusMessage = `Could not determine the pi version: ${probe.failure}. ${INSTALL_GUIDANCE}`;
+    const statusMessage = `Could not determine the pi version: ${probe.failure}. ${installGuidance(executablePath, env)}`;
     return {
       ok: false,
       status: "unknown",
@@ -307,7 +362,7 @@ async function probePiInstallGate(): Promise<PiInstallGate> {
   }
   const installedVersion = probe.version;
   if (compareVersions(installedVersion, PI_MINIMUM_SUPPORTED_VERSION) < 0) {
-    const statusMessage = `Pi ${installedVersion} is older than the supported minimum ${PI_MINIMUM_SUPPORTED_VERSION}. ${INSTALL_GUIDANCE}`;
+    const statusMessage = `Pi ${installedVersion} is older than the supported minimum ${PI_MINIMUM_SUPPORTED_VERSION}. ${installGuidance(executablePath, env)}`;
     return {
       ok: false,
       status: "unsupported_version",
@@ -326,15 +381,21 @@ const installGateMemo = new Map<
   { expiresAt: number; gate: Promise<PiInstallGate> }
 >();
 
-export function getPiInstallGate(): Promise<PiInstallGate> {
-  const launch = resolvePiLaunch(process.env);
-  const key = JSON.stringify([launch.command, launch.args]);
+export function getPiInstallGate(
+  env: NodeJS.ProcessEnv,
+): Promise<PiInstallGate> {
+  const launch = resolvePiLaunch(env);
+  const key = JSON.stringify([
+    launch.command,
+    launch.args,
+    Object.entries(env).sort(([left], [right]) => left.localeCompare(right)),
+  ]);
   const now = Date.now();
   const cached = installGateMemo.get(key);
   if (cached !== undefined && cached.expiresAt > now) {
     return cached.gate;
   }
-  const gate = probePiInstallGate();
+  const gate = probePiInstallGate(env);
   installGateMemo.set(key, { expiresAt: now + INSTALL_GATE_TTL_MS, gate });
   gate.catch(() => {
     if (installGateMemo.get(key)?.gate === gate) installGateMemo.delete(key);

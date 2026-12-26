@@ -1,14 +1,15 @@
 import type { ChildProcess } from "node:child_process";
-import { PassThrough, Writable, type Readable } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import {
+  BRIDGE_JSON_RPC_ERRORS,
   experimental_isProviderBridgeRecording,
   experimental_killPortableProcess,
   experimental_readBoundedLines,
   experimental_recordProviderChildIo,
   experimental_spawnPortableProcess,
-  sanitizeInheritedChildProcessEnv,
-  withoutBridgeRuntimeEnv,
 } from "@get-bb/plugin-sdk/provider-bridge";
+
+import { PiBridgeChannel } from "./bridge-channel.js";
 
 export const PI_BRIDGE_COMMAND_ENV = "BB_PI_BRIDGE_COMMAND";
 export const PI_BRIDGE_ARGS_ENV = "BB_PI_BRIDGE_ARGS";
@@ -58,6 +59,15 @@ export class PiRpcChildExitedError extends Error {
   }
 }
 
+export class PiRpcTimeoutError extends Error {
+  readonly code = BRIDGE_JSON_RPC_ERRORS.PROVIDER_TIMEOUT;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "PiRpcTimeoutError";
+  }
+}
+
 interface PendingRequest {
   resolve: (response: PiRpcResponse) => void;
   reject: (error: Error) => void;
@@ -86,17 +96,6 @@ export function resolvePiLaunch(env: NodeJS.ProcessEnv): {
   return { command, args: parsed };
 }
 
-export function buildPiChildEnv(
-  overrides: Record<string, string>,
-): NodeJS.ProcessEnv {
-  return {
-    ...withoutBridgeRuntimeEnv(
-      sanitizeInheritedChildProcessEnv({ env: process.env }),
-    ),
-    ...overrides,
-  };
-}
-
 export class PiRpcChild {
   readonly child: ChildProcess;
   private readonly pending = new Map<string, PendingRequest>();
@@ -104,7 +103,7 @@ export class PiRpcChild {
   private stderrTail = "";
   private exitInfo: PiRpcChildExitInfo | null = null;
   private readonly settledExit: Promise<PiRpcChildExitInfo>;
-  private readonly channelWriter: Writable | null;
+  private readonly channel: PiBridgeChannel;
   private readonly channelRecorder: ChannelRecorder | null;
   private killEscalation: ReturnType<typeof setTimeout> | null = null;
   private readonly stdoutLines: string[] = [];
@@ -116,24 +115,38 @@ export class PiRpcChild {
     this.settledExit = new Promise((resolve) => {
       resolveSettledExit = resolve;
     });
-    const launch = resolvePiLaunch(process.env);
-    this.child = experimental_spawnPortableProcess({
-      command: launch.command,
-      args: [...launch.args, ...args.args],
-      cwd: args.cwd,
-      env: args.env,
-      stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"],
+    this.channel = new PiBridgeChannel({
+      onLine: (line) => this.handleChannelLine(line),
+      onOverflow: (bytes) => {
+        process.stderr.write(
+          `pi bridge: dropped a ${bytes}-byte channel line\n`,
+        );
+      },
+      onError: (error) => {
+        this.stderrTail = `${this.stderrTail}pi bridge channel: ${error.message}\n`;
+        this.kill();
+      },
     });
+    const launch = resolvePiLaunch(args.env);
+    try {
+      this.child = experimental_spawnPortableProcess({
+        command: launch.command,
+        args: [...launch.args, ...args.args],
+        cwd: args.cwd,
+        env: { ...args.env, ...this.channel.env },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    } catch (error) {
+      this.channel.close();
+      throw error;
+    }
     experimental_recordProviderChildIo(this.child, {
       threadId: args.recordThreadId,
     });
     this.channelRecorder = createChannelRecorder(args.recordThreadId);
     const stdout = this.child.stdout;
     const stderr = this.child.stderr;
-    const channelIn = this.child.stdio[3] as Readable | null | undefined;
-    this.channelWriter = (this.child.stdio[4] as Writable | null) ?? null;
     this.child.stdin?.on("error", () => undefined);
-    this.channelWriter?.on("error", () => undefined);
     if (stdout) {
       experimental_readBoundedLines({
         input: stdout,
@@ -152,17 +165,6 @@ export class PiRpcChild {
         process.stderr.write(`pi[${String(this.child.pid ?? "?")}]: ${text}`);
       });
     }
-    if (channelIn) {
-      experimental_readBoundedLines({
-        input: channelIn,
-        onLine: (line) => this.handleChannelLine(line),
-        onOverflow: (bytes) => {
-          process.stderr.write(
-            `pi bridge: dropped a ${bytes}-byte channel line\n`,
-          );
-        },
-      });
-    }
     const settleExit = (code: number | null, signal: NodeJS.Signals | null) => {
       if (this.exitInfo !== null) {
         return;
@@ -177,6 +179,7 @@ export class PiRpcChild {
         stderrTail: this.stderrTail,
       };
       this.exitInfo = info;
+      this.channel.close();
       resolveSettledExit(info);
       for (const [, pending] of this.pending) {
         if (pending.timer !== null) clearTimeout(pending.timer);
@@ -216,7 +219,9 @@ export class PiRpcChild {
           : setTimeout(() => {
               this.pending.delete(id);
               reject(
-                new Error(`pi did not answer ${String(command.type)} in time`),
+                new PiRpcTimeoutError(
+                  `pi did not answer ${String(command.type)} in time`,
+                ),
               );
             }, timeoutMs);
       timer?.unref?.();
@@ -237,12 +242,12 @@ export class PiRpcChild {
   }
 
   sendChannel(message: Record<string, unknown>): void {
-    const writer = this.channelWriter;
-    if (!writer || writer.destroyed || writer.writableEnded) {
-      return;
+    if (
+      this.exitInfo === null &&
+      this.channel.write(`${JSON.stringify(message)}\n`)
+    ) {
+      this.channelRecorder?.toChild(message);
     }
-    this.channelRecorder?.toChild(message);
-    writer.write(`${JSON.stringify(message)}\n`);
   }
 
   closeGracefully(): void {
@@ -288,9 +293,7 @@ export class PiRpcChild {
     try {
       this.child.stdin?.end();
     } catch {}
-    try {
-      this.channelWriter?.end();
-    } catch {}
+    this.channel.end();
   }
 
   private writeStdin(line: string): void {

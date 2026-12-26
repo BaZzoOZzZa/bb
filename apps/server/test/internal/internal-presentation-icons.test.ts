@@ -27,6 +27,7 @@ const PROVIDER_ID = "widgets";
 async function setup() {
   const harness = await createTestAppHarness();
   harness.deps.providerRegistry.register({
+    reportBridgeFailure: () => undefined,
     ...buildPluginProviderRegistration({
       iconHash: null,
       available: true,
@@ -296,6 +297,7 @@ function backgroundTaskSnapshot(
         status: completed ? "completed" : "pending",
         taskStatus: completed ? "completed" : "running",
         skipTranscript: false,
+        foreground: false,
         presentation: presentationOf(glyph),
       },
     },

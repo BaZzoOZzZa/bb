@@ -1,8 +1,7 @@
-import { execFile } from "node:child_process";
+import type { AccountInfo } from "@anthropic-ai/claude-agent-sdk";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 import {
   type ProviderHealthResult,
   type ProviderInstallationRunResult,
@@ -24,52 +23,32 @@ import {
   experimental_versionFrom as versionFrom,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import { z } from "zod";
+import {
+  probeClaudeInitialization,
+  probeClaudeUsage,
+} from "./initialization-probe.js";
 
-const execFileAsync = promisify(execFile);
-const USAGE_FETCH_TIMEOUT_MS = 15_000;
-const CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
-const CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials";
 const CLAUDE_NPM_PACKAGE = "@anthropic-ai/claude-code";
 const CLAUDE_INSTALL_SCRIPT_URL = "https://claude.ai/install.sh";
 const CLAUDE_POWERSHELL_INSTALL_SCRIPT_URL = "https://claude.ai/install.ps1";
+const CLAUDE_NATIVE_RELEASES_URL =
+  "https://downloads.claude.ai/claude-code-releases";
+const CLAUDE_NATIVE_RELEASES_TIMEOUT_MS = 5_000;
 
-const claudeCredentialsSchema = z.object({
-  claudeAiOauth: z.object({
-    accessToken: z.string().min(1),
-    expiresAt: z.number().nullish(),
-    subscriptionType: z.string().nullish(),
-    rateLimitTier: z.string().nullish(),
-  }),
-});
-type ClaudeCredentials = z.infer<
-  typeof claudeCredentialsSchema
->["claudeAiOauth"];
-
-const claudeAccountSchema = z.object({
+const claudeAccountFileSchema = z.object({
   oauthAccount: z
     .object({
-      emailAddress: z.string().email().nullish(),
       accountUuid: z.string().uuid().nullish(),
+      organizationType: z.string().nullish(),
+      emailAddress: z.string().nullish(),
     })
     .nullish(),
 });
 
-async function claudeExecutable(): Promise<string> {
-  const explicit = process.env.BB_CLAUDE_CODE_EXECUTABLE?.trim();
+async function claudeExecutable(env: NodeJS.ProcessEnv): Promise<string> {
+  const explicit = env.BB_CLAUDE_CODE_EXECUTABLE?.trim();
   if (explicit) return explicit;
-  if (
-    process.platform !== "win32" ||
-    (await resolveExecutablePath("claude")) !== null
-  ) {
-    return "claude";
-  }
-  const nativePath = path.join(os.homedir(), ".local", "bin", "claude.exe");
-  try {
-    await fs.access(nativePath);
-    return nativePath;
-  } catch {
-    return "claude";
-  }
+  return (await resolveExecutablePath("claude", env)) ?? "claude";
 }
 
 function claudeInstallerCommand() {
@@ -109,30 +88,6 @@ function claudeDistTags(value: string | null): {
   }
 }
 
-function claudeDoctor(value: string | null): {
-  installMethod: "native" | "npm-global" | "package-manager" | "unknown" | null;
-  updateChannel: "latest" | "stable" | null;
-} {
-  const running =
-    value === null ? null : /^Running:\s+([^\s(]+)/mu.exec(value)?.[1];
-  const channel =
-    value === null
-      ? null
-      : /^Auto-update channel:\s+(latest|stable)\s*$/mu.exec(value)?.[1];
-  return {
-    installMethod:
-      running === "native" || running === "npm-global"
-        ? running
-        : running !== null && running !== undefined
-          ? ["homebrew", "winget", "apt", "dnf", "apk"].includes(running)
-            ? "package-manager"
-            : "unknown"
-          : null,
-    updateChannel:
-      channel === "latest" || channel === "stable" ? channel : null,
-  };
-}
-
 function isDefaultNativeClaudePath(executablePath: string | null): boolean {
   if (executablePath === null) return false;
   const normalized = executablePath.replace(/\\/gu, "/");
@@ -143,65 +98,131 @@ function isDefaultNativeClaudePath(executablePath: string | null): boolean {
   );
 }
 
+type ClaudeUpdateChannel = "latest" | "stable";
+
+const claudeUpdateChannelSettingsSchema = z.object({
+  autoUpdatesChannel: z.enum(["latest", "stable"]).optional().catch(undefined),
+});
+
+function managedClaudeSettingsDirectory(): string {
+  switch (process.platform) {
+    case "darwin":
+      return "/Library/Application Support/ClaudeCode";
+    case "win32":
+      return path.join(
+        process.env.ProgramFiles || "C:\\Program Files",
+        "ClaudeCode",
+      );
+    default:
+      return "/etc/claude-code";
+  }
+}
+
+async function claudeUpdateChannelSettingsPaths(
+  env: NodeJS.ProcessEnv,
+): Promise<string[]> {
+  const managedDirectory = managedClaudeSettingsDirectory();
+  const dropInDirectory = path.join(managedDirectory, "managed-settings.d");
+  const dropIns = await fs.readdir(dropInDirectory).catch(() => []);
+  return [
+    path.join(
+      env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"),
+      "settings.json",
+    ),
+    path.join(managedDirectory, "managed-settings.json"),
+    ...dropIns
+      .filter((name) => name.endsWith(".json") && !name.startsWith("."))
+      .sort()
+      .map((name) => path.join(dropInDirectory, name)),
+  ];
+}
+
+async function readClaudeUpdateChannel(
+  settingsPaths: readonly string[],
+): Promise<ClaudeUpdateChannel> {
+  const channels = await Promise.all(
+    settingsPaths.map(async (settingsPath) => {
+      try {
+        const parsed = claudeUpdateChannelSettingsSchema.safeParse(
+          JSON.parse(await fs.readFile(settingsPath, "utf8")),
+        );
+        return parsed.success ? parsed.data.autoUpdatesChannel : undefined;
+      } catch {
+        return undefined;
+      }
+    }),
+  );
+  return channels.filter((channel) => channel !== undefined).at(-1) ?? "latest";
+}
+
+async function nativeClaudeReleaseVersion(
+  channel: ClaudeUpdateChannel,
+): Promise<string | null> {
+  try {
+    const response = await fetch(`${CLAUDE_NATIVE_RELEASES_URL}/${channel}`, {
+      signal: AbortSignal.timeout(CLAUDE_NATIVE_RELEASES_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return null;
+    }
+    return versionFrom((await response.text()).trim());
+  } catch {
+    return null;
+  }
+}
+
+async function npmClaudeChannelVersion(
+  channel: ClaudeUpdateChannel,
+  env: NodeJS.ProcessEnv,
+): Promise<string | null> {
+  const tags = claudeDistTags(
+    await commandOutput(
+      npmCommand(),
+      ["view", CLAUDE_NPM_PACKAGE, "dist-tags", "--json"],
+      env,
+    ),
+  );
+  return tags === null ? null : tags[channel];
+}
+
 export async function getClaudeProviderInstallationStatus(
-  checkUpdates = true,
+  env: NodeJS.ProcessEnv,
+  checkUpdates: boolean,
 ): Promise<ProviderInstallationStatus> {
-  const command = await claudeExecutable();
-  const [
-    resolvedExecutable,
-    versionOutput,
-    tagsOutput,
-    npmGlobal,
-    doctorOutput,
-  ] = await Promise.all([
-    resolveExecutablePath(command),
-    commandOutput(command, ["--version"]),
-    checkUpdates
-      ? commandOutput(npmCommand(), [
-          "view",
-          CLAUDE_NPM_PACKAGE,
-          "dist-tags",
-          "--json",
-        ])
-      : null,
-    checkUpdates
-      ? probeNpmGlobalPackage(CLAUDE_NPM_PACKAGE)
-      : { npmBin: null, npmGlobalPackageVersion: null },
-    checkUpdates ? commandOutput(command, ["doctor"]) : null,
-  ]);
+  const command = await claudeExecutable(env);
+  const [resolvedExecutable, versionOutput, npmGlobal, channel] =
+    await Promise.all([
+      resolveExecutablePath(command, env),
+      commandOutput(command, ["--version"], env),
+      checkUpdates
+        ? probeNpmGlobalPackage(CLAUDE_NPM_PACKAGE, env)
+        : { npmBin: null, npmGlobalPackageVersion: null },
+      checkUpdates
+        ? claudeUpdateChannelSettingsPaths(env).then(readClaudeUpdateChannel)
+        : null,
+    ]);
   const installed = resolvedExecutable !== null || versionOutput !== null;
   const currentVersion = versionFrom(versionOutput);
-  const doctor = claudeDoctor(doctorOutput);
-  const tags = claudeDistTags(tagsOutput);
-  const latestVersion =
-    doctor.updateChannel === null || tags === null
-      ? null
-      : tags[doctor.updateChannel];
-  const definitelyNeedsUnknownChannelUpdate =
-    installed &&
-    currentVersion !== null &&
-    tags?.stable !== null &&
-    tags?.stable !== undefined &&
-    compareVersions(tags.latest, currentVersion) > 0 &&
-    compareVersions(tags.stable, currentVersion) > 0;
-  const needsUpdate =
-    installed && currentVersion !== null && latestVersion !== null
-      ? compareVersions(latestVersion, currentVersion) > 0
-      : definitelyNeedsUnknownChannelUpdate;
   const installSource = npmGlobalInstallSource({
     installed,
     executablePath: resolvedExecutable,
     npmBin: npmGlobal.npmBin,
   });
-  const nativeFallback =
-    doctor.installMethod === null &&
+  const nativeInstall =
     installSource === "external" &&
     isDefaultNativeClaudePath(resolvedExecutable);
-  const canRunUpdate =
-    doctor.installMethod === "native" ||
-    nativeFallback ||
-    (installSource === "npmGlobal" &&
-      (doctor.installMethod === null || doctor.installMethod === "npm-global"));
+  const latestVersion =
+    channel === null || !installed
+      ? null
+      : nativeInstall
+        ? await nativeClaudeReleaseVersion(channel)
+        : await npmClaudeChannelVersion(channel, env);
+  const needsUpdate =
+    currentVersion !== null &&
+    latestVersion !== null &&
+    compareVersions(latestVersion, currentVersion) > 0;
+  const canRunUpdate = installSource === "npmGlobal" || nativeInstall;
   const actionKind = !installed
     ? "install"
     : needsUpdate && canRunUpdate
@@ -235,9 +256,10 @@ export async function getClaudeProviderInstallationStatus(
 }
 
 export async function getClaudeProviderInstallationRun(
+  env: NodeJS.ProcessEnv,
   action: "install" | "update",
 ): Promise<ProviderInstallationRunResult> {
-  const status = await getClaudeProviderInstallationStatus();
+  const status = await getClaudeProviderInstallationStatus(env, true);
   return buildClaudeProviderInstallationRun(status, action);
 }
 
@@ -267,68 +289,18 @@ function buildClaudeProviderInstallationRun(
   };
 }
 
-async function readKeychainCredentials(): Promise<string | null> {
-  if (process.platform !== "darwin") return null;
-  const argumentSets = [
-    [
-      "find-generic-password",
-      "-s",
-      CLAUDE_KEYCHAIN_SERVICE,
-      "-a",
-      os.userInfo().username,
-      "-w",
-    ],
-    ["find-generic-password", "-s", CLAUDE_KEYCHAIN_SERVICE, "-w"],
-  ];
-  for (const args of argumentSets) {
-    try {
-      const { stdout } = await execFileAsync("security", args, {
-        timeout: 10_000,
-      });
-      if (stdout.trim()) return stdout.trim();
-    } catch {}
-  }
-  return null;
+function probeArgs(env: NodeJS.ProcessEnv) {
+  return { env, cwd: process.cwd() };
 }
 
-function parseCredentials(raw: string): ClaudeCredentials | null {
-  const trimmed = raw.trim();
-  const candidates = [trimmed];
-  if (/^(?:[0-9a-f]{2})+$/iu.test(trimmed)) {
-    candidates.push(Buffer.from(trimmed, "hex").toString("utf8"));
-  }
-  for (const candidate of candidates) {
-    try {
-      const parsed = claudeCredentialsSchema.safeParse(JSON.parse(candidate));
-      if (parsed.success) return parsed.data.claudeAiOauth;
-    } catch {}
-  }
-  return null;
-}
-
-async function readCredentials(): Promise<ClaudeCredentials | null> {
-  const keychainCredentials = await readKeychainCredentials();
-  if (keychainCredentials !== null) {
-    const parsed = parseCredentials(keychainCredentials);
-    if (parsed !== null) return parsed;
-  }
+async function readAccountProfile(env: NodeJS.ProcessEnv) {
   try {
-    return parseCredentials(
-      await fs.readFile(
-        path.join(os.homedir(), ".claude", ".credentials.json"),
-        "utf8",
-      ),
-    );
-  } catch {
-    return null;
-  }
-}
-
-async function readAccount() {
-  try {
-    const parsed = claudeAccountSchema.safeParse(
+    const parsed = claudeAccountFileSchema.safeParse(
       JSON.parse(
-        await fs.readFile(path.join(os.homedir(), ".claude.json"), "utf8"),
+        await fs.readFile(
+          path.join(env.CLAUDE_CONFIG_DIR || os.homedir(), ".claude.json"),
+          "utf8",
+        ),
       ),
     );
     return parsed.success ? (parsed.data.oauthAccount ?? null) : null;
@@ -337,17 +309,52 @@ async function readAccount() {
   }
 }
 
-async function readAccountEmail(): Promise<string | null> {
-  return (await readAccount())?.emailAddress ?? null;
+function profileAccount(
+  account: AccountInfo,
+  profile: Awaited<ReturnType<typeof readAccountProfile>>,
+): AccountInfo {
+  if (
+    (account.apiProvider ?? "firstParty") !== "firstParty" ||
+    !/^(?:claude\s+)?(?:pro|max)$/iu.test(account.subscriptionType ?? "") ||
+    (profile?.emailAddress &&
+      profile.emailAddress.toLowerCase() !== account.email?.toLowerCase())
+  )
+    return account;
+  switch (profile?.organizationType) {
+    case "claude_pro":
+      return { ...account, subscriptionType: "Pro" };
+    case "claude_max":
+      return { ...account, subscriptionType: "Max" };
+    default:
+      return account;
+  }
 }
 
-function planLabel(credentials: ClaudeCredentials): string | null {
-  const maxMatch = (credentials.rateLimitTier ?? "").match(/max_(\d+)x/u);
-  if (maxMatch) return `Max (${maxMatch[1]}x)`;
-  const subscription = credentials.subscriptionType;
-  return subscription
-    ? subscription.charAt(0).toUpperCase() + subscription.slice(1)
+function isSignedIn(account: AccountInfo): boolean {
+  return (
+    (account.apiProvider ?? "firstParty") !== "firstParty" ||
+    account.tokenSource !== "none" ||
+    (account.apiKeySource !== undefined && account.apiKeySource !== "none")
+  );
+}
+
+function claudePlan(
+  account: AccountInfo,
+): { id: string; label: string } | null {
+  const name = account.subscriptionType?.replace(/^claude\s+/iu, "").trim();
+  return name
+    ? {
+        id: name.toLowerCase(),
+        label: name.charAt(0).toUpperCase() + name.slice(1),
+      }
     : null;
+}
+
+function accountFields(account: AccountInfo) {
+  return {
+    accountEmail: account.email ?? null,
+    planLabel: claudePlan(account)?.label ?? null,
+  };
 }
 
 function healthResult(
@@ -375,28 +382,24 @@ function healthResult(
   };
 }
 
-export async function getClaudeProviderHealth(): Promise<ProviderHealthResult> {
-  const command = await claudeExecutable();
-  if ((await resolveExecutablePath(command)) === null) {
+export async function getClaudeProviderHealth(
+  env: NodeJS.ProcessEnv,
+): Promise<ProviderHealthResult> {
+  const command = await claudeExecutable(env);
+  if ((await resolveExecutablePath(command, env)) === null) {
     return healthResult("not_installed");
   }
-  const version = await readCliVersion(command);
+  const version = await readCliVersion(command, env);
   try {
-    const [credentials, email] = await Promise.all([
-      readCredentials(),
-      readAccountEmail(),
-    ]);
-    if (!credentials) {
-      return healthResult("unauthenticated", { installedVersion: version });
-    }
-    const known = {
-      accountEmail: email,
-      planLabel: planLabel(credentials),
-      installedVersion: version,
-    };
-    return credentials.expiresAt != null && Date.now() >= credentials.expiresAt
-      ? healthResult("expired", known)
-      : healthResult("ready", known);
+    const { account } = await probeClaudeInitialization(probeArgs(env));
+    return isSignedIn(account)
+      ? healthResult("ready", {
+          ...accountFields(
+            profileAccount(account, await readAccountProfile(process.env)),
+          ),
+          installedVersion: version,
+        })
+      : healthResult("unauthenticated", { installedVersion: version });
   } catch (error) {
     return healthResult("unknown", {
       installedVersion: version,
@@ -432,6 +435,15 @@ const claudeUsageResponseSchema = z
     seven_day: claudeUsageWindowSchema.nullish(),
     limits: z
       .array(claudeScopedUsageLimitSchema.nullable().catch(null))
+      .nullish()
+      .catch([]),
+    model_scoped: z
+      .array(
+        claudeUsageWindowSchema
+          .extend({ display_name: z.string().trim().min(1) })
+          .nullable()
+          .catch(null),
+      )
       .nullish()
       .catch([]),
   })
@@ -488,107 +500,108 @@ function scopedWindows(
   return windows;
 }
 
-function normalizeUsage(
-  raw: unknown,
-  credentials: ClaudeCredentials,
-  email: string | null,
-): ProviderUsage {
+function normalizeUsage(raw: unknown, account: AccountInfo): ProviderUsage {
   const parsed = claudeUsageResponseSchema.safeParse(raw);
   if (!parsed.success) {
     return {
       status: "error",
       message: "Claude usage response was malformed.",
-      planLabel: planLabel(credentials),
-      accountEmail: email,
+      ...accountFields(account),
     };
+  }
+  const modelWindows = scopedWindows(parsed.data.limits);
+  if (modelWindows.length === 0) {
+    modelWindows.push(
+      ...scopedWindows(
+        parsed.data.model_scoped?.map((window) =>
+          window === null
+            ? null
+            : {
+                kind: "weekly_scoped",
+                scope: { model: { display_name: window.display_name } },
+                percent: window.utilization,
+                resets_at: window.resets_at,
+              },
+        ),
+      ),
+    );
   }
   const windows = [
     usageWindow(parsed.data.five_hour, "Current session", "five-hour"),
     usageWindow(parsed.data.seven_day, "Weekly limit", "weekly"),
-    ...scopedWindows(parsed.data.limits),
+    ...modelWindows,
   ].filter((window): window is ProviderUsageWindow => window !== null);
+  const plan = claudePlan(account);
   return {
     status: "ok",
-    accountEmail: email,
-    planLabel: planLabel(credentials),
-    plan: credentials.subscriptionType
-      ? {
-          id: credentials.subscriptionType.toLowerCase(),
-          multiplier:
-            Number(credentials.rateLimitTier?.match(/max_(\d+)x/u)?.[1]) ||
-            null,
-        }
-      : null,
+    accountEmail: account.email ?? null,
+    planLabel: plan?.label ?? null,
+    plan: plan ? { id: plan.id, multiplier: null } : null,
     windows,
   };
 }
 
-export async function getClaudeProviderUsage(): Promise<ProviderUsageResult> {
-  const command = await claudeExecutable();
-  if ((await resolveExecutablePath(command)) === null) {
+export async function getClaudeProviderUsage(
+  env: NodeJS.ProcessEnv,
+): Promise<ProviderUsageResult> {
+  const command = await claudeExecutable(env);
+  if ((await resolveExecutablePath(command, env)) === null) {
     return { supported: true, usage: { status: "not_installed" } };
   }
-  const [credentials, account] = await Promise.all([
-    readCredentials(),
-    readAccount(),
-  ]);
-  const email = account?.emailAddress ?? null;
-  if (!credentials) {
-    return { supported: true, usage: { status: "unauthenticated" } };
-  }
-  if (credentials.expiresAt != null && Date.now() >= credentials.expiresAt) {
-    return { supported: true, usage: { status: "expired" } };
-  }
-  const known = { planLabel: planLabel(credentials), accountEmail: email };
+  const args = probeArgs(env);
+  let probe: Awaited<ReturnType<typeof probeClaudeUsage>>;
   try {
-    const response = await fetch(CLAUDE_USAGE_URL, {
-      headers: {
-        Authorization: `Bearer ${credentials.accessToken}`,
-        Accept: "application/json",
-        "Content-Type": "application/json",
-        "anthropic-beta": "oauth-2025-04-20",
-        "User-Agent": "claude-code/2.1.0",
-      },
-      signal: AbortSignal.timeout(USAGE_FETCH_TIMEOUT_MS),
-    });
-    if (response.status === 401) {
-      return { supported: true, usage: { status: "expired" } };
-    }
-    if (!response.ok) {
-      return {
-        supported: true,
-        usage: {
-          status: "error",
-          message:
-            response.status === 429
-              ? "Anthropic temporarily throttled this usage check. This does not mean your Claude limit is exhausted. Try again later."
-              : `Claude usage request failed (HTTP ${response.status}).`,
-          ...known,
-        },
-      };
-    }
-    return {
-      supported: true,
-      usage: {
-        ...normalizeUsage(await response.json(), credentials, email),
-        accountKey: account?.accountUuid
-          ? `anthropic:account:${account.accountUuid}`
-          : null,
-      },
-    };
+    probe = await probeClaudeUsage(args);
   } catch (error) {
     return {
       supported: true,
       usage: {
         status: "error",
         message: error instanceof Error ? error.message : String(error),
-        ...known,
+        accountEmail: null,
+        planLabel: null,
       },
     };
   }
+  const { usage } = probe;
+  if (!isSignedIn(probe.account)) {
+    return { supported: true, usage: { status: "unauthenticated" } };
+  }
+  if (!usage.rate_limits_available) {
+    return {
+      supported: true,
+      usage: {
+        status: "error",
+        message:
+          "Claude Code is signed in with an API key, a cloud provider or a `claude setup-token` token, which cannot read plan usage.",
+        ...accountFields(probe.account),
+      },
+    };
+  }
+  const profile = await readAccountProfile(args.env);
+  const account = profileAccount(probe.account, profile);
+  if (usage.rate_limits === null) {
+    return {
+      supported: true,
+      usage: {
+        status: "error",
+        message: "Claude Code could not read this account's plan usage.",
+        ...accountFields(account),
+      },
+    };
+  }
+  const accountUuid = profile?.accountUuid;
+  return {
+    supported: true,
+    usage: {
+      ...normalizeUsage(usage.rate_limits, account),
+      accountKey: accountUuid ? `anthropic:account:${accountUuid}` : null,
+    },
+  };
 }
 
 export const __testing = {
+  readClaudeUpdateChannel,
   buildProviderInstallationRun: buildClaudeProviderInstallationRun,
   normalizeUsage,
 };

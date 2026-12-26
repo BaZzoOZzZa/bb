@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  parseBridgeServers,
   parsePageToShellMessage,
   parseNativeShellHandshake,
   type NativeShellHandshake,
@@ -30,11 +31,22 @@ describe("parsePageToShellMessage", () => {
   it("accepts every message kind the contract defines", () => {
     const cases: unknown[] = [
       { type: "ready", path: "/threads/thr_1" },
+      { type: "capabilities", capabilities: ["navigate"] },
       { type: "title", title: "bb", path: "/" },
       { type: "haptic", kind: "impact-medium" },
       { type: "badge", count: 0 },
       { type: "open-external", url: "https://example.com/docs" },
       { type: "open-native", screen: "device-settings" },
+      { type: "open-native", screen: "add-server" },
+      { type: "switch-server", id: "profile-2" },
+      {
+        type: "request",
+        id: "r1-app",
+        request: {
+          kind: "open-application",
+          payload: { url: "reflect://note/Project%20X" },
+        },
+      },
       {
         type: "request",
         id: "r1-2",
@@ -56,6 +68,20 @@ describe("parsePageToShellMessage", () => {
       reason: "message was not a string",
     });
     expect(parsePageToShellMessage("not json").ok).toBe(false);
+  });
+
+  it("keeps the page capabilities this shell knows and drops newer ones", () => {
+    expect(
+      parsePageToShellMessage(
+        json({
+          type: "capabilities",
+          capabilities: ["navigate", "picture-in-picture"],
+        }),
+      ),
+    ).toEqual({
+      ok: true,
+      message: { type: "capabilities", capabilities: ["navigate"] },
+    });
   });
 
   it("drops a message type an older shell does not know", () => {
@@ -159,8 +185,64 @@ describe("parseNativeShellHandshake", () => {
     expect(
       parseNativeShellHandshake({ ...handshake, safeArea: { top: 1 } }),
     ).toBeNull();
+  });
+
+  it("keeps the native capabilities this page knows and drops newer ones", () => {
     expect(
-      parseNativeShellHandshake({ ...handshake, capabilities: ["teleport"] }),
+      parseNativeShellHandshake({
+        ...handshake,
+        capabilities: ["share", "teleport"],
+      }),
+    ).toEqual({ ...handshake, capabilities: ["share"] });
+  });
+});
+
+describe("native download support", () => {
+  it("advertises native downloads without extending the capability enum", () => {
+    const supported = { ...handshake, nativeDownloads: true };
+    expect(parseNativeShellHandshake(supported)).toEqual(supported);
+    expect(parseNativeShellHandshake(handshake)).toEqual(handshake);
+    expect(
+      parseNativeShellHandshake({ ...handshake, nativeDownloads: "true" }),
+    ).toBeNull();
+    expect(
+      parseNativeShellHandshake({
+        ...handshake,
+        capabilities: ["native-downloads"],
+      }),
+    ).toEqual({ ...handshake, capabilities: [] });
+  });
+
+  it("advertises device sign-in outside the capability list older pages parse", () => {
+    const signIn = {
+      ...handshake,
+      profileMode: "direct",
+      deviceAccess: "sign-in",
+    };
+    expect(parseNativeShellHandshake(signIn)).toEqual(signIn);
+    expect(
+      parseNativeShellHandshake({ ...handshake, deviceAccess: "device" }),
+    ).toBeNull();
+  });
+});
+
+describe("server lists", () => {
+  const server = {
+    id: "profile-1",
+    name: "Studio",
+    origin: "https://studio.getbb.app",
+    kind: "account",
+    active: true,
+  };
+
+  it("reads a list the shell injects and treats any malformed entry as no list", () => {
+    expect(parseBridgeServers([server])).toEqual([server]);
+    expect(parseBridgeServers(undefined)).toBeNull();
+    expect(parseBridgeServers([{ ...server, kind: "teleport" }])).toBeNull();
+    expect(
+      parseBridgeServers([
+        { ...server, url: "https://user:password@studio.getbb.app" },
+      ]),
     ).toBeNull();
   });
 });

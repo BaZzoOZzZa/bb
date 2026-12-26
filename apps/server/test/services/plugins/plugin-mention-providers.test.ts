@@ -1,15 +1,17 @@
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createConnection, migrate, type DbConnection } from "@bb/db";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { type DbConnection } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import { type PromptInput } from "@bb/domain";
 import type { Logger } from "@bb/logger";
-import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
+import { createAiServices } from "../../../src/services/ai/ai-services.js";
 import {
   createPluginService,
   type PluginService,
 } from "../../../src/services/plugins/plugin-service.js";
+import type { PluginMentionSearchGroup } from "../../../src/services/plugins/plugin-service-internal.js";
 import { sendQueuedMessage } from "../../../src/services/threads/queued-messages.js";
 import { sendThreadMessage } from "../../../src/services/threads/thread-send.js";
 import {
@@ -119,6 +121,89 @@ async function writePlugin(
   return rootDir;
 }
 
+function createTimeBoxedPluginService(
+  db: DbConnection,
+  workDir: string,
+  limits: { mentionSearchTimeoutMs?: number; mentionResolveTimeoutMs?: number },
+): PluginService {
+  return createPluginService({
+    aiServices: createAiServices({ changed: () => {} }),
+    telemetry: createNoopTelemetryService(),
+    db,
+    hub: {
+      getDaemonSessionIdForHost: () => null,
+      notifyPluginChanged: () => {},
+      onWatchedTargets: () => () => {},
+      notifyPluginSignal: () => 0,
+      notifySystem: () => {},
+    },
+    logger,
+    dataDir: join(workDir, "data"),
+    appVersion: "0.9.0",
+    loadTimeoutMs: 2000,
+    ...limits,
+  });
+}
+
+async function collectGroups(
+  groups: AsyncIterable<PluginMentionSearchGroup>,
+): Promise<PluginMentionSearchGroup[]> {
+  const collected: PluginMentionSearchGroup[] = [];
+  for await (const group of groups) collected.push(group);
+  return collected;
+}
+
+function withItems(groups: readonly PluginMentionSearchGroup[]) {
+  return groups.filter((group) => group.items.length > 0);
+}
+
+async function responseGroups(
+  response: Response,
+): Promise<PluginMentionSearchGroup[]> {
+  expect(response.headers.get("content-type")).toBe(
+    "application/x-ndjson; charset=utf-8",
+  );
+  return (await response.text())
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line) as PluginMentionSearchGroup);
+}
+
+function byProviderId(groups: readonly PluginMentionSearchGroup[]) {
+  return [...groups].sort((a, b) => a.providerId.localeCompare(b.providerId));
+}
+
+async function searchAs(
+  service: PluginService,
+  query: string,
+  signal: AbortSignal,
+) {
+  return withItems(
+    await collectGroups(
+      service.searchMentions({
+        trigger: "@",
+        query,
+        projectId: null,
+        threadId: null,
+        signal,
+      }),
+    ),
+  );
+}
+
+function titles(groups: Awaited<ReturnType<typeof searchAs>>) {
+  return groups.flatMap((group) => group.items.map((item) => item.title));
+}
+
+async function resolvedContext(
+  service: PluginService,
+  pluginId: string,
+  itemId: string,
+) {
+  const resolved = await service.resolveMention({ pluginId, itemId });
+  return resolved.ok ? resolved.context : resolved.error;
+}
+
 function pluginMentionInput(args: {
   text: string;
   mentions: Array<{ label: string; itemId: string; pluginId?: string }>;
@@ -214,14 +299,31 @@ describe("plugin mention providers (bb.ui.registerMentionProvider)", () => {
     ]);
   });
 
-  it("aggregates search across providers, namespaces item ids, and drops throwing providers", async () => {
+  it("streams one group per provider, namespaces item ids, and reports throwing providers as empty", async () => {
     const response = await harness.app.request(
       `${BASE}/api/v1/plugins/mentions/search?q=fix&projectId=proj_1&threadId=thr_1`,
     );
     expect(response.status).toBe(200);
-    const body = (await response.json()) as { ok: boolean; groups: unknown };
-    expect(body.ok).toBe(true);
-    expect(body.groups).toEqual([
+    expect(byProviderId(await responseGroups(response))).toEqual([
+      {
+        pluginId: "mentions",
+        providerId: "broken",
+        label: "Broken",
+        items: [],
+      },
+      {
+        pluginId: "mentions",
+        providerId: "docs",
+        label: "Docs",
+        items: [
+          {
+            itemId: "docs:onboarding",
+            title: "Onboarding guide",
+            subtitle: null,
+            icon: null,
+          },
+        ],
+      },
       {
         pluginId: "mentions",
         providerId: "issues",
@@ -241,19 +343,6 @@ describe("plugin mention providers (bb.ui.registerMentionProvider)", () => {
           },
         ],
       },
-      {
-        pluginId: "mentions",
-        providerId: "docs",
-        label: "Docs",
-        items: [
-          {
-            itemId: "docs:onboarding",
-            title: "Onboarding guide",
-            subtitle: null,
-            icon: null,
-          },
-        ],
-      },
     ]);
     const entry = harness.pluginService
       .list()
@@ -266,9 +355,7 @@ describe("plugin mention providers (bb.ui.registerMentionProvider)", () => {
       `${BASE}/api/v1/plugins/mentions/search?q=fix&trigger=%23&projectId=proj_1&threadId=thr_1`,
     );
     expect(response.status).toBe(200);
-    const body = (await response.json()) as { ok: boolean; groups: unknown };
-    expect(body.ok).toBe(true);
-    expect(body.groups).toEqual([
+    expect(await responseGroups(response)).toEqual([
       {
         pluginId: "mentions",
         providerId: "issues",
@@ -306,31 +393,142 @@ describe("plugin mention providers (bb.ui.registerMentionProvider)", () => {
     const contextual = await harness.app.request(
       `${BASE}/api/v1/plugins/mentions/search?q=login`,
     );
-    const body = (await contextual.json()) as {
-      groups: Array<{
-        providerId: string;
-        items: Array<{ subtitle: string | null }>;
-      }>;
-    };
     expect(
-      body.groups.find((group) => group.providerId === "issues")?.items[0]
-        ?.subtitle,
+      (await responseGroups(contextual)).find(
+        (group) => group.providerId === "issues",
+      )?.items[0]?.subtitle,
     ).toBe("ctx:@:login:null:null");
 
     const empty = await harness.app.request(
       `${BASE}/api/v1/plugins/mentions/search?q=%20%20`,
     );
-    expect(await empty.json()).toEqual({ ok: true, groups: [] });
+    expect(await responseGroups(empty)).toEqual([]);
 
     const none = await harness.app.request(
       `${BASE}/api/v1/plugins/mentions/search?q=none`,
     );
-    const noneBody = (await none.json()) as {
-      groups: Array<{ providerId: string }>;
-    };
-    expect(noneBody.groups.some((group) => group.providerId === "issues")).toBe(
-      false,
+    expect(
+      (await responseGroups(none)).find(
+        (group) => group.providerId === "issues",
+      )?.items,
+    ).toEqual([]);
+  });
+
+  it("aborts a provider's search when the search request disconnects", async () => {
+    const rootDir = await writePlugin(
+      join(harness.config.dataDir, "fixtures"),
+      {
+        name: "bb-plugin-disconnect-search",
+        serverSource: `
+          export default function plugin(bb: any) {
+            let state = "idle";
+            bb.ui.registerMentionProvider({
+              id: "waiting",
+              label: "Waiting",
+              search({ experimental_signal }: any) {
+                state = "searching";
+                return new Promise((_resolve, reject) => {
+                  experimental_signal.addEventListener("abort", () => {
+                    state = experimental_signal.reason.name;
+                    reject(experimental_signal.reason);
+                  });
+                });
+              },
+              resolve: () => ({ context: state }),
+            });
+          }
+        `,
+      },
     );
+    expect((await harness.pluginService.installPath(rootDir)).status).toBe(
+      "running",
+    );
+    const state = () =>
+      resolvedContext(harness.pluginService, "disconnect-search", "waiting:x");
+    const controller = new AbortController();
+    const response = harness.app.request(
+      `${BASE}/api/v1/plugins/mentions/search?q=fix`,
+      { signal: controller.signal },
+    );
+    await vi.waitFor(async () => expect(await state()).toBe("searching"));
+    controller.abort();
+    await response;
+    await vi.waitFor(async () => expect(await state()).toBe("AbortError"));
+  });
+
+  it("streams a fast provider's group while a slow provider is still searching", async () => {
+    const rootDir = await writePlugin(
+      join(harness.config.dataDir, "fixtures"),
+      {
+        name: "bb-plugin-progressive-search",
+        serverSource: `
+          export default function plugin(bb: any) {
+            let release: () => void = () => {};
+            const gate = new Promise<void>((resolve) => { release = resolve; });
+            bb.ui.registerMentionProvider({
+              id: "slow",
+              label: "Slow",
+              async search() {
+                await gate;
+                return [{ id: "late", title: "Late" }];
+              },
+              resolve() {
+                release();
+                return { context: "released" };
+              },
+            });
+            bb.ui.registerMentionProvider({
+              id: "fast",
+              label: "Fast",
+              search: () => [{ id: "now", title: "Now" }],
+              resolve: () => ({ context: "fast" }),
+            });
+          }
+        `,
+      },
+    );
+    expect((await harness.pluginService.installPath(rootDir)).status).toBe(
+      "running",
+    );
+    const response = await harness.app.request(
+      `${BASE}/api/v1/plugins/mentions/search?q=fix`,
+    );
+    expect(response.status).toBe(200);
+    if (response.body === null) throw new Error("expected a streamed body");
+    const reader = response.body
+      .pipeThrough(new TextDecoderStream())
+      .getReader();
+    let buffered = "";
+    const nextFixtureGroup = async () => {
+      for (;;) {
+        const end = buffered.indexOf("\n");
+        if (end === -1) {
+          const { done, value } = await reader.read();
+          if (done) throw new Error("stream ended early");
+          buffered += value;
+          continue;
+        }
+        const group = JSON.parse(
+          buffered.slice(0, end),
+        ) as PluginMentionSearchGroup;
+        buffered = buffered.slice(end + 1);
+        if (group.pluginId === "progressive-search") return group;
+      }
+    };
+    expect(await nextFixtureGroup()).toMatchObject({
+      providerId: "fast",
+      items: [{ itemId: "fast:now", title: "Now" }],
+    });
+    await resolvedContext(
+      harness.pluginService,
+      "progressive-search",
+      "slow:release",
+    );
+    expect(await nextFixtureGroup()).toMatchObject({
+      providerId: "slow",
+      items: [{ itemId: "slow:late", title: "Late" }],
+    });
+    reader.releaseLock();
   });
 
   it("enforces local auth on search", async () => {
@@ -345,6 +543,8 @@ describe("plugin mention providers (bb.ui.registerMentionProvider)", () => {
     const { environment, thread } = seedColdIdleThreadFixture(harness, 1);
 
     await sendThreadMessage(harness.deps, {
+      senderUserId: null,
+      originPluginId: null,
       environment,
       payload: {
         input: pluginMentionInput({
@@ -401,6 +601,8 @@ describe("plugin mention providers (bb.ui.registerMentionProvider)", () => {
     const { environment, thread } = seedColdIdleThreadFixture(harness, 11);
 
     await sendThreadMessage(harness.deps, {
+      senderUserId: null,
+      originPluginId: null,
       environment,
       payload: {
         input: pluginMentionInput({
@@ -496,6 +698,8 @@ describe("plugin mention providers (bb.ui.registerMentionProvider)", () => {
 
     await expect(
       sendThreadMessage(harness.deps, {
+        senderUserId: null,
+        originPluginId: null,
         environment,
         payload: {
           input: pluginMentionInput({
@@ -542,6 +746,8 @@ describe("plugin mention providers (bb.ui.registerMentionProvider)", () => {
     await harness.pluginService.setEnabled("mentions", false);
     await expect(
       sendThreadMessage(harness.deps, {
+        senderUserId: null,
+        originPluginId: null,
         environment,
         payload: {
           ...basePayload,
@@ -563,6 +769,8 @@ describe("plugin mention providers (bb.ui.registerMentionProvider)", () => {
 
     await expect(
       sendThreadMessage(harness.deps, {
+        senderUserId: null,
+        originPluginId: null,
         environment,
         payload: {
           ...basePayload,
@@ -580,6 +788,8 @@ describe("plugin mention providers (bb.ui.registerMentionProvider)", () => {
 
     await expect(
       sendThreadMessage(harness.deps, {
+        senderUserId: null,
+        originPluginId: null,
         environment,
         payload: {
           ...basePayload,
@@ -666,22 +876,9 @@ describe("mention search time box", () => {
   let service: PluginService;
 
   beforeEach(async () => {
-    db = createConnection(":memory:");
-    migrate(db);
+    db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-plugin-mention-timeout-"));
-    service = createPluginService({
-      aiServices: createAiServiceRegistry(),
-      telemetry: createNoopTelemetryService(),
-      db,
-      hub: {
-        getDaemonSessionIdForHost: () => null,
-        notifyPluginSignal: () => 0,
-        notifySystem: () => {},
-      },
-      logger,
-      dataDir: join(workDir, "data"),
-      appVersion: "0.9.0",
-      loadTimeoutMs: 2000,
+    service = createTimeBoxedPluginService(db, workDir, {
       mentionSearchTimeoutMs: 100,
     });
   });
@@ -689,6 +886,114 @@ describe("mention search time box", () => {
   afterEach(async () => {
     await service.stop();
     await rm(workDir, { recursive: true, force: true });
+  });
+
+  it.each(["fulfill", "reject"])(
+    "keeps one pending search per registration through timeout and %s",
+    async (settlement) => {
+      const rootDir = await writePlugin(workDir, {
+        name: "bb-plugin-pending-search",
+        serverSource: `
+          export default function plugin(bb: any) {
+            let searches = 0;
+            let blocked = true;
+            let fulfill: () => void;
+            let reject: (error: Error) => void;
+            const gate = new Promise<void>((resolve, fail) => {
+              fulfill = resolve;
+              reject = fail;
+            });
+            bb.ui.registerMentionProvider({
+              id: "waiting",
+              label: "Waiting",
+              async search() {
+                searches += 1;
+                if (blocked) await gate;
+                return [{ id: "ready", title: "Ready" }];
+              },
+              resolve(action: string) {
+                blocked = false;
+                if (action === "reject") reject(new Error("released failure"));
+                else fulfill();
+                return { context: "released" };
+              },
+            });
+            bb.ui.registerMentionProvider({
+              id: "healthy",
+              label: "Healthy",
+              search: () => [{ id: "count", title: String(searches) }],
+              resolve: () => ({ context: "healthy" }),
+            });
+          }
+        `,
+      });
+      expect((await service.installPath(rootDir)).status).toBe("running");
+      const search = async () =>
+        byProviderId(
+          withItems(
+            await collectGroups(
+              service.searchMentions({
+                trigger: "@",
+                query: "ready",
+                projectId: null,
+                threadId: null,
+                signal: new AbortController().signal,
+              }),
+            ),
+          ),
+        );
+      await Promise.all([search(), search()]);
+      const repeated = [];
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        repeated.push(await search());
+      }
+      const release = await service.resolveMention({
+        pluginId: "pending-search",
+        itemId: `waiting:${settlement}`,
+      });
+      expect(release).toEqual({ ok: true, context: "released", images: [] });
+      const recovered = await search();
+      for (const groups of repeated) {
+        expect(groups.map((group) => group.providerId)).toEqual(["healthy"]);
+      }
+      expect(repeated.at(-1)?.[0]?.items[0]?.title).toBe("1");
+      expect(recovered.map((group) => group.providerId)).toEqual([
+        "healthy",
+        "waiting",
+      ]);
+      expect(recovered[0]?.items[0]?.title).toBe("2");
+    },
+  );
+
+  it("aborts the search signal when the time box runs out", async () => {
+    const rootDir = await writePlugin(workDir, {
+      name: "bb-plugin-timebox-abort",
+      serverSource: `
+        export default function plugin(bb: any) {
+          const reasons: string[] = [];
+          bb.ui.registerMentionProvider({
+            id: "waiting",
+            label: "Waiting",
+            search({ experimental_signal }: any) {
+              return new Promise((_resolve, reject) => {
+                experimental_signal.addEventListener("abort", () => {
+                  reasons.push(experimental_signal.reason.message);
+                  reject(experimental_signal.reason);
+                });
+              });
+            },
+            resolve: () => ({ context: reasons.join(",") }),
+          });
+        }
+      `,
+    });
+    expect((await service.installPath(rootDir)).status).toBe("running");
+    const signal = new AbortController().signal;
+    expect(await searchAs(service, "a", signal)).toEqual([]);
+    expect(await searchAs(service, "b", signal)).toEqual([]);
+    expect(await resolvedContext(service, "timebox-abort", "waiting:x")).toBe(
+      "timed out after 100ms,timed out after 100ms",
+    );
   });
 
   it("drops a slow provider after the time box and keeps fast providers", async () => {
@@ -716,12 +1021,15 @@ describe("mention search time box", () => {
     const entry = await service.installPath(rootDir);
     expect(entry.status).toBe("running");
 
-    const groups = await service.searchMentions({
-      trigger: "@",
-      query: "o",
-      projectId: null,
-      threadId: null,
-    });
+    const groups = await collectGroups(
+      service.searchMentions({
+        trigger: "@",
+        query: "o",
+        projectId: null,
+        threadId: null,
+        signal: new AbortController().signal,
+      }),
+    );
     expect(groups).toEqual([
       {
         pluginId: "slow-mentions",
@@ -731,11 +1039,160 @@ describe("mention search time box", () => {
           { itemId: "fast:one", title: "One", subtitle: null, icon: null },
         ],
       },
+      {
+        pluginId: "slow-mentions",
+        providerId: "slow",
+        label: "Slow",
+        items: [],
+      },
     ]);
     const listEntry = service
       .list()
       .find((plugin) => plugin.id === "slow-mentions");
     expect(listEntry?.handlerStats.errorCount).toBe(1);
+  });
+});
+
+describe("mention search queueing", () => {
+  let db: DbConnection;
+  let workDir: string;
+  let service: PluginService;
+
+  beforeEach(async () => {
+    db = createMigratedConnection();
+    workDir = await mkdtemp(join(tmpdir(), "bb-plugin-mention-queue-"));
+    service = createTimeBoxedPluginService(db, workDir, {
+      mentionSearchTimeoutMs: 10_000,
+    });
+  });
+
+  afterEach(async () => {
+    await service.stop();
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  it("runs only the latest query typed while a provider is still searching", async () => {
+    const rootDir = await writePlugin(workDir, {
+      name: "bb-plugin-typing-search",
+      serverSource: `
+        export default function plugin(bb: any) {
+          const started: string[] = [];
+          let release = () => {};
+          const gate = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          bb.ui.registerMentionProvider({
+            id: "files",
+            label: "Files",
+            async search({ query }: { query: string }) {
+              started.push(query);
+              if (query === "r") await gate;
+              return [{ id: query, title: query }];
+            },
+            resolve(itemId: string) {
+              if (itemId === "release") release();
+              return { context: started.join(",") };
+            },
+          });
+        }
+      `,
+    });
+    expect((await service.installPath(rootDir)).status).toBe("running");
+    const search = (query: string) =>
+      searchAs(service, query, new AbortController().signal);
+    const startedQueries = (itemId: string) =>
+      resolvedContext(service, "typing-search", itemId);
+
+    const first = search("r");
+    const superseded = search("re");
+    const latest = search("readme");
+    expect(await superseded).toEqual([]);
+    expect(await startedQueries("files:release")).toBe("r");
+    expect(titles(await first)).toEqual(["r"]);
+    expect(titles(await latest)).toEqual(["readme"]);
+    expect(await startedQueries("files:started")).toBe("r,readme");
+  });
+
+  it("starts the newest waiting query as soon as the running search is aborted", async () => {
+    const rootDir = await writePlugin(workDir, {
+      name: "bb-plugin-abort-running",
+      serverSource: `
+        export default function plugin(bb: any) {
+          const started: string[] = [];
+          const aborted: string[] = [];
+          bb.ui.registerMentionProvider({
+            id: "files",
+            label: "Files",
+            search({ query, experimental_signal }: any) {
+              started.push(query);
+              if (query !== "r") return [{ id: query, title: query }];
+              return new Promise((_resolve, reject) => {
+                experimental_signal.addEventListener("abort", () => {
+                  aborted.push(query);
+                  reject(experimental_signal.reason);
+                });
+              });
+            },
+            resolve: () => ({
+              context: "started=" + started.join(",") + " aborted=" + aborted.join(","),
+            }),
+          });
+        }
+      `,
+    });
+    expect((await service.installPath(rootDir)).status).toBe("running");
+    const leaving = new AbortController();
+    const running = searchAs(service, "r", leaving.signal);
+    const latest = searchAs(service, "readme", new AbortController().signal);
+    leaving.abort();
+    expect(await running).toEqual([]);
+    expect(titles(await latest)).toEqual(["readme"]);
+    expect(await resolvedContext(service, "abort-running", "files:x")).toBe(
+      "started=r,readme aborted=r",
+    );
+    const entry = service
+      .list()
+      .find((plugin) => plugin.id === "abort-running");
+    expect(entry?.handlerStats.errorCount).toBe(0);
+  });
+
+  it("never starts a waiting query whose caller left", async () => {
+    const rootDir = await writePlugin(workDir, {
+      name: "bb-plugin-abort-queued",
+      serverSource: `
+        export default function plugin(bb: any) {
+          const started: string[] = [];
+          let release = () => {};
+          const gate = new Promise<void>((resolve) => {
+            release = resolve;
+          });
+          bb.ui.registerMentionProvider({
+            id: "files",
+            label: "Files",
+            async search({ query }: { query: string }) {
+              started.push(query);
+              await gate;
+              return [{ id: query, title: query }];
+            },
+            resolve(itemId: string) {
+              if (itemId === "release") release();
+              return { context: started.join(",") };
+            },
+          });
+        }
+      `,
+    });
+    expect((await service.installPath(rootDir)).status).toBe("running");
+    const running = searchAs(service, "r", new AbortController().signal);
+    const leaving = new AbortController();
+    const queued = searchAs(service, "re", leaving.signal);
+    leaving.abort();
+    expect(await queued).toEqual([]);
+    expect(
+      await resolvedContext(service, "abort-queued", "files:release"),
+    ).toBe("r");
+    expect(titles(await running)).toEqual(["r"]);
+    expect(await resolvedContext(service, "abort-queued", "files:x")).toBe("r");
   });
 });
 
@@ -745,22 +1202,9 @@ describe("mention resolve time box", () => {
   let service: PluginService;
 
   beforeEach(async () => {
-    db = createConnection(":memory:");
-    migrate(db);
+    db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-plugin-resolve-timeout-"));
-    service = createPluginService({
-      aiServices: createAiServiceRegistry(),
-      telemetry: createNoopTelemetryService(),
-      db,
-      hub: {
-        getDaemonSessionIdForHost: () => null,
-        notifyPluginSignal: () => 0,
-        notifySystem: () => {},
-      },
-      logger,
-      dataDir: join(workDir, "data"),
-      appVersion: "0.9.0",
-      loadTimeoutMs: 2000,
+    service = createTimeBoxedPluginService(db, workDir, {
       mentionResolveTimeoutMs: 100,
     });
   });
@@ -779,8 +1223,6 @@ describe("mention resolve time box", () => {
             id: "stuck",
             label: "Stuck",
             search: () => [{ id: "one", title: "One" }],
-            // Never settles: without the time box this would hang
-            // POST /threads/:id/send indefinitely.
             resolve: () => new Promise(() => {}),
           });
         }

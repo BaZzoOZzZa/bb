@@ -18,9 +18,9 @@ import { PERSONAL_PROJECT_ID } from "@bb/domain";
 import {
   APP_ROOT_ROUTE_PATH,
   getPluginDetailRoutePath,
-  getPluginPanelRoutePath,
+  getPluginPanelRoutePathFromUrlSubPath,
   getRootComposeRoutePath,
-  getThreadRoutePath,
+  getThreadLocationPath,
   PLUGIN_DETAIL_ROUTE_PATH,
   PLUGIN_PANEL_ROUTE_PATH,
 } from "@/lib/route-paths";
@@ -59,7 +59,7 @@ function createSinglePaneContentLayout(content: PaneContent): SplitLayout {
 
 export function paneContentRoute(content: PaneContent): string {
   if (content.kind === "thread") {
-    return getThreadRoutePath(content);
+    return getThreadLocationPath(content);
   }
   if (content.kind === "new-thread") {
     return getRootComposeRoutePath();
@@ -67,14 +67,26 @@ export function paneContentRoute(content: PaneContent): string {
   if (content.kind === "plugin-detail") {
     return getPluginDetailRoutePath({ pluginId: content.pluginId });
   }
-  return getPluginPanelRoutePath({
+  const pathname = getPluginPanelRoutePathFromUrlSubPath({
     pluginId: content.pluginId,
     path: content.panelPath,
-    subPath: content.subPath,
+    urlSubPath: content.subPath,
   });
+  return pathname + (content.search ?? "");
 }
 
-export function paneContentForPathname(pathname: string): PaneContent | null {
+function decodePluginRouteParam(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+export function paneContentForPathname(
+  pathname: string,
+  search = "",
+): PaneContent | null {
   if (pathname === APP_ROOT_ROUTE_PATH) {
     return { kind: "new-thread" };
   }
@@ -102,15 +114,19 @@ export function paneContentForPathname(pathname: string): PaneContent | null {
   }
   const detail = matchPath(PLUGIN_DETAIL_ROUTE_PATH, pathname);
   if (detail?.params.pluginId) {
-    return { kind: "plugin-detail", pluginId: detail.params.pluginId };
+    return {
+      kind: "plugin-detail",
+      pluginId: decodePluginRouteParam(detail.params.pluginId),
+    };
   }
   const panel = matchPath(PLUGIN_PANEL_ROUTE_PATH, pathname);
   if (panel?.params.pluginId && panel.params.panelPath) {
     return {
       kind: "plugin-panel",
-      pluginId: panel.params.pluginId,
-      panelPath: panel.params.panelPath,
+      pluginId: decodePluginRouteParam(panel.params.pluginId),
+      panelPath: decodePluginRouteParam(panel.params.panelPath),
       subPath: panel.params["*"] ?? "",
+      ...(search ? { search } : {}),
     };
   }
   return null;
@@ -128,7 +144,8 @@ export function reconcileLayoutForContent(
     const withRouteState =
       existing.content.kind === "plugin-panel" &&
       content.kind === "plugin-panel" &&
-      existing.content.subPath !== content.subPath
+      (existing.content.subPath !== content.subPath ||
+        existing.content.search !== content.search)
         ? replacePaneContent(layout, existing.paneId, content)
         : layout;
     return withRouteState.focusedPaneId === existing.paneId

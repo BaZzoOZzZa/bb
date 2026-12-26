@@ -1,4 +1,5 @@
 import { extractErrorMessage } from "@bb/core-ui";
+import { BbHttpError } from "./http-error.js";
 
 export const DEFAULT_BB_REQUEST_TIMEOUT_MS = 75_000;
 
@@ -72,27 +73,6 @@ export class BbRequestTimeoutError extends Error {
   }
 }
 
-export interface BbHttpErrorArgs {
-  body: unknown;
-  code: string | null;
-  message: string;
-  status: number;
-}
-
-export class BbHttpError extends Error {
-  readonly body: unknown;
-  readonly code: string | null;
-  readonly status: number;
-
-  constructor(args: BbHttpErrorArgs) {
-    super(`HTTP ${args.status}: ${args.message}`);
-    this.name = "BbHttpError";
-    this.body = args.body;
-    this.code = args.code;
-    this.status = args.status;
-  }
-}
-
 export function createRequestTimeoutFetch(
   options: RequestTimeoutFetchOptions,
 ): FetchImplementation {
@@ -128,12 +108,6 @@ export async function readJsonResponse<TResponse extends SdkResponseLike>(
   return resolved.json();
 }
 
-export async function readVoidResponse<TResponse extends SdkResponseLike>(
-  response: Promise<TResponse>,
-): Promise<void> {
-  await resolveResponse(response);
-}
-
 export async function resolveResponse<TResponse extends SdkResponseLike>(
   responsePromise: Promise<TResponse>,
 ): Promise<TResponse> {
@@ -144,6 +118,7 @@ export async function resolveResponse<TResponse extends SdkResponseLike>(
     if (isTypeErrorWithCauseCode(error, "ECONNREFUSED")) {
       throw new Error(
         "Cannot connect to BB server. Ensure it is running and BB_SERVER_URL is correct.",
+        { cause: error },
       );
     }
     throw error;
@@ -292,11 +267,18 @@ function readHttpErrorCode(parsed: unknown): string | null {
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
     return null;
   }
-  if (!("code" in parsed)) {
-    return null;
+  if ("code" in parsed && typeof parsed.code === "string") return parsed.code;
+  if ("ok" in parsed && parsed.ok === false && "error" in parsed) {
+    const error = parsed.error;
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      typeof error.code === "string"
+    )
+      return error.code;
   }
-  const { code } = parsed;
-  return typeof code === "string" ? code : null;
+  return null;
 }
 
 async function readHttpErrorInfo(

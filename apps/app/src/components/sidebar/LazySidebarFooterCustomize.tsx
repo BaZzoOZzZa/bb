@@ -2,12 +2,13 @@ import { Skeleton } from "@bb/shared-ui/skeleton";
 import { useRef } from "react";
 import { cn } from "@bb/shared-ui/lib/utils";
 import { SidebarFooterCustomizeHeader } from "./SidebarFooterCustomizeHeader";
-import { SIDEBAR_FOOTER_ACTION_CLASS } from "./sidebarRowClasses";
+import { SIDEBAR_FOOTER_ACTION_CLASS } from "@bb/shared-ui/sidebar-row-classes";
 import {
   useMeasureSidebarFooterCapacity,
   useSidebarFooterPreferences,
 } from "./sidebarFooterPreferences";
 import { defineSplit, SplitLoadFailure } from "@/lib/define-split";
+import { isNonImeKey } from "@bb/shared-ui/lib/ime-keyboard";
 
 function FooterCustomizePlaceholder({
   onDone,
@@ -24,7 +25,7 @@ function FooterCustomizePlaceholder({
     <div
       className="rounded-lg bg-sidebar-accent/40 py-1"
       onKeyDown={(event) => {
-        if (event.key === "Escape" && !event.defaultPrevented) {
+        if (isNonImeKey(event, "Escape") && !event.defaultPrevented) {
           event.preventDefault();
           onDone();
         }

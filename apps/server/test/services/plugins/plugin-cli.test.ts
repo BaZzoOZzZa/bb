@@ -6,12 +6,12 @@ import {
   generatedSkillsRootPath,
   pluginCommandsSkillDir,
 } from "../../../src/services/plugins/plugin-commands-skill.js";
-import { resolveSkillCatalogEntries } from "../../../src/services/skills/injected-skills.js";
 import {
   createTestAppHarness,
   testLogger,
   type TestAppHarness,
 } from "../../helpers/test-app.js";
+import { resolveSkillCatalogEntries } from "../../helpers/agent-skills.js";
 
 const BASE = "http://127.0.0.1:3334";
 
@@ -214,7 +214,10 @@ describe("plugin CLI commands (bb.cli.register + endpoints + skill + logs)", () 
       });
       if (jsonOutput) {
         expect(result.stderr).toBe("");
-        expect(JSON.parse(result.stdout)).toEqual({ error: result.error });
+        expect(JSON.parse(result.stdout)).toEqual({
+          ok: false,
+          error: result.error,
+        });
       } else {
         expect(result.stdout).toBe("");
         expect(result.stderr).toContain("request a smaller page");
@@ -241,12 +244,46 @@ describe("plugin CLI commands (bb.cli.register + endpoints + skill + logs)", () 
     expect(stats?.errorCount).toBe(1);
   });
 
-  it("maps a malformed handler result to exitCode 1", async () => {
-    const result = (await (
-      await runCli(harness, "acme", { argv: ["malformed"] })
-    ).json()) as { exitCode: number; stderr: string };
-    expect(result.exitCode).toBe(1);
-    expect(result.stderr).toContain("must return { exitCode: number");
+  it("clears a recovered CLI failure without erasing its history", async () => {
+    const entry = () =>
+      harness.pluginService.list().find((p) => p.id === "acme");
+    expect(entry()?.statusDetail).toBeNull();
+
+    const failed = await runCli(harness, "acme", { argv: ["throw"] });
+    expect(await failed.json()).toMatchObject({ exitCode: 1 });
+    const warning = "cli acme failed: kaboom";
+    expect(entry()?.statusDetail).toBe(warning);
+
+    for (let i = 0; i < 2; i++) {
+      const result = await runCli(harness, "acme", { argv: ["issues"] });
+      expect(await result.json()).toMatchObject({ exitCode: 0 });
+    }
+
+    expect(entry()).toMatchObject({
+      status: "running",
+      handlerStats: { count: 3, errorCount: 1 },
+    });
+    const log = await harness.pluginService.readLogTail("acme", 10);
+    expect(log?.join("\n")).toContain(warning);
+    expect(entry()?.statusDetail).toBeNull();
+  });
+
+  it("restores a reload warning when the retained CLI handler recovers", async () => {
+    await writeFile(
+      join(rootDir, "server.ts"),
+      'export default function plugin() { throw new Error("invalid update"); }',
+    );
+    await harness.pluginService.reload("acme");
+    const detail = () =>
+      harness.pluginService.list().find((p) => p.id === "acme")?.statusDetail;
+    const reloadWarning = detail();
+    expect(reloadWarning).toContain("reload failed: invalid update");
+
+    await runCli(harness, "acme", { argv: ["throw"] });
+    expect(detail()).toContain("cli acme failed");
+    const result = await runCli(harness, "acme", { argv: [] });
+    expect(await result.json()).toMatchObject({ exitCode: 0 });
+    expect(detail()).toBe(reloadWarning);
   });
 
   it("rejects malformed request bodies", async () => {
@@ -254,19 +291,74 @@ describe("plugin CLI commands (bb.cli.register + endpoints + skill + logs)", () 
     expect(response.status).toBe(400);
   });
 
-  it("not-running and unknown plugins fail with helpful stderr", async () => {
-    await harness.pluginService.setEnabled("acme", false);
-    const disabled = (await (
-      await runCli(harness, "acme", { argv: [] })
-    ).json()) as { exitCode: number; stderr: string };
-    expect(disabled.exitCode).toBe(1);
-    expect(disabled.stderr).toContain('plugin "acme" is not running');
-
-    const unknown = (await (
-      await runCli(harness, "nope", { argv: [] })
-    ).json()) as { exitCode: number; stderr: string };
-    expect(unknown.exitCode).toBe(1);
-    expect(unknown.stderr).toContain('unknown plugin "nope"');
+  it("gives every host-side failure the core --json error envelope", async () => {
+    const bare = await writePlugin(join(harness.config.dataDir, "fixtures"), {
+      name: "bb-plugin-bare",
+      serverSource: "export default function plugin() {}",
+    });
+    expect((await harness.pluginService.installPath(bare)).status).toBe(
+      "running",
+    );
+    const cases: Array<{
+      id: string;
+      argv: string[];
+      prepare?: () => Promise<unknown>;
+      code: string;
+      message: string;
+    }> = [
+      {
+        id: "acme",
+        argv: ["throw"],
+        code: "command_failed",
+        message: "bb acme failed: kaboom",
+      },
+      {
+        id: "acme",
+        argv: ["malformed"],
+        code: "command_failed",
+        message:
+          "bb acme failed: cli run() must return { exitCode: number, stdout?, stderr? }",
+      },
+      {
+        id: "bare",
+        argv: [],
+        code: "plugin_cli_not_registered",
+        message: 'plugin "bare" registers no CLI command',
+      },
+      {
+        id: "nope",
+        argv: [],
+        code: "plugin_not_found",
+        message: 'unknown plugin "nope"',
+      },
+      {
+        id: "acme",
+        argv: [],
+        prepare: () => harness.pluginService.setEnabled("acme", false),
+        code: "plugin_not_running",
+        message: 'plugin "acme" is not running (status: disabled)',
+      },
+    ];
+    for (const failure of cases) {
+      await failure.prepare?.();
+      for (const json of [false, true]) {
+        const result = (await (
+          await runCli(harness, failure.id, {
+            argv: [...failure.argv, ...(json ? ["--json"] : [])],
+          })
+        ).json()) as { exitCode: number; stdout: string; stderr: string };
+        expect(result.exitCode, failure.code).toBe(1);
+        expect(result.stderr, failure.code).toBe(failure.message);
+        if (json) {
+          expect(JSON.parse(result.stdout), failure.code).toEqual({
+            ok: false,
+            error: { code: failure.code, message: failure.message },
+          });
+        } else {
+          expect(result.stdout, failure.code).toBe("");
+        }
+      }
+    }
   });
 
   it("keeps a core-name collision callable by plugin id", async () => {
@@ -349,18 +441,20 @@ describe("plugin CLI commands (bb.cli.register + endpoints + skill + logs)", () 
     );
     const content = await readFile(skillFile, "utf8");
     expect(content).toContain("name: plugin-commands");
-    expect(content).toContain("capped at 1048576 UTF-8 bytes");
+    expect(content).toContain("capped at 33554432 UTF-8 bytes");
     expect(content).toContain("plugin_cli_output_too_large");
     expect(content).toContain("## bb acme — Acme tools");
     expect(content).toContain("bb acme issues [--json]");
 
-    const sources = resolveSkillCatalogEntries(testLogger, {
-      additionalSkillsRootPaths: [
-        generatedSkillsRootPath(harness.config.dataDir),
-      ],
-      dataDir: harness.config.dataDir,
-      skillTreeRegistry: harness.deps.skillTreeRegistry,
-    }).map((entry) => entry.runtimeSource);
+    const sources = (
+      await resolveSkillCatalogEntries(testLogger, {
+        additionalSkillsRootPaths: [
+          generatedSkillsRootPath(harness.config.dataDir),
+        ],
+        dataDir: harness.config.dataDir,
+        skillTreeRegistry: harness.deps.skillTreeRegistry,
+      })
+    ).map((entry) => entry.runtimeSource);
     const skill = sources.find((source) => source.name === "plugin-commands");
     expect(skill?.sourceType).toBe("data-dir");
     expect(skill).toMatchObject({ kind: "tree", entryPath: "SKILL.md" });
@@ -389,25 +483,27 @@ describe("plugin CLI commands (bb.cli.register + endpoints + skill + logs)", () 
     );
     const raw = await readFile(logFile, "utf8");
     const lines = raw.split("\n").filter((line) => line.length > 0);
-    const parsed = JSON.parse(lines.at(-1) ?? "") as {
-      ts: number;
-      level: string;
-      message: string;
-    };
+    const parsed = lines
+      .map(
+        (line) =>
+          JSON.parse(line) as { ts: number; level: string; message: string },
+      )
+      .find((line) => line.message === "cli plugin loaded");
+    if (parsed === undefined) throw new Error("bb.log line missing");
     expect(parsed.level).toBe("info");
     expect(parsed.message).toBe("cli plugin loaded");
     expect(typeof parsed.ts).toBe("number");
 
     const response = await harness.app.request(
-      `${BASE}/api/v1/plugins/acme/logs?tail=1`,
+      `${BASE}/api/v1/plugins/acme/logs?tail=2`,
     );
     expect(response.status).toBe(200);
     const body = (await response.json()) as { ok: boolean; lines: string[] };
     expect(body.ok).toBe(true);
-    expect(body.lines).toHaveLength(1);
-    expect(JSON.parse(body.lines[0] ?? "")).toMatchObject({
-      message: "cli plugin loaded",
-    });
+    expect(body.lines.map((line) => JSON.parse(line))).toMatchObject([
+      { level: "info", message: "cli plugin loaded" },
+      { level: "info", message: "loaded version 0.1.0" },
+    ]);
 
     const missing = await harness.app.request(
       `${BASE}/api/v1/plugins/nope/logs`,

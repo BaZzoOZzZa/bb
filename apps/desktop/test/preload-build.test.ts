@@ -15,6 +15,7 @@ import { access, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { promisify } from "node:util";
 import { z } from "zod";
 import { beforeAll, describe, expect, it } from "vitest";
+import { createFindBarViewUrl } from "../src/find-bar-view.js";
 import { createPackagedAppLaunchArguments } from "../scripts/packaged-app-launch.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -131,7 +132,6 @@ async function startDesktopSmokeServer(
           pluginThemes: [],
           dataDir: args.dataDir,
           experiments: {
-            changelogPreview: false,
             serverMove: false,
             performanceDiagnostics: false,
           },
@@ -206,6 +206,7 @@ function formatProcessOutput(args: {
 }
 
 async function waitForPreloadReady(args: {
+  scenario: string;
   child: ChildProcessWithoutNullStreams;
   preloadReady: Promise<PreloadReadyResult>;
   stderr: string[];
@@ -218,7 +219,7 @@ async function waitForPreloadReady(args: {
         cleanup();
         rejectPromise(
           new Error(
-            `Timed out waiting for the Electron smoke page to report ready.\n${formatProcessOutput(
+            `Timed out waiting for ${args.scenario}.\n${formatProcessOutput(
               args,
             )}`,
           ),
@@ -232,7 +233,7 @@ async function waitForPreloadReady(args: {
         cleanup();
         rejectPromise(
           new Error(
-            `Electron exited before startup completed: code=${String(
+            `Electron exited during ${args.scenario}: code=${String(
               code,
             )} signal=${String(signal)}.\n${formatProcessOutput(args)}`,
           ),
@@ -363,6 +364,35 @@ describe("desktop build", () => {
   });
 
   it.runIf(ELECTRON_DISPLAY_AVAILABLE)(
+    "keeps typing in the find field after clicking either match arrow",
+    async () => {
+      const userDataDir = await mkdtemp(join(tmpdir(), "bb-find-bar-"));
+      try {
+        const env = { ...process.env };
+        delete env.ELECTRON_RUN_AS_NODE;
+        await execFileAsync(
+          electronBinary,
+          [
+            ...createPackagedAppLaunchArguments({
+              platform: process.platform,
+              userDataDir,
+            }),
+            join(__dirname, "fixtures", "find-bar-smoke.cjs"),
+          ],
+          {
+            env: { ...env, BB_FIND_BAR_URL: createFindBarViewUrl() },
+            timeout: ELECTRON_STARTUP_TIMEOUT_MS,
+            windowsHide: true,
+          },
+        );
+      } finally {
+        await rm(userDataDir, { force: true, recursive: true });
+      }
+    },
+    20_000,
+  );
+
+  it.runIf(ELECTRON_DISPLAY_AVAILABLE)(
     "starts Electron with a working preload bridge",
     async () => {
       const smokeRoot = await mkdtemp(join(tmpdir(), "bb-desktop-smoke-"));
@@ -407,6 +437,7 @@ describe("desktop build", () => {
 
       try {
         const preloadReady = await waitForPreloadReady({
+          scenario: "the Electron preload bridge",
           child,
           preloadReady: smokeServer.preloadReady,
           stderr,
@@ -431,7 +462,13 @@ describe("desktop build", () => {
           })}`,
         ).toBeNull();
 
-        for (const scenario of ["custom", "connect", "fatal"]) {
+        for (const scenario of [
+          "fatal",
+          "attached",
+          "crashed",
+          "custom",
+          "connect",
+        ]) {
           const retryProfile = join(smokeRoot, `retry-${scenario}`);
           await mkdir(retryProfile);
           let reportReady: (result: PreloadReadyResult) => void = () => {};
@@ -472,6 +509,7 @@ describe("desktop build", () => {
           retry.stderr.on("data", (chunk) => retryStderr.push(String(chunk)));
           try {
             const result = await waitForPreloadReady({
+              scenario: `the ${scenario} startup retry`,
               child: retry,
               preloadReady: retryReady,
               stdout: retryStdout,

@@ -9,6 +9,24 @@ import {
   type NewThreadComposerSeed,
 } from "@/components/promptbox/NewThreadComposer";
 import { PluginContext } from "@/components/plugin/plugin-context";
+import { useQuickCreateProjectController } from "@/hooks/useQuickCreateProject";
+import { useRootComposeProjectId } from "@/lib/root-compose-selection";
+import { initialPromptSeedFromComposer } from "@/lib/initial-prompt-seed";
+import type { InitialPromptSeed } from "@/components/promptbox/mentions/initial-prompt-draft";
+
+function pluginInitialPromptSeed(
+  initialPrompt: NonNullable<PluginComposerProps["initialPrompt"]>,
+  pluginId: string | null,
+): InitialPromptSeed | null {
+  try {
+    return initialPromptSeedFromComposer(initialPrompt, pluginId);
+  } catch (error) {
+    console.warn(
+      `[plugin:${pluginId ?? "unknown"}] NewThreadComposer ignored its initialPrompt: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return null;
+  }
+}
 
 export function PluginNewThreadComposer({
   defaultProjectId,
@@ -27,16 +45,22 @@ export function PluginNewThreadComposer({
   onSubmit,
 }: PluginComposerProps) {
   const pluginId = useContext(PluginContext);
-  const [pickedProjectId, setPickedProjectId] = useState<string | null>(
-    defaultProjectId ?? null,
+  const quickCreateProject = useQuickCreateProjectController();
+  const [rememberedProjectId] = useRootComposeProjectId();
+  const [pickedProjectId, setPickedProjectId] = useState<string>(
+    defaultProjectId ?? rememberedProjectId,
   );
   const [seededDefaultProjectId, setSeededDefaultProjectId] =
     useState(defaultProjectId);
   if (seededDefaultProjectId !== defaultProjectId) {
     setSeededDefaultProjectId(defaultProjectId);
-    setPickedProjectId(defaultProjectId ?? null);
+    setPickedProjectId(defaultProjectId ?? rememberedProjectId);
   }
 
+  const initialPromptSeed =
+    initialPrompt === undefined
+      ? null
+      : pluginInitialPromptSeed(initialPrompt, pluginId);
   const seed: NewThreadComposerSeed = {
     providerId: defaultProviderId,
     model: defaultModel,
@@ -44,7 +68,7 @@ export function PluginNewThreadComposer({
     serviceTier: defaultServiceTier,
     permissionMode: defaultPermissionMode,
     environment: defaultEnvironment,
-    initialPrompt,
+    ...(initialPromptSeed !== null ? { initialPrompt: initialPromptSeed } : {}),
   };
   const composerKey = draftKey ?? pluginId ?? "default";
   const handleSubmit = async (request: NewThreadRequest) => {
@@ -80,6 +104,14 @@ export function PluginNewThreadComposer({
           {renderPromptBox({
             placeholder,
             allowNoProject: true,
+            createProject: {
+              onCreate: () =>
+                quickCreateProject.openCreateDialogThen(setPickedProjectId),
+              disabled:
+                !quickCreateProject.isAvailable ||
+                quickCreateProject.isCreating,
+              isCreating: quickCreateProject.isCreating,
+            },
             mentionMenuPlacement: layout === "contained" ? "top" : "bottom",
           })}
         </div>

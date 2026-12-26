@@ -1,11 +1,15 @@
+import { createHash } from "node:crypto";
 // oxlint-disable-next-line no-restricted-imports
 import { renameSync } from "node:fs";
-import { and, eq, isNull } from "drizzle-orm";
+import { createFileStreamResponse } from "../files/file-stream-response.js";
+import { createLocalFileSource } from "../files/local-file-source.js";
 import {
+  acquireProjectAttachmentOwnership,
+  claimUnreadyProjectAttachmentDeletion,
   getProjectAttachment,
+  getProjectAttachmentBackfill,
+  markProjectAttachmentReady,
   recordProjectAttachment,
-  projectAttachments,
-  projectAttachmentBackfills,
   attachmentUnavailable,
   type DbConnection,
   type ProjectAttachmentRow,
@@ -18,13 +22,15 @@ import {
 // oxlint-disable-next-line no-restricted-imports
 import {
   mkdir,
+  open,
   opendir,
   readFile,
   rm,
   stat,
   writeFile,
 } from "node:fs/promises";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
+import { portableFilename } from "@bb/file-transfer";
 import { resolveContainedPath } from "@bb/process-utils";
 import type { PromptInput } from "@bb/domain";
 import type { UploadedPromptAttachment } from "@bb/server-contract";
@@ -47,17 +53,11 @@ interface ResolvePromptAttachmentReferencesArgs {
   hostId: string | null;
 }
 
-function sanitizeFilename(name: string): string {
-  const base = basename(name).replace(/[^a-zA-Z0-9._-]+/gu, "-");
-  return base.length > 0 ? base : "attachment";
-}
-
 function buildStoredFilename(originalName: string): string {
-  const sanitized = sanitizeFilename(originalName);
-  const extension = extname(sanitized);
-  const stem =
-    extension.length > 0 ? sanitized.slice(0, -extension.length) : sanitized;
-  return `${stem}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${extension}`;
+  return portableFilename(
+    originalName,
+    `-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+  );
 }
 
 function projectAttachmentDir(dataDir: string, projectId: string): string {
@@ -132,11 +132,7 @@ export async function ensureAttachmentReferenceExists(
   )
     throw attachmentUnavailable(storedPath);
   if (!existing) {
-    const backfill = db
-      .select()
-      .from(projectAttachmentBackfills)
-      .where(eq(projectAttachmentBackfills.projectId, projectId))
-      .get();
+    const backfill = getProjectAttachmentBackfill(db, projectId);
     if (backfill?.phase === "done")
       throw missingAttachmentReferenceError(storedPath);
   }
@@ -319,10 +315,72 @@ export async function storeAttachment(
   };
 }
 
+const AGENT_ATTACHMENT_DIRECTORY = "agent";
+const AGENT_ATTACHMENT_DIGEST_LENGTH = 32;
+
+export interface ThreadAttachmentWrite {
+  projectId: string;
+  threadId: string;
+  name: string;
+  mimeType: string | null;
+  bytes: Uint8Array;
+}
+
+export async function storeThreadAttachment(
+  db: DbConnection,
+  dataDir: string,
+  write: ThreadAttachmentWrite,
+): Promise<{ path: string }> {
+  if (write.bytes.length > PROMPT_ATTACHMENT_MAX_BYTES) {
+    throw new ApiError(
+      400,
+      "invalid_request",
+      `${write.name} is ${formatMegabytes(write.bytes.length)}MB, over the ${formatMegabytes(
+        PROMPT_ATTACHMENT_MAX_BYTES,
+      )}MB attachment limit`,
+    );
+  }
+  const digest = createHash("sha256")
+    .update(write.bytes)
+    .digest("hex")
+    .slice(0, AGENT_ATTACHMENT_DIGEST_LENGTH);
+  const name = portableFilename(write.name, "");
+  const storedPath = `${AGENT_ATTACHMENT_DIRECTORY}/${digest}/${name}`;
+  await writeInventoriedAttachment(
+    db,
+    dataDir,
+    write.projectId,
+    storedPath,
+    Buffer.from(write.bytes.buffer, write.bytes.byteOffset, write.bytes.length),
+    name,
+    write.mimeType,
+  );
+  acquireProjectAttachmentOwnership(db, write.threadId, [storedPath]);
+  return { path: storedPath };
+}
+
 interface StoredAttachmentContent {
   content: Buffer;
   etag: string;
   mimeType?: string;
+}
+
+async function statAttachment(
+  dataDir: string,
+  projectId: string,
+  relativePath: string,
+) {
+  const dir = projectAttachmentDir(dataDir, projectId);
+  const path = resolveAttachmentPath(dir, relativePath);
+  const fileStat = await stat(path).catch(() => null);
+  if (!fileStat || !fileStat.isFile()) {
+    throw new ApiError(404, "invalid_request", "Attachment not found");
+  }
+  return {
+    path,
+    source: createLocalFileSource(path, fileStat),
+    mimeType: mimeTypes.lookup(path) || undefined,
+  };
 }
 
 export async function readAttachment(
@@ -330,19 +388,121 @@ export async function readAttachment(
   projectId: string,
   relativePath: string,
 ): Promise<StoredAttachmentContent> {
-  const dir = projectAttachmentDir(dataDir, projectId);
-  const resolved = resolveAttachmentPath(dir, relativePath);
+  const attachment = await statAttachment(dataDir, projectId, relativePath);
+  return {
+    content: await readFile(attachment.path),
+    etag: attachment.source.entityTag,
+    mimeType: attachment.mimeType,
+  };
+}
 
-  const fileStat = await stat(resolved).catch(() => null);
-  if (!fileStat || !fileStat.isFile()) {
+export async function readTextAttachmentPrefix(
+  dataDir: string,
+  projectId: string,
+  relativePath: string,
+  maxBytes: number,
+): Promise<string | null> {
+  const path = resolveAttachmentPath(
+    projectAttachmentDir(dataDir, projectId),
+    relativePath,
+  );
+  if (!(mimeTypes.lookup(path) || "").startsWith("text/")) return null;
+  const handle = await open(path, "r").catch(() => null);
+  if (handle === null) return null;
+  try {
+    const buffer = Buffer.alloc(maxBytes);
+    const { bytesRead } = await handle.read(buffer, 0, maxBytes, 0);
+    return new TextDecoder().decode(buffer.subarray(0, bytesRead), {
+      stream: true,
+    });
+  } finally {
+    await handle.close();
+  }
+}
+
+export interface AttachmentRange {
+  offset?: number;
+  length?: number;
+}
+
+export async function readAttachmentRange(
+  db: DbConnection,
+  dataDir: string,
+  projectId: string,
+  relativePath: string,
+  range: AttachmentRange,
+): Promise<{
+  name: string;
+  mimeType: string | null;
+  sizeBytes: number;
+  bytes: Uint8Array;
+}> {
+  const path = resolveAttachmentPath(
+    projectAttachmentDir(dataDir, projectId),
+    relativePath,
+  );
+  const row = getProjectAttachment(
+    db,
+    projectId,
+    canonicalProjectAttachmentPath(relativePath),
+  );
+  if (!row || row.readyAt === null || row.deletionClaimedAt !== null) {
     throw new ApiError(404, "invalid_request", "Attachment not found");
   }
+  const handle = await open(path, "r").catch(() => null);
+  if (handle === null) {
+    throw new ApiError(404, "invalid_request", "Attachment not found");
+  }
+  try {
+    const sizeBytes = (await handle.stat()).size;
+    const offset = Math.min(Math.max(0, range.offset ?? 0), sizeBytes);
+    const length = Math.min(
+      Math.max(0, range.length ?? sizeBytes),
+      sizeBytes - offset,
+    );
+    const bytes = Buffer.alloc(length);
+    let read = 0;
+    while (read < length) {
+      const { bytesRead } = await handle.read(
+        bytes,
+        read,
+        length - read,
+        offset + read,
+      );
+      if (bytesRead === 0) break;
+      read += bytesRead;
+    }
+    return {
+      name: row.originalName,
+      mimeType: row.mimeType ?? (mimeTypes.lookup(path) || null),
+      sizeBytes,
+      bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, read),
+    };
+  } finally {
+    await handle.close();
+  }
+}
 
-  return {
-    content: await readFile(resolved),
-    etag: `"${fileStat.size.toString(16)}-${Math.floor(fileStat.mtimeMs).toString(16)}"`,
-    mimeType: mimeTypes.lookup(resolved) || undefined,
-  };
+export async function createAttachmentContentResponse({
+  dataDir,
+  projectId,
+  path,
+  request,
+}: {
+  dataDir: string;
+  projectId: string;
+  path: string;
+  request: Request;
+}): Promise<Response> {
+  const attachment = await statAttachment(dataDir, projectId, path);
+  return createFileStreamResponse({
+    source: attachment.source,
+    request,
+    headers: new Headers({
+      "cache-control": "private, immutable, max-age=31536000",
+      "content-type": attachment.mimeType ?? "application/octet-stream",
+    }),
+  });
 }
 
 export async function copyProjectAttachments(
@@ -401,6 +561,28 @@ export function pendingAttachmentPath(
   return join(projectAttachmentDir(dataDir, projectId), ".pending", id);
 }
 
+export async function restoreProjectAttachment(
+  db: DbConnection,
+  dataDir: string,
+  projectId: string,
+  attachment: {
+    content: Buffer;
+    mimeType: string | null;
+    originalName: string;
+    storedPath: string;
+  },
+): Promise<void> {
+  await writeInventoriedAttachment(
+    db,
+    dataDir,
+    projectId,
+    attachment.storedPath,
+    attachment.content,
+    attachment.originalName,
+    attachment.mimeType,
+  );
+}
+
 async function writeInventoriedAttachment(
   db: DbConnection,
   dataDir: string,
@@ -415,6 +597,10 @@ async function writeInventoriedAttachment(
     await ensureAttachmentReferenceExists(db, dataDir, projectId, storedPath);
     return;
   }
+  const outputPath = resolveAttachmentPath(
+    projectAttachmentDir(dataDir, projectId),
+    storedPath,
+  );
   const now = Date.now();
   const row = recordProjectAttachment(db, {
     projectId,
@@ -426,10 +612,6 @@ async function writeInventoriedAttachment(
     readyAt: null,
   });
   const pendingPath = pendingAttachmentPath(dataDir, projectId, row.id);
-  const outputPath = resolveAttachmentPath(
-    projectAttachmentDir(dataDir, projectId),
-    storedPath,
-  );
   try {
     await mkdir(dirname(pendingPath), { recursive: true });
     await mkdir(dirname(outputPath), { recursive: true });
@@ -445,24 +627,19 @@ async function writeInventoriedAttachment(
         )
           throw attachmentUnavailable(storedPath);
         renameSync(pendingPath, outputPath);
-        tx.update(projectAttachments)
-          .set({ readyAt: Date.now() })
-          .where(eq(projectAttachments.id, row.id))
-          .run();
+        markProjectAttachmentReady(tx, {
+          attachmentId: row.id,
+          readyAt: Date.now(),
+        });
       },
       { behavior: "immediate" },
     );
   } catch (error) {
     await rm(pendingPath, { force: true });
-    db.update(projectAttachments)
-      .set({ deletionClaimedAt: Date.now() })
-      .where(
-        and(
-          eq(projectAttachments.id, row.id),
-          isNull(projectAttachments.readyAt),
-        ),
-      )
-      .run();
+    claimUnreadyProjectAttachmentDeletion(db, {
+      attachmentId: row.id,
+      claimedAt: Date.now(),
+    });
     throw error;
   }
 }

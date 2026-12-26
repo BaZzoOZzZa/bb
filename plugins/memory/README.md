@@ -4,13 +4,15 @@ BB's official plugin for durable, progressively disclosed agent memory. It
 provides:
 
 Because this memory store works across providers, we recommend turning off
-provider-native memory under Settings → Providers while using it. That avoids
-duplicated or conflicting memories split between Codex, Claude Code, and bb.
+provider-native memory while using it: the Claude Code memory and Codex memory
+switches under Settings → Plugins → Claude Code provider and Codex provider.
+That avoids duplicated or conflicting memories split between Codex, Claude
+Code, and bb.
 
 - plugin-private SQLite storage with append-only migrations;
 - global and current-project memory scopes;
 - an automatically injected, 3,900-character summary catalog through
-  `bb.agents.contributeInstructions`;
+  the `agents/instructions` hook;
 - CLI-only agent access through `bb memory` (no native agent tools);
 - FTS5 search followed by full-record reads;
 - explicit provenance, tags, kinds, importance, pinning, and version history;
@@ -56,7 +58,7 @@ next turn.
 ## Limitations
 
 - CLI calls require loopback access to the local server. Claude's macOS
-  workspace sandbox permits this; Linux and other provider sandboxes may
+  folder sandbox permits this; Linux and other provider sandboxes may
   still block it.
 - Retrieval is FTS5 keyword search in this first version; embeddings and
   background reflection are deliberately deferred.

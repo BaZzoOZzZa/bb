@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { Button } from "@bb/shared-ui/button";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
 import { Icon } from "@bb/shared-ui/icon";
 import { TooltipProvider } from "@bb/shared-ui/tooltip";
 import { cn } from "@bb/shared-ui/lib/utils";
@@ -8,6 +9,7 @@ import { useVoiceInput } from "@/hooks/useVoiceInput";
 import { transcribeVoiceInput } from "@/lib/api";
 import { WaveformVisualizer } from "./WaveformVisualizer";
 import { VoiceInputButton } from "./VoiceInputButton";
+import { FailedVoiceRecordings } from "./FailedVoiceRecordings";
 
 function appendTranscript(value: string, transcript: string): string {
   return value && !/\s$/.test(value)
@@ -37,6 +39,7 @@ export function VoiceInputTextarea({
   }, []);
 
   const voice = useVoiceInput({
+    recordingKey: null,
     onTranscribe: async ({ file, signal }) => {
       if (!mountedRef.current)
         throw new DOMException("Cancelled", "AbortError");
@@ -58,6 +61,16 @@ export function VoiceInputTextarea({
 
   return (
     <div className="relative">
+      {voice.failedRecordings.length > 0 ? (
+        <FailedVoiceRecordings
+          recordings={voice.failedRecordings}
+          className="mb-2"
+          retryDisabled={disabled === true}
+          onRetry={voice.retry}
+          onDownload={voice.download}
+          onDiscard={voice.discard}
+        />
+      ) : null}
       <textarea
         {...props}
         value={value}
@@ -69,7 +82,7 @@ export function VoiceInputTextarea({
         )}
       />
       {voice.isSupported ? (
-        <div className="absolute inset-x-1 bottom-1 flex items-center justify-end gap-2">
+        <div className="pointer-events-none absolute inset-x-1 bottom-1 flex items-center justify-end gap-2 *:pointer-events-auto">
           {voice.isListening ? (
             <>
               <Button
@@ -89,7 +102,7 @@ export function VoiceInputTextarea({
               </Button>
               <div className="h-7 min-w-0 flex-1">
                 <WaveformVisualizer
-                  stream={voice.stream}
+                  levels={voice.levels}
                   active={voice.isRecording}
                 />
               </div>
@@ -107,16 +120,20 @@ export function VoiceInputTextarea({
                 }
                 className="size-8 rounded-md p-0 max-md:pointer-coarse:size-10"
                 disabled={disabled || voice.isProcessing}
-                onClick={voice.stop}
+                onClick={() => voice.stop("insert")}
               >
-                <Icon
-                  name={voice.isProcessing ? "Spinner" : "Square"}
-                  className={
-                    voice.isProcessing
-                      ? "size-4 animate-spin"
-                      : "size-3.5 fill-current [&_*]:stroke-0"
-                  }
-                />
+                {voice.isProcessing ? (
+                  <ActivityMotion
+                    motion="spin"
+                    icon="Spinner"
+                    iconClassName="size-4"
+                  />
+                ) : (
+                  <Icon
+                    name="Square"
+                    className="size-3.5 fill-current [&_*]:stroke-0"
+                  />
+                )}
               </Button>
             </>
           ) : (

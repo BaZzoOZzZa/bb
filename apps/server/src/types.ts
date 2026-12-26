@@ -1,24 +1,30 @@
 import type { CustomProviderModel } from "@bb/config/bb-app-managed-config";
-import type { DbConnection } from "@bb/db";
+import type { DbConnection, WalCheckpointer } from "@bb/db";
 import type { FeatureFlags, ProviderNativeSkillRoots } from "@bb/domain";
 import type { Logger } from "@bb/logger";
 import type { PendingInteractionLifecycle } from "./services/interactions/pending-interactions.js";
 import type { MachineAuthService } from "./services/machine-auth.js";
-import type { AppUpdateService } from "./services/system/app-update.js";
+import type { ThreadTokens } from "./services/threads/thread-tokens.js";
+import type { ScheduledAppUpdateService } from "./services/system/app-update-schedule.js";
+import type { CliCommandService } from "./services/system/cli-command.js";
 import type { AppVersionService } from "./services/system/app-version.js";
 import type { BbAppManagedConfigReloader } from "./services/system/bb-app-managed-config.js";
 import type { TelemetryService } from "./services/system/telemetry.js";
-import type { TerminalSessionLifecycle } from "./services/terminals/terminal-session-lifecycle.js";
+import type { AgentSkills } from "./services/skills/agent-skills.js";
+import type { SkillRegistry } from "./services/skills/skill-registry.js";
+import type { TerminalSessions } from "./services/terminals/terminal-sessions.js";
+import type { TerminalShells } from "./services/terminals/terminal-shells.js";
 import type { LifecycleDedupers } from "./lifecycle-dedupers.js";
 import type { NotificationHub } from "./ws/hub.js";
 import type { WatchInterestCoordinator } from "./ws/watch-interests.js";
-import type { WorkspaceReadCaches } from "./services/environments/workspace-read-cache.js";
 import type { HostSharedPortCoordinator } from "./ws/host-shared-ports.js";
 import type { SkillTreeRegistry } from "./services/skills/injected-skills.js";
 import type { ProviderRegistryService } from "./services/providers/provider-registry.js";
-import type { AiServiceRegistry } from "./services/ai/ai-service-registry.js";
+import type { AiServices } from "./services/ai/ai-services.js";
 import type { PluginHostArtifactRegistry } from "./services/plugins/plugin-host-artifact-registry.js";
-import type { ProviderNativeRootsCache } from "./services/providers/native-roots.js";
+import type { ProjectSkillIndexCache } from "./services/skills/skill-listing.js";
+import type { ProviderLiveCommandsCache } from "./services/providers/provider-live-commands.js";
+import type { AccessService } from "./services/access/access-service.js";
 
 export type ServerLogger = Pick<Logger, "debug" | "error" | "info" | "warn">;
 
@@ -47,23 +53,30 @@ export interface AppDeps {
   lifecycleDedupers: LifecycleDedupers;
   logger: ServerLogger;
   machineAuth: MachineAuthService;
+  threadTokens: ThreadTokens;
   pendingInteractions: PendingInteractionLifecycle;
   providerRegistry: ProviderRegistryService;
   pluginHostArtifacts: PluginHostArtifactRegistry;
-  providerNativeRoots: ProviderNativeRootsCache;
-  aiServices: AiServiceRegistry;
+  projectSkillIndexes: ProjectSkillIndexCache;
+  providerLiveCommands: ProviderLiveCommandsCache;
+  aiServices: AiServices;
+  agentSkills: AgentSkills;
+  skillRegistry: SkillRegistry;
   skillTreeRegistry: SkillTreeRegistry;
   telemetry: TelemetryService;
-  terminalSessions: TerminalSessionLifecycle;
+  terminalSessions: TerminalSessions;
+  terminalShells: TerminalShells;
   watchInterests: WatchInterestCoordinator;
   sharedPorts: HostSharedPortCoordinator;
-  workspaceReadCaches: WorkspaceReadCaches;
+  walCheckpointer: WalCheckpointer;
 }
 
 export interface ServerAppDeps extends AppDeps {
-  appUpdate: AppUpdateService;
+  access: AccessService;
+  appUpdate: ScheduledAppUpdateService;
   appVersion: AppVersionService;
   bbAppManagedConfig: BbAppManagedConfigReloader;
+  cliCommand: CliCommandService;
 }
 
 export type WorkSessionDeps = Pick<
@@ -74,8 +87,10 @@ export type WorkSessionDeps = Pick<
   | "logger"
   | "lifecycleDedupers"
   | "machineAuth"
+  | "threadTokens"
   | "providerRegistry"
   | "pluginHostArtifacts"
+  | "agentSkills"
   | "aiServices"
   | "skillTreeRegistry"
   | "telemetry"

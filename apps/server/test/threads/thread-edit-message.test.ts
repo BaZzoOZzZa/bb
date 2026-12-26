@@ -4,7 +4,8 @@ import {
   createPendingInteraction,
   createPromptHistoryEntry,
   getThread,
-  listEvents,
+  listActiveBackgroundTaskCountsByThreadIds,
+  listOpenBackgroundTaskItemRowsForThread,
   listQueuedThreadMessages,
   listStoredProjectPromptHistoryRows,
   listStoredThreadPromptHistoryRows,
@@ -17,7 +18,10 @@ import {
   type ThreadEventTurnStatus,
   type ThreadStatus,
 } from "@bb/domain";
-import { describe, expect, it, vi } from "vitest";
+import { threadResponseSchema } from "@bb/server-contract";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { setPluginThreadEventEmitter } from "../../src/services/plugins/plugin-thread-events.js";
+import { recordQueuedMessageEvents } from "../helpers/plugin-thread-events.js";
 import { editThreadMessage } from "../../src/services/threads/thread-edit-message.js";
 import { requestThreadStopForCurrentState } from "../../src/services/threads/thread-lifecycle.js";
 import {
@@ -35,7 +39,9 @@ import {
   seedStoredEvent,
   seedThread,
 } from "../helpers/seed.js";
+import { readJson } from "../helpers/json.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
+import { listEvents } from "@bb/db/testing";
 
 const MESSAGE_EDIT_PROVIDERS = ["codex", "pi", "claude-code"] as const;
 const MESSAGE_EDIT_SCENARIOS = [
@@ -286,6 +292,10 @@ function seedEditableThread(
   return { environment, thread };
 }
 
+afterEach(() => {
+  setPluginThreadEventEmitter(undefined);
+});
+
 describe("editThreadMessage", () => {
   it("preserves an agent caller and applies agent permission policy", async () => {
     await withTestHarness(async (harness) => {
@@ -301,6 +311,7 @@ describe("editThreadMessage", () => {
 
       await expect(
         editThreadMessage(harness.deps, {
+          senderUserId: null,
           environment,
           thread,
           payload: {
@@ -351,6 +362,7 @@ describe("editThreadMessage", () => {
 
       await expect(
         editThreadMessage(harness.deps, {
+          senderUserId: null,
           environment,
           thread,
           payload: {
@@ -380,6 +392,7 @@ describe("editThreadMessage", () => {
       });
 
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -417,6 +430,7 @@ describe("editThreadMessage", () => {
 
       await expect(
         editThreadMessage(harness.deps, {
+          senderUserId: null,
           environment,
           thread,
           payload: {
@@ -513,6 +527,7 @@ describe("editThreadMessage", () => {
       });
 
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -581,6 +596,7 @@ describe("editThreadMessage", () => {
 
         await expect(
           editThreadMessage(harness.deps, {
+            senderUserId: null,
             environment,
             thread,
             payload: {
@@ -652,6 +668,7 @@ describe("editThreadMessage", () => {
         permissionMode: "full" as const,
       };
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload,
@@ -722,6 +739,7 @@ describe("editThreadMessage", () => {
       await reportQueuedCommandSuccess(harness, discard, {});
       await expect(
         editThreadMessage(harness.deps, {
+          senderUserId: null,
           environment,
           thread,
           payload,
@@ -749,6 +767,48 @@ describe("editThreadMessage", () => {
     });
   });
 
+  it("keeps an edit refused as a competing turn out of the running turn", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedEditableThread(harness);
+      const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
+        environment,
+        thread,
+        payload: {
+          operationId: "edit-op-competing",
+          expectedRequestSequence: 7,
+          input: [{ type: "text", text: "Replacement message", mentions: [] }],
+        },
+      });
+      const rewind = await waitForQueuedCommand(
+        harness,
+        (queued) => queued.command.type === "thread.rewind.prepare",
+      );
+      await reportQueuedCommandSuccess(harness, rewind, {
+        providerThreadId: "provider-staged-rewind",
+      });
+      await editPromise;
+      const replacementStart = await waitForQueuedCommand(
+        harness,
+        (queued) =>
+          queued.command.type === "thread.start" &&
+          queued.command.threadId === thread.id,
+      );
+
+      await reportQueuedCommandError(harness, replacementStart, {
+        errorCode: "competing_turn",
+        errorMessage: `Refusing to start a competing turn for thread "${thread.id}" while another turn is active or starting`,
+      });
+
+      expect(
+        listQueuedThreadCommands(harness, "turn.submit", thread.id),
+      ).toEqual([]);
+      expect(
+        listQueuedThreadCommands(harness, "thread.start", thread.id),
+      ).toEqual([]);
+    });
+  });
+
   it("returns the committed result to an overlapping retry of the same operation", async () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedEditableThread(harness);
@@ -761,11 +821,13 @@ describe("editThreadMessage", () => {
       };
 
       const firstEdit = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload,
       });
       const secondEdit = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload,
@@ -837,6 +899,7 @@ describe("editThreadMessage", () => {
         });
         const operationId = `edit-op-${providerId}-${name.replaceAll(" ", "-")}`;
         const editPromise = editThreadMessage(harness.deps, {
+          senderUserId: null,
           environment,
           thread,
           payload: {
@@ -881,7 +944,7 @@ describe("editThreadMessage", () => {
         threadStatus: "active",
       });
 
-      requestThreadStopForCurrentState(harness.deps, thread, environment);
+      requestThreadStopForCurrentState(harness.deps, thread);
       const stop = await waitForQueuedCommand(
         harness,
         (queued) => queued.command.type === "thread.stop",
@@ -911,6 +974,7 @@ describe("editThreadMessage", () => {
         throw new Error("Expected stopped Pi thread");
       }
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread: stoppedThread,
         payload: {
@@ -961,6 +1025,7 @@ describe("editThreadMessage", () => {
 
       await expect(
         editThreadMessage(harness.deps, {
+          senderUserId: null,
           environment,
           thread,
           payload: {
@@ -990,6 +1055,7 @@ describe("editThreadMessage", () => {
       });
 
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -1027,6 +1093,7 @@ describe("editThreadMessage", () => {
       });
 
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -1053,6 +1120,334 @@ describe("editThreadMessage", () => {
     });
   });
 
+  it("keeps the settlements of background work and delegations started before the edited message", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedEditableThread(harness, {
+        includeSecondTurn: false,
+        providerId: "claude-code",
+      });
+      const backgroundTask = (id: string, taskStatus: "running" | "stopped") =>
+        ({
+          id,
+          type: "backgroundTask",
+          taskType: "local_bash",
+          description: `Command ${id}`,
+          status: taskStatus === "running" ? "pending" : "interrupted",
+          taskStatus,
+          skipTranscript: false,
+          foreground: false,
+        }) as const;
+      const seedTaskEvent = (args: {
+        id: string;
+        sequence: number;
+        taskStatus: "running" | "stopped";
+      }) =>
+        seedStoredEvent(harness.deps, {
+          threadId: thread.id,
+          providerThreadId: "provider-original",
+          sequence: args.sequence,
+          ...(args.taskStatus === "running"
+            ? {
+                type: "item/started" as const,
+                scope: turnScope("turn-first"),
+              }
+            : {
+                type: "item/backgroundTask/completed" as const,
+                scope: threadScope(),
+              }),
+          itemId: args.id,
+          itemKind: "backgroundTask",
+          data: {
+            providerThreadId: "provider-original",
+            item: backgroundTask(args.id, args.taskStatus),
+          },
+        });
+      const seedDelegationEvent = (args: {
+        id: string;
+        sequence: number;
+        status: "inProgress" | "completed";
+      }) =>
+        seedStoredEvent(harness.deps, {
+          threadId: thread.id,
+          providerThreadId: "provider-original",
+          sequence: args.sequence,
+          ...(args.status === "inProgress"
+            ? {
+                type: "item/started" as const,
+                scope: turnScope("turn-first"),
+              }
+            : {
+                type: "item/delegation/completed" as const,
+                scope: threadScope(),
+              }),
+          itemId: args.id,
+          itemKind: "delegation",
+          data: {
+            providerThreadId: "provider-original",
+            item: {
+              id: args.id,
+              type: "delegation",
+              childRef: `child-${args.id}`,
+              label: `Agent ${args.id}`,
+              status: args.status,
+              background: true,
+            },
+          },
+        });
+      seedTaskEvent({ id: "task-before", sequence: 7, taskStatus: "running" });
+      seedDelegationEvent({
+        id: "delegation-before",
+        sequence: 8,
+        status: "inProgress",
+      });
+      seedTurn(harness, {
+        completionStatus: "interrupted",
+        providerCheckpointId: "checkpoint-last",
+        providerThreadId: "provider-original",
+        requestSequence: 9,
+        text: "Original last message",
+        threadId: thread.id,
+        turnId: "turn-last",
+      });
+      seedDelegationEvent({
+        id: "delegation-before",
+        sequence: 14,
+        status: "completed",
+      });
+      seedTaskEvent({ id: "task-before", sequence: 15, taskStatus: "stopped" });
+      seedTaskEvent({ id: "task-after", sequence: 16, taskStatus: "running" });
+      seedTaskEvent({ id: "task-after", sequence: 17, taskStatus: "stopped" });
+      seedDelegationEvent({
+        id: "delegation-after",
+        sequence: 18,
+        status: "inProgress",
+      });
+      seedDelegationEvent({
+        id: "delegation-after",
+        sequence: 19,
+        status: "completed",
+      });
+
+      const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
+        environment,
+        thread,
+        payload: {
+          operationId: "edit-op-background-settlement",
+          expectedRequestSequence: 9,
+          input: [{ type: "text", text: "Replacement", mentions: [] }],
+        },
+      });
+      const rewind = await waitForQueuedCommand(
+        harness,
+        (queued) => queued.command.type === "thread.rewind.prepare",
+      );
+      await reportQueuedCommandSuccess(harness, rewind, {
+        providerThreadId: "provider-staged-background-edit",
+      });
+
+      await expect(editPromise).resolves.toEqual({
+        ok: true,
+        operationId: "edit-op-background-settlement",
+        requestSequence: 23,
+      });
+      const remaining = listEvents(harness.db, { threadId: thread.id });
+      expect(
+        remaining
+          .filter((event) => event.sequence >= 9)
+          .map((event) => [event.sequence, event.type, event.itemId]),
+      ).toEqual([
+        [20, "system/operation", null],
+        [21, "item/delegation/completed", "delegation-before"],
+        [22, "item/backgroundTask/completed", "task-before"],
+        [23, "client/turn/requested", null],
+      ]);
+      const [carriedDelegation, carriedTask] = remaining.slice(-3, -1);
+      for (const carried of [carriedDelegation, carriedTask]) {
+        expect(carried).toMatchObject({
+          providerThreadId: "provider-original",
+          scopeKind: "thread",
+        });
+      }
+      expect(JSON.parse(carriedDelegation?.data ?? "null")).toMatchObject({
+        item: { id: "delegation-before", status: "completed" },
+      });
+      expect(JSON.parse(carriedTask?.data ?? "null")).toMatchObject({
+        item: {
+          id: "task-before",
+          status: "interrupted",
+          taskStatus: "stopped",
+        },
+      });
+      expect(
+        listActiveBackgroundTaskCountsByThreadIds(harness.db, {
+          threadIds: [thread.id],
+        }),
+      ).toEqual([]);
+    });
+  });
+
+  it.each(["local_bash", "local_agent", "local_subagent", "local_workflow"])(
+    "stops %s before replacing the session and retains its terminal card",
+    async (taskType) => {
+      await withTestHarness(async (harness) => {
+        const { environment, thread } = seedEditableThread(harness);
+        const item = {
+          id: "background-retained",
+          type: "backgroundTask",
+          taskType,
+          description: "Running work",
+          status: "pending",
+          taskStatus: "running",
+          skipTranscript: false,
+          foreground: false,
+        };
+        seedStoredEvent(harness.deps, {
+          threadId: thread.id,
+          sequence: 12,
+          type: "item/started",
+          scope: threadScope(),
+          providerThreadId: "provider-original",
+          itemId: item.id,
+          itemKind: "backgroundTask",
+          data: { providerThreadId: "provider-original", item },
+        });
+        seedTurn(harness, {
+          threadId: thread.id,
+          requestSequence: 13,
+          turnId: "turn-edit",
+          text: "Edit this",
+          providerThreadId: "provider-original",
+          providerCheckpointId: "checkpoint-edit",
+        });
+        seedStoredEvent(harness.deps, {
+          threadId: thread.id,
+          sequence: 18,
+          type: "item/started",
+          scope: threadScope(),
+          providerThreadId: "provider-original",
+          itemId: "background-removed",
+          itemKind: "backgroundTask",
+          data: {
+            providerThreadId: "provider-original",
+            item: { ...item, id: "background-removed" },
+          },
+        });
+        const editing = editThreadMessage(harness.deps, {
+          senderUserId: null,
+          environment,
+          thread,
+          payload: {
+            operationId: "edit-background",
+            expectedRequestSequence: 13,
+            input: [{ type: "text", text: "Replacement", mentions: [] }],
+          },
+        });
+        const stop = await waitForQueuedCommand(
+          harness,
+          (queued) => queued.command.type === "thread.stop",
+        );
+        expect(stop.command).toMatchObject({ intent: "release" });
+        expect(
+          listQueuedThreadCommands(harness, "thread.rewind.prepare", thread.id),
+        ).toHaveLength(0);
+        await reportQueuedCommandSuccess(harness, stop, {
+          providerCheckpointId: null,
+        });
+        const rewind = await waitForQueuedCommand(
+          harness,
+          (queued) => queued.command.type === "thread.rewind.prepare",
+        );
+        await reportQueuedCommandSuccess(harness, rewind, {
+          providerThreadId: "replacement-session",
+        });
+        const result = await editing;
+        const rows = listEvents(harness.db, { threadId: thread.id });
+        expect(
+          rows.find((row) => row.sequence === result.requestSequence)?.type,
+        ).toBe("client/turn/requested");
+        expect(
+          rows.filter((row) => row.itemId === "background-removed"),
+        ).toHaveLength(0);
+        expect(
+          rows
+            .filter((row) => row.itemId === item.id)
+            .map((row) => ({ type: row.type, data: JSON.parse(row.data) })),
+        ).toMatchObject([
+          { type: "item/started" },
+          {
+            type: "item/backgroundTask/completed",
+            data: { item: { taskStatus: "stopped", status: "interrupted" } },
+          },
+        ]);
+        expect(
+          listOpenBackgroundTaskItemRowsForThread(harness.db, {
+            threadId: thread.id,
+          }),
+        ).toEqual([]);
+      });
+    },
+  );
+
+  it("preserves history when stopping background work fails", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, thread } = seedEditableThread(harness);
+      const item = {
+        id: "background-task",
+        type: "backgroundTask",
+        taskType: "local_bash",
+        description: "Background command",
+        status: "pending",
+        taskStatus: "running",
+        skipTranscript: false,
+        foreground: false,
+      };
+      seedStoredEvent(harness.deps, {
+        threadId: thread.id,
+        sequence: 12,
+        type: "item/started",
+        scope: threadScope(),
+        providerThreadId: "provider-original",
+        itemId: item.id,
+        itemKind: "backgroundTask",
+        data: { providerThreadId: "provider-original", item },
+      });
+      seedTurn(harness, {
+        threadId: thread.id,
+        requestSequence: 13,
+        turnId: "turn-edit",
+        text: "Edit this",
+        providerThreadId: "provider-original",
+        providerCheckpointId: "checkpoint-edit",
+      });
+      const before = listEvents(harness.db, { threadId: thread.id });
+      const editing = editThreadMessage(harness.deps, {
+        senderUserId: null,
+        environment,
+        thread,
+        payload: {
+          operationId: "edit-task-outcome",
+          expectedRequestSequence: 13,
+          input: [{ type: "text", text: "Replacement", mentions: [] }],
+        },
+      });
+      const rejected = expect(editing).rejects.toThrow("Cannot stop provider");
+      const stop = await waitForQueuedCommand(
+        harness,
+        (queued) => queued.command.type === "thread.stop",
+      );
+      await reportQueuedCommandError(harness, stop, {
+        errorCode: "provider_error",
+        errorMessage: "Cannot stop provider",
+      });
+      await rejected;
+      expect(listEvents(harness.db, { threadId: thread.id })).toEqual(before);
+      expect(
+        listQueuedThreadCommands(harness, "thread.rewind.prepare", thread.id),
+      ).toHaveLength(0);
+    });
+  });
+
   it("stops an active selected turn before editing it", async () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedEditableThread(harness, {
@@ -1068,6 +1463,7 @@ describe("editThreadMessage", () => {
       });
 
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -1108,7 +1504,7 @@ describe("editThreadMessage", () => {
     });
   });
 
-  it("retains queued messages when editing a sent message", async () => {
+  it("retains queued messages and reports the retry it discards as cancelled", async () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedEditableThread(harness);
       const queuedMessage = seedQueuedMessage(harness.deps, {
@@ -1116,8 +1512,9 @@ describe("editThreadMessage", () => {
         threadId: thread.id,
       });
       const retry = createQueuedThreadMessage(harness.db, harness.deps.hub, {
+        senderUserId: null,
         threadId: thread.id,
-        content: [],
+        content: [{ type: "text", text: "Original message", mentions: [] }],
         model: "gpt-5",
         reasoningLevel: "medium",
         permissionMode: "full",
@@ -1132,7 +1529,9 @@ describe("editThreadMessage", () => {
         },
         systemNotice: null,
       });
+      const events = recordQueuedMessageEvents();
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -1155,6 +1554,7 @@ describe("editThreadMessage", () => {
       expect(
         listQueuedThreadMessages(harness.db, thread.id),
       ).not.toContainEqual(expect.objectContaining({ id: retry.id }));
+      expect(events).toEqual([{ event: "cancelled", id: retry.id }]);
     });
   });
 
@@ -1162,6 +1562,7 @@ describe("editThreadMessage", () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedEditableThread(harness);
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -1240,6 +1641,7 @@ describe("editThreadMessage", () => {
         });
       try {
         const editPromise = editThreadMessage(harness.deps, {
+          senderUserId: null,
           environment,
           thread,
           payload: {
@@ -1277,6 +1679,7 @@ describe("editThreadMessage", () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedEditableThread(harness);
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -1343,6 +1746,7 @@ describe("editThreadMessage", () => {
         const before = listEvents(harness.db, { threadId: thread.id });
         await expect(
           editThreadMessage(harness.deps, {
+            senderUserId: null,
             environment,
             thread,
             payload: {
@@ -1382,6 +1786,7 @@ describe("editThreadMessage", () => {
       });
       const before = listEvents(harness.db, { threadId: thread.id });
       const editing = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -1446,6 +1851,7 @@ describe("editThreadMessage", () => {
 
       await expect(
         editThreadMessage(harness.deps, {
+          senderUserId: null,
           environment,
           thread,
           payload: {
@@ -1493,6 +1899,7 @@ describe("editThreadMessage", () => {
 
       await expect(
         editThreadMessage(harness.deps, {
+          senderUserId: null,
           environment,
           thread,
           payload: {
@@ -1524,6 +1931,7 @@ describe("editThreadMessage", () => {
 
         await expect(
           editThreadMessage(harness.deps, {
+            senderUserId: null,
             environment,
             thread,
             payload: {
@@ -1548,6 +1956,7 @@ describe("editThreadMessage", () => {
         firstTurnId: legacyCodexTurnId,
       });
       const editPromise = editThreadMessage(harness.deps, {
+        senderUserId: null,
         environment,
         thread,
         payload: {
@@ -1586,6 +1995,7 @@ describe("editThreadMessage", () => {
 
         await expect(
           editThreadMessage(harness.deps, {
+            senderUserId: null,
             environment,
             thread,
             payload: {
@@ -1611,6 +2021,7 @@ describe("editThreadMessage", () => {
         });
         const originalEvents = listEvents(harness.db, { threadId: thread.id });
         const editPromise = editThreadMessage(harness.deps, {
+          senderUserId: null,
           environment,
           thread,
           payload: {
@@ -1646,23 +2057,53 @@ describe("editThreadMessage", () => {
     },
   );
 
-  it("rejects an edit on a provider that declares no session rewind", async () => {
-    await withTestHarness(async (harness) => {
-      const { environment, thread } = seedEditableThread(harness, {
-        providerId: "acp-cursor",
-      });
+  it.each([
+    {
+      name: "a provider that declares no session rewind",
+      providerId: "acp-grok",
+      archived: false,
+      refusal: "Editing messages is not supported for acp-grok",
+    },
+    {
+      name: "an archived thread",
+      providerId: "codex",
+      archived: true,
+      refusal: "The thread is not writable",
+    },
+  ])(
+    "reports and enforces the same refusal for $name",
+    async ({ providerId, archived, refusal }) => {
+      await withTestHarness(async (harness) => {
+        const { environment, thread } = seedEditableThread(harness, {
+          providerId,
+        });
+        const canEditMessages = async () =>
+          threadResponseSchema.parse(
+            await readJson(
+              await harness.app.request(`/api/v1/threads/${thread.id}`),
+            ),
+          ).canEditMessages;
+        if (archived) {
+          expect(await canEditMessages()).toBe(true);
+          harness.db.$client
+            .prepare("UPDATE threads SET archived_at = 1 WHERE id = ?")
+            .run(thread.id);
+        }
 
-      await expect(
-        editThreadMessage(harness.deps, {
-          environment,
-          thread,
-          payload: {
-            operationId: "edit-op-no-rewind",
-            expectedRequestSequence: 7,
-            input: [{ type: "text", text: "Replacement", mentions: [] }],
-          },
-        }),
-      ).rejects.toThrow("Editing messages is not supported for acp-cursor");
-    });
-  });
+        expect(await canEditMessages()).toBe(false);
+        await expect(
+          editThreadMessage(harness.deps, {
+            senderUserId: null,
+            environment,
+            thread,
+            payload: {
+              operationId: "edit-op-refused",
+              expectedRequestSequence: 7,
+              input: [{ type: "text", text: "Replacement", mentions: [] }],
+            },
+          }),
+        ).rejects.toThrow(refusal);
+      });
+    },
+  );
 });

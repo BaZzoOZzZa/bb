@@ -7,7 +7,10 @@ import type {
   ModelFamily,
   PoolProvider,
 } from "./contracts.js";
-import { retryAfterMilliseconds } from "./quota.js";
+import {
+  parseRetryAfterMilliseconds,
+  retryAfterMilliseconds,
+} from "./quota.js";
 import type { AccountStore, QuotaStore } from "./store.js";
 
 const OAUTH_REFRESH_TIMEOUT_MS = 15_000;
@@ -70,20 +73,31 @@ export interface AdapterUsageContext {
   now: () => number;
 }
 
-export interface ImportedProviderAccount {
-  label: string;
-  email: string | null;
-  accountUuid?: string;
-  codexAccountId?: string;
-  subscriptionType: string | null;
-  rateLimitTier: string | null;
-  secret: Extract<AccountSecret, { kind: "oauth" }>;
+export type UsageRefreshResult =
+  | { kind: "done" }
+  | { kind: "rate-limited"; retryAfterMs: number | null }
+  | { kind: "failed" };
+
+export async function failedUsageRefresh(
+  response: Response,
+  now: number,
+): Promise<UsageRefreshResult> {
+  await response.body?.cancel();
+  if (response.status === 429) {
+    return {
+      kind: "rate-limited",
+      retryAfterMs: parseRetryAfterMilliseconds(
+        response.headers.get("retry-after"),
+        now,
+      ),
+    };
+  }
+  return { kind: "failed" };
 }
 
 export interface ProviderAdapter {
   provider: PoolProvider;
   upstreamName: string;
-  importAccount(): Promise<ImportedProviderAccount>;
   parseRequest(
     body: Uint8Array,
     headers: Headers,
@@ -110,11 +124,16 @@ export interface ProviderAdapter {
   refreshSecret(
     context: AdapterSecretContext,
   ): Promise<{ secret: AccountSecret; refreshed: boolean }>;
-  refreshUsage(context: AdapterUsageContext): Promise<void>;
+  refreshUsage(context: AdapterUsageContext): Promise<UsageRefreshResult>;
   errorResponse(
     status: number,
     message: string,
     headers?: HeadersInit,
+  ): Response;
+  quotaExhaustedResponse(
+    message: string,
+    resetAt: number | null,
+    headers: HeadersInit,
   ): Response;
 }
 

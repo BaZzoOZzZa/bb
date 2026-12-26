@@ -1,9 +1,9 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import {
-  useRpc,
-  experimental_ProviderIcon as ProviderIcon,
-} from "@get-bb/plugin-sdk/app";
+import { ProviderIcon } from "@get-bb/plugin/experimental-ui";
+import { useService } from "@get-bb/plugin/app";
+import { formatUsdCents } from "./usage-format.js";
 import { Button } from "@/components/ui/button";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Icon } from "@/components/ui/icon";
 import {
   DropdownMenu,
@@ -12,12 +12,15 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
-import type { providerUsageRpcContract } from "./server.js";
+import { UsageReports, type UsageRequest } from "./contract.js";
 import {
   emptyUsageMessage,
   hasReportedUsage,
   offlineUsageMessage,
   UsageFeedback,
+  currentUsageWindows,
+  emptyWindowsMessage,
+  refreshErrorNotice,
   usageFeedbackMessages,
 } from "./usage-feedback.js";
 import {
@@ -25,6 +28,7 @@ import {
   type UsageMachine,
   type UsageProvider,
   type ProviderUsage,
+  type UsageSnapshot,
   type UsageWindow,
 } from "./usage-schema.js";
 function SettingsBadge({ children }: { children: ReactNode }) {
@@ -90,16 +94,6 @@ function formatReset(resetsAt: string | null): string | null {
   return `Resets ${formatted}`;
 }
 
-function formatUsdCents(cents: number, alwaysShowCents: boolean): string {
-  const hasFractionalDollar = cents % 100 !== 0;
-  return new Intl.NumberFormat(undefined, {
-    style: "currency",
-    currency: "USD",
-    minimumFractionDigits: alwaysShowCents || hasFractionalDollar ? 2 : 0,
-    maximumFractionDigits: 2,
-  }).format(cents / 100);
-}
-
 function usageWindowValue(window: UsageWindow): string {
   if (!window.cost) {
     return `${window.usedPercent}% used`;
@@ -134,6 +128,7 @@ function UsageWindowRow({ window }: { window: UsageWindow }) {
 }
 
 interface ProviderUsageBlockProps {
+  refreshError?: string;
   accountLabel?: string;
   config: ProviderConfig;
   usage: ProviderUsage | undefined;
@@ -208,6 +203,7 @@ function UsageLocationPicker({
 }
 
 function ProviderUsageBlock({
+  refreshError,
   accountLabel,
   config,
   usage,
@@ -219,7 +215,9 @@ function ProviderUsageBlock({
     accountLabel ?? (usage?.status === "ok" ? usage.accountEmail : null);
   const headingId = useId();
   const showsUsageWindows =
-    !isError && usage?.status === "ok" && usage.windows.length > 0;
+    !isError &&
+    usage?.status === "ok" &&
+    currentUsageWindows(usage.windows).length > 0;
 
   return (
     <section
@@ -245,6 +243,11 @@ function ProviderUsageBlock({
             {accountEmail && accountEmail !== config.name ? (
               <p className="truncate text-xs text-muted-foreground">
                 {accountEmail}
+              </p>
+            ) : null}
+            {refreshError ? (
+              <p className="text-xs text-muted-foreground">
+                {refreshErrorNotice(refreshError, showsUsageWindows)}
               </p>
             ) : null}
             {!showsUsageWindows ? (
@@ -297,6 +300,7 @@ function UsageResourceGroup({
         return (
           <ProviderUsageBlock
             key={resource.id}
+            refreshError={resource.refreshError}
             accountLabel={email ?? undefined}
             config={config}
             usage={usage}
@@ -330,21 +334,23 @@ function ProviderUsageBody({
     );
   }
   switch (usage.status) {
-    case "ok":
-      if (usage.windows.length === 0) {
+    case "ok": {
+      const windows = currentUsageWindows(usage.windows);
+      if (windows.length === 0) {
         return (
           <p className="text-xs text-muted-foreground">
-            No usage limits reported for this plan.
+            {emptyWindowsMessage(usage.windows)}
           </p>
         );
       }
       return (
         <div className="space-y-3.5">
-          {usage.windows.map((window) => (
+          {windows.map((window) => (
             <UsageWindowRow key={window.label} window={window} />
           ))}
         </div>
       );
+    }
     case "not_installed":
       return (
         <p className="text-xs text-muted-foreground">
@@ -446,9 +452,11 @@ export function UsageSettingsContent({
                 loading ? "Reloading usage data" : "Reload usage data"
               }
             >
-              <Icon
-                name="RotateCcw"
-                className={cn("size-3.5", loading && "animate-spin")}
+              <ActivityMotion
+                motion="spin"
+                active={loading}
+                icon="RotateCcw"
+                iconClassName="size-3.5"
               />
             </Button>
           </div>
@@ -487,8 +495,49 @@ export function UsageSettingsContent({
   );
 }
 
+interface UsageLoadTarget {
+  disposed: () => boolean;
+  setMachines: (machines: UsageMachine[]) => void;
+  setError: (error: boolean) => void;
+}
+
+export async function loadUsage(
+  getUsage: (input: UsageRequest) => Promise<UsageSnapshot>,
+  selectedId: string | null,
+  force: boolean,
+  target: UsageLoadTarget,
+): Promise<void> {
+  target.setError(false);
+  try {
+    const inventory = await getUsage({
+      force: false,
+      machineIds: null,
+      providerIds: [],
+      maxAgeMs: 60_000,
+    });
+    if (target.disposed()) return;
+    target.setMachines(inventory.machines);
+    const selected = selectUsageMachine(inventory.machines, selectedId, null);
+    const providerIds = [
+      ...new Set(selected?.providers.map((provider) => provider.providerId)),
+    ];
+    if (selected && selected.status === "connected" && providerIds.length > 0) {
+      const result = await getUsage({
+        force,
+        machineIds: [selected.id],
+        providerIds,
+        maxAgeMs: 60_000,
+      });
+      if (target.disposed()) return;
+      target.setMachines(result.machines);
+    }
+  } catch {
+    if (!target.disposed()) target.setError(true);
+  }
+}
+
 export function UsageSettings() {
-  const rpc = useRpc<typeof providerUsageRpcContract>();
+  const usage = useService(UsageReports);
   const [machines, setMachines] = useState<UsageMachine[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -504,42 +553,12 @@ export function UsageSettings() {
       if (running) return;
       running = true;
       setLoading(true);
-      setError(false);
       try {
-        const inventory = await rpc.call("getUsage", {
-          force: false,
-          machineIds: null,
-          providerIds: [],
-          maxAgeMs: 60_000,
+        await loadUsage(usage.getUsage, selectedId, force, {
+          disposed: () => disposed,
+          setMachines,
+          setError,
         });
-        if (disposed) return;
-        setMachines(inventory.machines);
-        const selected = selectUsageMachine(
-          inventory.machines,
-          selectedId,
-          null,
-        );
-        const providerIds = [
-          ...new Set(
-            selected?.providers.map((provider) => provider.providerId),
-          ),
-        ];
-        if (
-          selected &&
-          selected.status === "connected" &&
-          providerIds.length > 0
-        ) {
-          const result = await rpc.call("getUsage", {
-            force,
-            machineIds: [selected.id],
-            providerIds,
-            maxAgeMs: 60_000,
-          });
-          if (disposed) return;
-          setMachines(result.machines);
-        }
-      } catch {
-        if (!disposed) setError(true);
       } finally {
         running = false;
         if (!disposed) setLoading(false);
@@ -553,7 +572,7 @@ export function UsageSettings() {
       disposed = true;
       window.clearInterval(timer);
     };
-  }, [rpc, selectedId, refresh]);
+  }, [usage, selectedId, refresh]);
   return (
     <UsageSettingsContent
       machines={machines}

@@ -25,7 +25,7 @@ import { buildPinnedSidebarState } from "../model/pinned-sidebar-threads.js";
 import {
   installTestPluginRuntime,
   renderSlot,
-} from "@get-bb/plugin-sdk/testing/app";
+} from "@get-bb/plugin/testing/app";
 import { getSidebarThreadRowDroppableId } from "../rows/sidebarThreadRowDroppable.js";
 import type { SectionThreadDndState } from "./useSectionThreadDnd.js";
 
@@ -47,6 +47,9 @@ const updateThreadFake = vi.fn(
       updateThreadDeferred = { resolve, reject };
     }),
 );
+
+const pinThreadFake = vi.fn(async () => undefined as never);
+const unpinThreadFake = vi.fn(async () => undefined as never);
 
 function resolveUpdateThread(value: unknown): void {
   updateThreadDeferred?.resolve(value as never);
@@ -111,6 +114,7 @@ function dragEnd(activeId: string, overId: string): DragEndEvent {
 
 interface HarnessProps {
   rootItems: readonly ProjectThreadItem[];
+  pinnedThreads?: readonly SidebarThread[];
 }
 
 function renderSectionThreadDnd(
@@ -119,11 +123,14 @@ function renderSectionThreadDnd(
   grouping: { groups?: boolean; containerProjectId?: string } = {},
 ) {
   const result: { current: SectionThreadDndState | null } = { current: null };
-  const pinnedState = buildPinnedSidebarState({
-    groupEnvironmentThreads: true,
-    threads: pinnedThreads,
-  });
-  function Harness({ rootItems }: HarnessProps) {
+  function Harness({
+    rootItems,
+    pinnedThreads: currentPinnedThreads = pinnedThreads,
+  }: HarnessProps) {
+    const pinnedState = buildPinnedSidebarState({
+      groupEnvironmentThreads: true,
+      threads: currentPinnedThreads,
+    });
     result.current = useSectionThreadDnd({
       containerId: CHRONOLOGICAL_CONTAINER_ID,
       enabled: true,
@@ -132,7 +139,7 @@ function renderSectionThreadDnd(
       topLevelSectionOrder: ["pinned", "section:a", "section:b", "threads"],
       onTopLevelSectionOrderChange: vi.fn(),
       pinnedReorderPending: false,
-      pinnedThreads,
+      pinnedThreads: currentPinnedThreads,
       pinnedRootItems: pinnedState.rootItems,
       pinnedRootNodes: pinnedState.rootNodes,
       onReorderPinnedThread: vi.fn(),
@@ -142,7 +149,15 @@ function renderSectionThreadDnd(
   const slot = renderSlot(
     { component: Harness },
     { rootItems: initialRootItems },
-    { sdk: { threads: { update: updateThreadFake } } },
+    {
+      sdk: {
+        threads: {
+          update: updateThreadFake,
+          pin: pinThreadFake,
+          unpin: unpinThreadFake,
+        },
+      },
+    },
   );
   return {
     inspection: slot.inspection,
@@ -151,8 +166,35 @@ function renderSectionThreadDnd(
   };
 }
 
+describe("useSectionThreadDnd item order", () => {
+  it("follows a pinned reorder while nothing is being dragged", () => {
+    const first = createThread({
+      id: "pinned-a",
+      pinnedAt: 1,
+      pinSortKey: "a",
+    });
+    const second = createThread({
+      id: "pinned-b",
+      pinnedAt: 1,
+      pinSortKey: "b",
+    });
+    const { result, rerender } = renderSectionThreadDnd(ROOT_ITEMS, [
+      first,
+      second,
+    ]);
+    expect(result.current?.pinnedItemIds).toEqual(["pinned-a", "pinned-b"]);
+
+    rerender({
+      rootItems: ROOT_ITEMS,
+      pinnedThreads: [first, { ...second, pinSortKey: "0" }],
+    });
+
+    expect(result.current?.pinnedItemIds).toEqual(["pinned-b", "pinned-a"]);
+  });
+});
+
 describe("useSectionThreadDnd pin mutations", () => {
-  it("routes drag pinning through the optimistic sidebar action", async () => {
+  it("pins a dropped thread through the plugin SDK", async () => {
     const { inspection, result } = renderSectionThreadDnd();
     const props = () => result.current!.dndContextProps;
 
@@ -160,16 +202,12 @@ describe("useSectionThreadDnd pin mutations", () => {
     act(() => props().onDragEnd?.(dragEnd("loose", "pinned")));
     await flushTasks();
 
-    expect(inspection.sidebarActionCalls).toEqual([
-      { method: "setPinned", threadId: "loose", pinned: true },
+    expect(inspection.sdkCalls).toEqual([
+      { method: "threads.pin", args: [{ threadId: "loose" }] },
     ]);
-    expect(inspection.sdkCalls).not.toContainEqual({
-      method: "threads.pin",
-      args: [{ threadId: "loose" }],
-    });
   });
 
-  it("routes drag unpinning through the optimistic sidebar action", async () => {
+  it("unpins a dropped thread through the plugin SDK", async () => {
     const pinned = createThread({
       id: "pinned-thread",
       pinnedAt: 42,
@@ -182,10 +220,7 @@ describe("useSectionThreadDnd pin mutations", () => {
     act(() => props().onDragEnd?.(dragEnd(pinned.id, "section:a")));
     await flushTasks();
 
-    expect(inspection.sidebarActionCalls).toEqual([
-      { method: "setPinned", threadId: pinned.id, pinned: false },
-    ]);
-    expect(inspection.sdkCalls).not.toContainEqual({
+    expect(inspection.sdkCalls).toContainEqual({
       method: "threads.unpin",
       args: [{ threadId: pinned.id }],
     });
@@ -245,7 +280,9 @@ describe("useSectionThreadDnd pin mutations", () => {
     expect(
       inspection.sdkCalls.filter((call) => call.method === "threads.update"),
     ).toHaveLength(2);
-    expect(inspection.sidebarActionCalls).toEqual([]);
+    expect(
+      inspection.sdkCalls.filter((call) => call.method === "threads.pin"),
+    ).toEqual([]);
     expect(result.current!.activeItemId).toBeNull();
   });
 
@@ -272,9 +309,11 @@ describe("useSectionThreadDnd pin mutations", () => {
         },
       ]),
     );
-    expect(inspection.sidebarActionCalls).toEqual([
-      { method: "setPinned", threadId: "first", pinned: true },
-      { method: "setPinned", threadId: "second", pinned: true },
+    expect(
+      inspection.sdkCalls.filter((call) => call.method === "threads.pin"),
+    ).toEqual([
+      { method: "threads.pin", args: [{ threadId: "first" }] },
+      { method: "threads.pin", args: [{ threadId: "second" }] },
     ]);
   });
 
@@ -320,9 +359,11 @@ describe("useSectionThreadDnd pin mutations", () => {
     act(() => props().onDragEnd?.(dragEnd(activeId, "section:b")));
     await flushTasks();
 
-    expect(inspection.sidebarActionCalls).toEqual([
-      { method: "setPinned", threadId: "first", pinned: false },
-      { method: "setPinned", threadId: "second", pinned: false },
+    expect(
+      inspection.sdkCalls.filter((call) => call.method === "threads.unpin"),
+    ).toEqual([
+      { method: "threads.unpin", args: [{ threadId: "first" }] },
+      { method: "threads.unpin", args: [{ threadId: "second" }] },
     ]);
     expect(inspection.sdkCalls).toEqual(
       expect.arrayContaining([
@@ -411,7 +452,6 @@ describe("useSectionThreadDnd project drop targets", () => {
       act(() => props().onDragEnd?.(dragEnd("dragged", targetId)));
       await flushTasks();
       expect(result.current?.activeThread).toBeNull();
-      expect(inspection.sidebarActionCalls).toEqual([]);
       expect(inspection.sdkCalls).toEqual([]);
     },
   );
@@ -754,57 +794,5 @@ describe("useSectionThreadDnd settled drop cleanup", () => {
 
     expect(result.current?.nestTarget).toBeNull();
     expect(result.current?.activeThread).toBeNull();
-  });
-});
-
-describe("useSectionThreadDnd nest hover delay", () => {
-  const rowRect = {
-    top: 100,
-    left: 0,
-    width: 200,
-    height: 28,
-    right: 200,
-    bottom: 128,
-  };
-  const rowDroppableId = getSidebarThreadRowDroppableId("in-b");
-
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
-  it("only offers the row as a nest target after the pointer rests on it", () => {
-    vi.useFakeTimers();
-    const { result } = renderSectionThreadDnd();
-    const props = () => result.current!.dndContextProps;
-    const collide = (y: number, left = 0) =>
-      props().collisionDetection!({
-        active: { id: "dragged" },
-        collisionRect: {
-          ...rowRect,
-          left,
-          right: left + rowRect.width,
-        },
-        droppableRects: new Map([[rowDroppableId, rowRect]]),
-        droppableContainers: [{ id: rowDroppableId }],
-        pointerCoordinates: { x: 20, y },
-      } as unknown as Parameters<CollisionDetection>[0]).map(({ id }) => id);
-
-    act(() => props().onDragStart?.(dragStart("dragged")));
-    expect(collide(114, 48)).toEqual([]);
-    act(() => vi.advanceTimersByTime(NEST_HOVER_DELAY_MS - 1));
-    expect(collide(114, 48)).toEqual([]);
-    act(() => vi.advanceTimersByTime(1));
-    expect(collide(114, 48)).toEqual([rowDroppableId]);
-
-    expect(collide(140)).toEqual([]);
-    expect(collide(114)).toEqual([]);
-    act(() => vi.advanceTimersByTime(NEST_HOVER_DELAY_MS));
-    expect(collide(114)).toEqual([rowDroppableId]);
-
-    act(() =>
-      props().onDragCancel?.({ active: { id: "dragged" } } as DragCancelEvent),
-    );
-    act(() => props().onDragStart?.(dragStart("dragged")));
-    expect(collide(114)).toEqual([]);
   });
 });

@@ -1,13 +1,13 @@
 import { usePluginEnabledMutation } from "@/components/plugin/usePluginEnabledMutation";
 import { useState } from "react";
 import { EmptyState } from "@bb/shared-ui/empty-state";
-import { Switch } from "@bb/shared-ui/switch";
+import { PluginEnabledSwitch } from "@/components/plugin/PluginEnabledSwitch";
 import { ResourceIconFrame } from "@bb/shared-ui/resource-list";
 import type { PluginListItem } from "@/hooks/queries/plugin-settings-queries";
 import { pluginNeedsAttention } from "@/hooks/usePluginAttention";
 import { cn } from "@bb/shared-ui/lib/utils";
 import {
-  pluginRowSignal,
+  pluginRowSignals,
   pluginRuntimeStatusPresentation,
 } from "./plugin-status";
 import { PluginRowSignalView, PluginSignalLogo } from "./PluginRowSignal";
@@ -87,9 +87,8 @@ export function InstalledPluginRow({
 }) {
   const { toggle, enabled } = usePluginEnabledMutation(plugin);
   const isLocal = plugin.source.startsWith("path:");
-  const signal = pluginRowSignal(plugin);
-  const statusSignal = signal?.kind === "status" ? signal : null;
-  const updateSignal = signal?.kind === "update" ? signal : null;
+  const { status: statusSignal, update: updateSignal } =
+    pluginRowSignals(plugin);
   const runtimeStatus = pluginRuntimeStatusPresentation(plugin);
   const notRunning = pluginNeedsAttention({
     enabled: enabled === true,
@@ -116,7 +115,9 @@ export function InstalledPluginRow({
         }
         title={plugin.name ?? plugin.id}
         byline={
-          isLocal ? "Local" : catalogEntry !== undefined ? (
+          isLocal ? (
+            "Local"
+          ) : catalogEntry !== undefined ? (
             <PluginCardAuthor entry={catalogEntry} />
           ) : plugin.publisherLabel !== null ? (
             <PluginAuthorByline
@@ -171,11 +172,12 @@ export function InstalledPluginRow({
                 not running
               </span>
             ) : null}
-            <Switch
-              checked={enabled}
-              disabled={toggle.isPending}
-              onCheckedChange={(next) => toggle.mutate(next)}
-              aria-label={`${enabled ? "Disable" : "Enable"} ${plugin.id}${
+            <PluginEnabledSwitch
+              plugin={plugin}
+              enabled={enabled}
+              pending={toggle.isPending}
+              onChange={(next) => toggle.mutate(next)}
+              label={`${plugin.id}${
                 notRunning ? ` (${plugin.status}, not running)` : ""
               }`}
             />

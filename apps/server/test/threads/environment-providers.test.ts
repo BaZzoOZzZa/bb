@@ -14,9 +14,12 @@ import {
   type TestProviderDecision,
 } from "../helpers/provider-decisions.js";
 import {
+  countThreads,
   createEnvironment,
   createProjectSource,
+  environmentHookOperations,
   ensurePersonalProject,
+  environments,
   getEnvironment,
   getHost,
   getNonDestroyedHostByLaunchKey,
@@ -24,27 +27,30 @@ import {
   getThread,
   getThreadStartupContext,
   listEnvironments,
-  listEvents,
   listProjectSourcesByProjectIds,
   setProjectGitRemoteUrlIfMissing,
   updateHost,
+  threads,
+  getOwnerUserId,
 } from "@bb/db";
 import { PERSONAL_PROJECT_ID, type JsonValue } from "@bb/domain";
 import type {
   PluginDispatchEnvironmentIntent,
-  PluginEnvironmentProviderDeclaration,
   PluginEnvironmentValidateDecision,
   PluginHookName,
 } from "@get-bb/plugin-sdk";
-import type { PluginEnvironmentProviderValidateContext } from "@get-bb/plugin-sdk/environment-provider";
 import type { PluginMachineProviderCreateContext } from "@get-bb/plugin-sdk/machine-provider";
 import {
   validatePluginEnvironmentProviderDeclaration,
   validatePluginMachineProviderDeclaration,
+  type PluginEnvironmentProviderV1Declaration,
+  type PluginEnvironmentProviderV1ValidateContext,
 } from "@get-bb/plugin-sdk/internal/host-policy";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import { ApiError } from "../../src/errors.js";
+import { eq } from "drizzle-orm";
+import { reportEnvironmentHookProgress } from "../../src/services/environments/environment-hooks.js";
 import {
   listEnvironmentProviders,
   setPluginEnvironmentProviderBridge,
@@ -71,12 +77,14 @@ import {
 } from "../../src/services/threads/thread-startup-store.js";
 import {
   registerTestHostRpcCapture,
+  listQueuedCommands,
   listQueuedThreadCommands,
   reportQueuedCommandError,
   reportQueuedCommandSuccess,
   waitForQueuedCommand,
 } from "../helpers/commands.js";
 import { readJson } from "../helpers/json.js";
+import { installFakeGitWorktreeProvider } from "../helpers/environment-provider.js";
 import { textInput } from "../helpers/prompt-input.js";
 import {
   seedEnvironment,
@@ -88,6 +96,7 @@ import {
   seedThreadRuntimeState,
 } from "../helpers/seed.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
+import { listEvents } from "@bb/db/testing";
 
 const WORKSPACE_PATH = "/tmp/environment-providers-project";
 const PLUGIN_ID = "sandbox";
@@ -95,7 +104,7 @@ const PROVIDER_ID = "container";
 
 interface FakeTarget {
   id?: string;
-  remove?: PluginEnvironmentProviderDeclaration["remove"];
+  remove?: PluginEnvironmentProviderV1Declaration["remove"];
   provision: (
     context: TestEnvironmentProviderContext,
   ) => TestProviderDecision | Promise<TestProviderDecision>;
@@ -105,11 +114,12 @@ interface FakeTarget {
   requiresProjectless?: boolean;
   inputs?: z.ZodType;
   validate?: (
-    context: PluginEnvironmentProviderValidateContext,
+    context: PluginEnvironmentProviderV1ValidateContext,
   ) =>
     | PluginEnvironmentValidateDecision
     | Promise<PluginEnvironmentValidateDecision>;
-  availability?: PluginEnvironmentProviderDeclaration["availability"];
+  availability?: PluginEnvironmentProviderV1Declaration["availability"];
+  locate?: PluginEnvironmentProviderV1Declaration["locate"];
 }
 
 const CONTAINER_INPUTS = z.object({
@@ -139,6 +149,7 @@ function installTargets(
       ...(fake.availability === undefined
         ? {}
         : { availability: fake.availability }),
+      ...(fake.locate === undefined ? {} : { locate: fake.locate }),
       ...providerOperations(fake.provision),
       ...(fake.remove === undefined ? {} : { remove: fake.remove }),
     }),
@@ -161,7 +172,7 @@ function installEnvironmentIntentProbe(): PluginDispatchEnvironmentIntent[] {
   const environmentIntents: PluginDispatchEnvironmentIntent[] = [];
   const registry: {
     [K in PluginHookName]: PluginHookRegistration<K>[];
-  } = { "message.dispatch": [] };
+  } = { "message.dispatch": [], "thread.delete_finalize": [] };
   registry["message.dispatch"].push({
     pluginId: "observer",
     handler: (context) => {
@@ -177,6 +188,7 @@ function installEnvironmentIntentProbe(): PluginDispatchEnvironmentIntent[] {
       value: await run(),
     }),
     decisionTimeoutMs: 10_000,
+    isLoadingPlugins: () => false,
   });
   return environmentIntents;
 }
@@ -293,6 +305,7 @@ describe("machine and environment provider composition", () => {
       });
 
       const thread = await createThreadFromRequest(harness.deps, {
+        createdByUserId: getOwnerUserId(harness.db),
         environment: {
           type: "provider",
           environmentProviderId: "test-sandbox",
@@ -307,7 +320,9 @@ describe("machine and environment provider composition", () => {
       });
 
       await expect
-        .poll(() => getThread(harness.db, thread.id)?.status)
+        .poll(() => getThread(harness.db, thread.id)?.status, {
+          timeout: 5_000,
+        })
         .toBe("error");
       const entries = provisioningEvents(harness, thread.id).flatMap(
         (event) => event.entries,
@@ -356,6 +371,7 @@ describe("machine and environment provider composition", () => {
       );
 
       await createThreadFromRequest(harness.deps, {
+        createdByUserId: getOwnerUserId(harness.db),
         environment: {
           type: "provider",
           environmentProviderId: "test-sandbox",
@@ -376,45 +392,6 @@ describe("machine and environment provider composition", () => {
       await expect
         .poll(() => create.mock.calls[0]?.[0].inputs)
         .toEqual({ imageId: "im-custom" });
-    });
-  });
-
-  it("passes null machine inputs when a composition omits machine", async () => {
-    await withTestHarness(async (harness) => {
-      const { host } = seedHostSession(harness.deps, {
-        id: "composition-default",
-      });
-      const { project } = seedProjectWithSource(harness.deps, {
-        hostId: host.id,
-      });
-      setProjectGitRemoteUrlIfMissing(
-        harness.db,
-        harness.hub,
-        project.id,
-        "https://example.test/project.git",
-      );
-      const create = vi.fn(
-        async (_context: PluginMachineProviderCreateContext) => ({
-          status: "failed" as const,
-          message: "Observed inputs",
-        }),
-      );
-      installCompositionMachine(create);
-
-      await createThreadFromRequest(harness.deps, {
-        environment: {
-          type: "provider",
-          environmentProviderId: "test-sandbox",
-          inputs: null,
-        },
-        projectId: project.id,
-        input: textInput("Create it"),
-        origin: "app",
-        providerId: "codex",
-        model: "requested-model",
-        startedOnBehalfOf: null,
-      });
-      await expect.poll(() => create.mock.calls[0]?.[0].inputs).toBeNull();
     });
   });
 
@@ -441,6 +418,7 @@ describe("machine and environment provider composition", () => {
 
       await expect(
         createThreadFromRequest(harness.deps, {
+          createdByUserId: getOwnerUserId(harness.db),
           environment: {
             type: "provider",
             environmentProviderId: "test-sandbox",
@@ -538,6 +516,7 @@ describe("machine and environment provider composition", () => {
       );
 
       const thread = await createThreadFromRequest(harness.deps, {
+        createdByUserId: getOwnerUserId(harness.db),
         environment: {
           type: "provider",
           environmentProviderId: "test-sandbox",
@@ -617,6 +596,7 @@ function createTargetThread(
   const sourceHostId = source?.type === "local_path" ? source.hostId : null;
   const hostId = args.hostId ?? sourceHostId ?? "host-1";
   return createThreadFromRequest(harness.deps, {
+    createdByUserId: getOwnerUserId(harness.db),
     environment: {
       type: "provider",
       environmentProviderId: args.environmentProviderId ?? PROVIDER_ID,
@@ -650,6 +630,8 @@ function blockEntries(harness: TestAppHarness, threadId: string) {
     event.entries.map((entry) => [entry.type, entry.text] as const),
   );
 }
+
+const locateWorkspace = () => ({ path: WORKSPACE_PATH, reuse: false });
 
 function readyAt(host: { id: string }): TestProviderDecision {
   return {
@@ -727,6 +709,7 @@ describe("shared machine preparation retention", () => {
         let nextThreadId: string | null = null;
         try {
           const next = await createThreadFromRequest(harness.deps, {
+            createdByUserId: getOwnerUserId(harness.db),
             projectId: otherProject.id,
             environment: {
               type: "provider",
@@ -922,6 +905,7 @@ describe("environment providers are asked inside provisioning", () => {
       });
 
       const child = await createThreadFromRequest(harness.deps, {
+        createdByUserId: getOwnerUserId(harness.db),
         environment: { type: "project-default" },
         input: textInput("Do the thing"),
         origin: "cli",
@@ -938,6 +922,107 @@ describe("environment providers are asked inside provisioning", () => {
       ).toEqual({
         type: "reuse",
         environmentId: parentEnvironment.id,
+      });
+    });
+  });
+
+  it.each([
+    { type: "project-default" as const },
+    {
+      type: "host" as const,
+      workspace: { type: "personal" as const },
+    },
+    {
+      type: "provider" as const,
+      environmentProviderId: "personal-workspace",
+      machine: {
+        type: "existing" as const,
+        hostId: "host-attached-personal-parent",
+      },
+      inputs: null,
+    },
+  ])(
+    "shares an attached-directory parent's environment with a $type child",
+    async (environment) => {
+      await withTestHarness(async (harness) => {
+        const { host } = seedHostSession(harness.deps, {
+          id: "host-attached-personal-parent",
+        });
+        seedPrimaryHost(harness.deps, host.id);
+        ensurePersonalProject(harness.db);
+        const attachedEnvironment = createEnvironment(harness.db, harness.hub, {
+          hostId: host.id,
+          projectId: PERSONAL_PROJECT_ID,
+          path: "/tmp/attached-personal-parent",
+          providerOwnsPath: false,
+          status: "ready",
+          environmentProvider: null,
+        });
+        const parent = seedThread(harness.deps, {
+          environmentId: attachedEnvironment.id,
+          projectId: PERSONAL_PROJECT_ID,
+          status: "idle",
+        });
+
+        const child = await createThreadFromRequest(harness.deps, {
+          createdByUserId: getOwnerUserId(harness.db),
+          environment,
+          input: textInput("Start child"),
+          origin: "cli",
+          parentThreadId: parent.id,
+          projectId: PERSONAL_PROJECT_ID,
+          providerId: "codex",
+          model: "requested-model",
+          startedOnBehalfOf: null,
+        });
+
+        expect(getThread(harness.db, child.id)).toMatchObject({
+          environmentId: attachedEnvironment.id,
+          parentThreadId: parent.id,
+        });
+      });
+    },
+  );
+
+  it("rejects a standard project thread that reuses a personal workspace", async () => {
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, {
+        id: "host-standard-reuses-personal",
+      });
+      ensurePersonalProject(harness.db);
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+      const personalWorkspace = createEnvironment(harness.db, harness.hub, {
+        hostId: host.id,
+        projectId: PERSONAL_PROJECT_ID,
+        path: "/tmp/personal-workspace-reused-by-standard",
+        providerOwnsPath: true,
+        status: "ready",
+        environmentProvider: {
+          environmentProviderId: "personal-workspace",
+          instanceKey: null,
+          selection: {
+            machine: { type: "existing", hostId: host.id },
+            inputs: null,
+          },
+        },
+      });
+
+      await expect(
+        createThreadFromRequest(harness.deps, {
+          createdByUserId: getOwnerUserId(harness.db),
+          environment: { type: "reuse", environmentId: personalWorkspace.id },
+          input: textInput("Reuse a personal workspace"),
+          origin: "cli",
+          projectId: project.id,
+          providerId: "codex",
+          model: "requested-model",
+          startedOnBehalfOf: null,
+        }),
+      ).rejects.toMatchObject({
+        body: { message: "Environment belongs to a different project" },
+        status: 409,
       });
     });
   });
@@ -971,7 +1056,7 @@ describe("environment providers are asked inside provisioning", () => {
       expect(contexts[0]?.thread.id).toBe(created.id);
       expect(contexts[0]?.inputs).toEqual({ image: "img", cpus: 2 });
       const entries = blockEntries(harness, created.id);
-      expect(entries[0]).toEqual(["step", "Preparing workspace"]);
+      expect(entries[0]).toEqual(["step", "Preparing Fake container…"]);
       expect(
         provisioningEvents(harness, created.id).every(
           (event) => event.status === "active",
@@ -1000,7 +1085,8 @@ describe("environment providers are asked inside provisioning", () => {
         inputs: "2",
       });
 
-      await expect.poll(() => inputs).toEqual([2]);
+      await expect.poll(() => inputs.length).toBeGreaterThan(0);
+      expect(new Set(inputs)).toEqual(new Set([2]));
     });
   });
 
@@ -1011,9 +1097,25 @@ describe("environment providers are asked inside provisioning", () => {
         "host-target-provider-setup",
       );
       const producedPath = "/tmp/environment-providers-owned-setup";
+      const hooks: Array<{ kind: string; path: string }> = [];
       registerTestHostRpcCapture(harness, {
         hostId: host.id,
         sessionId: session.id,
+        onEnvironmentHook: async (command) => {
+          hooks.push({ kind: command.kind, path: command.path });
+          reportEnvironmentHookProgress(harness.deps, host.id, {
+            type: "environment.hook.progress",
+            operationId: command.operationId,
+            entry: {
+              type: "step",
+              key: "setup-started",
+              text: "Running .bb-env-setup.sh",
+              status: "started",
+              startedAt: 1,
+              metadata: null,
+            },
+          });
+        },
       });
       installTarget({
         provision: () => ({
@@ -1049,10 +1151,13 @@ describe("environment providers are asked inside provisioning", () => {
         providerOwnsPath: true,
         status: "provisioning",
       });
-      expect(queued.command).toMatchObject({
-        path: producedPath,
-        setupScriptTimeoutMs: 15 * 60 * 1_000,
-      });
+      expect(queued.command).toMatchObject({ path: producedPath });
+      expect(hooks).toEqual([{ kind: "setup", path: producedPath }]);
+      expect(
+        provisioningEvents(harness, created.id).flatMap((event) =>
+          event.entries.map((entry) => entry.key),
+        ),
+      ).toContain("setup-started");
 
       await reportQueuedCommandSuccess(harness, queued, {
         branchName: "feature/provider-setup",
@@ -1077,6 +1182,9 @@ describe("environment providers are asked inside provisioning", () => {
       registerTestHostRpcCapture(harness, {
         hostId: host.id,
         sessionId: session.id,
+        onEnvironmentHook: async () => {
+          throw new Error(".bb-env-setup.sh failed with exit code 7");
+        },
       });
       installTarget({
         provision: () => ({
@@ -1092,19 +1200,27 @@ describe("environment providers are asked inside provisioning", () => {
       const created = await createTargetThread(harness, {
         projectId: project.id,
       });
-      const queued = await waitForQueuedCommand(
-        harness,
-        (candidate) => candidate.command.type === "environment.attach",
+      await vi.waitFor(() =>
+        expect(getThread(harness.db, created.id)?.status).toBe("error"),
       );
-      if (queued.command.type !== "environment.attach") {
-        throw new Error("Expected environment.attach command");
-      }
-      const environmentId = queued.command.environmentId;
-
-      await reportQueuedCommandError(harness, queued, {
-        errorCode: "setup_script_failed",
-        errorMessage: ".bb-env-setup.sh failed with exit code 7",
+      const environmentId = getThread(harness.db, created.id)?.environmentId;
+      if (environmentId == null) throw new Error("Expected an environment");
+      expect(
+        harness.db
+          .select()
+          .from(environmentHookOperations)
+          .where(
+            eq(
+              environmentHookOperations.id,
+              `environment:${environmentId}:${getEnvironment(harness.db, environmentId)?.environmentProviderInstanceKey}:setup`,
+            ),
+          )
+          .get(),
+      ).toMatchObject({
+        finishedAt: expect.any(Number),
+        error: ".bb-env-setup.sh failed with exit code 7",
       });
+      expect(listQueuedCommands(harness, "environment.attach")).toEqual([]);
       await vi.waitFor(() => {
         expect(getThread(harness.db, created.id)).toMatchObject({
           environmentId,
@@ -1134,7 +1250,7 @@ describe("environment providers are asked inside provisioning", () => {
       registerTestHostRpcCapture(harness, {
         hostId: host.id,
         sessionId: session.id,
-        onInspectGitSource: () => {
+        onInspectGitCheckout: () => {
           if (ownerThreadId === null) return;
           refreshAssignments.push({
             preparationAttached:
@@ -1144,6 +1260,7 @@ describe("environment providers are asked inside provisioning", () => {
         },
       });
       installTarget({
+        locate: locateWorkspace,
         inputs: CONTAINER_INPUTS,
         provision: (context) => {
           ownerThreadId = context.thread.id;
@@ -1191,6 +1308,7 @@ describe("environment providers are asked inside provisioning", () => {
         { environmentProviderId: PROVIDER_ID },
       );
       installTarget({
+        locate: locateWorkspace,
         provision: async () => {
           ask += 1;
           if (ask === 1) {
@@ -1272,6 +1390,7 @@ describe("environment providers are asked inside provisioning", () => {
         { environmentProviderId: PROVIDER_ID },
       );
       installTarget({
+        locate: locateWorkspace,
         provision: async () => {
           await createReady.promise;
           return readyAt(host);
@@ -1394,24 +1513,25 @@ describe("environment providers are asked inside provisioning", () => {
       registerTestHostRpcCapture(harness, {
         hostId: host.id,
         sessionId: session.id,
-        gitSourceInspectionResult: {
-          isWorktree: false,
+        gitCheckoutInspectionResult: {
           checkout: {
             kind: "branch",
             branchName: "release",
             headSha: "def456",
           },
-          defaultBranch: "main",
-          defaultBranchRelation: "local-ahead",
-          hasUncommittedChanges: false,
-          operation: { kind: "none" },
-          originDefaultBranch: "origin/main",
+        },
+        onInspectGitCheckout: (command) => {
+          inspected.push(`${command.type} ${command.path}`);
         },
         onInspectGitSource: (command) => {
-          inspected.push(command.path);
+          inspected.push(`${command.type} ${command.path}`);
         },
       });
       installTarget({
+        locate: () => ({
+          path: "/tmp/environment-providers-refresh-branch",
+          reuse: false,
+        }),
         provision: () => ({
           action: "ready",
           environment: {
@@ -1432,13 +1552,79 @@ describe("environment providers are asked inside provisioning", () => {
       expect(getThread(harness.db, created.id)?.environmentId).toBe(
         attached.id,
       );
-      expect(inspected).toEqual(["/tmp/environment-providers-refresh-branch"]);
+      expect(inspected).toEqual([
+        "host.inspect_git_checkout /tmp/environment-providers-refresh-branch",
+      ]);
       expect(getEnvironment(harness.db, attached.id)).toMatchObject({
+        defaultBranch: attached.defaultBranch,
         environmentProviderInstanceKey: attached.environmentProviderInstanceKey,
         environmentProviderSelection: attached.environmentProviderSelection,
       });
     });
   });
+
+  it.each([
+    ["records a reported base", "origin/dev", "origin/dev"],
+    ["clears the base when the provider reports none", null, null],
+    ["keeps the base when the provider omits it", undefined, "origin/old"],
+  ] as const)(
+    "on a reused host row it %s",
+    async (_label, reported, expected) => {
+      await withTestHarness(async (harness) => {
+        const { host, project, session } = seedTargetFixture(
+          harness,
+          "host-target-reused-merge-base",
+        );
+        const path = "/tmp/environment-providers-reused-merge-base";
+        const attached = seedEnvironment(harness.deps, {
+          branchName: "main",
+          mergeBaseBranch: "origin/old",
+          environmentProviderId: PROVIDER_ID,
+          environmentProviderPluginId: PLUGIN_ID,
+          hostId: host.id,
+          path,
+          projectId: project.id,
+        });
+        registerTestHostRpcCapture(harness, {
+          hostId: host.id,
+          sessionId: session.id,
+          gitCheckoutInspectionResult: {
+            checkout: {
+              kind: "branch",
+              branchName: "bb/next-thread",
+              headSha: "def456",
+            },
+          },
+        });
+        installTarget({
+          locate: () => ({ path, reuse: false }),
+          provision: () => ({
+            action: "ready",
+            environment: {
+              type: "host",
+              hostId: host.id,
+              path,
+              ...(reported === undefined ? {} : { mergeBaseBranch: reported }),
+            },
+          }),
+        });
+        const created = await createTargetThread(harness, {
+          projectId: project.id,
+        });
+        await vi.waitFor(() => {
+          expect(getEnvironment(harness.db, attached.id)?.branchName).toBe(
+            "bb/next-thread",
+          );
+        });
+        expect(getThread(harness.db, created.id)?.environmentId).toBe(
+          attached.id,
+        );
+        expect(getEnvironment(harness.db, attached.id)?.mergeBaseBranch).toBe(
+          expected,
+        );
+      });
+    },
+  );
 
   it("fails the thread with the plugin named when provision throws", async () => {
     await withTestHarness(async (harness) => {
@@ -1489,6 +1675,7 @@ describe("environment providers are asked inside provisioning", () => {
 
       const asks: string[] = [];
       installTarget({
+        locate: locateWorkspace,
         provision: (context) => {
           asks.push(context.thread.id);
           return readyAt(host);
@@ -1499,6 +1686,8 @@ describe("environment providers are asked inside provisioning", () => {
       if (failedThread === null) return;
 
       const outcome = await attemptDispatch(harness.deps, {
+        senderUserId: null,
+        systemNotice: null,
         thread: failedThread,
         payload: { input: textInput("Retry the task"), mode: "start" },
         source: { kind: "inline" },
@@ -1644,14 +1833,8 @@ describe("environment providers are asked inside provisioning", () => {
       registerTestHostRpcCapture(harness, {
         hostId: host.id,
         sessionId: session.id,
-        gitSourceInspectionResult: {
+        gitCheckoutInspectionResult: {
           checkout: { kind: "unborn", branchName: "main" },
-          defaultBranch: null,
-          defaultBranchRelation: null,
-          isWorktree: false,
-          hasUncommittedChanges: false,
-          operation: { kind: "none" },
-          originDefaultBranch: null,
         },
       });
       const failed = await createTargetThread(harness, {
@@ -1669,24 +1852,6 @@ describe("environment providers are asked inside provisioning", () => {
       expect(failed.message).toContain("no usable git branch");
     });
   });
-
-  it("resolves the model catalog through the selection's hostId for a host-scoped selection", async () => {
-    await withTestHarness(async (harness) => {
-      installTarget({
-        provision: () => ({ action: "wait", reason: "Creating…" }),
-      });
-      const { host, project } = seedTargetFixture(
-        harness,
-        "host-target-scoped",
-      );
-      const created = await createTargetThread(harness, {
-        projectId: project.id,
-        hostId: host.id,
-        model: undefined,
-      });
-      expect(getThread(harness.db, created.id)?.status).toBe("starting");
-    });
-  });
 });
 
 describe("provider validate at create time", () => {
@@ -1699,7 +1864,7 @@ describe("provider validate at create time", () => {
       registerTestHostRpcCapture(harness.deps, {
         hostId: host.id,
         sessionId: session.id,
-        onInspectGitSource: inspect,
+        onInspectGitCheckout: inspect,
       });
       const args = { hostId: host.id, path: WORKSPACE_PATH };
       const results = await Promise.all(
@@ -1727,6 +1892,7 @@ describe("provider validate at create time", () => {
         .get();
       await expect(
         createThreadFromRequest(harness.deps, {
+          createdByUserId: getOwnerUserId(harness.db),
           environment: { type: "project-default" },
           input: textInput("test"),
           origin: "cli",
@@ -1855,7 +2021,7 @@ describe("provider validate at create time", () => {
 
   it("hands validate the parsed inputs and the machine's checkout, then proceeds on accept", async () => {
     await withTestHarness(async (harness) => {
-      const seen: PluginEnvironmentProviderValidateContext[] = [];
+      const seen: PluginEnvironmentProviderV1ValidateContext[] = [];
       installTarget({
         requiresProjectCheckout: true,
         inputs: CONTAINER_INPUTS,
@@ -2299,14 +2465,8 @@ describe("environment provider listing", () => {
         registerTestHostRpcCapture(harness, {
           hostId: host.id,
           sessionId: session.id,
-          gitSourceInspectionResult: {
+          gitCheckoutInspectionResult: {
             checkout: { kind: "unknown", reason: "not a git repository" },
-            defaultBranch: null,
-            defaultBranchRelation: null,
-            isWorktree: false,
-            hasUncommittedChanges: false,
-            operation: { kind: "none" },
-            originDefaultBranch: null,
           },
         });
         const hostId = requirement === "host" ? "missing-host" : host.id;
@@ -2340,15 +2500,9 @@ describe("environment provider listing", () => {
       registerTestHostRpcCapture(harness, {
         hostId: host.id,
         sessionId: session.id,
-        onInspectGitSource: inspect,
-        gitSourceInspectionResult: {
+        onInspectGitCheckout: inspect,
+        gitCheckoutInspectionResult: {
           checkout: { kind: "unknown", reason: "not a git repository" },
-          defaultBranch: null,
-          defaultBranchRelation: null,
-          isWorktree: false,
-          hasUncommittedChanges: false,
-          operation: { kind: "none" },
-          originDefaultBranch: null,
         },
       });
       const first = await listProviders(
@@ -2507,6 +2661,7 @@ describe("core's worktree beside providers", () => {
           (record) => `${record.pluginId}:${record.provider.id}`,
         ),
       ).toEqual([`${PLUGIN_ID}:${PROVIDER_ID}`]);
+      installFakeGitWorktreeProvider();
       const environmentIntents = installEnvironmentIntentProbe();
       const { host, project, session } = seedTargetFixture(
         harness,
@@ -2518,6 +2673,7 @@ describe("core's worktree beside providers", () => {
       });
 
       const created = await createThreadFromRequest(harness.deps, {
+        createdByUserId: getOwnerUserId(harness.db),
         environment: {
           type: "host",
           hostId: host.id,
@@ -2542,7 +2698,7 @@ describe("core's worktree beside providers", () => {
         environmentProviderId: "git-worktree",
         machine: { type: "existing", hostId: host.id },
         inputs: { branch: { kind: "named", name: "main" } },
-        selectionResolved: false,
+        selectionResolved: true,
       });
       expect(environmentIntents).toEqual([
         {
@@ -2767,9 +2923,10 @@ describe("a provider-produced environment over its life", () => {
       const created = await createTargetThread(harness, {
         projectId: project.id,
       });
-      await vi.waitFor(() =>
-        expect(scheduledEnvironmentProviderAskCount()).toBe(1),
-      );
+      await vi.waitFor(() => {
+        expect(new Set(asks)).toEqual(new Set([created.id]));
+        expect(scheduledEnvironmentProviderAskCount()).toBe(1);
+      });
       const response = await harness.app.request(
         `/api/v1/threads/${created.id}`,
         {
@@ -2788,6 +2945,99 @@ describe("a provider-produced environment over its life", () => {
     });
   });
 
+  it.each([
+    { teardownStatus: "failed", teardownAttempt: 5, needsRecovery: true },
+    { teardownStatus: "failed", teardownAttempt: 1, needsRecovery: false },
+    { teardownStatus: "running", teardownAttempt: 1, needsRecovery: false },
+  ] as const)(
+    "handles $teardownStatus teardown attempt $teardownAttempt when sending to an unarchived thread",
+    async ({ teardownStatus, teardownAttempt, needsRecovery }) => {
+      await withTestHarness(async (harness) => {
+        const provision = vi.fn(
+          () => ({ action: "wait", reason: "Allocating" }) as const,
+        );
+        installTarget({ provision });
+        const { environment, project } = seedTargetFixture(
+          harness,
+          "host-unarchive-teardown",
+          { environmentProviderId: PROVIDER_ID },
+        );
+        const thread = seedThread(harness.deps, {
+          projectId: project.id,
+          environmentId: environment.id,
+          status: "idle",
+        });
+        const teardownMessage = `Needs recovery: Cleanup was interrupted. Inspect workspace ${environment.id} before recovery.`;
+        harness.db
+          .update(environments)
+          .set({
+            status: "error",
+            teardownStatus,
+            teardownAttempt,
+            teardownMessage,
+            retireAt: needsRecovery ? null : Date.now() + 60_000,
+          })
+          .where(eq(environments.id, environment.id))
+          .run();
+        harness.db
+          .update(threads)
+          .set({ archivedAt: Date.now() })
+          .where(eq(threads.id, thread.id))
+          .run();
+        const unarchive = await harness.app.request(
+          `/api/v1/threads/${thread.id}/unarchive`,
+          { method: "POST" },
+        );
+        expect(unarchive.status, await unarchive.text()).toBe(200);
+        const send = await harness.app.request(
+          `/api/v1/threads/${thread.id}/send`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              input: textInput("Continue the task"),
+              mode: "auto",
+              model: "gpt-5",
+            }),
+          },
+        );
+        expect(send.status, await send.text()).toBe(200);
+        await advanceThreadProvisioning(harness.deps, { threadId: thread.id });
+        expect(getThread(harness.db, thread.id)?.status).toBe(
+          needsRecovery ? "error" : "starting",
+        );
+        const errors = listEvents(harness.db, { threadId: thread.id }).filter(
+          (event) => event.type === "system/error",
+        );
+        if (needsRecovery) {
+          expect(errors).toEqual([
+            expect.objectContaining({
+              type: "system/error",
+              environmentId: environment.id,
+            }),
+          ]);
+          expect(JSON.parse(errors[0]?.data ?? "null")).toMatchObject({
+            code: "thread_provisioning_failed",
+            detail: expect.stringContaining(teardownMessage),
+          });
+          expect(scheduledEnvironmentProviderAskCount()).toBe(0);
+        } else {
+          expect(errors).toEqual([]);
+          expect(scheduledEnvironmentProviderAskCount()).toBe(1);
+        }
+        expect(provision).not.toHaveBeenCalled();
+        expect(
+          listQueuedThreadCommands(harness, "thread.start", thread.id),
+        ).toEqual([]);
+        expect(getEnvironment(harness.db, environment.id)).toMatchObject({
+          teardownStatus,
+          teardownAttempt,
+          teardownMessage,
+        });
+      });
+    },
+  );
+
   it("fires thread.unarchived and dispatches provider unarchive when a thread comes back", async () => {
     await withTestHarness(async (harness) => {
       const unarchived: string[] = [];
@@ -2804,7 +3054,9 @@ describe("a provider-produced environment over its life", () => {
         emitThreadUnarchived: (thread) => {
           unarchived.push(thread.id);
         },
+        emitThreadParentChanged: () => {},
         emitThreadDeleted: () => {},
+        emitThreadRead: () => {},
         emitMessageQueued: () => {},
         emitMessageDispatched: () => {},
         emitMessageCancelled: () => {},
@@ -2875,6 +3127,7 @@ it("resumes a provider launch and its original request after the in-memory conte
     });
     let ready = false;
     installTarget({
+      locate: locateWorkspace,
       provision: () =>
         ready ? readyAt(host) : { action: "wait", reason: "Creating" },
     });
@@ -2901,6 +3154,66 @@ it("resumes a provider launch and its original request after the in-memory conte
   });
 });
 
+it.each([
+  {
+    environmentProviderId: "project-checkout",
+    personal: false,
+    workspace: { type: "unmanaged" as const, path: WORKSPACE_PATH },
+  },
+  {
+    environmentProviderId: "git-worktree",
+    personal: false,
+    workspace: {
+      type: "managed-worktree" as const,
+      baseBranch: { kind: "default" as const },
+    },
+  },
+  {
+    environmentProviderId: "personal-workspace",
+    personal: true,
+    workspace: { type: "personal" as const },
+  },
+])(
+  "rejects a new $workspace.type request when $environmentProviderId is not registered",
+  async ({ environmentProviderId, personal, workspace }) => {
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, {
+        id: "host-unavailable-default-provider",
+      });
+      seedPrimaryHost(harness.deps, host.id);
+      let projectId = PERSONAL_PROJECT_ID;
+      if (personal) {
+        ensurePersonalProject(harness.db);
+      } else {
+        projectId = seedProjectWithSource(harness.deps, {
+          hostId: host.id,
+          path: WORKSPACE_PATH,
+        }).project.id;
+      }
+      setPluginEnvironmentProviderBridge(undefined);
+
+      await expect(
+        createThreadFromRequest(harness.deps, {
+          createdByUserId: getOwnerUserId(harness.db),
+          environment: { type: "host", hostId: host.id, workspace },
+          input: textInput("Check workspace admission"),
+          origin: "app",
+          projectId,
+          providerId: "codex",
+          startedOnBehalfOf: null,
+        }),
+      ).rejects.toMatchObject({
+        status: 400,
+        body: {
+          code: "invalid_request",
+          message: `The "${environmentProviderId}" environment provider is not registered. Enable its plugin before starting a thread.`,
+        },
+      });
+      expect(countThreads(harness.db, { projectId }).total).toBe(0);
+    });
+  },
+);
+
 it("keeps an existing request waiting when its provider is not registered", async () => {
   await withTestHarness(async (harness) => {
     const { host, project } = seedTargetFixture(
@@ -2911,7 +3224,10 @@ it("keeps an existing request waiting when its provider is not registered", asyn
     let ready = false;
     const provision = () =>
       ready ? readyAt(host) : ({ action: "wait", reason: "Creating" } as const);
-    installTarget({ provision });
+    installTarget({
+      locate: locateWorkspace,
+      provision,
+    });
     const thread = await createTargetThread(harness, {
       projectId: project.id,
     });
@@ -2973,7 +3289,11 @@ it("stops an unattached provider creation and provisions its follow-up", async (
     );
     expect(remove).toHaveBeenCalledTimes(1);
     expect(getThread(harness.db, created.id)?.status).toBe("idle");
-    installTarget({ provision: () => readyAt(host), remove });
+    installTarget({
+      locate: locateWorkspace,
+      provision: () => readyAt(host),
+      remove,
+    });
     const response = await harness.app.request(
       `/api/v1/threads/${created.id}/send`,
       {

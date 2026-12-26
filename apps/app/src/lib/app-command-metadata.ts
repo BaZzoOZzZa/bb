@@ -54,6 +54,16 @@ export const APP_COMMAND_GROUPS: readonly AppCommandGroup[] = [
         "Archive the focused thread.",
       ),
       command(
+        "thread.markRead",
+        "Mark thread read or unread",
+        "Mark the focused thread read or unread.",
+      ),
+      command(
+        "thread.pin",
+        "Pin or unpin thread",
+        "Pin or unpin the focused thread.",
+      ),
+      command(
         "thread.previous",
         "Previous thread",
         "Open the previous visible sidebar thread.",
@@ -91,6 +101,11 @@ export const APP_COMMAND_GROUPS: readonly AppCommandGroup[] = [
         "Reload window",
         "Reload the current bb desktop window.",
       ),
+      paletteHiddenCommand(
+        "window.forceReload",
+        "Force reload window",
+        "Reload the current bb desktop window, bypassing the cache.",
+      ),
       command("history.back", "Go back", "Go back in this window's history."),
       command(
         "history.forward",
@@ -100,13 +115,18 @@ export const APP_COMMAND_GROUPS: readonly AppCommandGroup[] = [
       command(
         "app.back",
         "Back to app",
-        "Return from Settings, Plugins, or Skills to the app.",
+        "Return from Settings, Plugins, Skills, or a plugin page with its own sidebar to the app.",
       ),
       command("settings.open", "Open settings", "Open bb settings."),
       command(
         "settings.openServers",
         "Open server settings",
         "Open settings to add or manage bb servers.",
+      ),
+      paletteHiddenCommand(
+        "settings.search",
+        "Search settings",
+        "Focus the search field on the Settings page.",
       ),
       command(
         "sidebar.toggle",
@@ -207,8 +227,8 @@ export const APP_COMMAND_GROUPS: readonly AppCommandGroup[] = [
       ),
       command(
         "logs.openServerDaemon",
-        "Open server and daemon logs",
-        "Open the desktop log viewer for the bb server and host daemon.",
+        "Open local logs",
+        "Open local desktop, server, and host daemon logs.",
       ),
       command(
         "dataDirectory.open",
@@ -238,17 +258,12 @@ export const APP_COMMAND_GROUPS: readonly AppCommandGroup[] = [
     ],
   },
   {
-    label: "Workspace",
+    label: "Files and terminal",
     commands: [
       command(
         "file.quickOpen",
         "Quick open file",
-        "Search workspace files in a new panel tab.",
-      ),
-      command(
-        "diff.toggle",
-        "Toggle diff",
-        "Open or close the environment diff.",
+        "Search the thread's files in a new panel tab.",
       ),
       command(
         "terminal.open",
@@ -256,9 +271,14 @@ export const APP_COMMAND_GROUPS: readonly AppCommandGroup[] = [
         "Open a terminal in the secondary panel.",
       ),
       command(
+        "terminal.find",
+        "Find in terminal",
+        "Search the focused terminal scrollback.",
+      ),
+      command(
         "workspace.openPreferred",
         "Open in preferred app",
-        "Open the workspace in the preferred editor or terminal.",
+        "Open the thread's folder in the preferred editor or terminal.",
       ),
     ],
   },
@@ -329,12 +349,34 @@ export const APP_COMMAND_GROUPS: readonly AppCommandGroup[] = [
   },
   {
     label: "Questions",
-    commands: QUESTION_SELECT_APP_COMMAND_IDS.map((id, index) =>
-      paletteHiddenCommand(
-        id,
-        `Choose answer ${index + 1}`,
-        `Choose visible answer ${index + 1} when bb asks a question.`,
+    commands: [
+      ...QUESTION_SELECT_APP_COMMAND_IDS.map((id, index) =>
+        paletteHiddenCommand(
+          id,
+          `Choose answer ${index + 1}`,
+          `Choose visible answer ${index + 1} when bb asks a question.`,
+        ),
       ),
-    ),
+      paletteHiddenCommand(
+        "question.submit",
+        "Submit answers or go to the next question",
+        "Press the question card's Next or Submit button.",
+      ),
+      paletteHiddenCommand(
+        "question.previous",
+        "Previous question",
+        "Show the previous question on a card with several questions.",
+      ),
+      paletteHiddenCommand(
+        "question.next",
+        "Next question",
+        "Show the next question without submitting.",
+      ),
+      paletteHiddenCommand(
+        "question.cancel",
+        "Cancel question",
+        "Press the question card's Cancel button.",
+      ),
+    ],
   },
 ];

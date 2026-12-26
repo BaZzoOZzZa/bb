@@ -4,9 +4,9 @@ import { atomWithStorage } from "jotai/utils";
 import { Link } from "react-router-dom";
 import { Icon } from "@bb/shared-ui/icon";
 import { cn } from "@bb/shared-ui/lib/utils";
-import { getToolsOwnedCollectionRoutePath } from "@/components/tools/tools-navigation";
+import { SETTINGS_PLUGINS_ROUTE_PATH } from "@/lib/route-paths";
 import { SidebarMenuButton, SidebarMenuItem } from "@/components/ui/sidebar.js";
-import { usePluginList } from "@/hooks/queries/plugin-settings-queries";
+import { usePluginShellSummary } from "@/hooks/queries/plugin-shell-summary-queries";
 import {
   pluginAttentionLabel,
   pluginsNeedingAttention,
@@ -27,9 +27,13 @@ export function SidebarPluginAttentionGlyph({
   className: string;
   onNavigate?: () => void;
 }) {
-  const plugins = pluginsNeedingAttention(
-    usePluginList({ enabled: true }).data?.plugins ?? [],
-  );
+  const pluginList = usePluginShellSummary().data;
+  const settled =
+    pluginList !== undefined &&
+    !pluginList.some(
+      (plugin) => plugin.enabled && plugin.status === "starting",
+    );
+  const plugins = pluginsNeedingAttention(pluginList ?? []);
   const [acknowledgedKey, setAcknowledgedKey] = useAtom(
     acknowledgedAttentionKeyAtom,
   );
@@ -43,8 +47,10 @@ export function SidebarPluginAttentionGlyph({
         );
 
   useEffect(() => {
-    if (key === null && acknowledgedKey !== null) setAcknowledgedKey(null);
-  }, [key, acknowledgedKey, setAcknowledgedKey]);
+    if (settled && key === null && acknowledgedKey !== null) {
+      setAcknowledgedKey(null);
+    }
+  }, [settled, key, acknowledgedKey, setAcknowledgedKey]);
 
   if (key === null || key === acknowledgedKey) return null;
   const label = pluginAttentionLabel(plugins);
@@ -57,7 +63,7 @@ export function SidebarPluginAttentionGlyph({
         className={cn(className, "text-warning-text hover:text-warning-text")}
       >
         <Link
-          to={getToolsOwnedCollectionRoutePath("plugins")}
+          to={SETTINGS_PLUGINS_ROUTE_PATH}
           onClick={() => {
             setAcknowledgedKey(key);
             onNavigate?.();

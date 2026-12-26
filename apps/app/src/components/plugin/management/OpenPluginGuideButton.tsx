@@ -1,8 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Icon } from "@bb/shared-ui/icon";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
 import { Button } from "@bb/shared-ui/button";
-import { cn } from "@bb/shared-ui/lib/utils";
 import { useNavigate } from "react-router-dom";
 import { appToast } from "@/components/ui/app-toast";
 import { invalidatePluginList } from "@/hooks/cache-owners/plugin-cache-owner";
@@ -28,12 +27,18 @@ export function OpenPluginGuideButton() {
     null,
   );
   const [installJobId, setInstallJobId] = useState<string | null>(null);
+  const [succeededJobId, setSucceededJobId] = useState<string | null>(null);
   const installJob = usePluginInstallJob(installJobId);
-  useEffect(() => {
-    if (installJob === null || isActivePluginInstallJob(installJob)) return;
+  if (installJob !== null && !isActivePluginInstallJob(installJob)) {
     setInstallJobId(null);
-    if (installJob.state === "succeeded") navigate(PLUGIN_GUIDE_PATH);
-  }, [installJob, navigate]);
+    if (installJob.state === "succeeded") setSucceededJobId(installJob.id);
+  }
+  const openGuide = useEffectEvent(() => {
+    void navigate(PLUGIN_GUIDE_PATH);
+  });
+  useEffect(() => {
+    if (succeededJobId !== null) openGuide();
+  }, [succeededJobId]);
   const open = useMutation({
     meta: { showErrorToast: false },
     mutationFn: async () => {
@@ -80,15 +85,17 @@ export function OpenPluginGuideButton() {
         onClick={() =>
           open.mutate(undefined, {
             onSuccess: (initial) => {
-              if (initial === null) navigate(PLUGIN_GUIDE_PATH);
+              if (initial === null) void navigate(PLUGIN_GUIDE_PATH);
               else setInstallTarget(initial);
             },
           })
         }
       >
-        <Icon
-          name={open.isPending ? "Spinner" : "Explore"}
-          className={cn("size-4", open.isPending && "animate-spin")}
+        <ActivityMotion
+          motion="spin"
+          active={open.isPending}
+          icon={open.isPending ? "Spinner" : "Explore"}
+          iconClassName="size-4"
           aria-hidden
         />
         <span className="underline underline-offset-4">Plugin Guide</span>

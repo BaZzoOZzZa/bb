@@ -1,7 +1,6 @@
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { resourceUsage } from "node:process";
 import { describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
 import {
@@ -42,108 +41,6 @@ function getOnlyInfoLog(logger: CapturingSlowQueryLogger): LoggedInfo {
 }
 
 describe("createConnection", () => {
-  it("distinguishes time waiting inside SQLite from CPU work", () => {
-    const logger = new CapturingSlowQueryLogger();
-    const db = createConnection(":memory:", {
-      slowQueryLogger: logger,
-      slowQueryThresholdMs: 0,
-      slowQueryDiagnosticsEnabled: () => true,
-    });
-    migrate(db);
-    try {
-      const signal = new Int32Array(new SharedArrayBuffer(4));
-      let insideBefore = resourceUsage();
-      let insideAfter = insideBefore;
-      db.$client.function("wait_for_io", () => {
-        insideBefore = resourceUsage();
-        const pages = Buffer.alloc(32 * 1024 * 1024, 1);
-        Atomics.wait(signal, 0, 0, 100);
-        insideAfter = resourceUsage();
-        return 6 + pages[0]!;
-      });
-      logger.clear();
-      const outsideBefore = resourceUsage();
-      expect(db.$client.prepare("SELECT wait_for_io() AS value").get()).toEqual(
-        { value: 7 },
-      );
-      const outsideAfter = resourceUsage();
-      const { fields } = getOnlyInfoLog(logger);
-      expect(fields.durationMs).toBeGreaterThanOrEqual(90);
-      expect(fields.cpuDurationMs).toBeGreaterThanOrEqual(0);
-      expect(fields.durationMs - fields.cpuDurationMs).toBeGreaterThan(50);
-      const diagnostics = fields.diagnostics;
-      expect(diagnostics).toBeDefined();
-      if (!diagnostics) throw new Error("Expected diagnostic attribution");
-      for (const key of [
-        "minorPageFault",
-        "majorPageFault",
-        "fsRead",
-        "fsWrite",
-        "voluntaryContextSwitches",
-        "involuntaryContextSwitches",
-      ] as const) {
-        expect(diagnostics.resourceUsage[key]).toBeGreaterThanOrEqual(
-          insideAfter[key] - insideBefore[key],
-        );
-        expect(diagnostics.resourceUsage[key]).toBeLessThanOrEqual(
-          outsideAfter[key] - outsideBefore[key],
-        );
-      }
-      expect(diagnostics.wal).toEqual({ sizeBytes: null });
-    } finally {
-      db.$client.close();
-    }
-  });
-
-  it("samples WAL size with the live diagnostic gate on already-prepared statements", () => {
-    const directory = mkdtempSync(join(tmpdir(), "bb-db-attribution-"));
-    const databasePath = join(directory, "bb.db");
-    const logger = new CapturingSlowQueryLogger();
-    let diagnosticsEnabled = false;
-    const db = createConnection(databasePath, {
-      slowQueryLogger: logger,
-      slowQueryThresholdMs: 0,
-      slowQueryDiagnosticsEnabled: () => diagnosticsEnabled,
-    });
-    try {
-      migrate(db);
-      db.$client.exec("CREATE TABLE diagnostic_values (value INTEGER)");
-      db.$client.exec("INSERT INTO diagnostic_values VALUES (0)");
-      const update = db.$client.prepare(
-        "UPDATE diagnostic_values SET value = value + 1",
-      );
-      logger.clear();
-      update.run();
-      expect(getOnlyInfoLog(logger).fields).not.toHaveProperty("diagnostics");
-
-      for (let i = 0; i < 2; i++) {
-        diagnosticsEnabled = true;
-        logger.clear();
-        update.run();
-        expect(getOnlyInfoLog(logger).fields.diagnostics?.wal).toEqual({
-          sizeBytes: statSync(`${databasePath}-wal`).size,
-        });
-        expect(statSync(`${databasePath}-wal`).size).toBeGreaterThan(0);
-
-        diagnosticsEnabled = false;
-        logger.clear();
-        update.run();
-        expect(getOnlyInfoLog(logger).fields).not.toHaveProperty("diagnostics");
-      }
-
-      diagnosticsEnabled = true;
-      db.$client.pragma("journal_mode = DELETE");
-      logger.clear();
-      update.run();
-      expect(getOnlyInfoLog(logger).fields.diagnostics?.wal).toEqual({
-        sizeBytes: null,
-      });
-    } finally {
-      db.$client.close();
-      rmSync(directory, { recursive: true, force: true });
-    }
-  });
-
   it("applies live thresholds to statements prepared before the setting changed", () => {
     const logger = new CapturingSlowQueryLogger();
     let thresholdMs = Infinity;
@@ -323,6 +220,71 @@ describe("createConnection", () => {
     expect(infoLog.fields.sql.endsWith("...")).toBe(true);
 
     db.$client.close();
+  });
+
+  it("names transactions by their first write and reports slow statements to the work tracker", () => {
+    const runs: string[] = [];
+    const records: { durationMs: number; label: string }[] = [];
+    const db = createConnection(":memory:", {
+      synchronousWorkTracker: {
+        run(label, work) {
+          const result = work();
+          runs.push(label());
+          return result;
+        },
+        record(label, durationMs) {
+          records.push({ durationMs, label: label() });
+        },
+      },
+    });
+    migrate(db);
+    const signal = new Int32Array(new SharedArrayBuffer(4));
+    db.$client.function("wait_ms", (ms) => {
+      Atomics.wait(signal, 0, 0, Number(ms));
+      return 0;
+    });
+    runs.length = 0;
+    records.length = 0;
+
+    try {
+      db.transaction(
+        (tx) => {
+          tx.select().from(hosts).where(eq(hosts.id, "host-secret")).all();
+          tx.insert(hosts)
+            .values({
+              createdAt: 1,
+              id: "host-secret",
+              name: "Tracked Host",
+              type: "persistent",
+              updatedAt: 1,
+            })
+            .run();
+        },
+        { behavior: "immediate" },
+      );
+      db.transaction((tx) => {
+        tx.select().from(hosts).all();
+      });
+      db.$client.prepare("SELECT wait_ms(20) AS value").get();
+
+      expect(runs).toHaveLength(2);
+      expect(runs[0]).toMatch(
+        /^db:transaction immediate: insert into "hosts" \(/u,
+      );
+      expect(runs[0]!.length).toBeLessThanOrEqual(
+        "db:transaction immediate: ".length + 120,
+      );
+      expect(runs[1]).toMatch(/^db:transaction deferred: select /u);
+      expect(runs.join("\n")).not.toContain("host-secret");
+      const slow = records.find((record) => record.label.includes("wait_ms"));
+      expect(slow?.label).toBe("db:get SELECT wait_ms(20) AS value");
+      expect(slow?.durationMs).toBeGreaterThanOrEqual(15);
+      expect(
+        records.filter((record) => record.label.startsWith("db:transaction")),
+      ).toEqual([]);
+    } finally {
+      db.$client.close();
+    }
   });
 
   it("applies the hot-path sqlite pragmas on a file database", () => {

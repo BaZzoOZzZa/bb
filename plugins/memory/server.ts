@@ -1,12 +1,13 @@
 import { randomBytes } from "node:crypto";
+import { Agents, Cli, Storage, type StorageApi } from "@get-bb/plugin";
 import {
-  defineRpcContract,
-  PluginCliError,
+  CliError as PluginCliError,
   cliCommand,
   defineCli,
-  type BbPluginApi,
-} from "@get-bb/plugin-sdk";
-import { z } from "zod";
+  definePlugin,
+  type ServerContext,
+} from "@get-bb/plugin/server";
+import { Memory, type MemoryRecord, type MemoryScope } from "./contract.js";
 import { isMemoryKind, MEMORY_KINDS, type MemoryKind } from "./memory-kinds.js";
 
 const CATALOG_MAX_CHARS = 3_900;
@@ -15,87 +16,8 @@ const MAX_RESULT_LIMIT = 100;
 const NAME_PATTERN = /^[a-z0-9][a-z0-9._-]{0,79}$/;
 const TAG_PATTERN = /^[a-z0-9][a-z0-9._-]{0,39}$/;
 
-type MemoryScope = "global" | "project";
 type ReadScope = MemoryScope | "all";
-type PluginDatabase = ReturnType<BbPluginApi["storage"]["database"]>;
-
-interface MemoryRecord {
-  id: string;
-  scope: MemoryScope;
-  projectId: string | null;
-  name: string;
-  summary: string;
-  details: string;
-  kind: MemoryKind;
-  tags: string[];
-  importance: number;
-  pinned: boolean;
-  sourceThreadId: string | null;
-  writeReason: string;
-  version: number;
-  createdAt: number;
-  updatedAt: number;
-}
-
-const memoryKindSchema = z.enum(MEMORY_KINDS);
-const memoryRecordSchema: z.ZodType<MemoryRecord> = z
-  .object({
-    id: z.string(),
-    scope: z.enum(["global", "project"]),
-    projectId: z.string().nullable(),
-    name: z.string(),
-    summary: z.string(),
-    details: z.string(),
-    kind: memoryKindSchema,
-    tags: z.array(z.string()),
-    importance: z.number().int().min(0).max(100),
-    pinned: z.boolean(),
-    sourceThreadId: z.string().nullable(),
-    writeReason: z.string(),
-    version: z.number().int().positive(),
-    createdAt: z.number(),
-    updatedAt: z.number(),
-  })
-  .strict();
-
-const memoryUpdateInputSchema = z
-  .object({
-    id: z.string(),
-    expectedVersion: z.number().int().positive(),
-    summary: z.string(),
-    details: z.string(),
-    kind: memoryKindSchema,
-    tags: z.array(z.string()),
-    importance: z.number().int().min(0).max(100),
-    pinned: z.boolean(),
-  })
-  .strict();
-
-export const memoryRpcContract = defineRpcContract({
-  listMemories: {
-    input: z.null(),
-    output: z.object({ memories: z.array(memoryRecordSchema) }).strict(),
-  },
-  updateMemory: {
-    input: memoryUpdateInputSchema,
-    output: z.object({ memory: memoryRecordSchema }).strict(),
-  },
-  deleteMemory: {
-    input: z
-      .object({
-        id: z.string(),
-        expectedVersion: z.number().int().positive(),
-      })
-      .strict(),
-    output: z
-      .object({
-        deleted: z
-          .object({ id: z.string(), version: z.number().int().positive() })
-          .strict(),
-      })
-      .strict(),
-  },
-});
+type PluginDatabase = ReturnType<StorageApi["sqlite"]>;
 
 type MemorySummary = Omit<
   MemoryRecord,
@@ -350,52 +272,46 @@ class MemoryStore {
       createdAt: now,
       updatedAt: now,
     };
-    try {
-      this.db.transaction(() => {
-        this.db
-          .prepare(
-            `INSERT INTO memories (
-               id, scope, scope_key, project_id, name, summary, details, kind,
-               tags_json, importance, pinned, source_thread_id, write_reason,
-               version, created_at, updated_at, deleted_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
-          )
-          .run(
-            record.id,
-            record.scope,
-            scopeKey(record.scope, record.projectId),
-            record.projectId,
-            record.name,
-            record.summary,
-            record.details,
-            record.kind,
-            JSON.stringify(record.tags),
-            record.importance,
-            record.pinned ? 1 : 0,
-            record.sourceThreadId,
-            record.writeReason,
-            record.version,
-            record.createdAt,
-            record.updatedAt,
-          );
-        this.insertHistory(
-          record,
-          "create",
+    this.db.transaction(() => {
+      const inserted = this.db
+        .prepare(
+          `INSERT INTO memories (
+             id, scope, scope_key, project_id, name, summary, details, kind,
+             tags_json, importance, pinned, source_thread_id, write_reason,
+             version, created_at, updated_at, deleted_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+           ON CONFLICT(scope_key, name) WHERE deleted_at IS NULL DO NOTHING`,
+        )
+        .run(
+          record.id,
+          record.scope,
+          scopeKey(record.scope, record.projectId),
+          record.projectId,
+          record.name,
+          record.summary,
+          record.details,
+          record.kind,
+          JSON.stringify(record.tags),
+          record.importance,
+          record.pinned ? 1 : 0,
           record.sourceThreadId,
           record.writeReason,
+          record.version,
+          record.createdAt,
+          record.updatedAt,
         );
-      })();
-    } catch (error) {
-      if (
-        error instanceof Error &&
-        error.message.includes("UNIQUE constraint failed")
-      ) {
+      if (inserted.changes === 0) {
         throw new CliError(
           `an active ${record.scope} memory named "${record.name}" already exists`,
         );
       }
-      throw error;
-    }
+      this.insertHistory(
+        record,
+        "create",
+        record.sourceThreadId,
+        record.writeReason,
+      );
+    })();
     return record;
   }
 
@@ -709,9 +625,12 @@ function jsonOutput(value: unknown): string {
   return JSON.stringify(value, null, 2);
 }
 
-export default async function plugin(bb: BbPluginApi) {
-  const db = bb.storage.database();
-  bb.storage.migrate(db, [
+const inject = [Agents, Cli, Storage] as const;
+const provides = [Memory] as const;
+export default definePlugin({ inject, provides, apply });
+function apply(ctx: ServerContext<typeof inject, typeof provides>) {
+  const db = ctx.storage.sqlite();
+  ctx.storage.migrate(db, [
     `CREATE TABLE IF NOT EXISTS memories (
        id TEXT PRIMARY KEY,
        scope TEXT NOT NULL CHECK (scope IN ('global', 'project')),
@@ -770,7 +689,7 @@ export default async function plugin(bb: BbPluginApi) {
   ]);
   const store = new MemoryStore(db);
 
-  bb.rpc.register(memoryRpcContract, {
+  ctx.provide(Memory, {
     listMemories() {
       return { memories: store.listAll() };
     },
@@ -810,11 +729,11 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
-  bb.agents.contributeInstructions(({ projectId }) =>
+  ctx.on("agents/instructions", ({ projectId }) =>
     renderCatalog(store, projectId),
   );
 
-  bb.cli.register(
+  ctx.cli.register(
     defineCli({
       name: "memory",
       summary: "Read and maintain durable global and project memories",

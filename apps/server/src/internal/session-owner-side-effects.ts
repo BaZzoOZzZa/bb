@@ -1,13 +1,14 @@
-import { eq } from "drizzle-orm";
 import {
   closeSession,
-  hostDaemonSessions,
+  getSessionById,
   listActiveHostThreads,
-  listHostThreadIds,
+  listHostThreadIdsWithInterruptiblePendingInteractions,
   type HostDaemonSessionRow,
 } from "@bb/db";
 import type {
   HostDaemonActiveThread,
+  HostDaemonInteractiveRequestKey,
+  HostDaemonOpenThreadWork,
   HostDaemonSessionCloseReason,
 } from "@bb/host-daemon-contract";
 import { HOST_RECONNECT_GRACE_MS, LEASE_TIMEOUT_MS } from "../constants.js";
@@ -18,9 +19,15 @@ import type {
 import {
   interruptActiveThreadsForHost,
   reconcileDaemonReportedThreads,
+  resendStopsAwaitingDaemon,
 } from "../services/threads/thread-lifecycle.js";
 import { buildThreadStatusChangeMetadataByThreadId } from "../services/threads/thread-runtime-display.js";
 import { settleDanglingBackgroundTasks } from "../services/threads/background-task-reconciliation.js";
+import { reconcileDaemonReportedOpenWork } from "../services/threads/open-work-reconciliation.js";
+import {
+  planRestartResumes,
+  queueRestartResumes,
+} from "../services/threads/restart-resume.js";
 import { interruptEnvironmentProvisioningForHost } from "../services/environments/environment-engine.js";
 
 const DAEMON_RESTARTED_PENDING_INTERACTION_REASON =
@@ -28,9 +35,9 @@ const DAEMON_RESTARTED_PENDING_INTERACTION_REASON =
 const DAEMON_DISCONNECTED_PENDING_INTERACTION_REASON =
   "Host daemon disconnected while awaiting user interaction; retry the thread to continue";
 const DAEMON_RESTARTED_ENVIRONMENT_PROVISIONING_REASON =
-  "Host daemon restarted while preparing the workspace. Retry provisioning to continue.";
+  "Host daemon restarted while preparing the environment. Retry provisioning to continue.";
 const DAEMON_DISCONNECTED_ENVIRONMENT_PROVISIONING_REASON =
-  "The connection to the host was lost while preparing the workspace. Retry provisioning to continue.";
+  "The connection to the host was lost while preparing the environment. Retry provisioning to continue.";
 
 type HostSessionOpenedDeps = LoggedPendingInteractionWorkSessionDeps;
 type DaemonSocketClosedDeps = LoggedPendingInteractionWorkSessionDeps &
@@ -39,9 +46,11 @@ type LostHostWorkDeps = LoggedPendingInteractionWorkSessionDeps;
 
 interface HandleHostSessionOpenedArgs {
   activeThreads: HostDaemonActiveThread[];
+  openThreadWork: HostDaemonOpenThreadWork[];
   hostId: string;
   openedSession: HostDaemonSessionRow;
   previousSession: HostDaemonSessionRow | null;
+  turnCommandThreadIds: string[];
   undeliveredEventThreadIds: string[];
 }
 
@@ -65,59 +74,91 @@ interface HandleHostRemovedArgs {
 export async function handleHostSessionOpened(
   deps: HostSessionOpenedDeps,
   args: HandleHostSessionOpenedArgs,
-): Promise<void> {
+): Promise<{ endedInteractiveRequests: HostDaemonInteractiveRequestKey[] }> {
   deps.logger.info(
     {
       sessionId: args.openedSession.id,
       hostId: args.hostId,
+      instanceId: args.openedSession.instanceId,
       replacedSessionId: args.previousSession?.id ?? null,
+      replacedInstanceId: args.previousSession?.instanceId ?? null,
     },
     "Session opened",
   );
 
   const sameDaemonInstance =
     args.previousSession?.instanceId === args.openedSession.instanceId;
-  if (
-    args.previousSession &&
-    args.previousSession.id !== args.openedSession.id
-  ) {
-    deps.hub.cancelPendingDaemonDisconnect(args.previousSession.id);
+  const replacedSession =
+    args.previousSession?.id === args.openedSession.id
+      ? null
+      : args.previousSession;
+  if (replacedSession) {
+    deps.hub.cancelPendingDaemonDisconnect(replacedSession.id);
 
-    if (args.previousSession.status === "active") {
+    if (replacedSession.status === "active") {
       if (sameDaemonInstance) {
-        deps.hub.closeDaemonSessionSocket(args.previousSession.id, "replaced");
+        deps.hub.closeDaemonSessionSocket(replacedSession.id, "replaced");
       } else {
-        deps.hub.closeDaemonSession(args.previousSession.id, "replaced");
+        deps.hub.closeDaemonSession(replacedSession.id, "replaced");
       }
       deps.terminalSessions.handleDaemonSessionClosed({
-        sessionId: args.previousSession.id,
+        sessionId: replacedSession.id,
       });
     }
+  }
 
-    if (!sameDaemonInstance) {
-      interruptEnvironmentProvisioningForHost(deps, {
-        hostId: args.hostId,
-        reason: DAEMON_RESTARTED_ENVIRONMENT_PROVISIONING_REASON,
-      });
-      interruptPendingInteractionsForHostThreads(deps, {
-        hostId: args.hostId,
-        reason: DAEMON_RESTARTED_PENDING_INTERACTION_REASON,
-      });
-      interruptActiveThreadsForHost(deps, {
-        includeStopping: false,
-        hostId: args.hostId,
-        reason: "host-daemon-restarted",
-      });
-      settleDanglingBackgroundTasks(deps, { hostId: args.hostId });
-    }
+  await deps.providerRegistry.whenRegistrationsSettled();
+  if (
+    getSessionById(deps.db, { sessionId: args.openedSession.id })?.status !==
+    "active"
+  ) {
+    return { endedInteractiveRequests: [] };
+  }
+
+  if (replacedSession && !sameDaemonInstance) {
+    const continuations = planRestartResumes(deps, {
+      hostId: args.hostId,
+      ownerStoppedSinceMs: replacedSession.createdAt,
+    });
+    interruptEnvironmentProvisioningForHost(deps, {
+      hostId: args.hostId,
+      reason: DAEMON_RESTARTED_ENVIRONMENT_PROVISIONING_REASON,
+    });
+    interruptPendingInteractionsForHostThreads(deps, {
+      hostId: args.hostId,
+      reason: DAEMON_RESTARTED_PENDING_INTERACTION_REASON,
+    });
+    const interrupted = interruptActiveThreadsForHost(deps, {
+      includeStopping: false,
+      hostId: args.hostId,
+      reason: "host-daemon-restarted",
+      resumingThreadIds: new Set(continuations.keys()),
+    });
+    settleDanglingBackgroundTasks(deps, {
+      hostId: args.hostId,
+      reason: "host-daemon-restarted",
+    });
+    await queueRestartResumes(deps, {
+      continuations,
+      interrupted: interrupted.threads,
+    });
   }
 
   await reconcileDaemonReportedThreads(deps, {
     activeThreadIds: args.activeThreads.map((thread) => thread.threadId),
     hostId: args.hostId,
     sameDaemonInstance,
+    turnCommandThreadIds: args.turnCommandThreadIds,
     undeliveredEventThreadIds: args.undeliveredEventThreadIds,
   });
+
+  return {
+    endedInteractiveRequests: reconcileDaemonReportedOpenWork(deps, {
+      hostId: args.hostId,
+      openThreadWork: args.openThreadWork,
+      undeliveredEventThreadIds: args.undeliveredEventThreadIds,
+    }),
+  };
 }
 
 export function handleDaemonSocketClosed(
@@ -132,10 +173,12 @@ export function handleDaemonSocketClosed(
 }
 
 export function handleDaemonSocketOpened(
-  deps: Pick<AppDeps, "db" | "hub" | "providerRegistry">,
+  deps: LoggedPendingInteractionWorkSessionDeps,
   args: { hostId: string },
 ): void {
   notifyHostThreadRuntimeStatusChanged(deps, args.hostId);
+  deps.pendingInteractions.redeliverAnswersAwaitingDaemon(args.hostId);
+  resendStopsAwaitingDaemon(deps, args.hostId);
 }
 
 export function handleDaemonSessionSilent(
@@ -153,6 +196,21 @@ export function handleDaemonSessionSilent(
   });
 }
 
+export function handleDaemonSessionResumeExpired(
+  deps: DaemonSocketClosedDeps,
+  args: HandleDaemonSocketClosedArgs,
+): void {
+  deps.logger.warn(
+    { reconnectGraceMs: HOST_RECONNECT_GRACE_MS, sessionId: args.sessionId },
+    "Daemon did not reconnect within the grace period; ending its session",
+  );
+  deps.hub.closeDaemonSessionSocket(args.sessionId, "expired");
+  handleDaemonSessionLost(deps, {
+    reason: "expired",
+    sessionId: args.sessionId,
+  });
+}
+
 function handleDaemonSessionLost(
   deps: DaemonSocketClosedDeps,
   args: HandleDaemonSessionLostArgs,
@@ -160,11 +218,7 @@ function handleDaemonSessionLost(
   deps.hub.unregisterDaemon(args.sessionId);
   deps.sharedPorts.clearHostConnectCapability(args.sessionId);
 
-  const session = deps.db
-    .select()
-    .from(hostDaemonSessions)
-    .where(eq(hostDaemonSessions.id, args.sessionId))
-    .get();
+  const session = getSessionById(deps.db, { sessionId: args.sessionId });
   if (!session || session.status !== "active") {
     return;
   }
@@ -195,11 +249,7 @@ export function handleHostRemoved(
   deps: Omit<DaemonSocketClosedDeps, "sharedPorts">,
   args: HandleHostRemovedArgs,
 ): void {
-  const session = deps.db
-    .select()
-    .from(hostDaemonSessions)
-    .where(eq(hostDaemonSessions.id, args.sessionId))
-    .get();
+  const session = getSessionById(deps.db, { sessionId: args.sessionId });
   if (
     !session ||
     session.status !== "active" ||
@@ -232,8 +282,12 @@ export function settleRemovedHostWork(
     includeStopping: true,
     hostId: args.hostId,
     reason: "host-removed",
+    resumingThreadIds: new Set(),
   });
-  settleDanglingBackgroundTasks(deps, { hostId: args.hostId });
+  settleDanglingBackgroundTasks(deps, {
+    hostId: args.hostId,
+    reason: "host-removed",
+  });
   notifyHostThreadRuntimeStatusChanged(deps, args.hostId);
 }
 
@@ -271,13 +325,17 @@ function settleLostHostWork(
     hostId: args.hostId,
     reason: DAEMON_DISCONNECTED_PENDING_INTERACTION_REASON,
   });
-  settleDanglingBackgroundTasks(deps, { hostId: args.hostId });
+  settleDanglingBackgroundTasks(deps, {
+    hostId: args.hostId,
+    reason: "host-connection-lost",
+  });
   notifyHostThreadRuntimeStatusChanged(deps, args.hostId);
   interruptActiveThreadsForHost(deps, {
     includeStopping: false,
     hostId: args.hostId,
     reason: "host-daemon-restarted",
     cause: "host-connection-lost",
+    resumingThreadIds: new Set(),
   });
   interruptEnvironmentProvisioningForHost(deps, {
     hostId: args.hostId,
@@ -293,12 +351,8 @@ function notifyHostThreadRuntimeStatusChanged(
     environmentHostId: hostId,
     threads: listActiveHostThreads(deps.db, { hostId }),
   });
-  for (const threadId of listHostThreadIds(deps.db, { hostId })) {
-    deps.hub.notifyThread(
-      threadId,
-      ["status-changed"],
-      metadataByThreadId.get(threadId),
-    );
+  for (const [threadId, metadata] of metadataByThreadId) {
+    deps.hub.notifyThread(threadId, ["status-changed"], metadata);
   }
 }
 
@@ -307,7 +361,9 @@ function interruptPendingInteractionsForHostThreads(
   args: { hostId: string; reason: string },
 ): void {
   deps.pendingInteractions.interruptPendingInteractionsForThreadIds({
-    threadIds: listHostThreadIds(deps.db, { hostId: args.hostId }),
+    threadIds: listHostThreadIdsWithInterruptiblePendingInteractions(deps.db, {
+      hostId: args.hostId,
+    }),
     reason: args.reason,
   });
 }

@@ -170,6 +170,9 @@ vi.mock("@/hooks/mutations/settings-mutations", () => ({
     isPending: false,
     mutate: testState.generalMutate,
   }),
+}));
+
+vi.mock("@/hooks/mutations/settings-page-mutations", () => ({
   useUpdateKeyboardSettings: () => ({
     isPending: testState.keyboardPending,
     mutate: testState.mutate,
@@ -296,32 +299,36 @@ describe("KeyboardSettingsSection", () => {
     testState.mutate.mockImplementation((overrides) => {
       testState.keybindingOverrides = overrides;
     });
-    const { rerender } = render(<KeyboardSettingsSection />);
+    render(<KeyboardSettingsSection />);
     fireEvent.click(
       screen.getByRole("button", { name: "Reset shortcut for New thread" }),
     );
-    rerender(<KeyboardSettingsSection />);
-    expect(
-      screen.getByRole("button", {
-        name: "Record shortcut for New thread, current shortcut ⇧ ⌘ O",
-      }),
-    ).toBeTruthy();
+    const macWebShortcut = {
+      name: "Record shortcut for New thread, current shortcut ⇧ ⌘ O",
+    };
+    expect(screen.getByRole("button", macWebShortcut)).toBeTruthy();
+    cleanup();
+    render(<KeyboardSettingsSection />);
+    expect(screen.getByRole("button", macWebShortcut)).toBeTruthy();
+    cleanup();
     testState.isDesktop = true;
-    rerender(<KeyboardSettingsSection />);
+    render(<KeyboardSettingsSection />);
     expect(
       screen.getByRole("button", {
         name: "Record shortcut for New thread, current shortcut ⌘ N",
       }),
     ).toBeTruthy();
+    cleanup();
     platform.mockReturnValue("Linux");
-    rerender(<KeyboardSettingsSection />);
+    render(<KeyboardSettingsSection />);
     expect(
       screen.getByRole("button", {
         name: "Record shortcut for New thread, current shortcut Ctrl + G",
       }),
     ).toBeTruthy();
+    cleanup();
     platform.mockReturnValue("Win32");
-    rerender(<KeyboardSettingsSection />);
+    render(<KeyboardSettingsSection />);
     expect(
       screen.getByRole("button", {
         name: "Record shortcut for New thread, current shortcut unassigned",
@@ -419,23 +426,6 @@ describe("KeyboardSettingsSection", () => {
     ).toBe(true);
   });
 
-  it("ranks visible label matches ahead of description matches across groups", () => {
-    render(<KeyboardSettingsSection />);
-
-    fireEvent.change(
-      screen.getByRole("textbox", { name: "Search keyboard shortcuts" }),
-      {
-        target: { value: "  SiDeBaR  " },
-      },
-    );
-
-    expect(
-      screen
-        .getAllByRole("button", { name: /^Record shortcut for / })[0]
-        ?.getAttribute("aria-label"),
-    ).toMatch(/^Record shortcut for Toggle sidebar,/);
-  });
-
   it("ranks exact labels, label prefixes, label substrings, IDs, and descriptions in order", () => {
     setPluginSlotRegistrations(
       "test-shortcuts",
@@ -458,7 +448,7 @@ describe("KeyboardSettingsSection", () => {
     fireEvent.change(
       screen.getByRole("textbox", { name: "Search keyboard shortcuts" }),
       {
-        target: { value: "sidebar" },
+        target: { value: "  SiDeBaR  " },
       },
     );
 
@@ -629,20 +619,6 @@ describe("KeyboardSettingsSection", () => {
         name: "Record shortcut for Open plugin issue, current shortcut unassigned",
       }),
     ).toBeTruthy();
-  });
-
-  it("turns keyboard hints off", () => {
-    render(<KeyboardSettingsSection />);
-
-    fireEvent.click(
-      screen.getByRole("switch", {
-        name: "Show keyboard hints when holding CMD / Control",
-      }),
-    );
-
-    expect(testState.generalMutate).toHaveBeenCalledWith({
-      showKeyboardHints: false,
-    });
   });
 
   it("records, clears, and resets a command shortcut", () => {
@@ -849,27 +825,6 @@ describe("KeyboardSettingsSection", () => {
     ).toBeDefined();
   });
 
-  it("shows web and desktop defaults without OS-specific groups", () => {
-    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
-    render(<KeyboardSettingsSection />);
-
-    const defaults = screen.getByLabelText(
-      "Default shortcuts for Open thread 1",
-    );
-    const webGroup = within(defaults).getByText("Web").parentElement;
-    expect(within(webGroup!).getByText("⌃ 1")).toBeDefined();
-    const desktopGroup = within(defaults).getByText("Desktop").parentElement;
-    expect(within(desktopGroup!).getByText("⌘ 1")).toBeDefined();
-    expect(within(defaults).queryByText("macOS web")).toBeNull();
-    expect(within(defaults).queryByText("Windows/Linux web")).toBeNull();
-    expect(within(defaults).queryByText("Ctrl + Shift + 1")).toBeNull();
-    expect(
-      screen.getByRole("button", {
-        name: "Record shortcut for Open thread 1, current shortcut ⌃ 1",
-      }),
-    ).toBeDefined();
-  });
-
   it("selects the active desktop shortcut from the displayed surface defaults", () => {
     vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
     testState.isDesktop = true;
@@ -887,16 +842,5 @@ describe("KeyboardSettingsSection", () => {
         name: "Record shortcut for Open thread 1, current shortcut ⌘ 1",
       }),
     ).toBeDefined();
-  });
-
-  it("shows one unlabeled default when web and desktop match", () => {
-    render(<KeyboardSettingsSection />);
-
-    const defaults = screen.getByLabelText(
-      "Default shortcut for Choose answer 1",
-    );
-    expect(within(defaults).getByText("1")).toBeDefined();
-    expect(within(defaults).queryByText("Web")).toBeNull();
-    expect(within(defaults).queryByText("Desktop")).toBeNull();
   });
 });

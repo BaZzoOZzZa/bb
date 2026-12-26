@@ -1,8 +1,8 @@
 import { useMemo, useState, type FormEvent } from "react";
-import {
-  definePluginApp,
-  type PluginPendingInteractionProps,
-} from "@get-bb/plugin-sdk/app";
+import { Interactions } from "@get-bb/plugin";
+import { definePlugin } from "@get-bb/plugin/app";
+import type { JsonValue, PendingInteractionProps } from "@get-bb/plugin/ui";
+import { z } from "zod";
 import { Button } from "@/components/ui/button";
 import { QuestionForm } from "@/components/ui/question-form";
 import {
@@ -24,7 +24,7 @@ function ExtensionUiInteraction({
   interaction,
   submit,
   cancel,
-}: PluginPendingInteractionProps) {
+}: PendingInteractionProps) {
   const request = useMemo(
     () => parseRequest(interaction.payload),
     [interaction.payload],
@@ -80,10 +80,11 @@ function ExtensionUiInteraction({
         questions={[
           {
             id: request.requestId,
-            prompt: request.message ?? "",
+            prompt: request.fullTitle ?? request.message ?? "",
             shortLabel: "Select",
             multiSelect: false,
             allowFreeText: false,
+            required: true,
             options: options.map((label, index) => ({
               value: `option-${index}`,
               label,
@@ -118,6 +119,9 @@ function ExtensionUiInteraction({
       onSubmit={onSubmit}
       className="flex flex-col gap-3 text-xs text-muted-foreground"
     >
+      {request.fullTitle ? (
+        <p className="text-sm text-foreground">{request.fullTitle}</p>
+      ) : null}
       {request.message ? (
         <p className="text-sm text-foreground">{request.message}</p>
       ) : null}
@@ -181,9 +185,15 @@ function ExtensionUiInteraction({
   );
 }
 
-export default definePluginApp((app) => {
-  app.slots.pendingInteraction({
-    id: PI_EXTENSION_UI_RENDERER_ID,
-    component: ExtensionUiInteraction,
-  });
+const extensionUi = {
+  id: PI_EXTENSION_UI_RENDERER_ID,
+  input: z.custom<JsonValue>(),
+  output: z.custom<JsonValue>(),
+};
+
+export default definePlugin({
+  inject: [Interactions],
+  apply(ctx) {
+    ctx.interactions.render(extensionUi, { component: ExtensionUiInteraction });
+  },
 });

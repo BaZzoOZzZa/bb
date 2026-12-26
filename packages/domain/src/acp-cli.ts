@@ -31,7 +31,7 @@ export type ProviderNativeSkillRoots = z.infer<
   typeof providerNativeSkillRootsSchema
 >;
 
-const acpReasoningCliLevelValueOverridesSchema = z.partialRecord(
+const acpReasoningCliLevelValueOverridesSchema = z.record(
   reasoningLevelSchema,
   z.string().min(1),
 );
@@ -100,15 +100,13 @@ export const acpPermissionCliSchema = z
   .object({
     full: acpPermissionCliArgsSchema.optional(),
     workspaceWrite: acpPermissionCliArgsSchema.optional(),
-    readonly: acpPermissionCliArgsSchema.optional(),
     insertAfterArgs: z.number().int().min(0).optional(),
   })
   .strict()
   .superRefine((permissionCli, context) => {
     if (
       permissionCli.full === undefined &&
-      permissionCli.workspaceWrite === undefined &&
-      permissionCli.readonly === undefined
+      permissionCli.workspaceWrite === undefined
     ) {
       context.addIssue({
         code: "custom",

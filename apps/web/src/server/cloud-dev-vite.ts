@@ -17,11 +17,12 @@ export function resolveCloudDevViteSettings(
     return null;
   }
 
+  const baseDomain = new URL(appUrl).hostname;
   return {
     persistStatePath,
     vars: {
       APP_URL: appUrl,
-      BASE_DOMAIN: new URL(appUrl).hostname,
+      BASE_DOMAIN: baseDomain,
       BETTER_AUTH_SECRET: betterAuthSecret,
       CONNECT_SERVER_URL_TEMPLATE: serverUrlTemplate,
       DEV_EMAIL_PASSWORD_AUTH: "true",

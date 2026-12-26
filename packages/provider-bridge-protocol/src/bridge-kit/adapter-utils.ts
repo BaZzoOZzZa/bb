@@ -93,6 +93,13 @@ function buildExactLineDiff(
     return buildReplacementLineDiff(oldLines, newLines);
   }
 
+  if (oldLines.length >= 64 && newLines.length >= 64) {
+    const removed = new Set(oldLines);
+    if (!newLines.some((line) => removed.has(line))) {
+      return buildReplacementLineDiff(oldLines, newLines);
+    }
+  }
+
   const lcs = new Uint32Array(cellCount);
   for (let oldIndex = oldLines.length - 1; oldIndex >= 0; oldIndex -= 1) {
     const rowOffset = oldIndex * columnCount;
@@ -231,7 +238,7 @@ export function withParentToolCallId<TItem extends ThreadEventItem>(
 }
 
 export function buildShellEnvOverrides(
-  envVars?: Record<string, string>,
+  envVars?: Readonly<Record<string, string>>,
 ): Record<string, string> {
   const overrides: Record<string, string> = {};
   for (const [key, value] of Object.entries(envVars ?? {})) {

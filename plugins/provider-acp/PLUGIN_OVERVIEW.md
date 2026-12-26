@@ -2,18 +2,21 @@ Use one bb workspace with the coding agents you already run on your machine. Thi
 
 ## What you get
 
-- Ready-made providers for Cursor, opencode, omp, Grok Build, and Hermes Agent.
+- Ready-made providers for Grok Build, opencode, omp, Hermes Agent, Antigravity, and fx.
+- The official ACP registry. Add any agent it lists that ships through `npx` or `uvx` with one click in the plugin's settings, or with `bb acp add <agent-id>`.
 - A `Custom agents` setting. Add any other ACP agent as a JSON array with an `id`, a `displayName`, and a `command`.
 - Permission modes `accept-edits` and `full` for every ACP provider.
 - Reasoning levels and a model picker where the agent reports them.
+- The agent's own modes in the composer. opencode's are read in the project you are starting a thread in, so custom agents from the project's `.opencode/` directory are listed.
 - Skills from the agent's own skill directories, listed next to bb skills.
 
 ## How it works
 
-The plugin launches the agent command on the host machine and talks to it over ACP. Cursor is always visible. The other agents appear after bb finds their command on a connected host. A background probe checks what each installed agent supports and updates the provider.
+The plugin launches the agent command on the host machine and talks to it over ACP. Grok Build is always visible. The other agents appear after bb finds their command on a connected host. The first time an opencode, omp, Hermes Agent or Antigravity thread runs on a machine, bb asks that agent whether it supports forking and hides Fork if it does not.
 
 ## Requirements
 
-- Install the agent CLI on the host: `cursor-agent`, `opencode`, `omp`, `grok`, or `hermes`.
-- Sign in with the agent's own command, for example `cursor-agent login` or `opencode auth login`.
+- Install the agent CLI on the host: `grok`, `opencode`, `omp`, `hermes`, `agy`, or `fx`.
+- Sign in with the agent's own command, for example `grok login` or `opencode auth login`.
 - A custom agent needs a command that starts an ACP server on stdio.
+- An agent added from the registry needs Node.js (`npx`) or uv (`uvx`) on the host.

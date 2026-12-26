@@ -12,6 +12,9 @@ import {
   listStoredTurnCompletedKeys,
   replaceStoredProviderModelCatalog,
   updateHost,
+  upsertHostServerAccessGrant,
+  threads,
+  users,
 } from "@bb/db";
 import {
   createHostJoinCodeResponseSchema,
@@ -117,12 +120,14 @@ describe("public host management", () => {
       const host = seedHost(harness.deps, { id: "host_reconnect" });
       harness.db
         .update(hosts)
-        .set({
-          serverAccessProviderId: "relay",
-          serverAccessGrantId: host.id,
-        })
+        .set({ serverAccessProviderId: "relay" })
         .where(eq(hosts.id, host.id))
         .run();
+      upsertHostServerAccessGrant(harness.db, {
+        hostId: host.id,
+        providerId: "relay",
+        grantId: host.id,
+      });
       let accessToken = "old-access";
       const release = vi.fn(async () => {
         accessToken = "new-access";
@@ -131,6 +136,7 @@ describe("public host management", () => {
         id: "relay",
         displayName: "Relay",
         description: "Test relay",
+        routeKind: "relay" as const,
         availability: () => ({ status: "available" as const }),
         acquire: async () => ({
           id: host.id,
@@ -303,6 +309,7 @@ describe("public host management", () => {
             authorization: `Bearer ${issued.joinCode}`,
             "content-type": "application/json",
             "x-bb-gate-auth": "machine",
+            "x-bb-tunnel-marker": harness.deps.access.tunnelMarker,
             "x-bb-gate-machine-id": "machine-cloud-1",
           },
           body: JSON.stringify({
@@ -341,10 +348,12 @@ describe("public host management", () => {
             authorization: `Bearer ${enrolled.hostKey}`,
             "content-type": "application/json",
             "x-bb-gate-auth": "machine",
+            "x-bb-tunnel-marker": harness.deps.access.tunnelMarker,
             "x-bb-gate-machine-id": "machine-cloud-2",
           },
           body: JSON.stringify({
             activeThreads: [],
+            openThreadWork: [],
             dataDir: "/tmp/remote-bb",
             hasMachineCredential: true,
             hostId: issued.hostId,
@@ -389,6 +398,7 @@ describe("public host management", () => {
           authorization: `Bearer ${issued.joinCode}`,
           "content-type": "application/json",
           "x-bb-gate-auth": "machine",
+          "x-bb-tunnel-marker": harness.deps.access.tunnelMarker,
           "x-bb-gate-machine-id": "machine-authenticated",
         },
         body: JSON.stringify({
@@ -408,12 +418,13 @@ describe("public host management", () => {
   it("rejects machine-gated host-management mutations", async () => {
     await withTestHarness(async (harness) => {
       const host = seedHost(harness.deps, { id: "host_machine_forbidden" });
-      const requests = [
+      const responses = await Promise.all([
         harness.app.request(`${API}/hosts/join-codes`, {
           method: "POST",
           headers: {
             "content-type": "application/json",
             "x-bb-gate-auth": "machine",
+            "x-bb-tunnel-marker": harness.deps.access.tunnelMarker,
           },
           body: JSON.stringify({}),
         }),
@@ -422,43 +433,70 @@ describe("public host management", () => {
           headers: {
             "content-type": "application/json",
             "x-bb-gate-auth": "machine",
+            "x-bb-tunnel-marker": harness.deps.access.tunnelMarker,
           },
           body: JSON.stringify({ name: "forbidden" }),
         }),
         harness.app.request(`${API}/hosts/${host.id}`, {
           method: "DELETE",
-          headers: { "x-bb-gate-auth": "machine" },
+          headers: {
+            "x-bb-gate-auth": "machine",
+            "x-bb-tunnel-marker": harness.deps.access.tunnelMarker,
+          },
         }),
         harness.app.request(`${API}/hosts/${host.id}/retry-update`, {
           method: "POST",
-          headers: { "x-bb-gate-auth": "machine" },
+          headers: {
+            "x-bb-gate-auth": "machine",
+            "x-bb-tunnel-marker": harness.deps.access.tunnelMarker,
+          },
         }),
         harness.app.request(`${API}/hosts/${host.id}/reconnect-commands`, {
           method: "POST",
-          headers: { "x-bb-gate-auth": "machine" },
+          headers: {
+            "x-bb-gate-auth": "machine",
+            "x-bb-tunnel-marker": harness.deps.access.tunnelMarker,
+          },
         }),
         harness.app.request(`${API}/hosts/${host.id}/suspend`, {
           method: "POST",
-          headers: { "x-bb-gate-auth": "machine" },
+          headers: {
+            "x-bb-gate-auth": "machine",
+            "x-bb-tunnel-marker": harness.deps.access.tunnelMarker,
+          },
         }),
         harness.app.request(`${API}/hosts/${host.id}/resume`, {
           method: "POST",
-          headers: { "x-bb-gate-auth": "machine" },
+          headers: {
+            "x-bb-gate-auth": "machine",
+            "x-bb-tunnel-marker": harness.deps.access.tunnelMarker,
+          },
         }),
         harness.app.request(`${API}/hosts/${host.id}/retry-cleanup`, {
           method: "POST",
-          headers: { "x-bb-gate-auth": "machine" },
+          headers: {
+            "x-bb-gate-auth": "machine",
+            "x-bb-tunnel-marker": harness.deps.access.tunnelMarker,
+          },
+        }),
+        harness.app.request(`${API}/hosts/${host.id}?force=true`, {
+          method: "DELETE",
+          headers: {
+            "x-bb-gate-auth": "machine",
+            "x-bb-tunnel-marker": harness.deps.access.tunnelMarker,
+          },
         }),
         harness.app.request(`${API}/hosts/${host.id}/permission-ceiling`, {
           method: "PATCH",
           headers: {
             "content-type": "application/json",
             "x-bb-gate-auth": "machine",
+            "x-bb-tunnel-marker": harness.deps.access.tunnelMarker,
           },
           body: JSON.stringify({ maxPermissionMode: "full" }),
         }),
-      ];
-      for (const response of await Promise.all(requests)) {
+      ]);
+      for (const response of responses) {
         expect(response.status).toBe(403);
         expect(await readJson(response)).toMatchObject({
           code: "machine_host_management_forbidden",
@@ -508,6 +546,7 @@ describe("public host management", () => {
           headers: {
             "content-type": "application/json",
             "x-bb-gate-auth": "session",
+            "x-bb-tunnel-marker": harness.deps.access.tunnelMarker,
           },
           body: JSON.stringify({ maxPermissionMode: "accept-edits" }),
         },
@@ -568,6 +607,62 @@ describe("public host management", () => {
     });
   });
 
+  it("stores a type override and offline warning, and fills the defaults", async () => {
+    await withTestHarness(async (harness) => {
+      const host = seedHost(harness.deps, { id: "host_kind" });
+      updateHost(harness.db, harness.hub, host.id, { machineKind: "laptop" });
+      const patch = (body: Record<string, unknown>) =>
+        harness.app.request(`${API}/hosts/${host.id}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+
+      const detected = await readJson(
+        await harness.app.request(`${API}/hosts/${host.id}`),
+      );
+      expect(detected).toMatchObject({
+        kind: "laptop",
+        detectedKind: "laptop",
+        kindOverride: null,
+        notifyWhenOffline: null,
+        warnWhenOffline: false,
+      });
+
+      const overridden = await patch({ kindOverride: "server" });
+      expect(overridden.status).toBe(200);
+      expect(await readJson(overridden)).toMatchObject({
+        name: host.name,
+        kind: "server",
+        detectedKind: "laptop",
+        kindOverride: "server",
+        warnWhenOffline: true,
+      });
+
+      expect(
+        await readJson(await patch({ notifyWhenOffline: false })),
+      ).toMatchObject({
+        kind: "server",
+        notifyWhenOffline: false,
+        warnWhenOffline: false,
+      });
+
+      expect(
+        await readJson(
+          await patch({ kindOverride: null, notifyWhenOffline: null }),
+        ),
+      ).toMatchObject({
+        kind: "laptop",
+        kindOverride: null,
+        notifyWhenOffline: null,
+        warnWhenOffline: false,
+      });
+
+      expect((await patch({})).status).toBe(400);
+      expect((await patch({ kindOverride: "phone" })).status).toBe(400);
+    });
+  });
+
   it("queues a retry only for an older daemon awaiting an update", async () => {
     await withTestHarness(async (harness) => {
       const host = seedHost(harness.deps, { id: "host_retry_update" });
@@ -586,7 +681,10 @@ describe("public host management", () => {
         { method: "POST" },
       );
       expect(response.status).toBe(200);
-      expect(await readJson(response)).toEqual({ ok: true });
+      expect(await readJson(response)).toEqual({
+        ok: true,
+        progress: "in-progress",
+      });
       expect(harness.hub.takeHostProtocolUpdateRetry(host.id)).toBe(true);
       expect(harness.hub.takeHostProtocolUpdateRetry(host.id)).toBe(false);
 
@@ -640,7 +738,11 @@ describe("public host management", () => {
       });
 
       expect(response.status).toBe(200);
-      expect(await readJson(response)).toEqual({ ok: true });
+      expect(await readJson(response)).toEqual({
+        ok: true,
+        progress: "complete",
+        warnings: [],
+      });
       await expect(
         harness.deps.machineAuth.verifyDaemonHostKey(hostKey),
       ).resolves.toBeNull();
@@ -742,7 +844,11 @@ describe("public host management", () => {
         });
 
         expect(removed.status).toBe(200);
-        expect(await readJson(removed)).toEqual({ ok: true });
+        expect(await readJson(removed)).toEqual({
+          ok: true,
+          progress: "complete",
+          warnings: [],
+        });
         expect(remove).toHaveBeenCalledOnce();
         expect(getHost(harness.db, host.id)?.phase).toBe("destroyed");
         expect(getEnvironment(harness.db, environment.id)?.status).toBe(
@@ -768,6 +874,55 @@ describe("public host management", () => {
       });
     },
   );
+
+  it("fails a removal whose provider teardown fails and keeps the machine retryable", async () => {
+    await withTestHarness(async (harness) => {
+      let providerDown = true;
+      const remove = vi.fn(async () =>
+        providerDown
+          ? { status: "failed" as const, message: "Provider API unavailable" }
+          : { status: "removed" as const },
+      );
+      installMachineProvider({ remove });
+      const primary = seedHost(harness.deps, { id: "host_primary" });
+      seedPrimaryHost(harness.deps, primary.id);
+      const host = seedHost(harness.deps, { id: "host_sandbox" });
+      updateHost(harness.db, harness.hub, host.id, {
+        machineProviderId: "test-machine",
+        phase: "active",
+        resource: { allocation: "sandbox" },
+        type: "ephemeral",
+      });
+
+      const removed = await harness.app.request(`${API}/hosts/${host.id}`, {
+        method: "DELETE",
+      });
+
+      expect(removed.status).toBe(502);
+      expect(await readJson(removed)).toMatchObject({
+        code: "machine_teardown_failed",
+        message: "Provider API unavailable",
+      });
+      expect(getHost(harness.db, host.id)).toMatchObject({
+        phase: "removing",
+        teardownStatus: "failed",
+        destroyedAt: null,
+      });
+
+      providerDown = false;
+      const retried = await harness.app.request(
+        `${API}/hosts/${host.id}/retry-cleanup`,
+        { method: "POST" },
+      );
+      expect(retried.status).toBe(200);
+      expect(await readJson(retried)).toEqual({
+        ok: true,
+        progress: "complete",
+        warnings: [],
+      });
+      expect(getHost(harness.db, host.id)?.phase).toBe("destroyed");
+    });
+  });
 
   it("deletes a removed host's stored provider model catalogs", async () => {
     await withTestHarness(async (harness) => {
@@ -835,7 +990,7 @@ describe("public host management", () => {
     });
   });
 
-  it("asks the connect plugin to revoke the removed host's cloud machine", async () => {
+  it("asks the connect plugin to revoke the removed host's cloud machine for the person removing it", async () => {
     await withTestHarness(async (harness) => {
       const primary = seedHost(harness.deps, { id: "host_primary" });
       seedPrimaryHost(harness.deps, primary.id);
@@ -854,29 +1009,90 @@ describe("public host management", () => {
       const revokeHandler = vi.fn(async () => ({ ok: true }));
       const revokeRecord = {
         publication: null,
+        declarations: {},
         inputSchema: z.object({ machineId: z.string() }),
         outputSchema: z.object({ ok: z.literal(true) }),
         handler: revokeHandler,
       };
+      const live = harness.pluginService.getRpcHandler(
+        connectPlugin.id,
+        "revokeMachine",
+      );
+      if (live.outcome !== "found") {
+        throw new Error("connect plugin registers no revokeMachine handler");
+      }
       vi.spyOn(harness.pluginService, "getRpcHandler").mockReturnValue({
         outcome: "found",
         value: revokeRecord,
+        owner: live.owner,
       });
       const invoke = vi
         .spyOn(harness.pluginService, "invokeRpcHandler")
-        .mockResolvedValue({ ok: true, result: { ok: true } });
+        .mockResolvedValue({
+          ok: true,
+          result: { ok: true },
+        });
+
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: primary.id,
+      });
+      const agent = seedThread(harness.deps, { projectId: project.id });
+      harness.db
+        .insert(users)
+        .values({ id: "usr_teammate", displayName: "Teammate" })
+        .run();
+      harness.db
+        .update(threads)
+        .set({ createdByUserId: "usr_teammate" })
+        .where(eq(threads.id, agent.id))
+        .run();
 
       const response = await harness.app.request(`${API}/hosts/${host.id}`, {
         method: "DELETE",
+        headers: {
+          "x-bb-cli": "1",
+          "x-bb-caller-thread": agent.id,
+          "x-bb-caller-thread-token": harness.deps.threadTokens.issue(agent.id),
+        },
       });
       expect(response.status).toBe(200);
       expect(invoke).toHaveBeenCalledWith(
-        connectPlugin.id,
+        live.owner,
         "revokeMachine",
         revokeRecord,
         { machineId: "machine-cloud-remove" },
         { kind: "client" },
+        { id: "usr_teammate" },
+        null,
       );
+    });
+  }, 30_000);
+
+  it("completes a removal whose bb connect credential cannot be revoked, with a warning", async () => {
+    await withTestHarness(async (harness) => {
+      const primary = seedHost(harness.deps, { id: "host_primary" });
+      seedPrimaryHost(harness.deps, primary.id);
+      const host = seedHost(harness.deps, {
+        connectMachineId: "machine-cloud-stuck",
+        id: "host_cloud_stuck",
+      });
+      await harness.pluginService.install("builtin:connect", { kind: "root" });
+      vi.spyOn(harness.pluginService, "invokeRpcHandler").mockResolvedValue({
+        ok: false,
+        error: { code: "handler_error", message: "getbb.app unreachable" },
+      });
+
+      const response = await harness.app.request(`${API}/hosts/${host.id}`, {
+        method: "DELETE",
+      });
+
+      expect(response.status).toBe(200);
+      expect(await readJson(response)).toEqual({
+        ok: true,
+        progress: "complete",
+        warnings: [expect.stringContaining("getbb.app unreachable")],
+      });
+      expect(getHost(harness.db, host.id)?.destroyedAt).not.toBeNull();
     });
   }, 30_000);
 });

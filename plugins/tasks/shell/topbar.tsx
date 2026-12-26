@@ -1,9 +1,12 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useRefresh } from "@get-bb/plugin/app";
+import { useRealtimeConnectionState } from "@get-bb/plugin/ui";
 import type { Project, Task } from "../shared/contract.js";
 import { groupTasksByStatus } from "../views/list/lib.js";
-import { listAllTasks, useTasksQuery } from "./data.js";
+import { selectTasks, useTasksQuery } from "./data.js";
 import type { ResolvedTasksRoute, TaskViewMode, TasksRoute } from "./routes.js";
 import { Button } from "@/components/ui/button";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import {
@@ -12,7 +15,6 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { useTasksRefresh } from "./refresh.js";
 
 const REFRESH_TASKS_LABEL = "Refresh tasks";
 
@@ -49,13 +51,12 @@ function TaskPager({
   onNavigate: (route: TasksRoute) => void;
 }) {
   const siblings = useTasksQuery(
-    async (rpc) =>
-      listAllTasks(rpc, {
+    (api) =>
+      api.listAllTasks({
         ...(projectId === null ? {} : { projectId }),
         parentTaskId: null,
       }),
-    ["tasks:changed"],
-    [projectId],
+    selectTasks,
   );
   const position = useMemo(
     () => (siblings.data ? pagerPosition(siblings.data, taskKey) : null),
@@ -124,6 +125,32 @@ function ViewToggle({
   );
 }
 
+function useTasksRefresh() {
+  const { refresh, refreshing: isFetching } = useRefresh();
+  const connectionState = useRealtimeConnectionState();
+  const [requested, setRequested] = useState(false);
+  const wasFetching = useRef(isFetching);
+  const previousConnection = useRef(connectionState);
+  useEffect(() => {
+    const reconnected =
+      previousConnection.current === "reconnecting" &&
+      connectionState === "connected";
+    previousConnection.current = connectionState;
+    if (reconnected) setRequested(true);
+  }, [connectionState]);
+  useEffect(() => {
+    if (wasFetching.current && !isFetching) setRequested(false);
+    wasFetching.current = isFetching;
+  }, [isFetching]);
+  return {
+    isRefreshing: requested && isFetching,
+    refresh: () => {
+      setRequested(true);
+      void refresh();
+    },
+  };
+}
+
 function RefreshTasksButton() {
   const { refresh, isRefreshing } = useTasksRefresh();
 
@@ -146,9 +173,11 @@ function RefreshTasksButton() {
             disabled={isRefreshing}
             onClick={handleRefresh}
           >
-            <Icon
-              name="RotateCcw"
-              className={cn("size-3.5", isRefreshing && "animate-spin")}
+            <ActivityMotion
+              motion="spin"
+              active={isRefreshing}
+              icon="RotateCcw"
+              iconClassName="size-3.5"
             />
           </Button>
         </TooltipTrigger>

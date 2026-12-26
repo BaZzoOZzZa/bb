@@ -56,6 +56,7 @@ function mountEditor(host: TestHost, pluginCustomizable = true) {
       attachmentError: null,
     },
     insertAtCursor: () => true,
+    submit: async () => {},
   };
   act(() => publishComposerEditorBridge(host.textEffectKey, bridge));
   published.push([host.textEffectKey, bridge]);
@@ -80,11 +81,20 @@ describe("useComposers", () => {
     const thread = createHost("thread-a", {
       kind: "thread",
       threadId: "thr_a",
+      projectId: "proj_test",
+      environmentId: null,
     });
-    const side = createHost("thread-b", { kind: "thread", threadId: "thr_b" });
+    const side = createHost("thread-b", {
+      kind: "thread",
+      threadId: "thr_b",
+      projectId: "proj_test",
+      environmentId: null,
+    });
     const sentEdit = createHost("sent-edit", {
       kind: "thread",
       threadId: "thr_a",
+      projectId: "proj_test",
+      environmentId: null,
     });
     mountEditor(thread);
     const unmountSide = mountEditor(side);
@@ -115,6 +125,8 @@ describe("useComposers", () => {
     const thread = createHost("thread-a", {
       kind: "thread",
       threadId: "thr_a",
+      projectId: "proj_test",
+      environmentId: null,
     });
     mountEditor(thread);
     const { result } = renderHook(() => useComposers()[0]?.isEmpty, {
@@ -133,13 +145,19 @@ describe("useComposers", () => {
     const thread = createHost("thread-a", {
       kind: "thread",
       threadId: "thr_a",
+      projectId: "proj_test",
+      environmentId: null,
     });
     mountEditor(thread);
     const { result } = renderHook(() => useComposers(), { wrapper });
 
     result.current[0]!.setInputLock(true);
+    result.current[0]!.setTextEffect({ className: "listed-effect" });
     expect(warn).toHaveBeenCalledWith(
       expect.stringContaining("useComposers() composer.setInputLock"),
+    );
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining("useComposers() composer.setTextEffect"),
     );
   });
 });

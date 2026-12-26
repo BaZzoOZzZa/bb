@@ -1,3 +1,5 @@
+export const TOOLS_PAGE_BAND_CLASSES = "mx-auto w-full max-w-5xl px-4 md:px-5";
+
 export {
   ResourceCardStat,
   ResourceIconFrame,
@@ -5,7 +7,6 @@ export {
   ResourceStatus,
   type ResourceStatusTone,
 } from "./resource/atoms";
-export { useResourceRouteLabel } from "./resource-route-label";
 export {
   ResourceControlButton,
   ResourceMultiSelectMenuItems,

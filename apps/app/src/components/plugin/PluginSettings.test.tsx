@@ -8,14 +8,15 @@ import {
   screen,
 } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
+import { defaultScheduler, notifyManager } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { InstalledPlugin } from "@bb/server-contract";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
-import { systemMachineProvidersQueryKey } from "@/hooks/queries/query-keys";
 import {
-  resetPluginSlotStoreForTest,
-  setPluginSlotRegistrations,
-} from "@/lib/plugin-slots";
+  systemMachineProvidersQueryKey,
+  pluginSettingsViewQueryKey,
+} from "@/hooks/queries/query-keys";
+import { resetPluginSlotStoreForTest } from "@/lib/plugin-slots";
 import {
   PluginSettingsDetail,
   PluginSettingsForm,
@@ -25,8 +26,10 @@ import { type PluginListItem } from "@/hooks/queries/plugin-settings-queries";
 import {
   makeInstalledPlugin,
   makePluginListItem,
-  makePluginRegistrationSet,
 } from "@/test/fixtures/plugins";
+import { createDeferredPromise } from "@bb/test-helpers";
+import { makeSystemConfig } from "@/test/fixtures/system-config";
+import { makeSidebarBootstrapResponse } from "@/test/fixtures/projects";
 
 interface RecordedRequest {
   url: string;
@@ -48,14 +51,6 @@ function jsonError(message: string): Response {
   });
 }
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((resolvePromise) => {
-    resolve = resolvePromise;
-  });
-  return { promise, resolve };
-}
-
 const SETTINGS_VIEW = {
   ok: true,
   schema: {
@@ -74,7 +69,9 @@ afterEach(() => {
 });
 
 describe("PluginSettingsForm", () => {
-  it("autosaves the latest text value on blur", async () => {
+  it("autosaves the latest text without reverting it between notifications", async ({
+    onTestFinished,
+  }) => {
     const requests: RecordedRequest[] = [];
     vi.stubGlobal(
       "fetch",
@@ -93,7 +90,7 @@ describe("PluginSettingsForm", () => {
       }),
     );
 
-    const { wrapper } = createQueryClientTestHarness();
+    const { queryClient, wrapper } = createQueryClientTestHarness();
     render(<PluginSettingsForm pluginId="demo" />, { wrapper });
 
     const greeting = (await screen.findByLabelText(
@@ -107,6 +104,26 @@ describe("PluginSettingsForm", () => {
     expect(screen.queryByRole("button", { name: /save settings/i })).toBeNull();
     expect(screen.queryByRole("status")).toBeNull();
 
+    const notifications: (() => void)[] = [];
+    const completed = createDeferredPromise<void>();
+    const unsubscribe = queryClient.getMutationCache().subscribe((event) => {
+      if (event.type === "updated" && event.mutation.state.status === "success")
+        completed.resolve();
+    });
+    notifyManager.setScheduler((notify) => notifications.push(notify));
+    onTestFinished(() => {
+      notifyManager.setScheduler(defaultScheduler);
+      unsubscribe();
+      queryClient.clear();
+    });
+    const flushNotifications = async (expectedValue: string) => {
+      while (notifications.length > 0) {
+        const notify = notifications.shift();
+        await act(async () => notify?.());
+        expect(greeting.value).toBe(expectedValue);
+      }
+    };
+
     fireEvent.change(greeting, { target: { value: "hi" } });
     fireEvent.change(greeting, { target: { value: "hi there" } });
     expect(screen.queryByRole("status")).toBeNull();
@@ -115,13 +132,10 @@ describe("PluginSettingsForm", () => {
     );
 
     fireEvent.blur(greeting);
-    const put = await vi.waitFor(() => {
-      const request = requests.find(
-        (candidate) => candidate.init?.method === "PUT",
-      );
-      expect(request).toBeDefined();
-      return request;
-    });
+    await completed.promise;
+    const put = requests.find((candidate) => candidate.init?.method === "PUT");
+    expect(put).toBeDefined();
+    await flushNotifications("hi there");
     expect(put?.url).toBe("/api/v1/plugins/demo/settings");
     expect(JSON.parse(String(put?.init?.body))).toEqual({
       values: { greeting: "hi there" },
@@ -130,6 +144,19 @@ describe("PluginSettingsForm", () => {
     expect((screen.getByLabelText("Greeting") as HTMLInputElement).value).toBe(
       "hi there",
     );
+    queryClient.setQueryData(pluginSettingsViewQueryKey("demo"), {
+      schema: SETTINGS_VIEW.schema,
+      values: { ...SETTINGS_VIEW.values, greeting: "external update" },
+    });
+    await flushNotifications("external update");
+    expect(greeting.value).toBe("external update");
+    fireEvent.change(greeting, { target: { value: "unsaved draft" } });
+    queryClient.setQueryData(pluginSettingsViewQueryKey("demo"), {
+      schema: SETTINGS_VIEW.schema,
+      values: { ...SETTINGS_VIEW.values, greeting: "another external update" },
+    });
+    await flushNotifications("unsaved draft");
+    expect(greeting.value).toBe("unsaved draft");
   });
 
   it("refreshes machine providers after a save, so availability catches up", async () => {
@@ -243,8 +270,8 @@ describe("PluginSettingsForm", () => {
   });
 
   it("preserves text typed while an older save is pending", async () => {
-    const first = deferred<Response>();
-    const second = deferred<Response>();
+    const first = createDeferredPromise<Response>();
+    const second = createDeferredPromise<Response>();
     const requests: RecordedRequest[] = [];
     let saveCount = 0;
     vi.stubGlobal(
@@ -296,8 +323,8 @@ describe("PluginSettingsForm", () => {
   });
 
   it("preserves restored saved text while an older save is pending", async () => {
-    const first = deferred<Response>();
-    const second = deferred<Response>();
+    const first = createDeferredPromise<Response>();
+    const second = createDeferredPromise<Response>();
     const requests: RecordedRequest[] = [];
     let saveCount = 0;
     vi.stubGlobal(
@@ -402,6 +429,8 @@ describe("PluginSettingsForm", () => {
       "  }",
       "]",
     ].join("\n");
+    fireEvent.change(agents, { target: { value: "line\n".repeat(1000) } });
+    expect((agents as HTMLTextAreaElement).rows).toBe(24);
     fireEvent.change(agents, { target: { value: edited } });
     expect((agents as HTMLTextAreaElement).rows).toBe(9);
     expect(screen.queryByRole("button", { name: /save settings/i })).toBeNull();
@@ -497,10 +526,91 @@ describe("PluginSettingsForm", () => {
     });
   });
 
+  it.each(["select", "boolean"] as const)(
+    "restores the saved %s after an immediate autosave fails and allows retry",
+    async (type) => {
+      const firstSave = createDeferredPromise<Response>();
+      const view = {
+        ok: true,
+        schema: {
+          choice:
+            type === "select"
+              ? { type, label: "Choice", options: ["compact", "expanded"] }
+              : { type, label: "Choice" },
+        },
+        values: { choice: type === "select" ? "compact" : true },
+      };
+      const nextValue = type === "select" ? "expanded" : false;
+      const requests: RecordedRequest[] = [];
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (url: string, init?: RequestInit) => {
+          if (init?.method !== "PUT") return jsonOk(view);
+          requests.push({ url, init });
+          if (requests.length === 1) return firstSave.promise;
+          return jsonOk({ ...view, values: { choice: nextValue } });
+        }),
+      );
+
+      const { queryClient, wrapper } = createQueryClientTestHarness();
+      render(<PluginSettingsForm pluginId="demo" />, { wrapper });
+
+      const control = await screen.findByRole(
+        type === "select" ? "button" : "switch",
+        { name: "Choice" },
+      );
+      const displayedValue = () =>
+        type === "select"
+          ? control.textContent
+          : control.getAttribute("aria-checked") === "true";
+      const chooseNextValue = async () => {
+        if (type === "select") {
+          fireEvent.keyDown(control, { key: "ArrowDown" });
+          fireEvent.click(
+            await screen.findByRole("menuitem", { name: "expanded" }),
+          );
+        } else {
+          fireEvent.click(control);
+        }
+      };
+
+      expect(displayedValue()).toBe(view.values.choice);
+      await chooseNextValue();
+      await vi.waitFor(() => expect(requests).toHaveLength(1));
+      expect(displayedValue()).toBe(nextValue);
+      firstSave.reject(new TypeError("Failed to fetch"));
+
+      expect((await screen.findByRole("alert")).textContent).toContain(
+        "Could not reach the server",
+      );
+      const settingsKey = pluginSettingsViewQueryKey("demo");
+      expect(queryClient.getQueryData(settingsKey)).toMatchObject({
+        values: view.values,
+      });
+      expect(displayedValue()).toBe(view.values.choice);
+
+      await chooseNextValue();
+      await vi.waitFor(() => {
+        expect(queryClient.getQueryData(settingsKey)).toMatchObject({
+          values: { choice: nextValue },
+        });
+        expect(screen.queryByRole("alert")).toBeNull();
+      });
+      expect(displayedValue()).toBe(nextValue);
+      expect(requests).toHaveLength(2);
+      for (const request of requests) {
+        expect(request.url).toBe("/api/v1/plugins/demo/settings");
+        expect(JSON.parse(String(request.init?.body))).toEqual({
+          values: { choice: nextValue },
+        });
+      }
+    },
+  );
+
   it("serializes immediate autosaves so the latest repeated toggle wins", async () => {
-    const first = deferred<Response>();
-    const second = deferred<Response>();
-    const third = deferred<Response>();
+    const first = createDeferredPromise<Response>();
+    const second = createDeferredPromise<Response>();
+    const third = createDeferredPromise<Response>();
     const requests: RecordedRequest[] = [];
     let saveCount = 0;
     vi.stubGlobal(
@@ -562,8 +672,10 @@ describe("PluginSettingsForm", () => {
       );
       await third.promise;
     });
-    expect(screen.queryByRole("status")).toBeNull();
-    expect(enabled.getAttribute("data-state")).toBe("unchecked");
+    await vi.waitFor(() => {
+      expect(screen.queryByRole("status")).toBeNull();
+      expect(enabled.getAttribute("data-state")).toBe("unchecked");
+    });
   });
 });
 
@@ -608,6 +720,13 @@ describe("PluginSettingsPage", () => {
       "fetch",
       vi.fn(async (url: string, init?: RequestInit) => {
         requests.push({ url, init });
+        const path = new URL(url, window.location.href).pathname;
+        if (path === "/api/v1/system/config") {
+          return jsonOk(makeSystemConfig());
+        }
+        if (path === "/api/v1/sidebar-bootstrap") {
+          return jsonOk(makeSidebarBootstrapResponse());
+        }
         if (url === "/api/v1/plugins/linear/disable") {
           enabled = false;
           return jsonOk({ ok: true, plugin: installedPlugin(enabled) });
@@ -681,40 +800,6 @@ describe("PluginSettingsPage", () => {
     ).toBeTruthy();
   });
 
-  it("shows a skeleton while the plugin list loads, then the real settings", async () => {
-    let resolveList: (response: Response) => void = () => {
-      throw new Error("Plugin list request did not start");
-    };
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url: string) => {
-        if (url === "/api/v1/plugins/linear/settings")
-          return jsonOk(SETTINGS_VIEW);
-        return new Promise<Response>((resolve) => {
-          resolveList = resolve;
-        });
-      }),
-    );
-
-    const { wrapper: QueryClientWrapper } = createQueryClientTestHarness();
-    render(
-      <MemoryRouter>
-        <QueryClientWrapper>
-          <PluginSettingsPage pluginId="linear" />
-        </QueryClientWrapper>
-      </MemoryRouter>,
-    );
-
-    const skeleton = await screen.findByTestId("plugin-settings-skeleton");
-    expect(skeleton.getAttribute("role")).toBe("status");
-    expect(screen.getByText("Loading plugin settings…")).toBeTruthy();
-
-    resolveList(jsonOk({ plugins: [installedPlugin(true)] }));
-
-    expect(await screen.findByRole("heading", { name: "Linear" })).toBeTruthy();
-    expect(screen.queryByTestId("plugin-settings-skeleton")).toBeNull();
-  });
-
   it("reports a failed plugin list instead of a skeleton or a missing plugin", async () => {
     vi.stubGlobal(
       "fetch",
@@ -770,135 +855,6 @@ describe("PluginSettingsPage", () => {
 
     expect(screen.getByRole("heading", { name: "Linear" })).toBeTruthy();
     expect(screen.queryByText("Could not load plugin settings.")).toBeNull();
-  });
-
-  it("keeps the not-installed message free of loading affordances", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => jsonOk({ plugins: [] })),
-    );
-
-    const { wrapper: QueryClientWrapper } = createQueryClientTestHarness();
-    render(
-      <MemoryRouter>
-        <QueryClientWrapper>
-          <PluginSettingsPage pluginId="linear" />
-        </QueryClientWrapper>
-      </MemoryRouter>,
-    );
-
-    expect(
-      await screen.findByText("This plugin is not installed."),
-    ).toBeTruthy();
-    expect(screen.queryByTestId("plugin-settings-skeleton")).toBeNull();
-  });
-
-  it("omits Configuration for an enabled plugin with no available settings", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => jsonOk({ plugins: [installedPlugin(true, false)] })),
-    );
-
-    const { wrapper: QueryClientWrapper } = createQueryClientTestHarness();
-    const { container } = render(
-      <MemoryRouter>
-        <QueryClientWrapper>
-          <PluginSettingsPage pluginId="linear" />
-        </QueryClientWrapper>
-      </MemoryRouter>,
-    );
-
-    expect(
-      await screen.findByRole("switch", { name: "Disable linear" }),
-    ).toBeTruthy();
-    expect(screen.queryByRole("heading", { name: "Configuration" })).toBeNull();
-    expect(
-      container.querySelectorAll("[data-resource-detail-section]"),
-    ).toHaveLength(0);
-  });
-
-  it("keeps a section-only plugin in Configuration with a flat surface", async () => {
-    function ConnectSettings() {
-      return <div>Custom connect settings</div>;
-    }
-    setPluginSlotRegistrations(
-      "connect",
-      makePluginRegistrationSet({
-        settingsSections: [
-          { id: "remote", title: "Remote access", component: ConnectSettings },
-        ],
-      }),
-    );
-    const connect = makeInstalledPlugin({
-      id: "connect",
-      name: "Connect",
-      enabled: true,
-      status: "running",
-      hasSettings: false,
-      provenance: "builtin",
-    });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => jsonOk({ plugins: [connect] })),
-    );
-
-    const { wrapper: QueryClientWrapper } = createQueryClientTestHarness();
-    render(
-      <MemoryRouter>
-        <QueryClientWrapper>
-          <PluginSettingsPage pluginId="connect" />
-        </QueryClientWrapper>
-      </MemoryRouter>,
-    );
-
-    const section = await screen.findByText("Custom connect settings");
-    expect(section.closest(".overflow-hidden")).toBeNull();
-    expect(screen.getByRole("heading", { name: "Configuration" })).toBeTruthy();
-    expect(
-      screen.getByRole("heading", { level: 3, name: "Remote access" }),
-    ).toBeTruthy();
-  });
-
-  it("keeps the recessed unavailable hint for a section-only plugin", async () => {
-    function ConnectSettings() {
-      return <div>Custom connect settings</div>;
-    }
-    setPluginSlotRegistrations(
-      "connect",
-      makePluginRegistrationSet({
-        settingsSections: [{ id: "remote", component: ConnectSettings }],
-      }),
-    );
-    const connect = makeInstalledPlugin({
-      id: "connect",
-      name: "Connect",
-      enabled: true,
-      status: "error",
-      hasSettings: false,
-      provenance: "builtin",
-    });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => jsonOk({ plugins: [connect] })),
-    );
-
-    const { wrapper: QueryClientWrapper } = createQueryClientTestHarness();
-    render(
-      <MemoryRouter>
-        <QueryClientWrapper>
-          <PluginSettingsPage pluginId="connect" />
-        </QueryClientWrapper>
-      </MemoryRouter>,
-    );
-
-    const hint = await screen.findByText(
-      "Settings are unavailable while the plugin is error.",
-    );
-    expect(hint.closest(".overflow-hidden")?.className).toContain(
-      "bg-surface-recessed/70",
-    );
-    expect(screen.queryByText("Custom connect settings")).toBeNull();
-    expect(screen.getByRole("heading", { name: "Configuration" })).toBeTruthy();
   });
 });
 

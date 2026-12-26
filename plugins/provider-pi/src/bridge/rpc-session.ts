@@ -1,18 +1,23 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { experimental_buildBridgeToolCallContent as buildBridgeToolCallContent } from "@get-bb/plugin-sdk/provider-bridge";
+import { resolvePiModelSelection, type PiModelRef } from "./model-selection.js";
+import { runSettlementError } from "./run-settlement.js";
+import {
+  experimental_buildBridgeToolCallContent as buildBridgeToolCallContent,
+  experimental_buildProviderCliEnv as buildProviderCliEnv,
+} from "@get-bb/plugin-sdk/provider-bridge";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import {
   NO_REQUEST_TIMEOUT,
   PiRpcChild,
   PiRpcChildExitedError,
-  buildPiChildEnv,
+  PiRpcTimeoutError,
   type PiRpcChildExitInfo,
 } from "./rpc-child.js";
 
 export interface PiRpcSessionOptions {
   cwd: string;
-  model?: { provider: string; id: string };
+  model?: string;
   thinkingLevel?: string;
   additionalSkillPaths?: readonly string[];
   shellEnvOverrides?: Record<string, string>;
@@ -60,6 +65,7 @@ interface TrackedInputConsumption {
 }
 
 export interface PiPromptRunOutcome {
+  boundaryDelivered?: boolean;
   error?: unknown;
 }
 
@@ -72,6 +78,41 @@ interface PendingRunSettlement {
   resolve: (outcome: PiPromptRunOutcome) => void;
 }
 
+interface SettlementReport {
+  runId: number;
+  leafId: string | null;
+  event: Record<string, unknown>;
+}
+
+interface StartReport {
+  runId: number;
+  previousSettlement: SettlementReport | null;
+}
+
+function parseSettlementReport(value: unknown): SettlementReport | null {
+  if (
+    !value ||
+    typeof value !== "object" ||
+    !("runId" in value) ||
+    typeof value.runId !== "number" ||
+    !Number.isSafeInteger(value.runId) ||
+    value.runId < 1 ||
+    !("leafId" in value) ||
+    (value.leafId !== null && typeof value.leafId !== "string") ||
+    !("event" in value) ||
+    !value.event ||
+    typeof value.event !== "object" ||
+    Array.isArray(value.event) ||
+    "error" in value
+  )
+    return null;
+  return {
+    runId: value.runId,
+    leafId: value.leafId,
+    event: { ...value.event },
+  };
+}
+
 interface ChannelReply {
   resolve: (result: unknown) => void;
   reject: (error: Error) => void;
@@ -79,6 +120,24 @@ interface ChannelReply {
 
 const PI_TRANSIENT_AUTH_RETRY_DELAY_MS = 250;
 const PI_TRANSIENT_AUTH_MAX_RETRIES = 8;
+const PI_COMPACTION_PROMPT_REJECTION =
+  "Cannot submit a prompt while compaction is in progress.";
+const PI_COMPACTION_PROMPT_MAX_RETRIES = 8;
+
+function isPiCompactionPromptRejection(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    !(error instanceof PiRpcChildExitedError) &&
+    error.message.startsWith(PI_COMPACTION_PROMPT_REJECTION)
+  );
+}
+
+function promptReplyMayBeHandled(reply: unknown): boolean {
+  if (typeof reply !== "object" || reply === null || !("disposition" in reply))
+    return true;
+  return reply.disposition === "handled";
+}
+
 function readinessTimeoutMs(): number {
   const configured = Number(process.env.BB_PI_BRIDGE_READINESS_TIMEOUT_MS);
   return Number.isFinite(configured) && configured > 0 ? configured : 60_000;
@@ -124,7 +183,22 @@ export interface PiRpcSessionState {
 export class PiRpcSession {
   private child: PiRpcChild | undefined;
   private isProcessing = false;
+  private supportsSettlement = false;
+  private agentRunsStarted = 0;
+  private agentRunsSettled = 0;
+  private readonly runs = new Map<
+    number,
+    {
+      end?: PiRpcEvent;
+      leafId?: string | null;
+      recoveryError?: string;
+      overflowRecovered?: boolean;
+    }
+  >();
+  private deliveredRunActive = false;
   private isCompacting = false;
+  private piManualCompactionActive = false;
+  private piManualCompactionWaiters: (() => void)[] = [];
   private manualCompactionCompletionCount = 0;
   private lastCompactionEndDelivery: Promise<void> = Promise.resolve();
   private deliveryChain: Promise<void> = Promise.resolve();
@@ -141,6 +215,13 @@ export class PiRpcSession {
   private lastKnownLeafId: string | null = null;
   private readonly agentEndLeafReports: (string | null)[] = [];
   private agentEndLeafWaiter: ((leafId: string | null) => void) | null = null;
+  private readonly agentSettledLeafReports: (SettlementReport | null)[] = [];
+  private agentSettledLeafWaiter:
+    | ((report: SettlementReport | null) => void)
+    | null = null;
+  private readonly agentStartReports: (StartReport | null)[] = [];
+  private agentStartWaiter: ((report: StartReport | null) => void) | null =
+    null;
   private ready: {
     promise: Promise<void>;
     resolve: () => void;
@@ -151,6 +232,7 @@ export class PiRpcSession {
     contextWindow: number;
   } | null = null;
   private liveModel: PiRpcSessionState["model"] | undefined;
+  private selectedModel: PiModelRef | undefined;
   private closed = false;
 
   constructor(
@@ -171,8 +253,39 @@ export class PiRpcSession {
     this.child?.respondToExtensionUi(id, fields);
   }
 
+  hasExited(): boolean {
+    return this.child?.exited ?? false;
+  }
+
   getLiveModel(): PiRpcSessionState["model"] | undefined {
     return this.liveModel;
+  }
+
+  getSelectedModel(): PiModelRef | undefined {
+    return this.selectedModel;
+  }
+
+  async resolveModel(selection: string): Promise<PiModelRef> {
+    await this.channelRequest({ method: "refresh-models" });
+    const resolution = resolvePiModelSelection(
+      selection,
+      await this.availableModels(this.requireChild()),
+    );
+    if (resolution.kind !== "resolved") throw resolution.error;
+    return resolution.model;
+  }
+
+  private async availableModels(child: PiRpcChild): Promise<unknown[]> {
+    const data = await child.requestOk(
+      { type: "get_available_models" },
+      CHANNEL_REQUEST_TIMEOUT_MS,
+    );
+    return typeof data === "object" &&
+      data !== null &&
+      "models" in data &&
+      Array.isArray(data.models)
+      ? data.models
+      : [];
   }
 
   getContextUsage(): { tokens: number | null; contextWindow: number } | null {
@@ -223,14 +336,6 @@ export class PiRpcSession {
     for (const skillPath of this.options.additionalSkillPaths ?? []) {
       args.push("--skill", skillPath);
     }
-    if (this.options.model) {
-      args.push(
-        "--provider",
-        this.options.model.provider,
-        "--model",
-        this.options.model.id,
-      );
-    }
     if (this.options.thinkingLevel) {
       args.push("--thinking", this.options.thinkingLevel);
     }
@@ -239,7 +344,7 @@ export class PiRpcSession {
     const onExtensionUiRequest = this.options.onExtensionUiRequest;
     const child = new PiRpcChild({
       cwd: this.options.cwd,
-      env: buildPiChildEnv({
+      env: buildProviderCliEnv({
         ...(this.options.shellEnvOverrides ?? {}),
         PI_BB_TOOLS_FILE: toolsFilePath,
       }),
@@ -271,23 +376,44 @@ export class PiRpcSession {
         error: new Error("Pi has no authenticated model provider available."),
       };
     }
-    const wanted = this.options.model;
+    const selection = this.options.model;
+    if (selection === undefined) return { ok: true };
+    const resolution = resolvePiModelSelection(
+      selection,
+      await this.availableModels(child),
+    );
+    if (resolution.kind === "ambiguous") throw resolution.error;
+    if (resolution.kind === "missing") {
+      return { ok: false, error: resolution.error };
+    }
+    const wanted = resolution.model;
+    await child.requestOk(
+      { type: "set_model", provider: wanted.provider, modelId: wanted.id },
+      CHANNEL_REQUEST_TIMEOUT_MS,
+    );
+    if (this.options.thinkingLevel) {
+      await child.requestOk(
+        { type: "set_thinking_level", level: this.options.thinkingLevel },
+        CHANNEL_REQUEST_TIMEOUT_MS,
+      );
+    }
+    const selected = await this.getState(CHANNEL_REQUEST_TIMEOUT_MS);
     if (
-      wanted &&
-      (state.model?.provider !== wanted.provider ||
-        state.model?.id !== wanted.id)
+      selected.model?.provider !== wanted.provider ||
+      selected.model?.id !== wanted.id
     ) {
       return {
         ok: false,
         error: new Error(
-          `Pi did not start with model "${wanted.provider}/${wanted.id}"` +
-            (state.model?.id
-              ? ` (it chose "${String(state.model.provider)}/${String(state.model.id)}")`
+          `Pi did not switch to model "${wanted.provider}/${wanted.id}"` +
+            (selected.model?.id
+              ? ` (it kept "${String(selected.model.provider)}/${String(selected.model.id)}")`
               : "") +
             ". Check that the provider is authenticated.",
         ),
       };
     }
+    this.selectedModel = wanted;
     return { ok: true };
   }
 
@@ -300,7 +426,9 @@ export class PiRpcSession {
     const ready = this.ready;
     return new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
-        reject(new Error("pi extension did not report ready in time"));
+        reject(
+          new PiRpcTimeoutError("pi extension did not report ready in time"),
+        );
       }, timeoutMs);
       timer.unref?.();
       ready.promise.then(
@@ -328,17 +456,20 @@ export class PiRpcSession {
 
   prompt(text: string, images?: ImageContent[]): PiInputDispatch {
     const child = this.child;
-    if (!child || child.exited) {
+    if (this.closed || !child || child.exited) {
       const consumed = Promise.reject(new Error("No active Pi session"));
       void consumed.catch(() => undefined);
       return { consumed, settled: Promise.resolve(null) };
     }
     this.isProcessing = true;
     const tracked = this.trackPendingInputConsumption("followUp");
+    const runsStartedBeforeDispatch = this.agentRunsStarted;
+    let pendingSettlement!: PendingRunSettlement;
     const settlement = new Promise<PiPromptRunOutcome>((resolve) => {
-      this.pendingRunSettlements.push({ resolve });
+      pendingSettlement = { resolve };
+      this.pendingRunSettlements.push(pendingSettlement);
     });
-    const settled = this.dispatchWithTransientAuthRetry(
+    const settled = this.dispatchPromptAfterManualCompaction(
       child,
       {
         type: "prompt",
@@ -346,14 +477,20 @@ export class PiRpcSession {
         ...(images && images.length > 0 ? { images } : {}),
         streamingBehavior: "followUp",
       },
-      NO_REQUEST_TIMEOUT,
+      tracked.pending,
     ).then(
-      async (): Promise<PiPromptRunOutcome | null> => {
+      async (reply: unknown): Promise<PiPromptRunOutcome | null> => {
         if (tracked.pending.queuedText !== null) {
           this.dropRunSettlement();
           return null;
         }
         this.resolvePendingInputConsumption(tracked.pending);
+        if (
+          promptReplyMayBeHandled(reply) &&
+          (await this.handledWithoutRun(runsStartedBeforeDispatch))
+        ) {
+          return this.settleHandledPrompt(pendingSettlement);
+        }
         const outcome = await settlement;
         return outcome;
       },
@@ -426,6 +563,7 @@ export class PiRpcSession {
       "Pi session closed before input was consumed",
     );
     this.closed = true;
+    this.releasePiManualCompactionWaiters();
     if (!child || child.exited) {
       return this.lastKnownLeafId ?? undefined;
     }
@@ -485,7 +623,9 @@ export class PiRpcSession {
           : { checkpointId: args.checkpointId }),
       });
     } finally {
-      session.kill();
+      session.closed = true;
+      session.child?.closeGracefully();
+      await session.child?.waitForExit();
     }
   }
 
@@ -515,15 +655,65 @@ export class PiRpcSession {
     return { args, paths };
   }
 
+  private async dispatchPromptAfterManualCompaction(
+    child: PiRpcChild,
+    command: Record<string, unknown>,
+    pending: PendingInputConsumption,
+  ): Promise<unknown> {
+    for (let attempt = 0; ; attempt += 1) {
+      if (this.piManualCompactionActive) {
+        this.resolvePendingInputConsumption(pending);
+        await this.waitForPiManualCompactionEnd();
+      }
+      if (this.closed) {
+        throw new Error("Pi session closed before queued input was sent");
+      }
+      this.isProcessing = true;
+      try {
+        return await this.dispatchWithTransientAuthRetry(
+          child,
+          command,
+          NO_REQUEST_TIMEOUT,
+        );
+      } catch (error) {
+        if (
+          !isPiCompactionPromptRejection(error) ||
+          attempt >= PI_COMPACTION_PROMPT_MAX_RETRIES
+        ) {
+          throw error;
+        }
+        this.resolvePendingInputConsumption(pending);
+        if (!this.piManualCompactionActive) {
+          await waitForPiTransientAuthRetry();
+        }
+      }
+    }
+  }
+
+  private waitForPiManualCompactionEnd(): Promise<void> {
+    if (!this.piManualCompactionActive || this.closed) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      this.piManualCompactionWaiters.push(resolve);
+    });
+  }
+
+  private releasePiManualCompactionWaiters(): void {
+    this.piManualCompactionActive = false;
+    for (const resolve of this.piManualCompactionWaiters.splice(0)) {
+      resolve();
+    }
+  }
+
   private async dispatchWithTransientAuthRetry(
     child: PiRpcChild,
     command: Record<string, unknown>,
     timeoutMs?: number,
-  ): Promise<void> {
+  ): Promise<unknown> {
     for (let attempt = 0; ; attempt += 1) {
       try {
-        await child.requestOk(command, timeoutMs);
-        return;
+        return await child.requestOk(command, timeoutMs);
       } catch (error) {
         if (
           !(error instanceof Error) ||
@@ -543,24 +733,91 @@ export class PiRpcSession {
       return;
     }
     const event = raw as PiRpcEvent;
+    if (event.type === "agent_settled" && this.supportsSettlement) {
+      void this.deliverInOrder(async () => {
+        this.deliverSettlement(await this.takeAgentSettledLeaf());
+      });
+      return;
+    }
     this.trackProcessingState(event);
     this.observeInputConsumption(event);
     this.observeTerminalSteerSettlement(event);
-    if (event.type === "agent_end") {
-      this.deliverInOrder(async () => {
-        const leafId = await this.takeAgentEndLeaf();
-        if (leafId !== null) {
-          this.lastKnownLeafId = leafId;
+    if (event.type === "agent_start" && this.supportsSettlement) {
+      const runId = this.agentRunsStarted;
+      void this.deliverInOrder(async () => {
+        const report = await this.takeAgentStart();
+        if (!report || report.runId !== runId) {
+          this.failSettlementProtocol();
+          return;
         }
-        this.onEvent({
-          ...event,
-          ...(this.lastKnownLeafId === null
-            ? {}
-            : { providerCheckpointId: this.lastKnownLeafId }),
-        });
-        this.settleRun(event);
+        if (report.previousSettlement)
+          this.deliverSettlement(report.previousSettlement);
+        if (this.closed) return;
+        if (this.deliveredRunActive) this.reportSupersededRunFailure(runId - 1);
+        else this.onEvent(event);
+        this.deliveredRunActive = true;
       });
       return;
+    }
+    if (event.type === "agent_end") {
+      const runId = this.agentRunsStarted;
+      const observedRun = this.runs.get(runId);
+      if (observedRun) observedRun.end = event;
+      void this.deliverInOrder(async () => {
+        const leafId = await this.takeAgentEndLeaf();
+        if (leafId !== null) this.lastKnownLeafId = leafId;
+        const run = this.runs.get(runId) ?? {};
+        run.end = event;
+        run.leafId = leafId;
+        this.runs.set(runId, run);
+        this.onEvent({
+          ...event,
+          ...(this.supportsSettlement ? { deferSettlement: true } : {}),
+          ...(leafId === null ? {} : { providerCheckpointId: leafId }),
+        });
+        if (!this.supportsSettlement) {
+          this.settleRun(event);
+          if (event.willRetry !== true) this.retireRunsThrough(runId);
+        }
+      });
+      return;
+    }
+    const run = this.runs.get(this.agentRunsStarted);
+    const messages = run?.end?.messages;
+    const assistant = Array.isArray(messages)
+      ? [...messages]
+          .reverse()
+          .find(
+            (message: unknown): message is Record<string, unknown> =>
+              typeof message === "object" &&
+              message !== null &&
+              "role" in message &&
+              message.role === "assistant",
+          )
+      : undefined;
+    if (
+      run?.end &&
+      event.type === "compaction_end" &&
+      event.reason === "overflow" &&
+      event.willRetry === true
+    ) {
+      run.overflowRecovered = true;
+    }
+    if (
+      run &&
+      event.type === "compaction_end" &&
+      event.reason === "overflow" &&
+      event.willRetry === false &&
+      (assistant?.stopReason === "length" ||
+        assistant?.stopReason === "error" ||
+        assistant?.stopReason === "aborted")
+    ) {
+      if (event.aborted === true) {
+        run.recoveryError = "Automatic context compaction was interrupted";
+      } else if (typeof event.errorMessage === "string") {
+        run.recoveryError =
+          event.errorMessage.trim() || "Automatic context compaction failed";
+      }
     }
     if (event.type === "turn_end" || event.type === "compaction_end") {
       const delivery = this.deliverInOrder(async () => {
@@ -573,7 +830,7 @@ export class PiRpcSession {
       }
       return;
     }
-    this.deliverInOrder(() => {
+    void this.deliverInOrder(() => {
       this.onEvent(event);
     });
   }
@@ -584,6 +841,84 @@ export class PiRpcSession {
     return this.deliveryChain;
   }
 
+  private failSettlementProtocol(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.isProcessing = false;
+    const error = new Error(
+      "Pi extension settlement identity is missing or invalid",
+    );
+    this.onDone(error);
+    for (const pending of this.pendingRunSettlements.splice(0)) {
+      pending.resolve({ boundaryDelivered: true, error });
+    }
+    this.rejectPendingInputConsumptions(error.message);
+    this.child?.kill();
+  }
+
+  private deliverSettlement(report: SettlementReport | null): void {
+    if (this.closed) return;
+    if (!report) {
+      this.failSettlementProtocol();
+      return;
+    }
+    const { runId, leafId, event } = report;
+    if (runId <= this.agentRunsSettled) return;
+    const run = this.runs.get(runId);
+    if (!run?.end) {
+      this.failSettlementProtocol();
+      return;
+    }
+    const messages = run.end.messages ?? [];
+    const error = run.recoveryError ?? runSettlementError(event, messages);
+    const checkpoint = leafId ?? run.leafId;
+    const finalEvent: PiRpcEvent = {
+      type: "agent_end",
+      messages,
+      settlementOnly: true,
+      ...(error ? { settlementError: error } : {}),
+      ...(run.recoveryError === undefined
+        ? {}
+        : { settlementErrorReported: true }),
+      ...(checkpoint ? { providerCheckpointId: checkpoint } : {}),
+    };
+    if (this.agentRunsStarted === runId) this.isProcessing = false;
+    this.agentRunsSettled = runId;
+    this.deliveredRunActive = false;
+    this.retireRunsThrough(runId);
+    this.onEvent(finalEvent);
+    this.onEvent({ ...event, type: "agent_settled" });
+    this.settleRun(finalEvent);
+    if (this.agentRunsStarted === runId) this.scheduleTerminalSteerSettlement();
+  }
+
+  private reportSupersededRunFailure(runId: number): void {
+    const run = this.runs.get(runId);
+    if (
+      !run?.end ||
+      run.end.willRetry === true ||
+      run.overflowRecovered === true ||
+      run.recoveryError !== undefined
+    ) {
+      return;
+    }
+    const error = runSettlementError(run.end, run.end.messages);
+    if (!error) return;
+    this.onEvent({
+      type: "agent_end",
+      messages: [],
+      deferSettlement: true,
+      settlementSuperseded: true,
+      settlementError: error,
+    });
+  }
+
+  private retireRunsThrough(runId: number): void {
+    for (const id of this.runs.keys()) {
+      if (id <= runId) this.runs.delete(id);
+    }
+  }
+
   private settleRun(event: PiRpcEvent): void {
     if (event.willRetry === true) {
       return;
@@ -592,23 +927,39 @@ export class PiRpcSession {
     if (!pending) {
       return;
     }
-    const messages = Array.isArray(event.messages) ? event.messages : [];
-    const last = messages[messages.length - 1] as
-      | { role?: string; stopReason?: string; errorMessage?: string }
-      | undefined;
-    if (
-      last?.role === "assistant" &&
-      last.stopReason === "error" &&
-      typeof last.errorMessage === "string"
-    ) {
-      pending.resolve({ error: new Error(last.errorMessage) });
-      return;
-    }
-    pending.resolve({});
+    const error =
+      typeof event.settlementError === "string"
+        ? event.settlementError
+        : runSettlementError(event, event.messages);
+    pending.resolve({
+      boundaryDelivered: true,
+      ...(error ? { error: new Error(error) } : {}),
+    });
   }
 
   private dropRunSettlement(): void {
     this.pendingRunSettlements.pop();
+  }
+
+  private async handledWithoutRun(
+    runsStartedBeforeDispatch: number,
+  ): Promise<boolean> {
+    if (this.agentRunsStarted !== runsStartedBeforeDispatch) return false;
+    const streaming = await this.getState(CHANNEL_REQUEST_TIMEOUT_MS).then(
+      (state) => state.isStreaming === true,
+      () => true,
+    );
+    return !streaming && this.agentRunsStarted === runsStartedBeforeDispatch;
+  }
+
+  private async settleHandledPrompt(
+    pending: PendingRunSettlement,
+  ): Promise<PiPromptRunOutcome> {
+    const index = this.pendingRunSettlements.indexOf(pending);
+    if (index !== -1) this.pendingRunSettlements.splice(index, 1);
+    this.isProcessing = false;
+    await this.deliveryChain;
+    return {};
   }
 
   private async refreshLeafId(
@@ -647,6 +998,41 @@ export class PiRpcSession {
     });
   }
 
+  private takeAgentStart(): Promise<StartReport | null> {
+    const queued = this.agentStartReports.shift();
+    if (queued !== undefined) return Promise.resolve(queued);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.agentStartWaiter === settle) this.agentStartWaiter = null;
+        resolve(null);
+      }, AGENT_END_LEAF_TIMEOUT_MS);
+      timer.unref?.();
+      const settle = (report: StartReport | null) => {
+        clearTimeout(timer);
+        resolve(report);
+      };
+      this.agentStartWaiter = settle;
+    });
+  }
+
+  private takeAgentSettledLeaf(): Promise<SettlementReport | null> {
+    const queued = this.agentSettledLeafReports.shift();
+    if (queued !== undefined) return Promise.resolve(queued);
+    return new Promise<SettlementReport | null>((resolve) => {
+      const timer = setTimeout(() => {
+        if (this.agentSettledLeafWaiter === settle)
+          this.agentSettledLeafWaiter = null;
+        resolve(null);
+      }, AGENT_END_LEAF_TIMEOUT_MS);
+      timer.unref?.();
+      const settle = (report: SettlementReport | null) => {
+        clearTimeout(timer);
+        resolve(report);
+      };
+      this.agentSettledLeafWaiter = settle;
+    });
+  }
+
   private async refreshContextUsage(): Promise<void> {
     const child = this.child;
     if (!child || child.exited) {
@@ -669,7 +1055,41 @@ export class PiRpcSession {
   private handleChannelMessage(message: Record<string, unknown>): void {
     const child = this.child;
     if (message.kind === "ready") {
+      this.supportsSettlement = message.agentSettled === true;
       this.ready.resolve();
+      return;
+    }
+    if (message.kind === "agent-start") {
+      if (!this.supportsSettlement) return;
+      const previousSettlement = parseSettlementReport(
+        message.previousSettlement,
+      );
+      const report =
+        typeof message.runId === "number" &&
+        Number.isSafeInteger(message.runId) &&
+        message.runId > 0 &&
+        (message.previousSettlement === null ||
+          (previousSettlement && previousSettlement.runId < message.runId))
+          ? { runId: message.runId, previousSettlement }
+          : null;
+      const waiter = this.agentStartWaiter;
+      if (waiter) {
+        this.agentStartWaiter = null;
+        waiter(report);
+      } else {
+        this.agentStartReports.push(report);
+      }
+      return;
+    }
+    if (message.kind === "agent-settled-leaf") {
+      const report = parseSettlementReport(message);
+      const waiter = this.agentSettledLeafWaiter;
+      if (waiter) {
+        this.agentSettledLeafWaiter = null;
+        waiter(report);
+      } else {
+        this.agentSettledLeafReports.push(report);
+      }
       return;
     }
     if (message.kind === "agent-end-leaf") {
@@ -740,7 +1160,9 @@ export class PiRpcSession {
       const timer = setTimeout(() => {
         this.channelReplies.delete(id);
         reject(
-          new Error(`pi extension did not answer ${String(request.method)}`),
+          new PiRpcTimeoutError(
+            `pi extension did not answer ${String(request.method)}`,
+          ),
         );
       }, timeoutMs);
       timer.unref?.();
@@ -759,6 +1181,8 @@ export class PiRpcSession {
   }
 
   private handleExit(info: PiRpcChildExitInfo): void {
+    const wasClosed = this.closed;
+    this.closed = true;
     this.ready.reject(new PiRpcChildExitedError(info));
     for (const [, reply] of this.channelReplies) {
       reply.reject(new PiRpcChildExitedError(info));
@@ -769,13 +1193,24 @@ export class PiRpcSession {
       this.agentEndLeafWaiter = null;
       leafWaiter(null);
     }
+    const startWaiter = this.agentStartWaiter;
+    if (startWaiter) {
+      this.agentStartWaiter = null;
+      startWaiter(null);
+    }
+    const settledLeafWaiter = this.agentSettledLeafWaiter;
+    if (settledLeafWaiter) {
+      this.agentSettledLeafWaiter = null;
+      settledLeafWaiter(null);
+    }
     this.rejectPendingInputConsumptions("Pi exited before input was consumed");
     for (const pending of this.pendingRunSettlements.splice(0)) {
       pending.resolve({ error: new PiRpcChildExitedError(info) });
     }
     this.isProcessing = false;
     this.isCompacting = false;
-    if (!this.closed) {
+    this.releasePiManualCompactionWaiters();
+    if (!wasClosed) {
       this.onDone(new PiRpcChildExitedError(info));
     }
   }
@@ -787,11 +1222,23 @@ export class PiRpcSession {
     ) {
       this.isProcessing = true;
     }
-    if (event.type === "agent_end" && event.willRetry !== true) {
+    if (event.type === "compaction_start" && event.reason === "manual") {
+      this.piManualCompactionActive = true;
+    }
+    if (event.type === "agent_start") {
+      this.agentRunsStarted += 1;
+      this.runs.set(this.agentRunsStarted, {});
+    }
+    if (
+      !this.supportsSettlement &&
+      event.type === "agent_end" &&
+      event.willRetry !== true
+    ) {
       this.isProcessing = false;
     }
     if (event.type === "compaction_end" && event.reason === "manual") {
-      this.isProcessing = false;
+      this.isProcessing = this.piManualCompactionWaiters.length > 0;
+      this.releasePiManualCompactionWaiters();
     }
   }
 
@@ -851,6 +1298,7 @@ export class PiRpcSession {
   }
 
   private observeTerminalSteerSettlement(event: PiRpcEvent): void {
+    if (this.supportsSettlement) return;
     if (event.type === "agent_end") {
       if (event.willRetry !== true) {
         this.scheduleTerminalSteerSettlement();

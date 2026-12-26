@@ -21,12 +21,15 @@ const SNAPSHOT_FENCE_CLASSIFICATION: Record<
   "machine.shutdown-ack": "unfenced",
   "plugin-host.signal": "fenced",
   "plugin-host.worker-exited": "fenced",
+  "plugin-host.worker-output": "unfenced",
   "server_move.progress": "unfenced",
+  "session.route": "fenced",
   "terminal.error": "unfenced",
   "terminal.exited": "fenced",
   "terminal.opened": "fenced",
   "terminal.output": "unfenced",
   "terminal.replay": "unfenced",
+  "thread-storage-change": "unfenced",
 };
 
 interface MessageSchemaNode {

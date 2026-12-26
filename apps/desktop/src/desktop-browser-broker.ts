@@ -25,6 +25,7 @@ import type {
   DesktopBrowserHostWindow,
   DesktopBrowserNativeTab,
   DesktopBrowserViewManager,
+  OpenedChildTab,
 } from "./desktop-browser-view.js";
 import type { BrowserImportService } from "./browser-import/browser-import.js";
 
@@ -56,6 +57,7 @@ export function createDesktopBrowserBroker(args: {
   const registryListeners = new Set<() => void>();
   const snapshots = new Map<string, string>();
   let hostId: string | null = null;
+  let serverOrigin: string | null = null;
 
   function instanceForWindow(webContentsId: number): InstanceEntry | undefined {
     return [...instances.values()].find(
@@ -131,6 +133,18 @@ export function createDesktopBrowserBroker(args: {
   function revoke(lease: ControlLease): void {
     leases.delete(lease.metadata.leaseId);
     clearTimeout(lease.timer);
+    for (const tab of tabsFor(lease.instance, lease.threadId)) {
+      if (lease.tabs.get(tab.tabId) === tab.generation)
+        args.manager.setTabLeased(
+          {
+            hostWebContentsId: lease.instance.webContentsId,
+            threadId: lease.threadId,
+            tabId: tab.tabId,
+            generation: tab.generation,
+          },
+          false,
+        );
+    }
     void lease.bridge?.close().catch(() => undefined);
     publish(lease.instance, lease.threadId);
   }
@@ -138,15 +152,13 @@ export function createDesktopBrowserBroker(args: {
   function changed(): void {
     for (const lease of [...leases.values()]) {
       const tabs = tabsFor(lease.instance, lease.threadId);
-      if (
-        [...lease.tabs].some(
-          ([id, generation]) =>
-            !tabs.some(
-              (tab) => tab.tabId === id && tab.generation === generation,
-            ),
+      for (const [id, generation] of lease.tabs) {
+        if (
+          !tabs.some((tab) => tab.tabId === id && tab.generation === generation)
         )
-      )
-        revoke(lease);
+          lease.tabs.delete(id);
+      }
+      if (lease.tabs.size === 0) revoke(lease);
     }
     for (const instance of instances.values()) {
       for (const tab of args.manager.listTabs({
@@ -157,7 +169,22 @@ export function createDesktopBrowserBroker(args: {
       for (const threadId of instance.threads) publish(instance, threadId);
     }
   }
-  const unsubscribeManager = args.manager.subscribeAutomationTabs(changed);
+  function adoptIntoOpenerLease(opened: OpenedChildTab): void {
+    const instance = instanceForWindow(opened.hostWebContentsId);
+    if (!instance) return;
+    const lease = controlFor(instance, opened.openerTabId);
+    if (!lease || lease.threadId !== opened.threadId || lease.tabs.size >= 100)
+      return;
+    lease.tabs.set(opened.tabId, opened.generation);
+    args.manager.setTabLeased(opened, true);
+  }
+  const unsubscribeManager = args.manager.subscribeAutomationTabs((opened) => {
+    if (opened) adoptIntoOpenerLease(opened);
+    changed();
+    if (!opened || hostId === null) return;
+    const instance = instanceForWindow(opened.hostWebContentsId);
+    if (instance) reveal(instance, opened.threadId, opened.tabId);
+  });
 
   function requireInstance(target: {
     instanceId: string;
@@ -316,15 +343,17 @@ export function createDesktopBrowserBroker(args: {
           instance.descriptor.generation = randomUUID();
       } else changed();
     },
-    resetServer() {
+    setServerOrigin(value: string) {
+      if (serverOrigin === value) return;
+      serverOrigin = value;
       hostId = null;
       for (const lease of [...leases.values()]) revoke(lease);
-      args.manager.destroyAll();
       for (const instance of instances.values()) {
         instance.threads.clear();
         instance.descriptor.generation = randomUUID();
       }
       snapshots.clear();
+      args.manager.setServerOrigin(value);
     },
     getTarget(webContentsId: number): BbDesktopBrowserTarget | null {
       const instance = instanceForWindow(webContentsId);
@@ -468,6 +497,17 @@ export function createDesktopBrowserBroker(args: {
             if (lease) revoke(lease);
           }, command.expiresAt - Date.now());
           timer.unref();
+          for (const [tabId, generation] of tabs) {
+            args.manager.setTabLeased(
+              {
+                hostWebContentsId: instance.webContentsId,
+                threadId: command.threadId,
+                tabId,
+                generation,
+              },
+              true,
+            );
+          }
           leases.set(command.leaseId, {
             instance,
             threadId: command.threadId,

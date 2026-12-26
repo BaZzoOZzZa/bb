@@ -1,18 +1,21 @@
 import { useEffect, type ReactNode } from "react";
-import type { ThreadQueuedMessage } from "@bb/domain";
+import type { ThreadQueuedMessage, ThreadStatus } from "@bb/domain";
 import { cn } from "@bb/shared-ui/lib/utils";
-import { Skeleton } from "@bb/shared-ui/skeleton";
+import { formatQueuedMessagePreview } from "@bb/client-core";
+import { queuedMessageFallbackTitle } from "@/lib/queued-message-wait";
+import { useSecondTick } from "@/hooks/useSecondTick";
 import {
   PROMPT_STACK_CARD_HEADER_BUTTON_CLASS,
   PromptStackCard,
 } from "@/components/promptbox/banner/PromptStackCard";
 import { QueuedMessagesCountPill } from "@/components/promptbox/banner/QueuedMessagesCountPill";
 import {
-  getPendingQueuedMessagesDrawerHeight,
   getQueuedMessagesDrawerHeight,
   QUEUED_MESSAGES_COLLAPSED_HEIGHT,
+  QUEUED_MESSAGE_ROW_HEIGHT,
+  useQueuedMessagesDrawerViewport,
 } from "@/components/promptbox/banner/queued-messages-layout";
-import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
+import type { PromptMentionLinkResolver } from "@bb/client-core";
 import { defineSplit, SplitLoadFailure } from "@/lib/define-split";
 import type { QueuedMessageReorderRequest } from "@/lib/queued-message-reorder";
 
@@ -27,6 +30,12 @@ export interface QueuedMessageGroupBoundaryRequest {
 export interface QueuedMessageEditRequest {
   queuedMessageId: string;
   queuedMessageIndex: number;
+}
+
+export interface QueuedMessageSendTimeRequest {
+  expectedUpdatedAt: number;
+  queuedMessageId: string;
+  sendAt: number | null;
 }
 
 export interface QueuedMessageInlineEditor {
@@ -50,9 +59,11 @@ export interface QueuedMessagesListProps {
   onReorder: (request: QueuedMessageReorderRequest) => void;
   onSetGroupBoundary: (request: QueuedMessageGroupBoundaryRequest) => void;
   onEdit: (request: QueuedMessageEditRequest) => void;
+  onChangeSendTime: (request: QueuedMessageSendTimeRequest) => Promise<void>;
   onDelete: (id: string) => void;
   expanded: boolean;
   onExpandedChange: (expanded: boolean) => void;
+  threadStatus: ThreadStatus;
 }
 
 function QueuedMessagesCardFrame({
@@ -71,6 +82,7 @@ function QueuedMessagesCardFrame({
   return (
     <PromptStackCard
       ariaLabel="Queued messages"
+      collapsedHeight={attached ? QUEUED_MESSAGES_COLLAPSED_HEIGHT : undefined}
       style={{ height }}
       className={cn(
         "relative z-10 flex min-h-0 flex-col overflow-hidden rounded-xl bg-surface-raised-solid shadow-lift",
@@ -94,35 +106,6 @@ function QueuedMessagesCardFrame({
   );
 }
 
-const LOADING_ROW_WIDTHS = ["w-3/4", "w-1/2", "w-2/3"];
-
-function QueuedMessagesLoadingStatus({
-  expanded,
-  queuedMessageCount,
-}: {
-  expanded: boolean;
-  queuedMessageCount: number;
-}) {
-  if (!expanded) {
-    return <span role="status" aria-label="Loading queued messages" />;
-  }
-  return (
-    <div
-      role="status"
-      aria-label="Loading queued messages"
-      className="min-h-0 flex-1 py-1"
-    >
-      {LOADING_ROW_WIDTHS.slice(0, Math.max(1, queuedMessageCount)).map(
-        (width) => (
-          <div key={width} className="flex h-[33px] items-center px-3.5">
-            <Skeleton className={cn("h-3 rounded-sm", width)} />
-          </div>
-        ),
-      )}
-    </div>
-  );
-}
-
 function isAttachedToComposer({
   attachedToComposer,
   inlineEditor,
@@ -131,21 +114,44 @@ function isAttachedToComposer({
 }
 
 function QueuedMessagesListLoading(props: QueuedMessagesListProps) {
+  const drawerViewport = useQueuedMessagesDrawerViewport();
+  const now = useSecondTick();
   return (
     <QueuedMessagesCardFrame
       attached={isAttachedToComposer(props)}
       expanded={props.expanded}
       height={
         props.expanded
-          ? getQueuedMessagesDrawerHeight(props)
+          ? getQueuedMessagesDrawerHeight({
+              ...props,
+              viewport: drawerViewport,
+              availableSurfaceHeight: null,
+            })
           : QUEUED_MESSAGES_COLLAPSED_HEIGHT
       }
       queuedMessageCount={props.queuedMessages.length}
     >
-      <QueuedMessagesLoadingStatus
-        expanded={props.expanded}
-        queuedMessageCount={props.queuedMessages.length}
-      />
+      {props.expanded ? (
+        <div className="min-h-0 flex-1 overflow-hidden py-1" aria-busy="true">
+          {props.queuedMessages.map((message) => (
+            <div
+              key={message.id}
+              className="flex items-center px-3.5 text-xs"
+              style={{
+                height: QUEUED_MESSAGE_ROW_HEIGHT,
+              }}
+            >
+              <span className="truncate">
+                {message.payload.kind === "retry"
+                  ? queuedMessageFallbackTitle({ ...message, now })
+                  : formatQueuedMessagePreview(message.content, {
+                      startsThread: props.threadStatus === "pending",
+                    })}
+              </span>
+            </div>
+          ))}
+        </div>
+      ) : null}
     </QueuedMessagesCardFrame>
   );
 }
@@ -154,11 +160,16 @@ function QueuedMessagesListFailure({
   retry,
   ...props
 }: QueuedMessagesListProps & { retry: () => void }) {
+  const drawerViewport = useQueuedMessagesDrawerViewport();
   return (
     <QueuedMessagesCardFrame
       attached={isAttachedToComposer(props)}
       expanded
-      height={getQueuedMessagesDrawerHeight(props)}
+      height={getQueuedMessagesDrawerHeight({
+        ...props,
+        viewport: drawerViewport,
+        availableSurfaceHeight: null,
+      })}
       queuedMessageCount={props.queuedMessages.length}
     >
       <SplitLoadFailure retry={retry} />
@@ -178,10 +189,8 @@ export const LazyQueuedMessagesList = defineSplit<QueuedMessagesListProps>({
 });
 
 export function QueuedMessagesPendingCard({
-  expanded,
   queuedMessageCount,
 }: {
-  expanded: boolean;
   queuedMessageCount: number;
 }) {
   useEffect(() => {
@@ -190,18 +199,11 @@ export function QueuedMessagesPendingCard({
   return (
     <QueuedMessagesCardFrame
       attached
-      expanded={expanded}
-      height={
-        expanded
-          ? getPendingQueuedMessagesDrawerHeight(queuedMessageCount)
-          : QUEUED_MESSAGES_COLLAPSED_HEIGHT
-      }
+      expanded={false}
+      height={QUEUED_MESSAGES_COLLAPSED_HEIGHT}
       queuedMessageCount={queuedMessageCount}
     >
-      <QueuedMessagesLoadingStatus
-        expanded={expanded}
-        queuedMessageCount={queuedMessageCount}
-      />
+      <span role="status" aria-label="Loading queued messages" />
     </QueuedMessagesCardFrame>
   );
 }

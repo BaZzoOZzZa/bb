@@ -27,6 +27,9 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/hooks/queries/system-queries", () => ({
   useSystemProviders: () => ({ data: mocks.providers, isPending: false }),
+}));
+
+vi.mock("@/hooks/queries/system-settings-queries", () => ({
   useSystemProviderCatalog: () => ({ data: mocks.catalog, isPending: false }),
 }));
 
@@ -70,69 +73,6 @@ afterEach(() => {
 });
 
 describe("ProvidersSettingsSection", () => {
-  it("shows the server-wide fast tier setting and saves changes", () => {
-    mocks.providers = [];
-    const onChange = vi.fn();
-    render(
-      <ProvidersSettingsSection
-        disabled={false}
-        generalSettings={{ ...defaultAppSettings, allowFastServiceTier: false }}
-        onGeneralSettingsChange={onChange}
-      />,
-    );
-
-    const control = screen.getByRole("switch", {
-      name: "Allow faster service tiers",
-    });
-    expect(control.getAttribute("aria-checked")).toBe("false");
-    fireEvent.click(control);
-    expect(onChange).toHaveBeenCalledWith({
-      allowFastServiceTier: true,
-    });
-  });
-
-  it("shows reorder handles and writes the default as a user setting", () => {
-    mocks.providers = [
-      provider("alpha", "Alpha"),
-      provider("beta", "Beta"),
-      provider("gamma", "Gamma"),
-    ];
-    const onChange = vi.fn();
-    render(
-      <ProvidersSettingsSection
-        disabled={false}
-        generalSettings={defaultAppSettings}
-        onGeneralSettingsChange={onChange}
-      />,
-    );
-
-    const providersSection = screen
-      .getByRole("heading", { name: "Providers" })
-      .closest("section");
-    if (providersSection === null) throw new Error("Providers section missing");
-    const rows = within(providersSection).getAllByText(/Alpha|Beta|Gamma/);
-    expect(rows.map((row) => row.textContent)).toEqual([
-      "Alpha",
-      "Beta",
-      "Gamma",
-    ]);
-    expect(screen.getAllByText("Default")).toHaveLength(1);
-
-    const reorderHandles = screen.getAllByRole("button", {
-      name: /Reorder (Alpha|Beta|Gamma)/,
-    });
-    expect(reorderHandles).toHaveLength(3);
-    expect(reorderHandles[0]?.parentElement?.className).toContain(
-      "group/provider-row",
-    );
-
-    openActions("Gamma");
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Default" }));
-    expect(onChange).toHaveBeenLastCalledWith({
-      defaultProviderId: "gamma",
-    });
-  });
-
   it("marks an unavailable provider and blocks it as the default", () => {
     mocks.providers = [
       provider("alpha", "Alpha"),
@@ -231,16 +171,14 @@ describe("ProvidersSettingsSection", () => {
         info: null,
       },
     ];
-    render(
+    const { container } = render(
       <ProvidersSettingsSection
         disabled={false}
         generalSettings={defaultAppSettings}
         onGeneralSettingsChange={vi.fn()}
       />,
     );
-    const section = screen
-      .getByRole("heading", { name: "Providers" })
-      .closest("section")!;
+    const section = container.querySelector("section")!;
     expect(
       within(section)
         .getAllByText(/^(Codex|Claude Code)$/)

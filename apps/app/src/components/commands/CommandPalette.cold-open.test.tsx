@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 
 import {
-  act,
   cleanup,
   fireEvent,
   render,
@@ -12,23 +11,19 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   defaultAppSettings,
+  defaultExperiments,
   type AppCommandId,
   type AppKeybinding,
 } from "@bb/domain";
 import { AppCommandProvider, useAppCommandHandler } from "./AppCommandProvider";
-import { CommandPalette } from "./CommandPalette";
+import { CommandPalette, preloadCommandPaletteDialog } from "./CommandPalette";
+import { settleLazyModules } from "@/test/lazy-modules";
 
-const body = vi.hoisted(() => ({
-  imports: 0,
-  release: () => {},
-}));
+const body = vi.hoisted(() => ({ imports: 0 }));
 const calls = vi.hoisted(() => [] as AppCommandId[]);
 
 vi.mock("./CommandPaletteBody", async (importOriginal) => {
   body.imports += 1;
-  await new Promise<void>((resolve) => {
-    body.release = resolve;
-  });
   return importOriginal();
 });
 
@@ -61,6 +56,7 @@ vi.mock("@/hooks/queries/system-queries", () => ({
   useSystemConfig: () => ({
     data: {
       generalSettings: defaultAppSettings,
+      experiments: defaultExperiments,
       keybindingOverrides: [],
       keybindings: KEYBINDINGS,
       defaultKeybindings: KEYBINDINGS,
@@ -103,9 +99,9 @@ function press(key: string) {
 }
 
 const loadingInput = () =>
-  screen.findByRole("textbox", { name: "Search commands" });
+  vi.waitFor(() => screen.getByRole("textbox", { name: "Search commands" }));
 
-it("stays usable before its body downloads on first open and keeps typed text", async () => {
+function renderPalette() {
   render(
     <MemoryRouter>
       <AppCommandProvider>
@@ -117,20 +113,29 @@ it("stays usable before its body downloads on first open and keeps typed text", 
   );
   const origin = screen.getByRole("button", { name: "origin" });
   origin.focus();
-  await act(async () => {});
+  return origin;
+}
+
+it("stays usable before its body downloads on first open and keeps typed text", async () => {
+  const origin = renderPalette();
+  await settleLazyModules(preloadCommandPaletteDialog());
   expect(body.imports).toBe(0);
 
   press("p");
   fireEvent.keyDown(await loadingInput(), { key: "Escape" });
-  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  expect(document.activeElement).toBe(origin);
+  await vi.waitFor(() => {
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(origin);
+  });
 
   press("p");
   await loadingInput();
   press("o");
-  await waitFor(() => expect(calls).toEqual(["thread.new"]));
-  expect(screen.queryByRole("dialog")).toBeNull();
-  expect(document.activeElement).toBe(origin);
+  await vi.waitFor(() => {
+    expect(calls).toEqual(["thread.new"]);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(origin);
+  });
 
   press("p");
   const input = await loadingInput();
@@ -139,8 +144,8 @@ it("stays usable before its body downloads on first open and keeps typed text", 
   fireEvent.change(input, { target: { value: "new thr" } });
   expect(body.imports).toBe(1);
 
-  await act(async () => body.release());
-  const combobox = await screen.findByRole("combobox", {
+  await settleLazyModules();
+  const combobox = screen.getByRole("combobox", {
     name: "Search commands",
   });
   expect(combobox).toHaveProperty("value", "new thr");

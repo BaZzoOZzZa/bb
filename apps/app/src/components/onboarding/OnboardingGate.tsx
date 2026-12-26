@@ -1,13 +1,13 @@
 import { Suspense, lazy, useEffect, useState, type ReactNode } from "react";
-import { useAtom } from "jotai";
-import { TooltipProvider } from "@bb/shared-ui/tooltip";
-import { useUpdateGeneralSettings } from "@/hooks/mutations/settings-mutations";
-import { useSystemConfig } from "@/hooks/queries/system-queries";
-import { onboardingReopenStepAtom } from "./onboarding-state";
+import { usePrimaryHost } from "@/hooks/queries/host-queries";
+import {
+  useHostProviderCliStatus,
+  useSystemConfig,
+} from "@/hooks/queries/system-queries";
 
-const OnboardingFlow = lazy(() =>
-  import("./OnboardingFlow").then((module) => ({
-    default: module.OnboardingFlow,
+const OnboardingFirstRun = lazy(() =>
+  import("./OnboardingFirstRun").then((module) => ({
+    default: module.OnboardingFirstRun,
   })),
 );
 
@@ -31,20 +31,20 @@ function rememberOnboardingSeen(): void {
 
 export function OnboardingGate({ children }: { children: ReactNode }) {
   const configQuery = useSystemConfig();
-  const updateSettings = useUpdateGeneralSettings();
-  const [reopenStep, setReopenStep] = useAtom(onboardingReopenStepAtom);
   const [firstRunClosed, setFirstRunClosed] = useState(false);
   const [seenBefore] = useState(readOnboardingSeen);
 
   const settings = configQuery.data?.generalSettings;
   const completedAt = settings?.onboardingCompletedAt;
+  const prefetchInstallInfo = completedAt === null;
+  const primaryHost = usePrimaryHost({ enabled: prefetchInstallInfo });
+  useHostProviderCliStatus({
+    hostId: primaryHost?.id ?? null,
+    enabled: prefetchInstallInfo,
+  });
   useEffect(() => {
     if (typeof completedAt === "string") rememberOnboardingSeen();
   }, [completedAt]);
-
-  if (firstRunClosed && typeof completedAt === "string") {
-    setFirstRunClosed(false);
-  }
 
   if (settings === undefined) {
     return seenBefore || configQuery.isError || configQuery.failureCount > 0
@@ -53,29 +53,20 @@ export function OnboardingGate({ children }: { children: ReactNode }) {
   }
 
   const firstRun = settings.onboardingCompletedAt === null && !firstRunClosed;
-  if (!firstRun && reopenStep === null) return children;
+  if (!firstRun && !firstRunClosed) return children;
+  const entry = seenBefore ? "replay" : "first_run";
 
   return (
-    <TooltipProvider delayDuration={300} disableHoverableContent>
-      <div className="flex h-dvh w-full flex-col bg-background">
-        <Suspense fallback={null}>
-          <OnboardingFlow
-            key={reopenStep ?? "first-run"}
-            initialStep={reopenStep ?? "agent"}
-            onClose={() => {
-              if (firstRun) {
-                setFirstRunClosed(true);
-                updateSettings.mutate({
-                  ...settings,
-                  onboardingCompletedAt: new Date().toISOString(),
-                  setupChecklistVisible: true,
-                });
-              }
-              setReopenStep(null);
-            }}
-          />
-        </Suspense>
-      </div>
-    </TooltipProvider>
+    <>
+      {firstRunClosed ? children : null}
+      <Suspense fallback={null}>
+        <OnboardingFirstRun
+          settings={settings}
+          entry={entry}
+          closing={firstRunClosed}
+          onClosingChange={setFirstRunClosed}
+        />
+      </Suspense>
+    </>
   );
 }

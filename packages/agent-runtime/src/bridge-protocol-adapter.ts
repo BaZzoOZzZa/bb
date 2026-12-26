@@ -26,7 +26,6 @@ import {
   ASSEMBLER_GRAMMAR_VERSIONS,
   createDeltaAssembler,
 } from "@bb/provider-bridge-protocol/assembler";
-import { z } from "zod";
 import type {
   AdapterCommand,
   ProviderExecutionContext,
@@ -50,10 +49,16 @@ export type ProviderRecoveryHint = Omit<
   "providerId"
 >;
 
+export type DeferredThreadEventsListener = (
+  sourceThreadId: string,
+  events: ThreadEvent[],
+) => void;
+
 export interface BridgeProtocolAdapter {
   id: string;
   capabilities: BridgeEnforcedCapabilities;
   readonly approvalEnforcedBy: "runtime" | "provider";
+  readonly acceptsHttpMcpServers: boolean;
   process: { command: string; args: string[]; env?: Record<string, string> };
   buildCommandPlan(command: AdapterCommand): ProviderCommandPlan;
   buildPostInitializeRequests(): readonly ProviderPostInitializeRequest[];
@@ -62,6 +67,7 @@ export interface BridgeProtocolAdapter {
     selectedOnlyModels: AvailableModel[];
   };
   translateEvent(event: ProviderRuntimeEvent): ThreadEvent[];
+  onDeferredEvents(listener: DeferredThreadEventsListener): void;
   decodeRecoveryHint(event: ProviderRuntimeEvent): ProviderRecoveryHint | null;
   decodeToolCallRequest(
     request: ProviderInboundRequest,
@@ -97,10 +103,6 @@ interface BridgeProtocolAdapterOptions {
   staticProviderOptions?: Record<string, unknown>;
 }
 
-const providerNativeIdsParamsSchema = z
-  .object({ providerNativeIds: z.boolean().optional() })
-  .passthrough();
-
 function toBridgeWireOptions(
   options: ProviderExecutionContext,
   staticProviderOptions?: Record<string, unknown>,
@@ -110,22 +112,30 @@ function toBridgeWireOptions(
     serviceTier,
     reasoningLevel,
     promptMode,
+    sessionOptions,
     instructions,
     envVars,
     permissionMode,
     permissionScope,
     approvalReviewer,
     permissionEscalation,
+    additionalWorkspaceWriteRoots,
+    additionalDirectories,
   } = options;
   const providerOptions = {
     ...staticProviderOptions,
     ...options.providerOptions,
+    ...(additionalWorkspaceWriteRoots.length > 0
+      ? { additionalWorkspaceWriteRoots: [...additionalWorkspaceWriteRoots] }
+      : {}),
+    additionalDirectories: [...additionalDirectories],
   };
   return {
     ...(model !== undefined ? { model } : {}),
     ...(serviceTier !== undefined ? { serviceTier } : {}),
     ...(reasoningLevel !== undefined ? { reasoningLevel } : {}),
     ...(promptMode !== undefined ? { promptMode } : {}),
+    ...(sessionOptions !== undefined ? { sessionOptions } : {}),
     ...(instructions !== undefined ? { instructions } : {}),
     ...(envVars !== undefined ? { envVars } : {}),
     permissionMode,
@@ -151,7 +161,13 @@ export function createBridgeProtocolAdapter(
       ? handshake.fork
       : declaredFork;
   }
-  const deltaAssembler = createDeltaAssembler({ providerId: options.id });
+  let deferredEventsListener: DeferredThreadEventsListener | null = null;
+  const deltaAssembler = createDeltaAssembler({
+    providerId: options.id,
+    onDeferredEvents: (threadId, events) => {
+      deferredEventsListener?.(threadId, events);
+    },
+  });
 
   function gate(
     capability: keyof BridgeCapabilities & string,
@@ -186,6 +202,11 @@ export function createBridgeProtocolAdapter(
       ...(command.dynamicTools !== undefined
         ? { dynamicTools: command.dynamicTools }
         : {}),
+      ...(handshake.mcpServers.http &&
+      command.mcpServers !== undefined &&
+      command.mcpServers.length > 0
+        ? { mcpServers: command.mcpServers }
+        : {}),
       instructionMode: command.instructionMode,
     };
   }
@@ -196,6 +217,9 @@ export function createBridgeProtocolAdapter(
     get approvalEnforcedBy() {
       return handshake.approvalEnforcedBy;
     },
+    get acceptsHttpMcpServers() {
+      return handshake.mcpServers.http;
+    },
     process: options.process,
 
     buildCommandPlan(command: AdapterCommand): ProviderCommandPlan {
@@ -204,7 +228,25 @@ export function createBridgeProtocolAdapter(
           return {
             kind: "request",
             method: BRIDGE_REQUEST_METHODS.modelList,
-            params: cwdAndStaticProviderOptions(command.cwd),
+            params: {
+              ...cwdAndStaticProviderOptions(command.cwd),
+              envVars: command.envVars,
+              ...(command.selectedModel === undefined
+                ? {}
+                : { selectedModel: command.selectedModel }),
+            },
+          };
+        case "commands/list":
+          if (!handshake.commands.list) {
+            return { kind: "noop", reason: "commands.list not advertised" };
+          }
+          return {
+            kind: "request",
+            method: BRIDGE_REQUEST_METHODS.commandList,
+            params: {
+              ...cwdAndStaticProviderOptions(command.cwd),
+              envVars: command.envVars,
+            },
           };
         case "provider/health":
           return {
@@ -213,6 +255,7 @@ export function createBridgeProtocolAdapter(
             params: {
               providerId: options.id,
               ...cwdAndStaticProviderOptions(command.cwd),
+              envVars: command.envVars,
             },
           };
         case "provider/usage":
@@ -235,6 +278,7 @@ export function createBridgeProtocolAdapter(
                 ? { requirement: command.requirement }
                 : {}),
               ...cwdAndStaticProviderOptions(command.cwd),
+              envVars: command.envVars,
             },
           };
         case "provider/installation/run":
@@ -245,11 +289,27 @@ export function createBridgeProtocolAdapter(
               providerId: options.id,
               action: command.action,
               ...cwdAndStaticProviderOptions(command.cwd),
+              envVars: command.envVars,
             },
           };
         case "skills/configure":
           if (!handshake.skills.configure) {
             return { kind: "noop", reason: "skills.configure not advertised" };
+          }
+          return {
+            kind: "request",
+            method: BRIDGE_REQUEST_METHODS.skillsConfigure,
+            params: { roots: command.skillRoots },
+          };
+        case "skills/reconfigure":
+          if (
+            !handshake.skills.configure ||
+            handshake.skills.reconfigure !== true
+          ) {
+            return {
+              kind: "noop",
+              reason: "skills.reconfigure not advertised",
+            };
           }
           return {
             kind: "request",
@@ -274,6 +334,7 @@ export function createBridgeProtocolAdapter(
               threadId: command.threadId,
               cwd: command.cwd,
               providerThreadId: command.providerThreadId,
+              providerThreadPrompted: command.providerThreadPrompted,
               ...sessionConstructionParams(command),
             },
           };
@@ -338,6 +399,7 @@ export function createBridgeProtocolAdapter(
                 ) ?? command.expectedTurnId,
               input: command.input,
               clientRequestId: command.clientRequestId,
+              interrupt: command.interrupt,
               options: toBridgeWireOptions(
                 command.options,
                 options.staticProviderOptions,
@@ -398,6 +460,16 @@ export function createBridgeProtocolAdapter(
               providerThreadId: command.providerThreadId,
             },
           });
+        case "thread/backgroundTask/stop":
+          return {
+            kind: "request",
+            method: BRIDGE_REQUEST_METHODS.threadBackgroundTaskStop,
+            params: {
+              threadId: command.threadId,
+              providerThreadId: command.providerThreadId,
+              familyId: command.familyId,
+            },
+          };
         case "thread/goal/clear":
           return gate("threadGoalClear", {
             kind: "request",
@@ -460,6 +532,10 @@ export function createBridgeProtocolAdapter(
     },
 
     parseModelListResult: parseAvailableModelList,
+
+    onDeferredEvents(listener: DeferredThreadEventsListener): void {
+      deferredEventsListener = listener;
+    },
 
     translateEvent(event: ProviderRuntimeEvent): ThreadEvent[] {
       const method = event.method;
@@ -579,15 +655,7 @@ export function createBridgeProtocolAdapter(
         request.method,
         request.params,
       );
-      if (decoded === null) {
-        return decoded;
-      }
-      const marker = providerNativeIdsParamsSchema.safeParse(request.params);
-      if (
-        marker.success !== true ||
-        marker.data.providerNativeIds !== true ||
-        decoded.threadId === undefined
-      ) {
+      if (decoded === null || decoded.threadId === undefined) {
         return decoded;
       }
       return {
@@ -616,10 +684,10 @@ export function createBridgeProtocolAdapter(
       if (!parsed.success) {
         return null;
       }
-      const { providerNativeIds, threadId, ...decoded } = parsed.data;
+      const { threadId, ...decoded } = parsed.data;
       let turnId = decoded.turnId;
       let payload = decoded.payload;
-      if (providerNativeIds === true && threadId !== undefined) {
+      if (threadId !== undefined) {
         turnId =
           turnId === null
             ? null

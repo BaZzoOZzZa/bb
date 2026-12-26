@@ -5,10 +5,7 @@ import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { createStore, Provider } from "jotai";
 import { afterEach, describe, expect, it } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import {
-  installTestPluginRuntime,
-  renderSlot,
-} from "@get-bb/plugin-sdk/testing/app";
+import { loadPluginApp, renderSlot } from "@get-bb/plugin/testing/app";
 import {
   makePluginProject,
   makeSidebarThread,
@@ -20,7 +17,9 @@ import {
   sidebarOrganizationModeAtom,
 } from "../preferences/atoms.js";
 
-installTestPluginRuntime();
+const app = await loadPluginApp(() => import("../../app"), {
+  pluginId: "thread-list",
+});
 const { ProjectList } = await import("./ProjectList.js");
 const { resetSidebarDataCacheForTest } =
   await import("../model/use-sidebar-data.js");
@@ -64,9 +63,17 @@ function renderCustomSections(pinned = false) {
             pinnedAt: pinned ? 1 : null,
           }),
         ],
-        projects: [makePluginProject()],
+        projects: [
+          makePluginProject(),
+          makePluginProject({
+            id: "proj_personal",
+            name: "Personal",
+            isPersonal: true,
+          }),
+        ],
         sections: [makeSection("sec_a", "Alpha"), makeSection("sec_b", "Beta")],
       },
+      appContext: app,
       sdk: {
         threads: {
           update: sdkResult({ ok: true }),
@@ -97,62 +104,40 @@ describe("creating a sidebar section", () => {
     fireEvent.click(
       await screen.findByRole("button", { name: "New thread in Pinned" }),
     );
-    expect(inspection.sidebarActionCalls).toContainEqual({
-      method: "openNewThread",
+    expect(inspection.navigateCalls).toContainEqual({
+      method: "toCompose",
       options: {
         focusPrompt: true,
-        experimental_placement: { sectionId: null, pinned: true },
+        placement: { sectionId: null, pinned: true },
       },
     });
   });
 
-  it("keeps the composer project when starting a thread in a section", async () => {
-    const { inspection } = renderCustomSections();
-    fireEvent.click(
-      await screen.findByRole("button", {
-        name: "New thread in Alpha section",
-      }),
-    );
+  it.each([
+    ["a plain click replaces the focused pane", {}, {}],
+    ["Cmd-click opens it beside", { metaKey: true }, { split: true }],
+    ["Ctrl-click opens it beside", { ctrlKey: true }, { split: true }],
+  ])(
+    "keeps the composer project when starting a thread in a section: %s",
+    async (_name, modifiers, split) => {
+      const { inspection } = renderCustomSections();
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: "New thread in Alpha section",
+        }),
+        modifiers,
+      );
 
-    expect(inspection.sidebarActionCalls).toContainEqual({
-      method: "openNewThread",
-      options: {
-        experimental_placement: { sectionId: "sec_a", pinned: false },
-        focusPrompt: true,
-      },
-    });
-  });
-
-  it("offers section moves from a thread row in the rendered list", async () => {
-    const slot = renderCustomSections();
-    fireEvent.pointerDown(
-      await screen.findByRole("button", { name: "Thread actions" }),
-      { button: 0 },
-    );
-    const move = await screen.findByRole("menuitem", {
-      name: "Move to section",
-    });
-    fireEvent.keyDown(move, { key: "ArrowRight" });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Beta" }));
-    await waitFor(() =>
-      expect(slot.inspection.sdkCalls).toContainEqual({
-        method: "threads.update",
-        args: [{ threadId: "thr_alpha", sectionId: "sec_b" }],
-      }),
-    );
-  });
-
-  it("shows one divider before the built-in section visibility actions", async () => {
-    renderCustomSections();
-    fireEvent.pointerDown(
-      await screen.findByRole("button", { name: "Threads actions" }),
-      { button: 0 },
-    );
-    const menu = screen
-      .getByRole("menuitem", { name: "Hide from list" })
-      .closest('[role="menu"]');
-    expect(menu?.querySelectorAll('[role="separator"]')).toHaveLength(2);
-  });
+      expect(inspection.navigateCalls).toContainEqual({
+        method: "toCompose",
+        options: {
+          placement: { sectionId: "sec_a", pinned: false },
+          focusPrompt: true,
+          ...split,
+        },
+      });
+    },
+  );
 
   it("places the new section directly below the section it was created from", async () => {
     const { store } = renderCustomSections();

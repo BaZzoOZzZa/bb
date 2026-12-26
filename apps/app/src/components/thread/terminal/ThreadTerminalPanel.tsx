@@ -8,8 +8,10 @@ interface ThreadTerminalPanelProps {
   isPanelOpen: boolean;
   isPanelPersistedOpen: boolean;
   onAutoFocusHandled?: () => void;
-  onOpenLink?: MarkdownPreviewLinkHandler;
-  onSelectionAddToChat?: (text: string) => void;
+  onCloseStart: () => void;
+  onOpenLink: MarkdownPreviewLinkHandler;
+  onRetryStart: () => void;
+  onSelectionAddToChat: ((text: string) => void) | null;
   terminalId: string;
   target: TerminalCreateTarget;
 }
@@ -19,7 +21,9 @@ export function ThreadTerminalPanel({
   isPanelOpen,
   isPanelPersistedOpen,
   onAutoFocusHandled,
+  onCloseStart,
   onOpenLink,
+  onRetryStart,
   onSelectionAddToChat,
   terminalId,
   target,
@@ -42,8 +46,10 @@ export function ThreadTerminalPanel({
           autoFocus={autoFocus}
           controller={terminalController}
           onAutoFocusHandled={onAutoFocusHandled}
+          onCloseStart={onCloseStart}
           onOpenLink={onOpenLink}
-          onSelectionAddToChat={onSelectionAddToChat}
+          onRetryStart={onRetryStart}
+          onSelectionAddToChat={onSelectionAddToChat ?? undefined}
         />
       </div>
     </section>

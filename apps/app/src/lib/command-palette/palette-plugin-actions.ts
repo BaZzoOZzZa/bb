@@ -1,6 +1,12 @@
 import { pluginCommandId, type PluginCommandId } from "@bb/domain";
-import type { PluginCommandContext } from "@get-bb/plugin-sdk";
-import type { PluginThreadPanelOpenHandler } from "@/components/plugin/plugin-thread-panel-navigation";
+import type {
+  ExperimentalPluginActionContext,
+  PluginCommandContext,
+} from "@get-bb/plugin-sdk";
+import type { ResolvedAppNavigationHostCapabilities } from "@/lib/app-navigation-host";
+import type { BindPluginActionContext } from "@/lib/plugin-navigation-hooks";
+import { bindFocusedSurfaceActionContext } from "@/lib/plugin-action-context-provider";
+import { createRetiredOpenPanel } from "@/lib/plugin-panel-controller";
 import type { PluginCommandPaletteActionSlot } from "@/lib/plugin-slots";
 import { getPluginDisplayName } from "@/lib/plugin-logos";
 import type { PaletteAction } from "./palette-action";
@@ -18,7 +24,7 @@ export interface BuildPluginPaletteActionsArgs {
   slots: readonly AppCommandSlot[];
   threadId: string | null;
   projectId: string | null;
-  openThreadPanel: PluginThreadPanelOpenHandler | null;
+  actionContext: (pluginId: string) => ExperimentalPluginActionContext;
 }
 
 function describeError(error: unknown): string {
@@ -29,19 +35,16 @@ function actionContext(
   slot: AppCommandSlot,
   args: BuildPluginPaletteActionsArgs,
 ): PluginCommandContext {
-  return {
+  const shared = args.actionContext(slot.pluginId);
+  const context: PluginCommandContext & {
+    openPanel: ReturnType<typeof createRetiredOpenPanel>;
+  } = {
+    ...shared,
     threadId: args.threadId,
     projectId: args.projectId,
-    openPanel: (options) => {
-      if (args.openThreadPanel === null) {
-        console.warn(
-          `[plugin:${slot.pluginId}] commandPaletteAction "${slot.id}" openPanel declined: no thread side panel on this surface`,
-        );
-        return false;
-      }
-      return args.openThreadPanel({ ...options, pluginId: slot.pluginId });
-    },
+    openPanel: createRetiredOpenPanel(shared.panel),
   };
+  return context;
 }
 
 export function buildPluginPaletteActions(
@@ -94,6 +97,20 @@ export interface BuildPluginComposerCommandActionsArgs {
     target: EventTarget | null,
   ) => boolean;
   dispatch: (command: PluginCommandId, target: EventTarget | null) => void;
+}
+
+export function buildFocusedSurfacePaletteActions({
+  bind,
+  host,
+  ...args
+}: Omit<BuildPluginPaletteActionsArgs, "actionContext"> & {
+  bind: BindPluginActionContext;
+  host: ResolvedAppNavigationHostCapabilities;
+}): PaletteAction[] {
+  return buildPluginPaletteActions({
+    ...args,
+    actionContext: bindFocusedSurfaceActionContext(bind, host),
+  });
 }
 
 export function buildPluginComposerCommandActions(

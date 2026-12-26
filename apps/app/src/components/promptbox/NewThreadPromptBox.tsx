@@ -8,18 +8,21 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import type { Host, ProjectSource, PromptTextMention } from "@bb/domain";
+import type { Host, ProjectSource } from "@bb/domain";
 import type {
   SystemEnvironmentProvider,
   SystemMachineProvider,
 } from "@bb/server-contract";
 import type { ComposerView } from "@get-bb/plugin-sdk";
+import type { ComposerSubmitExtras } from "@get-bb/plugin-sdk/internal/composer-handle";
 import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";
 import { ComposerBannersSlot } from "@/components/plugin/PluginComposerBanners";
 import { PROMPT_STACK_TRACK_CLASS } from "@/components/promptbox/banner/PromptStackCard";
 import {
+  composerScopeIdentity,
+  type ComposerDraftStore,
   type PluginComposerHost,
-  usePluginComposerViewModel,
+  usePluginComposerStaticViewModel,
 } from "@/components/plugin/plugin-composer-host";
 import {
   ComposerExtensionHost,
@@ -32,14 +35,14 @@ import {
 } from "@/components/promptbox/ExecutionControls";
 import {
   DEFAULT_COMPOSER_SCOPE,
-  PromptBoxInternal,
+  ComposerBox,
   type AttachmentsConfig,
   type HistoryConfig,
   type MentionMenuPlacement,
   type PromptBoxAction,
   type PromptBoxHandle,
   type TypeaheadConfig,
-} from "@/components/promptbox/PromptBoxInternal";
+} from "@/components/promptbox/ComposerBox";
 import { usePromptModePermissionDisplay } from "@/components/promptbox/usePromptModePermissionDisplay";
 import { usePromptVoice } from "@/components/promptbox/usePromptVoice";
 import {
@@ -71,6 +74,7 @@ import { useHostDaemon } from "@/hooks/useHostDaemon";
 const NEW_THREAD_PROMPT_BOX_MIN_HEIGHT = 80;
 
 export interface NewThreadEnvironmentConfig {
+  hidden?: boolean;
   value: string;
   sources: readonly ProjectSource[];
   host: EnvironmentPickerUIProps["host"];
@@ -101,6 +105,8 @@ export interface NewThreadProjectConfig {
   value: string | null;
   onChange: (projectId: string | null) => void;
   allowNoProject?: boolean;
+  noProjectLabel?: string;
+  noProjectIcon?: string;
   createProject?: ProjectSelectorCreateProjectConfig;
   disabled?: boolean;
   isLoading?: boolean;
@@ -111,19 +117,17 @@ export interface NewThreadModeConfig {
   environment: NewThreadEnvironmentConfig;
   worktree: NewThreadWorktreeConfig;
   permission: ExecutionPermissionConfig;
+  sessionOptionsControl?: ReactNode;
   environmentProviderInputsSlot?: ReactNode;
   machineProviderInputsSlot?: ReactNode;
   banner?: ReactNode;
-  header?: ReactNode;
 }
 
 interface NewThreadPromptBoxUIProps {
   id?: string;
 
-  value: string;
-  mentionRanges: readonly PromptTextMention[];
-  onChange: (value: string, mentionRanges: PromptTextMention[]) => void;
-  onSubmit: () => void;
+  draft: ComposerDraftStore;
+  onSubmit: (extras?: ComposerSubmitExtras) => void | Promise<void>;
   focusRequest?: string;
   isSubmitting: boolean;
   disabled: boolean;
@@ -153,9 +157,7 @@ function getNewThreadPromptPlaceholder(isProjectless: boolean): string {
 
 export const NewThreadPromptBoxUI = memo(function NewThreadPromptBoxUI({
   id,
-  value,
-  mentionRanges,
-  onChange,
+  draft,
   onSubmit,
   focusRequest,
   isSubmitting,
@@ -183,21 +185,25 @@ export const NewThreadPromptBoxUI = memo(function NewThreadPromptBoxUI({
     promptBoxRef.current?.focusEnd();
     return promptBoxRef.current !== null;
   }, []);
-  const voice = usePromptVoice(promptBoxRef, pluginComposerHost ?? undefined);
-  const attachmentCount = attachments.items?.length ?? 0;
+  const voice = usePromptVoice(
+    promptBoxRef,
+    pluginComposerHost
+      ? { ...pluginComposerHost, submit: () => onSubmit() }
+      : undefined,
+    pluginComposerHost ? composerScopeIdentity(pluginComposerHost.scope) : null,
+  );
   const [composerLayout, setComposerLayout] =
     useState<ComposerView["layout"]>("expanded");
-  const composerView = usePluginComposerViewModel({
+  const composerView = usePluginComposerStaticViewModel({
     scope: pluginComposerHost?.scope ?? DEFAULT_COMPOSER_SCOPE,
     layout: composerLayout,
-    text: value,
-    attachmentCount,
     isRunning: false,
     isSubmitting,
   });
   const controller = useComposerExtensionController({
     host: pluginComposerHost ?? null,
     view: composerView,
+    draft,
     focusDefault,
   });
 
@@ -207,9 +213,7 @@ export const NewThreadPromptBoxUI = memo(function NewThreadPromptBoxUI({
       defaultRenderer={
         <DefaultNewThreadComposer
           id={id}
-          value={value}
-          mentionRanges={mentionRanges}
-          onChange={onChange}
+          draft={draft}
           onSubmit={onSubmit}
           promptBoxRef={promptBoxRef}
           isSubmitting={isSubmitting}
@@ -247,9 +251,7 @@ interface DefaultNewThreadComposerProps extends Omit<
 
 const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
   id,
-  value,
-  mentionRanges,
-  onChange,
+  draft,
   onSubmit,
   promptBoxRef,
   isSubmitting,
@@ -276,8 +278,7 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
   const { permissionDisplayOverride, permissionPickerDisabledByPlanMode } =
     usePromptModePermissionDisplay({
       execution,
-      value,
-      mentionRanges,
+      draft,
       activePromptMode: null,
     });
   const submitTitle = isSubmitting
@@ -300,12 +301,10 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
           {modeConfig.banner}
         </ComposerBannersSlot>
       </div>
-      <PromptBoxInternal
+      <ComposerBox
         id={id}
         promptBoxRef={promptBoxRef}
-        value={value}
-        mentionRanges={mentionRanges}
-        onChange={onChange}
+        draft={draft}
         onSubmit={onSubmit}
         textEffects={textEffects}
         onComposerLayoutChange={onComposerLayoutChange}
@@ -323,23 +322,24 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
         }}
         autoFocus={autoFocus}
         onFocusCommand={onFocusCommand}
-        editorLayout="root-compose"
+        surface="new-thread"
         minHeight={NEW_THREAD_PROMPT_BOX_MIN_HEIGHT}
         placeholder={placeholder}
-        header={modeConfig.header}
-        footerStart={<ExecutionControls {...execution} />}
+        executionControls={<ExecutionControls {...execution} />}
       />
       <div
         data-new-thread-footer=""
-        className="mt-1 flex select-none items-center justify-between gap-2 px-3.5 max-md:mt-0 max-md:gap-1 max-md:px-1"
+        className="mt-1 flex select-none items-center justify-between gap-2 px-3.5 max-md:mt-0 max-md:flex-wrap max-md:gap-1 max-md:px-1"
       >
-        <div className="flex min-w-0 flex-1 items-center gap-1">
+        <div className="flex min-w-0 flex-1 items-center gap-1 max-md:min-w-[min(100%,11.5rem)]">
           {project ? (
             <ProjectSelector
               projects={project.projects}
               value={project.value}
               onChange={project.onChange}
               allowNoProject={project.allowNoProject ?? false}
+              noProjectLabel={project.noProjectLabel}
+              noProjectIcon={project.noProjectIcon}
               createProject={project.createProject}
               disabled={project.disabled}
               isLoading={project.isLoading}
@@ -347,17 +347,20 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
               className="shrink-0"
             />
           ) : null}
-          <EnvironmentSlot
-            projectless={project?.value === null}
-            environment={modeConfig.environment}
-            worktree={modeConfig.worktree}
-            environmentProviderInputsSlot={
-              modeConfig.environmentProviderInputsSlot
-            }
-            machineProviderInputsSlot={modeConfig.machineProviderInputsSlot}
-          />
+          {modeConfig.environment.hidden === true ? null : (
+            <EnvironmentSlot
+              projectless={project?.value === null}
+              environment={modeConfig.environment}
+              worktree={modeConfig.worktree}
+              environmentProviderInputsSlot={
+                modeConfig.environmentProviderInputsSlot
+              }
+              machineProviderInputsSlot={modeConfig.machineProviderInputsSlot}
+            />
+          )}
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2 max-md:ml-auto">
+          {modeConfig.sessionOptionsControl}
           <PermissionModePicker
             value={modeConfig.permission.value}
             options={modeConfig.permission.options}
@@ -469,16 +472,17 @@ export function ProjectlessMachineSlot({
 }: ProjectlessMachineSlotProps) {
   const machines = environment.machines ?? null;
   const selectedProviderHostId = environment.selectedProviderHostId ?? null;
+  const machineHosts = machines?.hosts;
   const availableHosts = useMemo(() => {
-    const selectable = selectHosts(machines?.hosts, "persistent");
-    const selected = machines?.hosts.find(
+    const selectable = selectHosts(machineHosts, "persistent");
+    const selected = machineHosts?.find(
       (candidate) => candidate.id === selectedProviderHostId,
     );
     return selected === undefined ||
       selectable.some((candidate) => candidate.id === selected.id)
       ? selectable
       : [...selectable, selected];
-  }, [machines?.hosts, selectedProviderHostId]);
+  }, [machineHosts, selectedProviderHostId]);
   const parsedEnvironment = useMemo(
     () => parseEnvironmentValue(environment.value),
     [environment.value],

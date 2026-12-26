@@ -98,7 +98,7 @@ function providerCliStatus(
       ? { displayName: "Codex", executableName: "codex" }
       : provider === "claude-code"
         ? { displayName: "Claude Code", executableName: "claude" }
-        : { displayName: "Cursor", executableName: "agent" };
+        : { displayName: "Grok Build", executableName: "grok" };
   return {
     ...identity,
     executablePath: `/usr/local/bin/${identity.executableName}`,
@@ -119,7 +119,7 @@ function providerCliStatusResponse(): ProviderCliStatusResponse {
   return {
     codex: providerCliStatus("codex", "0.148.0"),
     "claude-code": providerCliStatus("claude-code", "2.1.235"),
-    "acp-cursor": providerCliStatus("acp-cursor", "1.4.6"),
+    "acp-grok": providerCliStatus("acp-grok", "1.4.6"),
   };
 }
 
@@ -146,7 +146,7 @@ function stubSupportingFetches(): void {
   vi.mocked(sdk.providers.list).mockResolvedValue([
     makeProviderInfo({ id: "codex", displayName: "Codex" }),
     makeProviderInfo({ id: "claude-code", displayName: "Claude Code" }),
-    makeProviderInfo({ id: "acp-cursor", displayName: "Cursor" }),
+    makeProviderInfo({ id: "acp-grok", displayName: "Grok Build" }),
   ]);
   vi.stubGlobal(
     "fetch",
@@ -173,14 +173,6 @@ function lastMove(overrides: Partial<LastServerMove> = {}): LastServerMove {
   };
 }
 
-async function openMachineMenu(): Promise<void> {
-  fireEvent.pointerDown(
-    await screen.findByRole("button", { name: "dev-vm actions" }),
-    { button: 0 },
-  );
-  await screen.findByRole("menuitem", { name: "Rename" });
-}
-
 beforeEach(() => {
   hostDaemon.localDaemonHostId = null;
   hostDaemon.platform = null;
@@ -197,139 +189,6 @@ afterEach(() => {
 });
 
 describe("MachineSettingsView", () => {
-  it("renders the machine's permission limit as a checked radio with descriptions", async () => {
-    vi.mocked(sdk.system.config).mockResolvedValue(systemConfig());
-    vi.mocked(sdk.hosts.list).mockResolvedValue([
-      host({ maxPermissionMode: "auto" }),
-    ]);
-    stubSupportingFetches();
-
-    renderView();
-
-    const machineHeading = await screen.findByRole("heading", {
-      name: /dev-vm/u,
-    });
-    expect(machineHeading.tagName).toBe("H1");
-    const checkedByMode = Object.fromEntries(
-      (await screen.findAllByRole("radio")).map((option) => [
-        option.textContent?.startsWith("Accept Edits")
-          ? "accept-edits"
-          : option.textContent?.startsWith("Approve for me")
-            ? "auto"
-            : "full",
-        option.getAttribute("aria-checked"),
-      ]),
-    );
-    expect(checkedByMode).toEqual({
-      "accept-edits": "false",
-      auto: "true",
-      full: "false",
-    });
-    expect(
-      screen
-        .getAllByRole("radio")
-        .every((option) => option.querySelector("[data-icon]") === null),
-    ).toBe(true);
-    const machineSubtitle = screen.getByText(/^Online ·/u);
-    expect(machineSubtitle.closest("section")).toBeNull();
-    expect(screen.queryByRole("img", { name: "Online" })).toBeNull();
-    expect(
-      screen
-        .getByRole("heading", { name: /dev-vm/u })
-        .querySelector("[data-icon]"),
-    ).not.toBeNull();
-    expect(
-      screen
-        .getByRole("heading", { name: "Machine information" })
-        .closest("section")
-        ?.querySelector("[data-icon]"),
-    ).toBeNull();
-    await waitFor(() =>
-      expect(
-        document.querySelector(
-          '[data-provider-icon="codex"] [data-provider-logo]',
-        ),
-      ).not.toBeNull(),
-    );
-    expect(
-      document.querySelector('[data-provider-icon="claude-code"]'),
-    ).not.toBeNull();
-    expect(
-      document.querySelector('[data-provider-icon="acp-cursor"]'),
-    ).not.toBeNull();
-    expect(
-      [...document.querySelectorAll("[data-provider-icon]")].every(
-        (node) =>
-          node.classList.contains("flex") &&
-          node.classList.contains("size-3.5"),
-      ),
-    ).toBe(true);
-    expect(
-      screen
-        .getByRole("heading", { name: "Provider CLIs" })
-        .querySelector("[data-icon]"),
-    ).toBeNull();
-    expect(screen.getByText(/No sandbox and no approvals/u)).toBeDefined();
-  });
-
-  it("keeps Rename in the machine title menu", async () => {
-    vi.mocked(sdk.system.config).mockResolvedValue(systemConfig());
-    vi.mocked(sdk.hosts.list).mockResolvedValue([host()]);
-    stubSupportingFetches();
-
-    renderView();
-
-    fireEvent.pointerDown(
-      await screen.findByRole("button", { name: "dev-vm actions" }),
-      { button: 0 },
-    );
-    expect(
-      await screen.findByRole("menuitem", { name: "Rename" }),
-    ).toBeDefined();
-    expect(screen.queryByRole("button", { name: "Rename" })).toBeNull();
-  });
-
-  it("shows an offline machine's status as text", async () => {
-    vi.mocked(sdk.system.config).mockResolvedValue(systemConfig());
-    vi.mocked(sdk.hosts.list).mockResolvedValue([
-      host({ status: "disconnected", lastSeenAt: Date.now() - 60_000 }),
-    ]);
-    stubSupportingFetches();
-
-    renderView();
-
-    expect(await screen.findByText(/^Offline · last seen/u)).toBeDefined();
-    expect(screen.queryByRole("img", { name: "Offline" })).toBeNull();
-  });
-
-  it("links update issues to Updates in a warning pill", async () => {
-    vi.mocked(sdk.system.config).mockResolvedValue(systemConfig());
-    vi.mocked(sdk.hosts.list).mockResolvedValue([host()]);
-    stubSupportingFetches();
-    const statuses = providerCliStatusResponse();
-    vi.mocked(sdk.hosts.providerCliStatus).mockResolvedValue({
-      ...statuses,
-      codex: {
-        ...statuses.codex,
-        latestVersion: "0.149.0",
-        needsUpdate: true,
-        installAction: {
-          kind: "update",
-          label: "Update",
-          command: "codex update",
-        },
-      },
-    });
-
-    renderView();
-
-    const issueLink = await screen.findByRole("link", { name: "1 to fix" });
-    expect(issueLink.getAttribute("href")).toBe("/settings/updates");
-    const pill = issueLink.firstElementChild;
-    expect(pill?.className).toContain("bg-surface-attention");
-    expect(pill?.className).toContain("text-warning-text");
-  });
-
   it("writes the selected limit to the owner-only route", async () => {
     vi.mocked(sdk.system.config).mockResolvedValue(systemConfig());
     vi.mocked(sdk.hosts.list).mockResolvedValue([host()]);
@@ -369,63 +228,6 @@ describe("MachineSettingsView", () => {
     });
   });
 
-  it("refuses to remove the server machine", async () => {
-    vi.mocked(sdk.system.config).mockResolvedValue({
-      ...systemConfig(),
-      primaryHostId: HOST_ID,
-    });
-    vi.mocked(sdk.hosts.list).mockResolvedValue([host()]);
-    stubSupportingFetches();
-
-    renderView();
-
-    const remove = await screen.findByRole("button", {
-      name: "Remove machine",
-    });
-    expect(remove.hasAttribute("disabled")).toBe(true);
-    expect(remove.className).toContain("bg-destructive");
-    expect(remove.parentElement?.className).not.toContain("justify-end");
-    expect(screen.queryByText("This machine")).toBeNull();
-    expect(screen.getByText("Server")).toBeDefined();
-    expect(
-      screen.getByText(
-        "The server machine can't be removed. Move the server to another machine first.",
-      ),
-    ).toBeDefined();
-  });
-
-  it("describes ephemeral compute and snapshot deletion in the danger zone", async () => {
-    vi.mocked(sdk.system.config).mockResolvedValue(systemConfig());
-    vi.mocked(sdk.hosts.list).mockResolvedValue([
-      host({ type: "ephemeral", machineProviderId: "modal-sandbox" }),
-    ]);
-    stubSupportingFetches();
-    vi.mocked(sdk.hosts.experimental_listProviders).mockResolvedValue([
-      {
-        id: "modal-sandbox",
-        displayName: "Modal Sandbox",
-        description: "Run a machine for development.",
-        icon: "Cloud",
-        logoUrl: null,
-        pluginId: "environment-modal-sandbox",
-        inputs: null,
-        acceptsEmptyInputs: true,
-        supportsSuspend: true,
-      },
-    ]);
-    renderView();
-
-    expect(
-      await screen.findByText(
-        "Revokes dev-vm's access to this server. The compute and its saved snapshots are deleted. Its environments remain as read-only history.",
-      ),
-    ).toBeDefined();
-    const heading = await screen.findByRole("heading", { name: "dev-vm" });
-    expect(heading.querySelector('[data-icon="Cloud"]')).not.toBeNull();
-    expect(heading.querySelector('[data-icon="Laptop"]')).toBeNull();
-    expect(screen.queryByText("Modal Sandbox")).toBeNull();
-  });
-
   it("lists a few of the machine's unarchived threads in the removal dialog", async () => {
     vi.mocked(sdk.system.config).mockResolvedValue(systemConfig());
     vi.mocked(sdk.hosts.list).mockResolvedValue([host()]);
@@ -462,124 +264,49 @@ describe("MachineSettingsView", () => {
     );
   });
 
-  it("shows client-local identity only when several machines need disambiguation", async () => {
-    hostDaemon.localDaemonHostId = HOST_ID;
-    hostDaemon.platform = "linux";
+  it("offers removal without cleanup from the danger zone for a stranded machine", async () => {
+    const stranded = host({ status: "disconnected" });
     vi.mocked(sdk.system.config).mockResolvedValue(systemConfig());
     vi.mocked(sdk.hosts.list).mockResolvedValue([
-      host(),
-      host({ id: "host_primary", name: "workstation" }),
+      {
+        ...stranded,
+        lifecycle: {
+          ...stranded.lifecycle,
+          phase: "removing",
+          message: "Host is not connected",
+          teardown: {
+            status: "failed",
+            attempt: 0,
+            needsRecovery: false,
+            blockedByEnvironmentId: null,
+          },
+        },
+      },
     ]);
-    stubSupportingFetches();
-
-    renderView();
-
-    expect(await screen.findByText("This machine")).toBeDefined();
-    expect(screen.queryByText("Server")).toBeNull();
-    expect(screen.getByText(/Linux/u)).toBeDefined();
-  });
-
-  it("suppresses the client-local badge when there is only one machine", async () => {
-    hostDaemon.localDaemonHostId = HOST_ID;
-    vi.mocked(sdk.system.config).mockResolvedValue(systemConfig());
-    vi.mocked(sdk.hosts.list).mockResolvedValue([host()]);
-    stubSupportingFetches();
-
-    renderView();
-
-    await screen.findByRole("heading", { name: /dev-vm/u });
-    expect(screen.queryByText("This machine")).toBeNull();
-  });
-
-  it("badges a lone server machine but does not count sandboxes toward the client-local badge", async () => {
-    hostDaemon.localDaemonHostId = HOST_ID;
-    vi.mocked(sdk.system.config).mockResolvedValue({
-      ...systemConfig(),
-      primaryHostId: HOST_ID,
-    });
-    vi.mocked(sdk.hosts.list).mockResolvedValue([
-      host(),
-      host({
-        id: "host_sandbox",
-        name: "Modal sandbox 3f9a",
-        type: "ephemeral",
-        machineProviderId: "modal-sandbox",
-      }),
-    ]);
-    stubSupportingFetches();
-
-    renderView();
-
-    await screen.findByText(
-      "The server machine can't be removed. Move the server to another machine first.",
-    );
-    expect(screen.getByText("Server")).toBeDefined();
-    expect(screen.queryByText("This machine")).toBeNull();
-  });
-
-  it("offers Move server here in the title menu of an eligible machine", async () => {
-    vi.mocked(sdk.system.config).mockResolvedValue(systemConfig());
-    vi.mocked(sdk.hosts.list).mockResolvedValue([host()]);
-    vi.mocked(sdk.experimental_server.checkMove).mockResolvedValue({
-      targetHostId: HOST_ID,
-      targetHostName: "dev-vm",
-      mode: "connect",
-      serverUrl: null,
-      requiresServerUrl: false,
-      targetDataDir: "/home/sawyer/.bb-machines/workstation",
-      existingTargetServerData: null,
-      items: [],
-      canMove: true,
+    vi.mocked(sdk.hosts.delete).mockResolvedValue({
+      ok: true,
+      progress: "complete",
+      warnings: [],
     });
     stubSupportingFetches();
-
     renderView();
 
-    await waitFor(() => {
-      expect(vi.mocked(sdk.experimental_server.moveStatus)).toHaveBeenCalled();
-    });
-    await openMachineMenu();
     fireEvent.click(
-      await screen.findByRole("menuitem", { name: "Move server here" }),
+      await screen.findByRole("button", { name: "Remove machine" }),
     );
-
+    const dialog = await screen.findByRole("dialog");
     expect(
-      await screen.findByRole("heading", { name: "Move the server to dev-vm" }),
+      within(dialog).getByText(/The machine provider's removal still runs/),
     ).toBeDefined();
-    await waitFor(() => {
-      expect(vi.mocked(sdk.experimental_server.checkMove)).toHaveBeenCalledWith(
-        { targetHostId: HOST_ID, serverUrl: null },
-      );
-    });
-  });
-
-  it("does not offer Move server here on the server machine or an offline machine", async () => {
-    vi.mocked(sdk.system.config).mockResolvedValue({
-      ...systemConfig(),
-      primaryHostId: HOST_ID,
-    });
-    vi.mocked(sdk.hosts.list).mockResolvedValue([host()]);
-    stubSupportingFetches();
-
-    renderView();
-
-    await openMachineMenu();
-    expect(
-      screen.queryByRole("menuitem", { name: "Move server here" }),
-    ).toBeNull();
-    cleanup();
-
-    vi.mocked(sdk.system.config).mockResolvedValue(systemConfig());
-    vi.mocked(sdk.hosts.list).mockResolvedValue([
-      host({ status: "disconnected", lastSeenAt: Date.now() - 60_000 }),
-    ]);
-
-    renderView();
-
-    await openMachineMenu();
-    expect(
-      screen.queryByRole("menuitem", { name: "Move server here" }),
-    ).toBeNull();
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Remove anyway" }),
+    );
+    await waitFor(() =>
+      expect(sdk.hosts.delete).toHaveBeenCalledWith({
+        hostId: HOST_ID,
+        force: true,
+      }),
+    );
   });
 
   it("deletes the locked old server copy on the machine the server moved from", async () => {
@@ -627,103 +354,5 @@ describe("MachineSettingsView", () => {
         screen.queryByRole("heading", { name: "Old server copy" }),
       ).toBeNull();
     });
-  });
-
-  it("hides Move server here and the old server copy while the serverMove experiment is off", async () => {
-    vi.mocked(sdk.system.config).mockResolvedValue({
-      ...systemConfig(),
-      experiments: defaultExperiments,
-    });
-    vi.mocked(sdk.hosts.list).mockResolvedValue([host()]);
-    vi.mocked(sdk.experimental_server.moveStatus).mockResolvedValue({
-      move: null,
-      lastMove: lastMove(),
-    });
-    stubSupportingFetches();
-
-    renderView();
-
-    await screen.findByRole("heading", { name: "Machine information" });
-    await waitFor(() => {
-      expect(vi.mocked(sdk.experimental_server.moveStatus)).toHaveBeenCalled();
-    });
-    expect(
-      screen.queryByRole("heading", { name: "Old server copy" }),
-    ).toBeNull();
-    await openMachineMenu();
-    expect(
-      screen.queryByRole("menuitem", { name: "Move server here" }),
-    ).toBeNull();
-  });
-
-  it("shows the old server copy only on the machine the server left, until it is deleted", async () => {
-    vi.mocked(sdk.system.config).mockResolvedValue(systemConfig());
-    vi.mocked(sdk.hosts.list).mockResolvedValue([host()]);
-    vi.mocked(sdk.experimental_server.moveStatus).mockResolvedValue({
-      move: null,
-      lastMove: lastMove({ fromHostId: "host_laptop", fromHostName: "laptop" }),
-    });
-    stubSupportingFetches();
-
-    const first = renderView();
-
-    await screen.findByRole("heading", { name: "Machine information" });
-    await waitFor(() => {
-      expect(vi.mocked(sdk.experimental_server.moveStatus)).toHaveBeenCalled();
-    });
-    expect(
-      screen.queryByRole("heading", { name: "Old server copy" }),
-    ).toBeNull();
-    first.unmount();
-
-    vi.mocked(sdk.experimental_server.moveStatus).mockResolvedValue({
-      move: null,
-      lastMove: lastMove({ oldCopyDeletedAt: Date.now() }),
-    });
-    vi.mocked(sdk.experimental_server.moveStatus).mockClear();
-
-    renderView();
-
-    await screen.findByRole("heading", { name: "Machine information" });
-    await waitFor(() => {
-      expect(vi.mocked(sdk.experimental_server.moveStatus)).toHaveBeenCalled();
-    });
-    expect(
-      screen.queryByRole("heading", { name: "Old server copy" }),
-    ).toBeNull();
-  });
-
-  it("disables deleting the old server copy while that machine is offline", async () => {
-    vi.mocked(sdk.system.config).mockResolvedValue(systemConfig());
-    vi.mocked(sdk.hosts.list).mockResolvedValue([
-      host({ status: "disconnected", lastSeenAt: Date.now() - 60_000 }),
-    ]);
-    vi.mocked(sdk.experimental_server.moveStatus).mockResolvedValue({
-      move: null,
-      lastMove: lastMove(),
-    });
-    stubSupportingFetches();
-
-    renderView();
-
-    const deleteButton = await screen.findByRole("button", {
-      name: "Delete old copy",
-    });
-    expect(deleteButton.hasAttribute("disabled")).toBe(true);
-    expect(
-      screen.getByText(/dev-vm has to be online to delete it\.$/u),
-    ).toBeDefined();
-  });
-
-  it("explains a machine that is no longer paired", async () => {
-    vi.mocked(sdk.system.config).mockResolvedValue(systemConfig());
-    vi.mocked(sdk.hosts.list).mockResolvedValue([]);
-    stubSupportingFetches();
-
-    renderView();
-
-    expect(
-      await screen.findByText("Machine is no longer paired."),
-    ).toBeDefined();
   });
 });

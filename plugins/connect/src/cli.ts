@@ -1,27 +1,22 @@
-import {
-  PluginCliError,
-  cliCommand,
-  defineCli,
-  type BbPluginApi,
-  type PluginCliResult,
-} from "@get-bb/plugin-sdk";
+import type { Cli, Client } from "@get-bb/plugin";
+import { CliError, cliCommand, defineCli } from "@get-bb/plugin/server";
 import {
   deriveConnectBaseUrl,
   mobilePairingPayload,
   type MobilePairingPayload,
 } from "@bb/connect-client";
 import {
-  accountErrorCode,
   AccountUnavailableError,
   type AccountClient,
-} from "./account-client.js";
+} from "bb-plugin-bb-account/src/client.js";
+import { accountErrorCode } from "bb-plugin-bb-account/src/schemas.js";
 import type { HostedConnectApi } from "./hosted.js";
 import type { ShareHostResolver } from "./hosts.js";
 import { MachineCodeError } from "./machine-code.js";
 import type { RemoteAccessSwitch } from "./rpc.js";
 import { parseSharePort } from "./shares.js";
 import type { ConnectTunnel } from "./tunnel.js";
-import type { ConnectStatus } from "./types.js";
+import type { ConnectStatus, ShareListing } from "./types.js";
 
 const DESCRIPTION = [
   "Remote access via getbb.app — this bb becomes reachable at https://<handle>.getbb.app.",
@@ -64,6 +59,14 @@ const PAIR_ERROR_TEXT: Record<string, string> = {
     "another sign-in or a sign-out replaced this one — run `bb account status` to see which account this bb uses",
 };
 
+function shareLine(share: ShareListing): string {
+  const address =
+    share.url === ""
+      ? `unavailable: ${share.unavailableReason ?? "unknown reason"}`
+      : share.url;
+  return `${share.hostName} (${share.hostId})  ${share.port}  ${address}`;
+}
+
 function formatStatus(status: ConnectStatus): string {
   if (!status.paired) {
     return "Not signed in to a bb account\nRun `bb account status` to see why, or `bb account login` to sign in; remote access starts once the account is ready.";
@@ -78,9 +81,7 @@ function formatStatus(status: ConnectStatus): string {
   if (status.shares.length > 0) {
     lines.push("  shares:");
     for (const share of status.shares) {
-      lines.push(
-        `    ${share.hostName} (${share.hostId})  ${share.port}  ${share.url || `unavailable: ${share.unavailableReason ?? "unknown reason"}`}`,
-      );
+      lines.push(`    ${shareLine(share)}`);
     }
   }
   return lines.join("\n");
@@ -90,38 +91,38 @@ function asJson(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
 
-function notPairedError(): PluginCliError {
-  return new PluginCliError(
+function notPairedError(): CliError {
+  return new CliError(
     "this bb isn't signed in to a bb account — run `bb account login`",
     { code: "not_paired" },
   );
 }
 
-function pairError(error: unknown): PluginCliError {
+function pairError(error: unknown): CliError {
   if (error instanceof AccountUnavailableError) {
-    return new PluginCliError(
+    return new CliError(
       "the bb account plugin isn't running — enable it in Settings → Plugins, then try again",
       { code: "account_unavailable" },
     );
   }
   const code = accountErrorCode(error);
-  return new PluginCliError(PAIR_ERROR_TEXT[code] ?? code, { code });
+  return new CliError(PAIR_ERROR_TEXT[code] ?? code, { code });
 }
 
 function machineCodeError(
   error: MachineCodeError,
   dashboardUrl: string,
-): PluginCliError {
+): CliError {
   switch (error.code) {
     case "not_paired":
       return notPairedError();
     case "machine_limit":
-      return new PluginCliError(
+      return new CliError(
         `this account has reached its connect machine limit — revoke a device you no longer use at ${dashboardUrl}, then try again`,
         { code: "machine_limit" },
       );
     case "network":
-      return new PluginCliError(
+      return new CliError(
         "could not reach the connect service to mint a machine code — check the connection and try again",
         { code: "network" },
       );
@@ -146,30 +147,16 @@ function formatMachineCode(payload: MobilePairingPayload): string {
   ].join("\n");
 }
 
-async function attempt(
-  work: () => Promise<PluginCliResult>,
-): Promise<PluginCliResult> {
-  try {
-    return await work();
-  } catch (error) {
-    if (error instanceof PluginCliError) throw error;
-    throw new PluginCliError(
-      error instanceof Error ? error.message : String(error),
-      { code: "connect_failed" },
-    );
-  }
-}
-
 export function registerConnectCli(args: {
-  bb: Pick<BbPluginApi, "cli">;
+  cli: Client<typeof Cli>;
   tunnel: ConnectTunnel;
   account: AccountClient;
   hosted: HostedConnectApi;
   hostResolver: ShareHostResolver;
   remoteAccess: RemoteAccessSwitch;
 }): void {
-  const { bb, tunnel, account, hosted, hostResolver, remoteAccess } = args;
-  bb.cli.register(
+  const { cli, tunnel, account, hosted, hostResolver, remoteAccess } = args;
+  cli.register(
     defineCli({
       name: "connect",
       summary:
@@ -203,89 +190,85 @@ export function registerConnectCli(args: {
           { kind: "requires", option: "server", needs: ["code"] },
           { kind: "requires", option: "base-url", needs: ["code"] },
         ],
-        run: (input) =>
-          attempt(async () => {
-            const code = input.options.code;
-            if (code === undefined) {
-              return { exitCode: 0, stdout: input.help };
+        run: async (input) => {
+          const code = input.options.code;
+          if (code === undefined) {
+            return { exitCode: 0, stdout: input.help };
+          }
+          const server = input.options.server;
+          const baseUrl =
+            input.options["base-url"] ??
+            (server === undefined ? null : deriveConnectBaseUrl(server));
+          let status: ConnectStatus;
+          try {
+            status = await tunnel.signIn(
+              async () =>
+                (await account.redeemCode({ code: code.trim(), baseUrl }))
+                  .account,
+            );
+          } catch (error) {
+            const failure = pairError(error);
+            if (failure.code === "profile_unavailable") {
+              await remoteAccess.set(true);
             }
-            const server = input.options.server;
-            const baseUrl =
-              input.options["base-url"] ??
-              (server === undefined ? null : deriveConnectBaseUrl(server));
-            let status: ConnectStatus;
-            try {
-              status = await tunnel.signIn(
-                async () =>
-                  (await account.redeemCode({ code: code.trim(), baseUrl }))
-                    .account,
-              );
-            } catch (error) {
-              const failure = pairError(error);
-              if (failure.code === "profile_unavailable") {
-                await remoteAccess.set(true);
-              }
-              throw failure;
-            }
-            if (!status.enabled) status = await remoteAccess.set(true);
-            if (input.options.json) {
-              return { exitCode: 0, stdout: asJson(status) };
-            }
-            return {
-              exitCode: 0,
-              stdout:
-                `Paired as ${status.handle} — reachable at ${status.url}\n` +
-                "This bb is signed in to your bb account (see `bb account status`); the server holds the tunnel while bb is running.\n",
-            };
-          }),
+            throw failure;
+          }
+          if (!status.enabled) status = await remoteAccess.set(true);
+          if (input.options.json) {
+            return { exitCode: 0, stdout: asJson(status) };
+          }
+          return {
+            exitCode: 0,
+            stdout:
+              `Paired as ${status.handle} — reachable at ${status.url}\n` +
+              "This bb is signed in to your bb account (see `bb account status`); the server holds the tunnel while bb is running.\n",
+          };
+        },
       }),
       commands: {
         status: cliCommand({
           summary: "Show remote-access status",
           options: { json: JSON_OPTION },
-          run: (input) =>
-            attempt(async () => {
-              const status = await tunnel.refreshStatus();
-              return {
-                exitCode: 0,
-                stdout: input.options.json
-                  ? asJson(status)
-                  : `${formatStatus(status)}\n`,
-              };
-            }),
+          run: async (input) => {
+            const status = await tunnel.refreshStatus();
+            return {
+              exitCode: 0,
+              stdout: input.options.json
+                ? asJson(status)
+                : `${formatStatus(status)}\n`,
+            };
+          },
         }),
         off: cliCommand({
           summary: "Turn remote access off and stay signed in",
           description:
             "Closes the tunnel until `bb connect on`. This bb stays signed in to your bb account; `bb account logout` forgets the pairing.",
           options: { json: JSON_OPTION },
-          run: (input) =>
-            attempt(async () => {
-              const status = await remoteAccess.set(false);
-              return {
-                exitCode: 0,
-                stdout: input.options.json
-                  ? asJson(status)
-                  : "Remote access is off. This bb stays signed in to your bb account; run `bb connect on` to turn it back on, or `bb account logout` to forget the pairing.\n",
-              };
-            }),
+          run: async (input) => {
+            const status = await remoteAccess.set(false);
+            return {
+              exitCode: 0,
+              stdout: input.options.json
+                ? asJson(status)
+                : "Remote access is off. This bb stays signed in to your bb account; run `bb connect on` to turn it back on, or `bb account logout` to forget the pairing.\n",
+            };
+          },
         }),
         on: cliCommand({
           summary: "Turn remote access back on",
           options: { json: JSON_OPTION },
-          run: (input) =>
-            attempt(async () => {
-              const status = await remoteAccess.set(true);
-              if (input.options.json) {
-                return { exitCode: 0, stdout: asJson(status) };
-              }
-              return {
-                exitCode: 0,
-                stdout: status.paired
-                  ? `Remote access is on — reachable at ${status.url}\n`
-                  : "Remote access is on. Run `bb account login` to sign in; the tunnel starts once you do.\n",
-              };
-            }),
+          run: async (input) => {
+            const status = await remoteAccess.set(true);
+            if (input.options.json) {
+              return { exitCode: 0, stdout: asJson(status) };
+            }
+            return {
+              exitCode: 0,
+              stdout: status.paired
+                ? `Remote access is on — reachable at ${status.url}\n`
+                : "Remote access is on. Run `bb account login` to sign in; the tunnel starts once you do.\n",
+            };
+          },
         }),
         expose: cliCommand({
           summary: "Share an HTTP port from an enrolled host",
@@ -297,22 +280,24 @@ export function registerConnectCli(args: {
             },
           ],
           options: { host: HOST_OPTION, json: JSON_OPTION },
-          run: (input, ctx) =>
-            attempt(async () => {
-              if (!tunnel.status().paired) throw notPairedError();
-              const targetHost = await hostResolver.resolve(
-                ctx,
-                input.options.host,
-              );
-              const listing = await tunnel.expose(
-                parseSharePort(input.positionals.port),
-                targetHost,
-              );
-              if (input.options.json) {
-                return { exitCode: 0, stdout: asJson(listing) };
-              }
-              return { exitCode: 0, stdout: `${listing.url}\n` };
-            }),
+          run: async (input, ctx) => {
+            if (!tunnel.status().paired) throw notPairedError();
+            const targetHost = await hostResolver.resolve(
+              ctx,
+              input.options.host,
+            );
+            const listing = await tunnel.expose(
+              parseSharePort(input.positionals.port),
+              targetHost,
+            );
+            if (input.options.json) {
+              return { exitCode: 0, stdout: asJson(listing) };
+            }
+            return {
+              exitCode: 0,
+              stdout: `${listing.url}\n`,
+            };
+          },
         }),
         unexpose: cliCommand({
           summary: "Stop sharing an HTTP port from a host",
@@ -324,28 +309,27 @@ export function registerConnectCli(args: {
             },
           ],
           options: { host: HOST_OPTION, json: JSON_OPTION },
-          run: (input, ctx) =>
-            attempt(async () => {
-              const targetHost =
-                input.options.host ?? (await hostResolver.resolveId(ctx));
-              const result = await tunnel.unexpose(
-                parseSharePort(input.positionals.port),
-                targetHost,
-              );
-              if (input.options.json) {
-                return { exitCode: 0, stdout: asJson(result) };
-              }
-              if (!result.removed) {
-                return {
-                  exitCode: 0,
-                  stdout: `Port ${result.port} was not shared on ${result.hostName} (${result.hostId}) (idempotent).\n`,
-                };
-              }
+          run: async (input, ctx) => {
+            const targetHost =
+              input.options.host ?? (await hostResolver.resolveId(ctx));
+            const result = await tunnel.unexpose(
+              parseSharePort(input.positionals.port),
+              targetHost,
+            );
+            if (input.options.json) {
+              return { exitCode: 0, stdout: asJson(result) };
+            }
+            if (!result.removed) {
               return {
                 exitCode: 0,
-                stdout: `Stopped sharing port ${result.port} on ${result.hostName} (${result.hostId})\n`,
+                stdout: `Port ${result.port} was not shared on ${result.hostName} (${result.hostId}) (idempotent).\n`,
               };
-            }),
+            }
+            return {
+              exitCode: 0,
+              stdout: `Stopped sharing port ${result.port} on ${result.hostName} (${result.hostId})\n`,
+            };
+          },
         }),
         "unexpose-all": cliCommand({
           summary: "Stop sharing all HTTP ports on a machine",
@@ -357,106 +341,99 @@ export function registerConnectCli(args: {
             },
             json: JSON_OPTION,
           },
-          run: (input, ctx) =>
-            attempt(async () => {
-              const hostId =
-                input.options.host ?? (await hostResolver.resolveId(ctx));
-              const result = await tunnel.unexposeAll(hostId);
-              return {
-                exitCode: 0,
-                stdout: input.options.json
-                  ? asJson(result)
-                  : `Stopped sharing ${result.removed} ports on ${hostId}\n`,
-              };
-            }),
+          run: async (input, ctx) => {
+            const hostId =
+              input.options.host ?? (await hostResolver.resolveId(ctx));
+            const result = await tunnel.unexposeAll(hostId);
+            return {
+              exitCode: 0,
+              stdout: input.options.json
+                ? asJson(result)
+                : `Stopped sharing ${result.removed} ports on ${hostId}\n`,
+            };
+          },
         }),
         shares: cliCommand({
           summary: "List shared ports and their public URLs",
           suggestFor: ["list", "ls", "ports"],
           options: { host: HOST_OPTION, json: JSON_OPTION },
-          run: (input, ctx) =>
-            attempt(async () => {
-              const targetHost = await hostResolver.resolve(
-                ctx,
-                input.options.host,
-              );
-              const shares = await tunnel.listShares(targetHost.id);
-              if (input.options.json) {
-                return {
-                  exitCode: 0,
-                  stdout: asJson({ host: targetHost, shares }),
-                };
-              }
-              if (shares.length === 0) {
-                return { exitCode: 0, stdout: "No shared ports\n" };
-              }
-              const lines = shares.map(
-                (share) =>
-                  `${share.hostName} (${share.hostId})  ${share.port}  ${share.url || `unavailable: ${share.unavailableReason ?? "unknown reason"}`}`,
-              );
-              return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
-            }),
+          run: async (input, ctx) => {
+            const targetHost = await hostResolver.resolve(
+              ctx,
+              input.options.host,
+            );
+            const shares = await tunnel.listShares(targetHost.id);
+            if (input.options.json) {
+              return {
+                exitCode: 0,
+                stdout: asJson({ host: targetHost, shares }),
+              };
+            }
+            if (shares.length === 0) {
+              return { exitCode: 0, stdout: "No shared ports\n" };
+            }
+            const lines = shares.map(shareLine);
+            return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
+          },
         }),
         servers: cliCommand({
           summary: "List every bb server on this account",
           options: { json: JSON_OPTION },
-          run: (input) =>
-            attempt(async () => {
-              const identity = tunnel.getIdentity();
-              if (identity === null) throw notPairedError();
-              const result = await hosted.listAccountServers(identity);
-              if (input.options.json) {
-                return { exitCode: 0, stdout: asJson(result) };
-              }
-              if (result.servers.length === 0) {
-                return { exitCode: 0, stdout: "No servers on this account\n" };
-              }
-              const handleWidth = Math.max(
-                "HANDLE".length,
-                ...result.servers.map((server) => server.handle.length),
-              );
-              const nameWidth = Math.max(
-                "NAME".length,
-                ...result.servers.map((server) => server.name.length),
-              );
-              const urlWidth = Math.max(
-                "URL".length,
-                ...result.servers.map((server) => server.url.length),
-              );
-              const lines = [
-                `${"HANDLE".padEnd(handleWidth)}  ${"NAME".padEnd(nameWidth)}  ${"URL".padEnd(urlWidth)}  LIVE  SELF`,
-                ...result.servers.map((server) => {
-                  const live = server.live ? "yes" : "no";
-                  const self = server.handle === result.selfHandle ? "*" : "";
-                  return `${server.handle.padEnd(handleWidth)}  ${server.name.padEnd(nameWidth)}  ${server.url.padEnd(urlWidth)}  ${live.padEnd(4)}  ${self}`;
-                }),
-              ];
-              return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
-            }),
+          run: async (input) => {
+            const identity = tunnel.getIdentity();
+            if (identity === null) throw notPairedError();
+            const result = await hosted.listAccountServers(identity);
+            if (input.options.json) {
+              return { exitCode: 0, stdout: asJson(result) };
+            }
+            if (result.servers.length === 0) {
+              return { exitCode: 0, stdout: "No servers on this account\n" };
+            }
+            const handleWidth = Math.max(
+              "HANDLE".length,
+              ...result.servers.map((server) => server.handle.length),
+            );
+            const nameWidth = Math.max(
+              "NAME".length,
+              ...result.servers.map((server) => server.name.length),
+            );
+            const urlWidth = Math.max(
+              "URL".length,
+              ...result.servers.map((server) => server.url.length),
+            );
+            const lines = [
+              `${"HANDLE".padEnd(handleWidth)}  ${"NAME".padEnd(nameWidth)}  ${"URL".padEnd(urlWidth)}  LIVE  SELF`,
+              ...result.servers.map((server) => {
+                const live = server.live ? "yes" : "no";
+                const self = server.handle === result.selfHandle ? "*" : "";
+                return `${server.handle.padEnd(handleWidth)}  ${server.name.padEnd(nameWidth)}  ${server.url.padEnd(urlWidth)}  ${live.padEnd(4)}  ${self}`;
+              }),
+            ];
+            return { exitCode: 0, stdout: `${lines.join("\n")}\n` };
+          },
         }),
         "machine-code": cliCommand({
           summary:
             "Mint a one-time code that enrolls the bb mobile app as a connect machine",
           options: { json: JSON_OPTION },
-          run: (input) =>
-            attempt(async () => {
-              if (tunnel.getIdentity() === null) throw notPairedError();
-              let payload: MobilePairingPayload;
-              try {
-                payload = mobilePairingPayload(
-                  await hosted.createMachineCode(AbortSignal.timeout(10_000)),
-                );
-              } catch (error) {
-                if (error instanceof MachineCodeError) {
-                  throw machineCodeError(error, tunnel.status().dashboardUrl);
-                }
-                throw error;
+          run: async (input) => {
+            if (tunnel.getIdentity() === null) throw notPairedError();
+            let payload: MobilePairingPayload;
+            try {
+              payload = mobilePairingPayload(
+                await hosted.createMachineCode(AbortSignal.timeout(10_000)),
+              );
+            } catch (error) {
+              if (error instanceof MachineCodeError) {
+                throw machineCodeError(error, tunnel.status().dashboardUrl);
               }
-              if (input.options.json) {
-                return { exitCode: 0, stdout: asJson(payload) };
-              }
-              return { exitCode: 0, stdout: `${formatMachineCode(payload)}\n` };
-            }),
+              throw error;
+            }
+            if (input.options.json) {
+              return { exitCode: 0, stdout: asJson(payload) };
+            }
+            return { exitCode: 0, stdout: `${formatMachineCode(payload)}\n` };
+          },
         }),
       },
     }),

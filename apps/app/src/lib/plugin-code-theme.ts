@@ -21,7 +21,8 @@ async function loadCodeThemeData(name: string): Promise<PluginCodeThemeData> {
     fg: resolved.fg,
     bg: resolved.bg,
     colors: resolved.colors ?? {},
-    tokenColors: resolved.settings ?? resolved.tokenColors ?? [],
+    tokenColors:
+      resolved.textmate?.settings ?? resolved.textmate?.tokenColors ?? [],
   };
   cache.set(name, data);
   return data;
@@ -34,13 +35,14 @@ export function useCodeTheme(): PluginCodeThemeState {
   const [theme, setTheme] = useState<PluginCodeThemeData | null>(
     () => cache.get(name) ?? null,
   );
+  const [themeName, setThemeName] = useState(name);
+  if (themeName !== name) {
+    setThemeName(name);
+    const cached = cache.get(name);
+    if (cached !== undefined) setTheme(cached);
+  }
 
   useEffect(() => {
-    const cached = cache.get(name);
-    if (cached !== undefined) {
-      setTheme(cached);
-      return;
-    }
     let cancelled = false;
     void loadCodeThemeData(name)
       .then((data) => {

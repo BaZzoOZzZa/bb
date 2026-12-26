@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  selectBbProjects,
   useFolders,
   useProjects,
   useTasksQuery,
-  useTasksRpc,
+  useTasksUi,
 } from "../../shell/data.js";
 import { useTasksNavigation } from "../../shell/routes.js";
 import { PROJECT_PREFIX_PATTERN } from "../../shared/contract.js";
@@ -35,6 +36,7 @@ import {
   Field,
 } from "./shared.js";
 import { BbProjectLinkPicker } from "./bb-project-link.js";
+import { isNonImeKey } from "@/lib/ime-keyboard";
 
 const NO_FOLDER = "__none__";
 const NEW_FOLDER = "__new__";
@@ -48,7 +50,7 @@ export function NewProjectDialog({
   open,
   onOpenChange,
 }: NewProjectDialogProps) {
-  const rpc = useTasksRpc();
+  const api = useTasksUi();
   const navigation = useTasksNavigation();
   const projects = useProjects();
   const folders = useFolders();
@@ -67,8 +69,8 @@ export function NewProjectDialog({
   const [error, setError] = useState<string | null>(null);
 
   const bbProjects = useTasksQuery(
-    async (rpc) => (await rpc.call("listBbProjects")).bbProjects,
-    [],
+    (api) => api.listBbProjects(),
+    selectBbProjects,
   );
   const bbProjectList = bbProjects.data ?? [];
 
@@ -117,7 +119,7 @@ export function NewProjectDialog({
     if (trimmed === "") return;
     setError(null);
     try {
-      const { folder } = await rpc.call("createFolder", {
+      const { folder } = await api.createFolder({
         name: trimmed,
         parentFolderId: null,
       });
@@ -134,7 +136,7 @@ export function NewProjectDialog({
     setSubmitting(true);
     setError(null);
     try {
-      const { project } = await rpc.call("createProject", {
+      const { project } = await api.createProject({
         name: name.trim(),
         prefix,
         color,
@@ -155,7 +157,7 @@ export function NewProjectDialog({
       <DialogContent
         className="max-w-md"
         onKeyDown={(event) => {
-          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+          if (isNonImeKey(event, "Enter") && (event.metaKey || event.ctrlKey)) {
             event.preventDefault();
             void submit();
           }
@@ -245,7 +247,7 @@ export function NewProjectDialog({
                   placeholder="Folder name"
                   onChange={(event) => setNewFolderName(event.target.value)}
                   onKeyDown={(event) => {
-                    if (event.key === "Enter") {
+                    if (isNonImeKey(event, "Enter")) {
                       event.preventDefault();
                       void createFolderInline();
                     }

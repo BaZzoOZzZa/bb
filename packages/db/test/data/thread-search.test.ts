@@ -20,11 +20,14 @@ import {
   createThread,
   deleteThread,
   searchThreadsWithPendingInteractionState,
+  THREAD_SEARCH_COUNTED_MATCHES_MAX,
+  THREAD_SEARCH_RARE_SEGMENT_MAX,
   updateThread,
   upsertThreadSearchSegments,
 } from "../../src/data/threads.js";
-import { createMigratedConnection } from "../helpers/migrated-connection.js";
+import { createMigratedConnection } from "../../src/testing.js";
 
+import { getOwnerUserId } from "../../src/data/users.js";
 interface SetupResult {
   db: ReturnType<typeof createConnection>;
   project: ReturnType<typeof createProject>["project"];
@@ -114,6 +117,7 @@ describe("thread search data", () => {
     const { db, project } = setup();
     try {
       const thread = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "titlebackfill",
@@ -208,6 +212,7 @@ describe("thread search data", () => {
     const { db, project } = setup();
     try {
       const activeThread = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "Active thread",
@@ -240,6 +245,7 @@ describe("thread search data", () => {
       });
 
       const archivedThread = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "archivewriterneedle",
@@ -247,6 +253,7 @@ describe("thread search data", () => {
       archiveThread(db, noopNotifier, archivedThread.id);
 
       const deletedThread = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "deletedwriterneedle",
@@ -254,12 +261,14 @@ describe("thread search data", () => {
       deleteThread(db, noopNotifier, deletedThread.id);
 
       createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "hiddenwriterneedle",
         visibility: "hidden",
       });
       const hiddenArchivedThread = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "hiddenarchivedwriterneedle",
@@ -331,6 +340,7 @@ describe("thread search data", () => {
       const threadIndexesById = new Map<string, number>();
       for (let threadIndex = 0; threadIndex < 5; threadIndex += 1) {
         const thread = createThread(db, noopNotifier, {
+          createdByUserId: getOwnerUserId(db),
           projectId: project.id,
           providerId: "codex",
           title: `Broad match thread ${threadIndex}`,
@@ -370,16 +380,19 @@ describe("thread search data", () => {
     const { db, project } = setup();
     try {
       const titled = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "Moss plugins",
       });
       const older = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "Weekly planning",
       });
       const newer = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "Release notes",
@@ -419,12 +432,14 @@ describe("thread search data", () => {
     const { db, project } = setup();
     try {
       const titledWithFallback = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "Weekly planning",
         titleFallback: "fallbackneedle in the first prompt",
       });
       const newerMessage = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "Release notes",
@@ -464,11 +479,13 @@ describe("thread search data", () => {
     const { db, project } = setup();
     try {
       const fullTitle = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "Moss plugins",
       });
       const partialTitle = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "Moss editor",
@@ -508,11 +525,13 @@ describe("thread search data", () => {
     const { db, project } = setup();
     try {
       const titled = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "Search the thread list",
       });
       const newerMessage = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "Weekly planning",
@@ -558,6 +577,7 @@ describe("thread search data", () => {
     const { db, project } = setup();
     try {
       const thread = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "Weekly planning",
@@ -601,6 +621,7 @@ describe("thread search data", () => {
     const { db, project } = setup();
     try {
       const thread = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "pairedneedle title",
@@ -644,19 +665,21 @@ describe("thread search data", () => {
     }
   });
 
-  it("limits and counts each group from one partitioned scan", () => {
+  it("limits and counts each group separately", () => {
     const { db, project } = setup();
     try {
       const activeIds: string[] = [];
       const archivedIds: string[] = [];
       for (let index = 0; index < 4; index += 1) {
         const activeThread = createThread(db, noopNotifier, {
+          createdByUserId: getOwnerUserId(db),
           projectId: project.id,
           providerId: "codex",
           title: `partitionneedle active ${index}`,
         });
         activeIds.push(activeThread.id);
         const archivedThread = createThread(db, noopNotifier, {
+          createdByUserId: getOwnerUserId(db),
           projectId: project.id,
           providerId: "codex",
           title: `partitionneedle archived ${index}`,
@@ -670,8 +693,8 @@ describe("thread search data", () => {
         limitPerGroup: 2,
       });
 
-      expect(results.active.total).toBe(4);
-      expect(results.archived.total).toBe(4);
+      expect(results.active).toMatchObject({ total: 4, totalCapped: false });
+      expect(results.archived).toMatchObject({ total: 4, totalCapped: false });
       expect(results.active.results).toHaveLength(2);
       expect(results.archived.results).toHaveLength(2);
       for (const result of results.active.results) {
@@ -687,10 +710,147 @@ describe("thread search data", () => {
     }
   });
 
+  it("stops counting a group's matches past the counted maximum", () => {
+    const { db, project } = setup();
+    try {
+      const threadIds = Array.from(
+        { length: THREAD_SEARCH_COUNTED_MATCHES_MAX + 1 },
+        (_, index) =>
+          createThread(db, noopNotifier, {
+            createdByUserId: getOwnerUserId(db),
+            projectId: project.id,
+            providerId: "codex",
+            title: `capneedle ${index}`,
+          }).id,
+      );
+
+      const capped = searchThreadsWithPendingInteractionState(db, {
+        query: "capneedle",
+        limitPerGroup: 3,
+      });
+      expect(capped.active).toMatchObject({
+        total: THREAD_SEARCH_COUNTED_MATCHES_MAX,
+        totalCapped: true,
+      });
+      expect(capped.active.results).toHaveLength(3);
+      expect(capped.archived).toEqual({
+        total: 0,
+        totalCapped: false,
+        results: [],
+      });
+
+      deleteThread(db, noopNotifier, threadIds[0]!);
+      const exact = searchThreadsWithPendingInteractionState(db, {
+        query: "capneedle",
+        limitPerGroup: 3,
+      });
+      expect(exact.active).toMatchObject({
+        total: THREAD_SEARCH_COUNTED_MATCHES_MAX,
+        totalCapped: false,
+      });
+    } finally {
+      closeConnection(db);
+    }
+  });
+
+  it("matches the same threads whichever word is rare or common", () => {
+    const { db, project } = setup();
+    try {
+      const createTitledThread = (title: string) =>
+        createThread(db, noopNotifier, {
+          createdByUserId: getOwnerUserId(db),
+          projectId: project.id,
+          providerId: "codex",
+          title,
+        });
+      const commonThreads = Array.from({ length: 8 }, (_, index) =>
+        createTitledThread(`busy ${index}`),
+      );
+      const bothThread = createTitledThread("both words");
+      const rareOnlyThread = createTitledThread("rare only");
+      const commonSegmentCount = THREAD_SEARCH_RARE_SEGMENT_MAX + 1;
+      upsertThreadSearchSegments(db, {
+        segments: Array.from({ length: commonSegmentCount }, (_, index) => {
+          const thread = commonThreads[index % commonThreads.length]!;
+          return {
+            threadId: thread.id,
+            sourceKind: "assistant_message" as const,
+            sourceKey: `event:${index + 1}`,
+            sourceSeq: index + 1,
+            text: `commonword reply ${index}`,
+          };
+        }),
+      });
+      upsertThreadSearchSegments(db, {
+        segments: [
+          {
+            threadId: bothThread.id,
+            sourceKind: "user_message",
+            sourceKey: "event:1",
+            sourceSeq: 1,
+            text: "commonword in the request",
+          },
+          {
+            threadId: bothThread.id,
+            sourceKind: "assistant_message",
+            sourceKey: "event:2",
+            sourceSeq: 2,
+            text: "rareword in the reply",
+          },
+          {
+            threadId: rareOnlyThread.id,
+            sourceKind: "user_message",
+            sourceKey: "event:1",
+            sourceSeq: 1,
+            text: "rareword alone",
+          },
+        ],
+      });
+
+      for (const query of ["commonword rareword", "rareword commonword"]) {
+        const results = searchThreadsWithPendingInteractionState(db, {
+          query,
+          limitPerGroup: 20,
+        });
+        expect(results.active).toMatchObject({ total: 1, totalCapped: false });
+        expect(
+          results.active.results.map((result) => [
+            result.thread.id,
+            result.matches.map((match) => match.text),
+          ]),
+        ).toEqual([[bothThread.id, ["commonword in the request"]]]);
+      }
+
+      upsertThreadSearchSegments(db, {
+        segments: Array.from({ length: commonSegmentCount }, (_, index) => {
+          const thread = commonThreads[index % commonThreads.length]!;
+          return {
+            threadId: thread.id,
+            sourceKind: "user_message" as const,
+            sourceKey: `event:${commonSegmentCount + index + 1}`,
+            sourceSeq: commonSegmentCount + index + 1,
+            text: `rareword request ${index}`,
+          };
+        }),
+      });
+      const common = searchThreadsWithPendingInteractionState(db, {
+        query: "commonword rareword",
+        limitPerGroup: 20,
+      });
+      expect(common.active.total).toBe(commonThreads.length + 1);
+      expect(
+        new Set(common.active.results.map((result) => result.thread.id)),
+      ).toEqual(new Set([...commonThreads, bothThread].map((thread) => thread.id)));
+    } finally {
+      closeConnection(db);
+    }
+  });
+
   it("bounds message snippets around the first highlight with rebased ranges", () => {
     const { db, project } = setup();
     try {
       const thread = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "Long message thread",
@@ -742,6 +902,7 @@ describe("thread search data", () => {
     const { db, project } = setup();
     try {
       const thread = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "Snippet edge thread",
@@ -793,6 +954,7 @@ describe("thread search data", () => {
     const { db, project } = setup();
     try {
       const thread = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "Emoji thread",
@@ -851,6 +1013,7 @@ describe("thread search data", () => {
     const { db, project } = setup();
     try {
       const thread = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "alpha split title",
@@ -879,10 +1042,34 @@ describe("thread search data", () => {
     }
   });
 
+  it("maps highlights across ASCII runs, combining marks and surrogate pairs", () => {
+    const { db, project } = setup();
+    try {
+      const title = "Build 🧪 Cafe\u0301 and RESTART";
+      createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
+        projectId: project.id,
+        providerId: "codex",
+        title,
+      });
+      const results = searchThreadsWithPendingInteractionState(db, {
+        query: "build cafe restart",
+        limitPerGroup: 20,
+      });
+      const match = results.active.results[0]?.matches[0];
+      expect(
+        match?.highlightRanges.map(({ start, end }) => title.slice(start, end)),
+      ).toEqual(["Build", "Cafe", "RESTART"]);
+    } finally {
+      closeConnection(db);
+    }
+  });
+
   it("highlights unicode61 accent-folded matches", () => {
     const { db, project } = setup();
     try {
       const thread = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
         title: "café planning",

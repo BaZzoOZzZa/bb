@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { observeSharedResize } from "@/lib/shared-resize-observer";
 import type { ReactNode, UIEvent } from "react";
 import type {
   AgentEnvironment,
@@ -8,17 +9,18 @@ import type {
   AutomationRunResponse,
   AutomationRunStatus,
   AgentExecutionUpdate,
-} from "./src/rpc-types";
+} from "./src/schemas";
 import {
-  experimental_PermissionModePicker as PermissionModePicker,
-  experimental_ProviderIcon as ProviderIcon,
-  experimental_ProviderModelPicker as ProviderModelPicker,
-  type ExperimentalProviderModelPickerRouting,
-  type ExperimentalProviderModelPickerValue,
-} from "@get-bb/plugin-sdk/app";
+  PermissionModePicker,
+  ProviderIcon,
+  ProviderModelPicker,
+  type ProviderModelPickerRouting,
+  type ProviderModelPickerValue,
+} from "@get-bb/plugin/experimental-ui";
 import { Button } from "@/components/ui/button";
 import { HOVER_REVEAL_NO_HOVER_VISIBLE_CLASS } from "@/components/ui/hover-reveal";
 import { DelayedLoading } from "@/components/ui/delayed-loading";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Icon, type IconName } from "@/components/ui/icon";
 import {
   ResourceActionButton,
@@ -30,7 +32,6 @@ import {
   ResourcePromptPreview,
   ResourceDetailStack,
   ResourceMeta,
-  useResourceRouteLabel,
 } from "@/components/ui/resource-list";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
@@ -52,7 +53,7 @@ import {
   oneShotLifecycleAllowsToggle,
   PERSONAL_PROJECT_ID,
 } from "./lib/format-schedule";
-import { AutomationMetadataItem } from "./metadata";
+import { AutomationMetadataItem, automationErrorMessage } from "./metadata";
 import { AutomationActionsMenu } from "./actions-menu";
 
 interface AutomationRunsViewState {
@@ -83,7 +84,7 @@ interface AutomationDetailViewProps {
 
 function providerModelValue(
   execution: Extract<AutomationExecution, { mode: "agent" }>,
-): ExperimentalProviderModelPickerValue {
+): ProviderModelPickerValue {
   return {
     providerId: execution.providerId,
     model: execution.model,
@@ -96,12 +97,16 @@ function providerModelValue(
 
 function providerModelRouting(
   environment: AgentEnvironment,
-): ExperimentalProviderModelPickerRouting | undefined {
+  projectId: string,
+): ProviderModelPickerRouting | undefined {
   if (environment.type === "reuse") {
     return { kind: "environment", environmentId: environment.environmentId };
   }
   if (environment.type === "host" && environment.hostId !== undefined) {
     return { kind: "host", hostId: environment.hostId };
+  }
+  if (environment.type === "project-default") {
+    return { kind: "project", projectId };
   }
   return undefined;
 }
@@ -190,22 +195,21 @@ export function AutomationScriptContent({ content }: { content: string }) {
     const scrollArea = scrollRef.current;
     if (!scrollArea) return;
 
-    const updateOverflow = () => {
-      setHasMoreBelow(
-        scrollArea.scrollTop + scrollArea.clientHeight <
-          scrollArea.scrollHeight - 1,
-      );
-    };
-    updateOverflow();
+    const readHasMoreBelow = () =>
+      scrollArea.scrollTop + scrollArea.clientHeight <
+      scrollArea.scrollHeight - 1;
+    setHasMoreBelow(readHasMoreBelow());
 
-    const resizeObserver =
+    const unobserve =
       typeof ResizeObserver === "undefined"
         ? null
-        : new ResizeObserver(updateOverflow);
-    resizeObserver?.observe(scrollArea);
+        : observeSharedResize(scrollArea, {
+            read: readHasMoreBelow,
+            write: setHasMoreBelow,
+          });
 
     return () => {
-      resizeObserver?.disconnect();
+      unobserve?.();
       if (scrollbarIdleTimeoutRef.current !== null) {
         window.clearTimeout(scrollbarIdleTimeoutRef.current);
       }
@@ -291,9 +295,9 @@ function automationEnvironmentLabel(
   if (environment.type === "reuse") return "Reuse environment";
   if (environment.type === "project-default") return "Project default";
   if (environment.workspace.type === "managed-worktree") return "New worktree";
-  if (environment.workspace.type === "personal") return "Personal workspace";
+  if (environment.workspace.type === "personal") return "Personal folder";
   return environment.workspace.path == null
-    ? "Workspace"
+    ? "Folder"
     : formatHomePathForDisplay(environment.workspace.path);
 }
 
@@ -305,9 +309,9 @@ function automationEnvironmentCompactLabel(
   if (environment.type === "reuse") return "Reuse environment";
   if (environment.type === "project-default") return "Default";
   if (environment.workspace.type === "managed-worktree") return "Worktree";
-  if (environment.workspace.type === "personal") return "Personal workspace";
+  if (environment.workspace.type === "personal") return "Personal folder";
   return environment.workspace.path === null
-    ? "Workspace"
+    ? "Folder"
     : formatHomePathForDisplay(environment.workspace.path);
 }
 
@@ -369,7 +373,7 @@ const AUTOMATION_RUN_STATUS_VISUALS: Record<
   running: {
     label: "Running",
     icon: "Loading",
-    className: "animate-spin text-muted-foreground",
+    className: "text-muted-foreground",
   },
   failed: {
     label: "Failed",
@@ -398,8 +402,8 @@ export function RunRow({
   const duration = formatRunDuration(run);
   const silent = isSilentRun(run);
   const showOutput =
-    run.runMode === "script" &&
-    (run.output !== null || run.error !== null || silent);
+    run.error !== null ||
+    (run.runMode === "script" && (run.output !== null || silent));
   const visual = AUTOMATION_RUN_STATUS_VISUALS[run.status];
   const running = run.status === "running";
   const openable = run.runMode === "agent" && run.threadId !== null;
@@ -419,21 +423,21 @@ export function RunRow({
         running && "bg-surface-recessed/40",
       )}
     >
-      <span
+      <ActivityMotion
+        motion="shine"
+        active={running}
         role="img"
         aria-label={visual.label}
         className="inline-flex shrink-0"
       >
-        <Icon
-          name={visual.icon}
-          className={cn(
-            "size-3.5",
-            visual.className,
-            running && "animate-shine-icon",
-          )}
+        <ActivityMotion
+          motion="spin"
+          active={running}
+          icon={visual.icon}
+          iconClassName={cn("size-3.5", visual.className)}
           aria-hidden
         />
-      </span>
+      </ActivityMotion>
       <span
         className={cn(
           "min-w-0 shrink-0 text-sm",
@@ -442,17 +446,17 @@ export function RunRow({
       >
         {formatScheduleRunTime(run.startedAt)}
       </span>
-      <span
+      <ActivityMotion
+        motion="shine"
+        active={running}
         className={cn(
           "min-w-0 flex-1 truncate text-xs",
-          running
-            ? "animate-shine text-muted-foreground"
-            : "text-subtle-foreground",
+          running ? "text-muted-foreground" : "text-subtle-foreground",
         )}
       >
         {running ? `${visual.label}\u2026` : (duration ?? "")}
         {run.skipReason ? `${duration ? " · " : ""}${run.skipReason}` : ""}
-      </span>
+      </ActivityMotion>
       {openable ? (
         <Icon
           name="ChevronRight"
@@ -489,6 +493,7 @@ export function RunRow({
 export function AgentAutomationDefinition({
   execution,
   editing,
+  projectId,
   personalProject,
   projectContextLabel,
   pending,
@@ -497,6 +502,7 @@ export function AgentAutomationDefinition({
 }: {
   execution: Extract<AutomationExecution, { mode: "agent" }>;
   editing: boolean;
+  projectId: string;
   personalProject: boolean;
   projectContextLabel: string;
   pending: boolean;
@@ -523,7 +529,7 @@ export function AgentAutomationDefinition({
     execution.reasoningLevel,
     execution.serviceTier,
   ]);
-  const pickerRouting = providerModelRouting(execution.environment);
+  const pickerRouting = providerModelRouting(execution.environment, projectId);
   const trimmedPrompt = prompt.trim();
   const dirty =
     prompt !== execution.prompt ||
@@ -748,7 +754,6 @@ export function AutomationDetailView({
   onOpenThread,
   footer,
 }: AutomationDetailViewProps) {
-  useResourceRouteLabel(automation.name);
   const oneShotLifecycle = getOneShotLifecycle({
     enabled: automation.enabled,
     trigger: automation.trigger,
@@ -770,6 +775,7 @@ export function AutomationDetailView({
   const execution = automation.execution;
   const projectContextLabel = projectLabel;
   const personalProject = automation.projectId === PERSONAL_PROJECT_ID;
+  const errorMessage = automationErrorMessage(automation);
 
   return (
     <ResourceDetailPage
@@ -782,23 +788,45 @@ export function AutomationDetailView({
       }
       title={automation.name}
       metadata={
-        <ResourceMeta
-          items={[
-            <AutomationMetadataItem
-              icon="Folder"
-              iconLabel={
-                personalProject ? `Project: ${projectContextLabel}` : "Project"
-              }
-              title={projectContextLabel}
+        <>
+          <ResourceMeta
+            items={[
+              <AutomationMetadataItem
+                icon="Folder"
+                iconLabel={
+                  personalProject
+                    ? `Project: ${projectContextLabel}`
+                    : "Project"
+                }
+                title={projectContextLabel}
+              >
+                {projectContextLabel}
+              </AutomationMetadataItem>,
+              <AutomationMetadataItem icon="DateTime" iconLabel="Schedule">
+                {formatAutomationTrigger(automation.trigger)}
+              </AutomationMetadataItem>,
+              automationDetailNextRun(automation),
+            ]}
+          />
+          {errorMessage !== null ? (
+            <p
+              data-automation-error=""
+              className="mt-1.5 flex min-w-0 items-start gap-1.5 text-destructive"
             >
-              {projectContextLabel}
-            </AutomationMetadataItem>,
-            <AutomationMetadataItem icon="DateTime" iconLabel="Schedule">
-              {formatAutomationTrigger(automation.trigger)}
-            </AutomationMetadataItem>,
-            automationDetailNextRun(automation),
-          ]}
-        />
+              <Icon
+                name="CircleX"
+                className="mt-px size-3.5 shrink-0"
+                aria-hidden
+              />
+              <span
+                className="min-w-0 break-words line-clamp-3"
+                title={errorMessage}
+              >
+                {errorMessage}
+              </span>
+            </p>
+          ) : null}
+        </>
       }
       lifecycleControl={
         <AutomationLifecycleControl
@@ -855,6 +883,7 @@ export function AutomationDetailView({
               execution={execution}
               editing={editing}
               pending={actionPending}
+              projectId={automation.projectId}
               personalProject={personalProject}
               projectContextLabel={projectContextLabel}
               onCancel={onCancelEdit}

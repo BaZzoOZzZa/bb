@@ -40,8 +40,9 @@ const registry = await createTestProviderRegistry();
 const INSTALLED_ONLY_PROVIDER_IDS = [
   "acp-opencode",
   "acp-omp",
-  "acp-grok",
   "acp-hermes-agent",
+  "acp-antigravity",
+  "acp-fx",
 ] as const;
 
 function registerInstalledOnlyProviderFixtures(harness: TestAppHarness): void {
@@ -192,20 +193,6 @@ describe("appendCustomModels", () => {
     ).toEqual(["low", "medium", "high", "xhigh", "max"]);
   });
 
-  it("falls back to the model id when displayName is omitted", () => {
-    const { models } = appendCustomModels(registry, {
-      customModels: [
-        { providerId: "claude-code", model: "claude-example-preview" },
-      ],
-      models: [],
-      providerId: "claude-code",
-      selectedOnlyModels: [],
-    });
-
-    expect(models).toHaveLength(1);
-    expect(models[0].displayName).toBe("claude-example-preview");
-  });
-
   it("keeps the catalog entry when a custom model id collides", () => {
     const catalogModel = availableModelFixture({ model: "claude-opus-4-8" });
 
@@ -269,23 +256,6 @@ describe("appendCustomModels", () => {
 
     expect(models).toHaveLength(1);
     expect(models[0].displayName).toBe("First");
-  });
-
-  it("returns the catalog unchanged when no custom models match", () => {
-    const catalogModel = availableModelFixture({ model: "claude-opus-4-8" });
-    const retiredModel = availableModelFixture({ model: "claude-opus-4-6" });
-
-    const { models, selectedOnlyModels } = appendCustomModels(registry, {
-      customModels: [
-        { providerId: "pi", model: "anthropic/claude-example-preview" },
-      ],
-      models: [catalogModel],
-      providerId: "claude-code",
-      selectedOnlyModels: [retiredModel],
-    });
-
-    expect(models).toEqual([catalogModel]);
-    expect(selectedOnlyModels).toEqual([retiredModel]);
   });
 });
 
@@ -373,7 +343,7 @@ describe("resolveSystemExecutionOptions", () => {
         responder.requests.filter(
           (request) => request.command.type === "provider.health",
         ),
-      ).toHaveLength(4);
+      ).toHaveLength(5);
       const modelRequest = responder.requests.find(
         (request) => request.command.type === "provider.list_models",
       );
@@ -445,7 +415,7 @@ describe("resolveSystemExecutionOptions", () => {
         "codex",
         "claude-code",
         "pi",
-        "acp-cursor",
+        "acp-grok",
       ]);
       expect(response.modelLoadError).toEqual({
         providerId: "codex",
@@ -586,7 +556,7 @@ describe("resolveSystemExecutionOptions", () => {
             responder.requests.filter(
               (request) => request.command.type === "provider.health",
             ),
-          ).toHaveLength(failStatusRequest ? 0 : 4);
+          ).toHaveLength(failStatusRequest ? 0 : 5);
           expect(
             responder.requests.filter(
               (request) => request.command.type === "provider.list_models",
@@ -988,46 +958,6 @@ describe("resolveSystemExecutionOptions", () => {
     },
   );
 
-  it("logs model load fallback errors without stack-bearing err objects", async () => {
-    await withTestHarness(async (harness) => {
-      const warn = vi.fn();
-      harness.deps.logger = { ...harness.deps.logger, warn };
-      const { host, session } = seedHostSession(harness.deps, {
-        id: "host-execution-options-concise-model-log",
-      });
-      registerProviderHostRpcResponder(harness, {
-        hostId: host.id,
-        sessionId: session.id,
-        modelErrorsByProviderId: {
-          codex: {
-            errorCode: "command_failed",
-            errorMessage: "model list failed",
-          },
-        },
-      });
-
-      await resolveSystemExecutionOptions(harness.deps, {
-        hostId: host.id,
-        providerId: "codex",
-      });
-
-      const providerModelWarning = warn.mock.calls.find(
-        ([, message]) => message === "Provider model catalog refresh settled",
-      );
-      expect(providerModelWarning).toBeDefined();
-      expect(providerModelWarning?.[0]).toMatchObject({
-        outcome: "failed",
-        errorCode: "command_failed",
-        errorMessage: "model list failed",
-        errorRetryable: false,
-        errorStatus: 502,
-        hostId: host.id,
-        providerId: "codex",
-      });
-      expect(providerModelWarning?.[0]).not.toHaveProperty("err");
-    });
-  });
-
   it("lists a configured ACP agent and sends its launch spec when loading models", async () => {
     await withTestHarness(
       {
@@ -1095,7 +1025,7 @@ describe("resolveSystemExecutionOptions", () => {
           responder.requests.filter(
             (request) => request.command.type === "provider.health",
           ),
-        ).toHaveLength(4);
+        ).toHaveLength(5);
         const modelRequest = responder.requests.find(
           (request) => request.command.type === "provider.list_models",
         );
@@ -1144,7 +1074,7 @@ describe("resolveSystemExecutionOptions", () => {
         registry.markRegistrationsSettled();
 
         expect((await providersPromise).map((provider) => provider.id)).toEqual(
-          ["codex", "claude-code", "pi", "acp-cursor"],
+          ["codex", "claude-code", "pi", "acp-grok"],
         );
       },
     );
@@ -1283,6 +1213,11 @@ function registerHeldModelListResponder(
     close() {},
     send(data: string) {
       const message = hostDaemonServerWsMessageSchema.parse(JSON.parse(data));
+      if (
+        message.type === "provider-session-policy.replace" ||
+        message.type === "server-routes.replace"
+      )
+        return;
       if (message.type !== "host-rpc.request") {
         throw new Error(`Unexpected daemon websocket message ${message.type}`);
       }

@@ -123,4 +123,79 @@ describe("claude-code visibility raw events", () => {
       coverage: "noise",
     });
   });
+
+  it.each(["session_title_changed", "dev_intent"])(
+    "classifies Claude %s system events as noise",
+    (subtype) => {
+      expect(
+        claudeCodeVisibilityMetadata.describeRawEvent({
+          jsonrpc: "2.0",
+          method: "sdk/message",
+          params: {
+            threadId: "thread-1",
+            message: {
+              type: "system",
+              subtype,
+              uuid: "message-1",
+              session_id: "session-1",
+            },
+          },
+        } satisfies JsonRpcMessage),
+      ).toEqual({
+        kind: `sdk/system:${subtype}`,
+        coverage: "noise",
+      });
+    },
+  );
+
+  it.each([
+    {
+      subtype: "permission_check_status",
+      tool_use_id: "toolu-1",
+      status: "checking",
+    },
+    { subtype: "vcs_state_changed", kind: "push", cwd: "/repo" },
+  ])("classifies Claude $subtype system events as noise", (fields) => {
+    expect(
+      claudeCodeVisibilityMetadata.describeRawEvent({
+        jsonrpc: "2.0",
+        method: "sdk/message",
+        params: {
+          threadId: "thread-1",
+          message: {
+            type: "system",
+            ...fields,
+            uuid: "message-1",
+            session_id: "session-1",
+          },
+        },
+      } satisfies JsonRpcMessage),
+    ).toEqual({
+      kind: `sdk/system:${fields.subtype}`,
+      coverage: "noise",
+    });
+  });
+
+  it("leaves Claude code_change_published system events as a coverage gap", () => {
+    expect(
+      claudeCodeVisibilityMetadata.describeRawEvent({
+        jsonrpc: "2.0",
+        method: "sdk/message",
+        params: {
+          threadId: "thread-1",
+          message: {
+            type: "system",
+            subtype: "code_change_published",
+            provider: "github",
+            url: "https://github.com/o/r/pull/1",
+            repo: "o/r",
+            identifier: "1",
+            action: "created",
+            uuid: "message-1",
+            session_id: "session-1",
+          },
+        },
+      } satisfies JsonRpcMessage),
+    ).toEqual({ kind: "sdk/system", coverage: "unknown" });
+  });
 });

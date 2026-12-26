@@ -6,21 +6,7 @@ import {
   requireThreadEventScopeTurnId,
 } from "@bb/domain";
 import { parseCompactionLifecycleEvent } from "./compaction-lifecycle.js";
-import {
-  parseBackgroundTaskLifecycleEvent,
-  upsertBackgroundTaskMessage,
-} from "./background-task-projection.js";
-import {
-  getEventParentToolCallId,
-  getEventProviderThreadId,
-  getEventTurnId,
-} from "./event-decode.js";
-import {
-  parseExecLifecycleEvent,
-  parseToolCallLifecycleEvent,
-} from "./exec-lifecycle.js";
-import { parseFileEditFromItemEvent } from "./file-edit-parsing.js";
-import { parseWebActivityLifecycleEvent } from "./web-activity-lifecycle.js";
+import { getEventParentToolCallId, getEventTurnId } from "./event-decode.js";
 import { parseOperationMessage } from "./parse-operation-message.js";
 import { normalizeProvisioningFailures } from "./normalize-provisioning-failures.js";
 import { parseErrorMessage } from "./parse-error-message.js";
@@ -35,7 +21,6 @@ import {
   type ThreadEventWithMeta,
 } from "./group-event-projection-turns.js";
 export type { ThreadEventWithMeta } from "./group-event-projection-turns.js";
-import { shouldSuppressLowValueToolCall } from "./tool-call-suppression.js";
 import {
   buildAcceptedClientRequestById,
   EMPTY_ACCEPTED_CLIENT_REQUEST_CONTEXT,
@@ -48,18 +33,17 @@ import {
   parseUsersFromClientRequest,
   parseLegacyUserMessage,
   parseProviderUserMessage,
+  shouldPreservePendingMessages,
 } from "./user-message-parsing.js";
-import { isTerminalBufferedTextFlushEvent } from "./assistant-buffering.js";
 import {
-  flushToolActivityBeforeNonToolMessage,
-  onExecBegin,
-  onExecEnd,
-  onExecOutput,
-} from "./tool-activity-projection.js";
+  applyItemEvent,
+  classifyItemEvent,
+  freezeTextAndFlushOutputAtStop,
+} from "./item-records.js";
 import {
-  onWebActivityBegin,
-  onWebActivityEnd,
-} from "./tool-activity-web-projection.js";
+  collectItemRecordMessages,
+  selectItemRecordActiveThinking,
+} from "./item-record-messages.js";
 import {
   finalizeOpenCompactionsForTurn,
   onCompactionBegin,
@@ -67,7 +51,6 @@ import {
   upsertPermissionGrantLifecycleMessage,
   upsertPluginFormLifecycleMessage,
   upsertUserQuestionLifecycleMessage,
-  upsertFileEdit,
   upsertProvisioningOperation,
   upsertThreadOperationMessage,
 } from "./operation-projection.js";
@@ -83,17 +66,13 @@ import { getMessageStartedAt } from "./format-helpers.js";
 import {
   createProjectionState,
   finalizeProjectionState,
-  flushProjectionBufferedOutputs,
-  flushProjectionBufferedOutputsAfterTurnCompleted,
+  interruptedTurnFinalizationChangesState,
   onThreadInterrupted,
   onTurnCompleted,
   onTurnStarted,
   type CompactionTurnFinalization,
-  type PendingDelegationTurnLink,
   type ProjectionState,
 } from "./event-projection-state.js";
-import { buildProjectionActiveThinking } from "./reasoning-lifecycle-projection.js";
-import { projectAssistantAndReasoningEvent } from "./assistant-event-projection.js";
 
 type ProjectedUserMessage = Extract<EventProjectionMessage, { kind: "user" }>;
 interface ClientTurnRequestedWithMeta {
@@ -117,6 +96,7 @@ interface BuildFlatProjectionDataResult {
   activeThinking: ActiveThinking | null;
   activeWorkflows: EventProjectionWorkflowMessage[];
   activeBackgroundCommands: EventProjectionWorkflowMessage[];
+  delegatedTurnIds: ReadonlySet<string>;
   messages: EventProjectionMessage[];
 }
 
@@ -124,6 +104,7 @@ interface BuildDetailedProjectionArgs {
   activeThinking: ActiveThinking | null;
   activeWorkflows: EventProjectionWorkflowMessage[];
   activeBackgroundCommands: EventProjectionWorkflowMessage[];
+  delegatedTurnIds: ReadonlySet<string>;
   events: ThreadEventWithMeta[];
   messages: EventProjectionMessage[];
   turnMessageDetail: BuildEventProjectionOptions["turnMessageDetail"];
@@ -317,6 +298,7 @@ function selectActiveBackgroundCommandMessages(
       message.taskType === LOCAL_WORKFLOW_TASK_TYPE ||
       message.status !== "pending" ||
       message.skipTranscript ||
+      message.foreground ||
       isRepresentedByActiveParent ||
       (!isDirect && !isBackgroundCommandTaskType(message.taskType))
     ) {
@@ -347,10 +329,14 @@ function buildClientTurnRequestById(
 
 function buildRejectedClientRequestIds(
   events: ThreadEventWithMeta[],
+  acceptedClientRequestById: ReadonlyMap<string, unknown>,
 ): ReadonlySet<string> {
   const requestIds = new Set<string>();
   for (const { event } of events) {
-    if (event.type === "client/turn/rejected") {
+    if (
+      event.type === "client/turn/rejected" &&
+      !acceptedClientRequestById.has(event.requestId)
+    ) {
       requestIds.add(event.requestId);
     }
   }
@@ -431,82 +417,7 @@ function appendProjectedUserMessage(
     return;
   }
   state.seenUserKeys.add(key);
-  flushToolActivityBeforeNonToolMessage(state);
   state.messages.push(projectedClientUser);
-}
-
-function getDelegationChildRef(decoded: ThreadEvent): string | undefined {
-  return (decoded.type === "item/started" ||
-    decoded.type === "item/completed" ||
-    decoded.type === "item/delegation/progress" ||
-    decoded.type === "item/delegation/completed") &&
-    decoded.item.type === "delegation"
-    ? decoded.item.childRef
-    : undefined;
-}
-
-function enqueuePendingDelegationTurnLink(
-  state: ProjectionState,
-  providerThreadId: string | undefined,
-  parentTurnId: string | undefined,
-  callId: string,
-): void {
-  if (!providerThreadId || !parentTurnId) {
-    return;
-  }
-  if (state.delegatedTurnLinkCallIds.has(callId)) {
-    return;
-  }
-
-  const pendingLinks =
-    state.pendingDelegationTurnLinksByProviderThreadId.get(providerThreadId) ??
-    [];
-  const link: PendingDelegationTurnLink = {
-    callId,
-    parentTurnId,
-  };
-  pendingLinks.push(link);
-  state.pendingDelegationTurnLinksByProviderThreadId.set(
-    providerThreadId,
-    pendingLinks,
-  );
-  state.delegatedTurnLinkCallIds.add(callId);
-}
-
-function consumePendingDelegationTurnLink(
-  state: ProjectionState,
-  providerThreadId: string | undefined,
-  turnId: string,
-): string | undefined {
-  if (!providerThreadId) {
-    return undefined;
-  }
-  if (state.delegationParentToolCallIdsByTurnId.has(turnId)) {
-    return state.delegationParentToolCallIdsByTurnId.get(turnId);
-  }
-
-  const pendingLinks =
-    state.pendingDelegationTurnLinksByProviderThreadId.get(providerThreadId);
-  if (!pendingLinks || pendingLinks.length === 0) {
-    return undefined;
-  }
-
-  while (pendingLinks.length > 0) {
-    const pendingLink = pendingLinks.shift();
-    if (!pendingLink || pendingLink.parentTurnId === turnId) {
-      continue;
-    }
-    if (pendingLinks.length === 0) {
-      state.pendingDelegationTurnLinksByProviderThreadId.delete(
-        providerThreadId,
-      );
-    }
-    state.delegationParentToolCallIdsByTurnId.set(turnId, pendingLink.callId);
-    return pendingLink.callId;
-  }
-
-  state.pendingDelegationTurnLinksByProviderThreadId.delete(providerThreadId);
-  return undefined;
 }
 
 function shouldUseExplicitEventParentToolCallId({
@@ -566,443 +477,417 @@ function getCompactionTurnFinalization(
   return undefined;
 }
 
-function buildFlatProjectionData(
-  args: BuildFlatProjectionDataArgs,
-): BuildFlatProjectionDataResult {
-  const state = createProjectionState();
+interface ProjectionFoldLookups {
+  acceptedClientRequestById: ReturnType<typeof buildAcceptedClientRequestById>;
+  acceptedRootClientTurnIds: ReadonlySet<string>;
+  clientRequestById: Map<string, ClientTurnRequestedWithMeta>;
+  rejectedClientRequestIds: ReadonlySet<string>;
+  selectedStartedTurnIds: ReadonlySet<string>;
+}
 
-  const orderedEvents = args.events;
+const PROJECTION_FOLD_LOOKUP_EVENT_TYPES: ReadonlySet<ThreadEvent["type"]> =
+  new Set([
+    "client/turn/requested",
+    "client/turn/rejected",
+    "turn/input/accepted",
+    "turn/started",
+  ]);
+
+function createProjectionFoldLookups(
+  context: AcceptedClientRequestContext,
+  orderedEvents: ThreadEventWithMeta[],
+): ProjectionFoldLookups {
+  const clientRequestById = buildClientTurnRequestById(orderedEvents);
   const acceptedClientRequestById = buildAcceptedClientRequestById({
-    context: args.acceptedClientRequestContext,
+    context,
     events: orderedEvents,
   });
-  const clientRequestById = buildClientTurnRequestById(orderedEvents);
-  const rejectedClientRequestIds = buildRejectedClientRequestIds(orderedEvents);
-  const selectedStartedTurnIds = buildSelectedStartedTurnIds(orderedEvents);
-  const acceptedRootClientTurnIds = buildAcceptedRootClientTurnIds(
-    orderedEvents,
+  return {
+    acceptedClientRequestById,
+    acceptedRootClientTurnIds: buildAcceptedRootClientTurnIds(
+      orderedEvents,
+      clientRequestById,
+    ),
     clientRequestById,
-  );
-  for (const { event: decoded, meta } of orderedEvents) {
-    const eventType = decoded.type;
-    const eventTurnId = getEventTurnId(decoded);
-    const eventProviderThreadId = getEventProviderThreadId(decoded);
-    const isAcceptedRootClientTurn =
-      typeof eventTurnId === "string" &&
-      acceptedRootClientTurnIds.has(eventTurnId);
-    const decodedEventParentToolCallId = getEventParentToolCallId(decoded);
-    if (
-      decoded.type === "turn/started" &&
-      isAcceptedRootClientTurn &&
-      decodedEventParentToolCallId
-    ) {
-      state.suppressedAcceptedRootParentToolCallIdsByTurnId.set(
-        eventTurnId,
-        decodedEventParentToolCallId,
+    rejectedClientRequestIds: buildRejectedClientRequestIds(
+      orderedEvents,
+      acceptedClientRequestById,
+    ),
+    selectedStartedTurnIds: buildSelectedStartedTurnIds(orderedEvents),
+  };
+}
+
+function foldProjectionEvent(
+  state: ProjectionState,
+  lookups: ProjectionFoldLookups,
+  options: BuildEventProjectionMessagesOptions | undefined,
+  entry: ThreadEventWithMeta,
+): void {
+  const { event: decoded, meta } = entry;
+  const {
+    acceptedClientRequestById,
+    acceptedRootClientTurnIds,
+    clientRequestById,
+    rejectedClientRequestIds,
+    selectedStartedTurnIds,
+  } = lookups;
+  const eventType = decoded.type;
+  const eventTurnId = getEventTurnId(decoded);
+  const isAcceptedRootClientTurn =
+    typeof eventTurnId === "string" &&
+    acceptedRootClientTurnIds.has(eventTurnId);
+  const decodedEventParentToolCallId = getEventParentToolCallId(decoded);
+  if (
+    decoded.type === "turn/started" &&
+    isAcceptedRootClientTurn &&
+    decodedEventParentToolCallId
+  ) {
+    state.suppressedAcceptedRootParentToolCallIdsByTurnId.set(
+      eventTurnId,
+      decodedEventParentToolCallId,
+    );
+  }
+  const explicitEventParentToolCallId = shouldUseExplicitEventParentToolCallId({
+    eventTurnId,
+    isAcceptedRootClientTurn,
+    parentToolCallId: decodedEventParentToolCallId,
+    state,
+  })
+    ? decodedEventParentToolCallId
+    : undefined;
+
+  if (decoded.type === "turn/started") {
+    const turnId = requireThreadEventScopeTurnId({
+      type: decoded.type,
+      scope: decoded.scope,
+    });
+    if (isAcceptedRootClientTurn) {
+      state.delegationParentToolCallIdsByTurnId.delete(turnId);
+    } else if (explicitEventParentToolCallId) {
+      state.delegationParentToolCallIdsByTurnId.set(
+        turnId,
+        explicitEventParentToolCallId,
       );
     }
-    const explicitEventParentToolCallId =
-      shouldUseExplicitEventParentToolCallId({
-        eventTurnId,
-        isAcceptedRootClientTurn,
-        parentToolCallId: decodedEventParentToolCallId,
-        state,
-      })
-        ? decodedEventParentToolCallId
-        : undefined;
+    onTurnStarted(state, turnId);
+  }
 
-    if (decoded.type === "turn/started") {
-      const turnId = requireThreadEventScopeTurnId({
-        type: decoded.type,
-        scope: decoded.scope,
-      });
-      if (isAcceptedRootClientTurn) {
-        state.delegationParentToolCallIdsByTurnId.delete(turnId);
-      } else {
-        const pendingParentToolCallId = consumePendingDelegationTurnLink(
-          state,
-          eventProviderThreadId,
-          turnId,
-        );
-        if (explicitEventParentToolCallId) {
-          state.delegationParentToolCallIdsByTurnId.set(
-            turnId,
-            explicitEventParentToolCallId,
-          );
-        } else if (pendingParentToolCallId) {
-          state.delegationParentToolCallIdsByTurnId.set(
-            turnId,
-            pendingParentToolCallId,
-          );
-        }
-      }
-      onTurnStarted(state, turnId);
-    }
+  const eventParentToolCallId = isAcceptedRootClientTurn
+    ? explicitEventParentToolCallId
+    : (explicitEventParentToolCallId ??
+      (eventTurnId
+        ? state.delegationParentToolCallIdsByTurnId.get(eventTurnId)
+        : undefined));
 
-    const eventParentToolCallId = isAcceptedRootClientTurn
-      ? explicitEventParentToolCallId
-      : (explicitEventParentToolCallId ??
-        (eventTurnId
-          ? state.delegationParentToolCallIdsByTurnId.get(eventTurnId)
-          : undefined) ??
-        (eventProviderThreadId
-          ? state.delegationParentToolCallIdsByProviderThreadId.get(
-              eventProviderThreadId,
-            )
-          : undefined));
-
-    const compactionTurnFinalization = getCompactionTurnFinalization(decoded);
-    if (compactionTurnFinalization) {
-      const settledPendingCompaction = finalizeOpenCompactionsForTurn({
-        state,
-        meta,
-        threadId: decoded.threadId,
-        turnId: eventTurnId,
-        status: compactionTurnFinalization.status,
-        detail: compactionTurnFinalization.detail,
-      });
-      if (settledPendingCompaction && decoded.type === "provider/warning") {
-        continue;
-      }
-    }
-
-    if (isTerminalBufferedTextFlushEvent(eventType)) {
-      if (decoded.type === "turn/completed") {
-        const completedTurnId = requireThreadEventScopeTurnId({
-          type: decoded.type,
-          scope: decoded.scope,
-        });
-        onTurnCompleted({
-          meta,
-          state,
-          turnId: completedTurnId,
-          status: decoded.status,
-        });
-        flushProjectionBufferedOutputsAfterTurnCompleted(
-          state,
-          completedTurnId,
-        );
-      } else {
-        onThreadInterrupted({
-          meta,
-          state,
-          threadId: decoded.threadId,
-        });
-        flushProjectionBufferedOutputs(state);
-      }
-    }
-
-    if (decoded.type === "turn/input/accepted") {
-      const clientRequest = clientRequestById.get(decoded.clientRequestId);
-      const acceptedClientRequest = acceptedClientRequestById.get(
-        decoded.clientRequestId,
-      );
-      const acceptedSteers =
-        clientRequest && acceptedClientRequest
-          ? parseAcceptedSteersFromClientRequest({
-              acceptedClientRequest,
-              decoded: clientRequest.event,
-              meta: clientRequest.meta,
-              options: args.options,
-            })
-          : [];
-      for (const acceptedSteer of acceptedSteers) {
-        appendProjectedUserMessage(state, acceptedSteer);
-      }
-      continue;
-    }
-
-    if (decoded.type === "client/turn/rejected") {
-      const clientRequest = clientRequestById.get(decoded.requestId);
-      if (clientRequest) {
-        for (const rejectedMessage of parseRejectedUsersFromClientRequest({
-          decoded: clientRequest.event,
-          requestMeta: clientRequest.meta,
-          meta,
-          options: args.options,
-        })) {
-          appendProjectedUserMessage(state, rejectedMessage);
-        }
-      }
-      continue;
-    }
-
-    if (
-      decoded.type === "client/turn/requested" &&
-      rejectedClientRequestIds.has(decoded.requestId)
-    ) {
-      continue;
-    }
-
-    const acceptedClientRequest =
-      decoded.type === "client/turn/requested"
-        ? acceptedClientRequestById.get(decoded.requestId)
-        : undefined;
-    const visibleProjectionAcceptedClientRequest =
-      acceptedClientRequest &&
-      decoded.type === "client/turn/requested" &&
-      canUseAcceptedClientRequestForVisibleProjection(
-        acceptedClientRequest,
-        decoded,
-        selectedStartedTurnIds,
-      )
-        ? acceptedClientRequest
-        : undefined;
-    const usersFromClientRequest = parseUsersFromClientRequest({
-      acceptedClientRequest: visibleProjectionAcceptedClientRequest,
-      decoded,
+  const compactionTurnFinalization = getCompactionTurnFinalization(decoded);
+  if (compactionTurnFinalization) {
+    const settledPendingCompaction = finalizeOpenCompactionsForTurn({
+      state,
       meta,
-      options: args.options,
+      threadId: decoded.threadId,
+      turnId: eventTurnId,
+      status: compactionTurnFinalization.status,
+      detail: compactionTurnFinalization.detail,
     });
-    if (usersFromClientRequest.length > 0) {
-      for (const userFromClientRequest of usersFromClientRequest) {
-        appendProjectedUserMessage(state, userFromClientRequest);
-      }
-      continue;
-    }
-
-    const providerUserMessage = parseProviderUserMessage(decoded, meta);
-    if (providerUserMessage) {
-      appendProjectedUserMessage(state, providerUserMessage);
-      continue;
-    }
-
-    const legacyUserMessage = parseLegacyUserMessage(decoded, meta);
-    if (legacyUserMessage) {
-      flushToolActivityBeforeNonToolMessage(state);
-      state.messages.push(legacyUserMessage);
-      continue;
-    }
-
-    if (
-      projectAssistantAndReasoningEvent({
-        decoded,
-        eventParentToolCallId,
-        eventTurnId,
-        meta,
-        state,
-      })
-    ) {
-      continue;
-    }
-
-    if (parseBackgroundTaskLifecycleEvent(decoded)) {
-      flushToolActivityBeforeNonToolMessage(state);
-      upsertBackgroundTaskMessage(state, meta, decoded);
-      continue;
-    }
-
-    const execEvent = parseExecLifecycleEvent(
-      decoded,
-      meta,
-      eventParentToolCallId,
-    );
-    if (execEvent) {
-      if (execEvent.kind === "begin") {
-        onExecBegin(state, meta, decoded.threadId, eventTurnId, execEvent.call);
-      } else if (execEvent.kind === "output") {
-        onExecOutput(
-          state,
-          meta,
-          execEvent.output,
-          execEvent.appendOutput,
-          execEvent.replaceOutput,
-        );
-      } else {
-        onExecEnd(state, meta, decoded.threadId, eventTurnId, execEvent.call);
-      }
-      continue;
-    }
-
-    if (shouldSuppressLowValueToolCall(decoded)) {
-      continue;
-    }
-
-    const toolCallEvent = parseToolCallLifecycleEvent(
-      decoded,
-      meta,
-      eventParentToolCallId,
-    );
-    if (toolCallEvent) {
-      const delegationChildRef = getDelegationChildRef(decoded);
-      if (toolCallEvent.kind !== "output") {
-        if (toolCallEvent.call.kind === "delegation" && eventTurnId) {
-          state.delegationTurnIdsByCallId.set(
-            toolCallEvent.call.callId,
-            eventTurnId,
-          );
-        }
-        if (delegationChildRef !== undefined) {
-          if (
-            delegationChildRef === eventProviderThreadId ||
-            state.delegatedTurnLinkCallIds.has(toolCallEvent.call.callId)
-          ) {
-            enqueuePendingDelegationTurnLink(
-              state,
-              eventProviderThreadId,
-              eventTurnId,
-              toolCallEvent.call.callId,
-            );
-          } else {
-            state.delegationParentToolCallIdsByProviderThreadId.set(
-              delegationChildRef,
-              toolCallEvent.call.callId,
-            );
-          }
-        }
-      }
-      if (toolCallEvent.kind === "begin") {
-        onExecBegin(
-          state,
-          meta,
-          decoded.threadId,
-          eventTurnId,
-          toolCallEvent.call,
-        );
-      } else if (toolCallEvent.kind === "output") {
-        onExecOutput(
-          state,
-          meta,
-          toolCallEvent.output,
-          toolCallEvent.appendOutput,
-          toolCallEvent.replaceOutput,
-        );
-      } else {
-        onExecEnd(
-          state,
-          meta,
-          decoded.threadId,
-          eventTurnId,
-          toolCallEvent.call,
-        );
-      }
-      continue;
-    }
-
-    const webActivityEvent = parseWebActivityLifecycleEvent(
-      decoded,
-      eventParentToolCallId,
-    );
-    if (webActivityEvent) {
-      if (webActivityEvent.kind === "begin") {
-        onWebActivityBegin(
-          state,
-          meta,
-          decoded.threadId,
-          eventTurnId,
-          webActivityEvent,
-        );
-      } else {
-        onWebActivityEnd(
-          state,
-          meta,
-          decoded.threadId,
-          eventTurnId,
-          webActivityEvent,
-        );
-      }
-      continue;
-    }
-
-    const fileEdit = parseFileEditFromItemEvent(decoded, eventParentToolCallId);
-    if (fileEdit) {
-      flushToolActivityBeforeNonToolMessage(state);
-      upsertFileEdit(state, meta, decoded.threadId, eventTurnId, fileEdit);
-      continue;
-    }
-
-    const compactionEvent = parseCompactionLifecycleEvent(
-      decoded,
-      meta,
-      eventParentToolCallId,
-    );
-    if (compactionEvent) {
-      flushToolActivityBeforeNonToolMessage(state);
-      if (compactionEvent.kind === "begin") {
-        onCompactionBegin(
-          state,
-          meta,
-          decoded.threadId,
-          eventTurnId,
-          compactionEvent,
-        );
-      } else {
-        onCompactionEnd(
-          state,
-          meta,
-          decoded.threadId,
-          eventTurnId,
-          compactionEvent,
-        );
-      }
-      continue;
-    }
-
-    const operation = parseOperationMessage(decoded, meta, {
-      includeDiagnosticOperations: args.options?.includeDiagnosticOperations,
-      providerDisplayName: args.options?.providerDisplayName,
-      threadName: args.options?.threadName ?? "",
-    });
-    if (operation) {
-      flushToolActivityBeforeNonToolMessage(state);
-      if (
-        operation.kind === "operation" &&
-        operation.opType === "thread-provisioning"
-      ) {
-        upsertProvisioningOperation(state, operation);
-        continue;
-      }
-      if (operation.kind === "operation" && operation.opType === "operation") {
-        upsertThreadOperationMessage(state, operation);
-        continue;
-      }
-      if (operation.kind === "permission-grant-lifecycle") {
-        upsertPermissionGrantLifecycleMessage(state, operation);
-        continue;
-      }
-      if (operation.kind === "user-question-lifecycle") {
-        upsertUserQuestionLifecycleMessage(state, operation);
-        continue;
-      }
-      if (operation.kind === "plugin-form-lifecycle") {
-        upsertPluginFormLifecycleMessage(state, operation);
-        continue;
-      }
-      state.messages.push(operation);
-      continue;
-    }
-
-    const error = parseErrorMessage(decoded, meta);
-    if (error) {
-      flushToolActivityBeforeNonToolMessage(state);
-      state.messages.push(error);
-      continue;
+    if (settledPendingCompaction && decoded.type === "provider/warning") {
+      return;
     }
   }
 
-  finalizeProjectionState({ state, options: args.options });
+  if (
+    eventType === "system/thread/interrupted" ||
+    eventType === "turn/completed"
+  ) {
+    if (decoded.type === "turn/completed") {
+      const completedTurnId = requireThreadEventScopeTurnId({
+        type: decoded.type,
+        scope: decoded.scope,
+      });
+      onTurnCompleted({
+        meta,
+        state,
+        turnId: completedTurnId,
+        status: decoded.status,
+      });
+      freezeTextAndFlushOutputAtStop(state.items, completedTurnId, {
+        seq: meta.seq,
+        createdAt: meta.createdAt,
+        interrupted: decoded.status !== "completed",
+      });
+    } else {
+      onThreadInterrupted({
+        meta,
+        state,
+        threadId: decoded.threadId,
+      });
+      freezeTextAndFlushOutputAtStop(state.items, null, {
+        seq: meta.seq,
+        createdAt: meta.createdAt,
+        interrupted: true,
+      });
+    }
+  }
+
+  if (decoded.type === "turn/input/accepted") {
+    const clientRequest = clientRequestById.get(decoded.clientRequestId);
+    const acceptedClientRequest = acceptedClientRequestById.get(
+      decoded.clientRequestId,
+    );
+    const acceptedSteers =
+      clientRequest && acceptedClientRequest
+        ? parseAcceptedSteersFromClientRequest({
+            acceptedClientRequest,
+            decoded: clientRequest.event,
+            meta: clientRequest.meta,
+            options: options,
+          })
+        : [];
+    for (const acceptedSteer of acceptedSteers) {
+      appendProjectedUserMessage(state, acceptedSteer);
+    }
+    return;
+  }
+
+  if (decoded.type === "client/turn/rejected") {
+    const clientRequest = clientRequestById.get(decoded.requestId);
+    if (clientRequest && rejectedClientRequestIds.has(decoded.requestId)) {
+      for (const rejectedMessage of parseRejectedUsersFromClientRequest({
+        decoded: clientRequest.event,
+        requestMeta: clientRequest.meta,
+        meta,
+        options: options,
+      })) {
+        appendProjectedUserMessage(state, rejectedMessage);
+      }
+    }
+    return;
+  }
+
+  if (
+    decoded.type === "client/turn/requested" &&
+    rejectedClientRequestIds.has(decoded.requestId)
+  ) {
+    return;
+  }
+
+  const acceptedClientRequest =
+    decoded.type === "client/turn/requested"
+      ? acceptedClientRequestById.get(decoded.requestId)
+      : undefined;
+  const visibleProjectionAcceptedClientRequest =
+    acceptedClientRequest &&
+    decoded.type === "client/turn/requested" &&
+    canUseAcceptedClientRequestForVisibleProjection(
+      acceptedClientRequest,
+      decoded,
+      selectedStartedTurnIds,
+    )
+      ? acceptedClientRequest
+      : undefined;
+  const usersFromClientRequest = parseUsersFromClientRequest({
+    acceptedClientRequest: visibleProjectionAcceptedClientRequest,
+    decoded,
+    meta,
+    options: options,
+  });
+  if (usersFromClientRequest.length > 0) {
+    for (const userFromClientRequest of usersFromClientRequest) {
+      appendProjectedUserMessage(state, userFromClientRequest);
+    }
+    return;
+  }
+
+  const providerUserMessage = parseProviderUserMessage(decoded, meta);
+  if (providerUserMessage) {
+    appendProjectedUserMessage(state, providerUserMessage);
+    return;
+  }
+
+  const legacyUserMessage = parseLegacyUserMessage(decoded, meta);
+  if (legacyUserMessage) {
+    state.messages.push(legacyUserMessage);
+    return;
+  }
+
+  const itemEventRole = classifyItemEvent(decoded);
+  if (itemEventRole?.kind === "compaction") {
+    const payload = {
+      key: eventTurnId ?? itemEventRole.itemId,
+      ...(eventParentToolCallId
+        ? { parentToolCallId: eventParentToolCallId }
+        : {}),
+    };
+    if (itemEventRole.completes) {
+      onCompactionEnd(state, meta, decoded.threadId, eventTurnId, {
+        ...payload,
+        kind: "end",
+      });
+    } else {
+      onCompactionBegin(state, meta, decoded.threadId, eventTurnId, {
+        ...payload,
+        kind: "begin",
+      });
+    }
+    return;
+  }
+  if (itemEventRole !== null) {
+    if (itemEventRole.kind === "ignored") {
+      return;
+    }
+    const turnClosed =
+      eventTurnId !== undefined && state.closedTurnIds.has(eventTurnId);
+    const record = applyItemEvent(state.items, entry, itemEventRole, {
+      parentToolCallId: eventParentToolCallId,
+      turnClosed,
+    });
+    if (record?.textKind && record.turnId && !turnClosed) {
+      state.openTurnIds.add(record.turnId);
+    }
+    return;
+  }
+
+  const compactionEvent = parseCompactionLifecycleEvent(
+    decoded,
+    meta,
+    eventParentToolCallId,
+  );
+  if (compactionEvent) {
+    onCompactionEnd(
+      state,
+      meta,
+      decoded.threadId,
+      eventTurnId,
+      compactionEvent,
+    );
+    return;
+  }
+
+  const operation = parseOperationMessage(decoded, meta, {
+    includeDiagnosticOperations: options?.includeDiagnosticOperations,
+    providerDisplayName: options?.providerDisplayName,
+    threadName: options?.threadName ?? "",
+  });
+  if (operation) {
+    if (
+      operation.kind === "operation" &&
+      operation.opType === "thread-provisioning"
+    ) {
+      upsertProvisioningOperation(state, operation);
+      return;
+    }
+    if (operation.kind === "operation" && operation.opType === "operation") {
+      upsertThreadOperationMessage(state, operation);
+      return;
+    }
+    if (operation.kind === "permission-grant-lifecycle") {
+      upsertPermissionGrantLifecycleMessage(state, operation);
+      return;
+    }
+    if (operation.kind === "user-question-lifecycle") {
+      upsertUserQuestionLifecycleMessage(state, operation);
+      return;
+    }
+    if (operation.kind === "plugin-form-lifecycle") {
+      upsertPluginFormLifecycleMessage(state, operation);
+      return;
+    }
+    state.messages.push(operation);
+    return;
+  }
+
+  const error = parseErrorMessage(decoded, meta);
+  if (error) {
+    state.messages.push(error);
+    return;
+  }
+}
+
+function nestDelegatedTurnMessages(
+  messages: EventProjectionMessage[],
+  parentToolCallIdsByTurnId: ReadonlyMap<string, string>,
+): EventProjectionMessage[] {
+  return messages.map((message) => {
+    if (message.parentToolCallId || message.scope.kind !== "turn") {
+      return message;
+    }
+    const parentToolCallId = parentToolCallIdsByTurnId.get(
+      message.scope.turnId,
+    );
+    return parentToolCallId ? { ...message, parentToolCallId } : message;
+  });
+}
+
+function shouldSettleStreamingText(
+  options: BuildEventProjectionMessagesOptions | undefined,
+): boolean {
+  return (
+    options?.threadStatus !== undefined &&
+    !shouldPreservePendingMessages(options.threadStatus)
+  );
+}
+
+function finishFlatProjection(
+  state: ProjectionState,
+  orderedEvents: ThreadEventWithMeta[],
+  options: BuildEventProjectionMessagesOptions | undefined,
+  includeActiveThinking: boolean,
+): BuildFlatProjectionDataResult {
+  finalizeProjectionState({ state, options: options });
   const messages = sortEventProjectionMessagesBySource(
-    normalizeProvisioningFailures(orderedEvents, state.messages),
+    nestDelegatedTurnMessages(
+      normalizeProvisioningFailures(orderedEvents, state.messages),
+      state.delegationParentToolCallIdsByTurnId,
+    ),
   );
   const callMessageById = buildCallMessageById(messages);
   enrichBackgroundAgentModels(messages, callMessageById);
   return {
-    activeThinking: args.includeActiveThinking
-      ? buildProjectionActiveThinking(state, args.options?.threadStatus)
+    activeThinking: includeActiveThinking
+      ? options?.threadStatus === "active"
+        ? selectItemRecordActiveThinking(state.items)
+        : null
       : null,
     activeWorkflows: selectActiveWorkflowMessages(messages),
     activeBackgroundCommands: selectActiveBackgroundCommandMessages(
       messages,
       callMessageById,
     ),
+    delegatedTurnIds: new Set(state.delegationParentToolCallIdsByTurnId.keys()),
     messages,
   };
+}
+
+function buildFlatProjectionData(
+  args: BuildFlatProjectionDataArgs,
+): BuildFlatProjectionDataResult {
+  const state = createProjectionState();
+  const lookups = createProjectionFoldLookups(
+    args.acceptedClientRequestContext,
+    args.events,
+  );
+  for (const event of args.events) {
+    foldProjectionEvent(state, lookups, args.options, event);
+  }
+  const itemMessages = collectItemRecordMessages(
+    state.items,
+    shouldSettleStreamingText(args.options),
+  );
+  for (const item of itemMessages) {
+    state.messages.push(item);
+  }
+  return finishFlatProjection(
+    state,
+    args.events,
+    args.options,
+    args.includeActiveThinking,
+  );
 }
 
 function buildDetailedProjection(
   args: BuildDetailedProjectionArgs,
 ): EventProjection {
   const projection = groupEventProjectionTurns({
+    delegatedTurnIds: args.delegatedTurnIds,
     events: args.events,
     messages: args.messages,
   });
@@ -1036,6 +921,7 @@ function buildFullEventProjection(
     activeThinking: flatProjection.activeThinking,
     activeWorkflows: flatProjection.activeWorkflows,
     activeBackgroundCommands: flatProjection.activeBackgroundCommands,
+    delegatedTurnIds: flatProjection.delegatedTurnIds,
     events,
     messages: flatProjection.messages,
     turnMessageDetail: options.turnMessageDetail,
@@ -1070,9 +956,104 @@ export function buildEventProjectionEntries(
     activeThinking: null,
     activeWorkflows: flatProjection.activeWorkflows,
     activeBackgroundCommands: flatProjection.activeBackgroundCommands,
+    delegatedTurnIds: flatProjection.delegatedTurnIds,
     events: orderedEvents,
     messages: flatProjection.messages,
     turnMessageDetail: options.turnMessageDetail,
+  });
+}
+
+export interface EventProjectionFold {
+  events: ThreadEventWithMeta[];
+  lookups: ProjectionFoldLookups;
+  options: BuildEventProjectionOptions;
+  state: ProjectionState;
+}
+
+export function startEventProjectionFold(
+  events: ThreadEventWithMeta[],
+  options: BuildEventProjectionOptions,
+): EventProjectionFold {
+  const orderedEvents = getOrderedThreadEvents(events);
+  const lookups = createProjectionFoldLookups(
+    options.acceptedClientRequestContext ??
+      EMPTY_ACCEPTED_CLIENT_REQUEST_CONTEXT,
+    orderedEvents,
+  );
+  const state = createProjectionState();
+  for (const event of orderedEvents) {
+    foldProjectionEvent(state, lookups, options, event);
+  }
+  return { events: orderedEvents, lookups, options, state };
+}
+
+export function resumeEventProjectionFold(
+  fold: EventProjectionFold,
+  appended: readonly ThreadEventWithMeta[],
+): boolean {
+  let lastSeq = fold.events.at(-1)?.meta.seq ?? Number.NEGATIVE_INFINITY;
+  for (const { event, meta } of appended) {
+    if (
+      meta.seq <= lastSeq ||
+      PROJECTION_FOLD_LOOKUP_EVENT_TYPES.has(event.type)
+    ) {
+      return false;
+    }
+    lastSeq = meta.seq;
+  }
+  for (const event of appended) {
+    foldProjectionEvent(fold.state, fold.lookups, fold.options, event);
+    fold.events.push(event);
+  }
+  return true;
+}
+
+function copyProjectionStateForFinish(
+  state: ProjectionState,
+  options: BuildEventProjectionOptions,
+): ProjectionState {
+  const itemMessages = collectItemRecordMessages(
+    state.items,
+    shouldSettleStreamingText(options),
+  );
+  const { items, ...rest } = state;
+  if (
+    !shouldPreservePendingMessages(options.threadStatus) ||
+    interruptedTurnFinalizationChangesState(state, itemMessages)
+  ) {
+    const copy: ProjectionState = { ...structuredClone(rest), items };
+    for (const item of itemMessages) {
+      copy.messages.push({ ...item });
+    }
+    return copy;
+  }
+  return {
+    ...state,
+    messages: [...state.messages, ...itemMessages].map((message) =>
+      message.kind === "workflow" ? { ...message } : message,
+    ),
+  };
+}
+
+export function finishEventProjectionFold(
+  fold: EventProjectionFold,
+  events: ThreadEventWithMeta[],
+): EventProjection {
+  const orderedEvents = getOrderedThreadEvents(events);
+  const flatProjection = finishFlatProjection(
+    copyProjectionStateForFinish(fold.state, fold.options),
+    orderedEvents,
+    fold.options,
+    true,
+  );
+  return buildDetailedProjection({
+    activeThinking: flatProjection.activeThinking,
+    activeWorkflows: flatProjection.activeWorkflows,
+    activeBackgroundCommands: flatProjection.activeBackgroundCommands,
+    delegatedTurnIds: flatProjection.delegatedTurnIds,
+    events: orderedEvents,
+    messages: flatProjection.messages,
+    turnMessageDetail: fold.options.turnMessageDetail,
   });
 }
 

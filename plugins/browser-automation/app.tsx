@@ -5,6 +5,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
+import { ActivityRowIcon, ActivityRowText } from "@/components/ui/activity-row";
 import {
   activityIconClass,
   activityMetaClass,
@@ -22,12 +23,15 @@ import {
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import { Skeleton } from "@/components/ui/skeleton";
+import type { MessageDirectiveProps } from "@get-bb/plugin/ui";
+import { sliceUtf16Head } from "@get-bb/plugin/experimental-ui";
+import { Shell, ThreadsView } from "@get-bb/plugin";
+import { definePlugin, useService } from "@get-bb/plugin/app";
 import {
-  definePluginApp,
-  useRpc,
-  type PluginMessageDirectiveProps,
-} from "@get-bb/plugin-sdk/app";
-import type { PreviewFrame, PreviewSize, rpcContract } from "./contracts.js";
+  BrowserAutomation,
+  type PreviewFrame,
+  type PreviewSize,
+} from "./contracts.js";
 import {
   closeLightbox,
   openLightbox,
@@ -97,7 +101,7 @@ function pageLocation(url: string): string {
     if (parsed.protocol === "file:") return decodeURIComponent(parsed.pathname);
     return parsed.protocol;
   } catch {
-    return url.slice(0, 80);
+    return sliceUtf16Head(url, 80);
   }
 }
 
@@ -114,7 +118,7 @@ function useLivePreview(args: {
   initialFrame: PreviewFrame | null;
 }): { frame: PreviewFrame | null; status: PreviewStatus } {
   const { threadId, sessionId, enabled, size, initialFrame } = args;
-  const rpc = useRpc<typeof rpcContract>();
+  const browsers = useService(BrowserAutomation);
   const [frame, setFrame] = useState<PreviewFrame | null>(initialFrame);
   const [status, setStatus] = useState<PreviewStatus>(
     initialFrame ? "live" : "connecting",
@@ -131,7 +135,7 @@ function useLivePreview(args: {
       const startedAt = Date.now();
       let delayMs: number;
       try {
-        const result = await rpc.call("preview", {
+        const result = await browsers.preview({
           threadId,
           sessionId,
           afterSequence,
@@ -170,7 +174,7 @@ function useLivePreview(args: {
       cancelled = true;
       if (timeout !== null) window.clearTimeout(timeout);
     };
-  }, [enabled, rpc, sessionId, settled, size, threadId]);
+  }, [browsers, enabled, sessionId, settled, size, threadId]);
 
   return { frame, status };
 }
@@ -245,7 +249,7 @@ function BrowserPreviewDirective({
   attributes,
   source,
   message,
-}: PluginMessageDirectiveProps) {
+}: MessageDirectiveProps) {
   const sessionId = attributes.session?.trim() ?? "";
   if (!SESSION_ID_PATTERN.test(sessionId)) {
     return (
@@ -314,18 +318,19 @@ function BrowserPreviewCard({
           onClick={() => setExpanded((value) => !value)}
           className={HEADER_BUTTON_CLASS}
         >
-          <Icon
+          <ActivityRowIcon
+            state={activity}
             name="Globe"
-            className={activityIconClass(activity, "size-3.5 shrink-0")}
-            aria-hidden
+            className="size-3.5 shrink-0"
           />
           <span className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
-            <span
-              className={activityTextClass(activity, "min-w-0 truncate")}
+            <ActivityRowText
+              state={activity}
+              className="min-w-0 truncate"
               title={title}
             >
               {title}
-            </span>
+            </ActivityRowText>
             {location ? (
               <span
                 className={activityMetaClass(
@@ -445,13 +450,16 @@ function BrowserPreviewLightbox() {
   );
 }
 
-export default definePluginApp((app) => {
-  app.slots.messageDirective({
-    id: PREVIEW_DIRECTIVE_ID,
-    component: BrowserPreviewDirective,
-  });
-  app.slots.experimental_appOverlay({
-    id: "browser-preview-lightbox",
-    component: BrowserPreviewLightbox,
-  });
+export default definePlugin({
+  inject: [BrowserAutomation, Shell, ThreadsView],
+  apply(ctx) {
+    ctx.threadsView.messageDirective.add({
+      id: PREVIEW_DIRECTIVE_ID,
+      component: BrowserPreviewDirective,
+    });
+    ctx.shell.appOverlay.add({
+      id: "browser-preview-lightbox",
+      component: BrowserPreviewLightbox,
+    });
+  },
 });

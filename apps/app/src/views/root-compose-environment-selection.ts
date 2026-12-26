@@ -1,3 +1,4 @@
+import type { MachineIconInput } from "@bb/domain/machine-icon";
 import {
   findLocalPathProjectSourceForHost,
   type ProjectSource,
@@ -15,11 +16,14 @@ import {
 import type { ReuseThreadOption } from "@/components/pickers/ReuseEnvironmentPicker";
 import { getThreadDisplayTitle } from "@/lib/thread-title";
 
-export type SeededReuseEnvironmentStatus = "pending" | "available" | "missing";
+export type SelectedReuseEnvironmentStatus =
+  | "pending"
+  | "available"
+  | "missing";
 
-export interface SeededReuseEnvironment {
+export interface SelectedReuseEnvironment {
   environmentId: string;
-  status: SeededReuseEnvironmentStatus;
+  status: SelectedReuseEnvironmentStatus;
 }
 
 interface ResolveRootComposeEffectiveEnvironmentValueArgs {
@@ -31,7 +35,7 @@ interface ResolveRootComposeEffectiveEnvironmentValueArgs {
   projectSources: readonly ProjectSource[];
   reuseThreadOptions: readonly ReuseThreadOption[];
   reuseThreadOptionsLoading: boolean;
-  seededReuseEnvironment: SeededReuseEnvironment | null;
+  selectedReuseEnvironment: SelectedReuseEnvironment | null;
 }
 
 interface ResolveProjectlessEnvironmentValueArgs {
@@ -41,19 +45,19 @@ interface ResolveProjectlessEnvironmentValueArgs {
   primaryHostId: string | null;
   reuseThreadOptions: readonly ReuseThreadOption[];
   reuseThreadOptionsLoading: boolean;
-  seededReuseEnvironment: SeededReuseEnvironment | null;
+  selectedReuseEnvironment: SelectedReuseEnvironment | null;
 }
 
 function reuseSelectionSurvives({
   environmentId,
   reuseThreadOptions,
   reuseThreadOptionsLoading,
-  seededReuseEnvironment,
+  selectedReuseEnvironment,
 }: {
   environmentId: string;
   reuseThreadOptions: readonly ReuseThreadOption[];
   reuseThreadOptionsLoading: boolean;
-  seededReuseEnvironment: SeededReuseEnvironment | null;
+  selectedReuseEnvironment: SelectedReuseEnvironment | null;
 }): boolean {
   if (
     reuseThreadOptions.some((option) => option.environmentId === environmentId)
@@ -61,8 +65,8 @@ function reuseSelectionSurvives({
     return true;
   }
   if (reuseThreadOptionsLoading) return true;
-  if (seededReuseEnvironment?.environmentId === environmentId) {
-    return seededReuseEnvironment.status !== "missing";
+  if (selectedReuseEnvironment?.environmentId === environmentId) {
+    return selectedReuseEnvironment.status !== "missing";
   }
   return false;
 }
@@ -110,6 +114,7 @@ export function resolveNewThreadHostEnvironmentProvider({
 export function buildReuseThreadOptions(
   threads: readonly ThreadListEntry[],
   hostNameById: ReadonlyMap<string, string> | null = null,
+  machineByHostId: ReadonlyMap<string, MachineIconInput> | null = null,
 ): ReuseThreadOption[] {
   const threadsByEnvironmentId = new Map<string, ThreadListEntry[]>();
   const branchByEnvironmentId = new Map<string, string | null>();
@@ -154,6 +159,10 @@ export function buildReuseThreadOptions(
         hostNameById !== null && hostId !== null
           ? (hostNameById.get(hostId) ?? null)
           : null,
+      host:
+        machineByHostId !== null && hostId !== null
+          ? (machineByHostId.get(hostId) ?? null)
+          : null,
       threads: bucket.map((thread) => ({
         id: thread.id,
         title: getThreadDisplayTitle(thread),
@@ -190,7 +199,7 @@ function resolveProjectlessEnvironmentValue({
   primaryHostId,
   reuseThreadOptions,
   reuseThreadOptionsLoading,
-  seededReuseEnvironment,
+  selectedReuseEnvironment,
 }: ResolveProjectlessEnvironmentValueArgs): string {
   if (
     parsedSelection?.type === "reuse" &&
@@ -199,7 +208,7 @@ function resolveProjectlessEnvironmentValue({
       environmentId: parsedSelection.environmentId,
       reuseThreadOptions,
       reuseThreadOptionsLoading,
-      seededReuseEnvironment,
+      selectedReuseEnvironment,
     })
   ) {
     return environmentSelectionValue;
@@ -235,7 +244,7 @@ export function resolveRootComposeEffectiveEnvironmentValue({
   projectSources,
   reuseThreadOptions,
   reuseThreadOptionsLoading,
-  seededReuseEnvironment,
+  selectedReuseEnvironment,
 }: ResolveRootComposeEffectiveEnvironmentValueArgs): string {
   const parsedSelection = parseEnvironmentValue(environmentSelectionValue);
 
@@ -247,7 +256,7 @@ export function resolveRootComposeEffectiveEnvironmentValue({
       primaryHostId,
       reuseThreadOptions,
       reuseThreadOptionsLoading,
-      seededReuseEnvironment,
+      selectedReuseEnvironment,
     });
   }
 
@@ -282,7 +291,7 @@ export function resolveRootComposeEffectiveEnvironmentValue({
       environmentId: parsedSelection.environmentId,
       reuseThreadOptions,
       reuseThreadOptionsLoading,
-      seededReuseEnvironment,
+      selectedReuseEnvironment,
     })
       ? environmentSelectionValue
       : fallbackValue;

@@ -1,58 +1,77 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { Cli, Storage, Threads } from "@get-bb/plugin";
+import { Plugins } from "@get-bb/plugin/experimental";
+import { definePlugin } from "@get-bb/plugin/server";
+import { ProviderRetry } from "./contract.js";
+import { availabilitySources, readAvailability } from "./src/availability.js";
 import { registerProviderRetryCli } from "./src/cli.js";
-import { DEFAULT_MAXIMUM_WAIT_MS, decideRetry } from "./src/retry-policy.js";
+import { readRetryDiagnostic } from "./src/diagnostics.js";
+import {
+  DEFAULT_MAXIMUM_WAIT_MS,
+  decideRetry,
+  isRateLimitFailure,
+} from "./src/retry-policy.js";
 
-const MAXIMUM_WAIT_OPTIONS = ["6 hours", "24 hours", "No limit"] as const;
+const MAXIMUM_WAIT_MS = {
+  "6 hours": DEFAULT_MAXIMUM_WAIT_MS,
+  "24 hours": 24 * 60 * 60 * 1_000,
+  "No limit": null,
+} as const;
 
-function maximumWaitMs(value: string): number | null {
-  switch (value) {
-    case "6 hours":
-      return DEFAULT_MAXIMUM_WAIT_MS;
-    case "24 hours":
-      return 24 * 60 * 60 * 1_000;
-    case "No limit":
-      return null;
-    default:
-      throw new Error(
-        `Unsupported maximum provider retry wait: ${String(value)}`,
-      );
-  }
-}
-
-export default async function plugin(bb: BbPluginApi) {
-  const settings = bb.settings.define({
+export default definePlugin({
+  inject: [Cli, Plugins, Storage, Threads],
+  provides: [ProviderRetry],
+  settings: {
     maximumWait: {
       type: "select",
       label: "Maximum automatic wait",
       description:
         "Do not schedule a subscription-limit retry when its reset is farther away than this.",
-      options: [...MAXIMUM_WAIT_OPTIONS],
+      options: ["6 hours", "24 hours", "No limit"],
       default: "6 hours",
     },
-  });
-  const initialSettings = await settings.get();
-  let maximumWait = maximumWaitMs(initialSettings.maximumWait);
-  settings.onChange((next) => {
-    maximumWait = maximumWaitMs(next.maximumWait);
-  });
+  },
+  apply(ctx) {
+    const { cli, log, plugins, storage, threads } = ctx;
+    const maximumWaitMs = MAXIMUM_WAIT_MS[ctx.settings.maximumWait];
+    const decision = (threadId: string) =>
+      readRetryDiagnostic(storage.kv, threadId);
+    const provided = ctx.provide(ProviderRetry, { decision });
 
-  bb.events.on("turn.failed", async (event) => {
-    const decision = decideRetry({
-      failure: event,
-      maximumWaitMs: maximumWait,
-      now: Date.now(),
-      random: Math.random(),
+    ctx.on("threads/turnFailed", async (failure) => {
+      const { threadId, requestId } = failure;
+      const availability = isRateLimitFailure(failure)
+        ? await readAvailability(
+            await availabilitySources(provided, plugins),
+            { threadId, requestId },
+            (message) => log.warn(message),
+          )
+        : { kind: "not-routed" as const };
+      const now = Date.now();
+      const decided = decideRetry({
+        availability,
+        failure,
+        maximumWaitMs,
+        now,
+        random: Math.random(),
+      });
+      if (decided.kind === "retry")
+        await threads.retry(threadId, {
+          turnRequestId: requestId,
+          sendAt: decided.sendAt,
+          reason: decided.reason,
+        });
+      else
+        log.info(
+          `Automatic retry skipped for ${threadId}: ${decided.reason}${availability.kind === "unavailable" ? ` (${availability.reason})` : ""}.`,
+        );
+      await storage.kv.set(`decision:${threadId}`, {
+        requestId,
+        observedAt: Date.now(),
+        availability,
+        decision: decided,
+      });
     });
-    if (decision.kind === "decline") {
-      return;
-    }
-    await bb.sdk.threads.retry({
-      threadId: event.threadId,
-      turnRequestId: event.requestId,
-      sendAt: decision.sendAt,
-      reason: decision.reason,
-    });
-  });
 
-  registerProviderRetryCli(bb);
-}
+    registerProviderRetryCli(cli, threads.queue, decision);
+  },
+});

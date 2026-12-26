@@ -1,3 +1,4 @@
+import { experimental_hostToolchain as hostToolchain } from "@get-bb/plugin-sdk/process";
 import { constants } from "node:fs";
 import {
   access,
@@ -8,13 +9,14 @@ import {
   realpath,
   rm,
 } from "node:fs/promises";
-import { delimiter, isAbsolute, join, relative } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { z } from "zod";
 import { outputSchema, type RunOutput } from "./contracts.js";
 import { createPreview, type PreviewSource } from "./preview.js";
-import { execute, supervise } from "./process.js";
+import { execute, OutputLimitError, supervise } from "./process.js";
 import type { ResolvedRuntime } from "./runtime-pin.js";
+import { experimental_sliceUtf16Head as sliceUtf16Head } from "@get-bb/plugin-sdk/host";
 
 const frameSchema = z.discriminatedUnion("type", [
   z.object({
@@ -142,7 +144,7 @@ export async function decodeOutput(
   for (const value of endpoint.searchParams.values())
     if (value) safeText = safeText.split(value).join("[credential]");
   return outputSchema.parse({
-    text: safeText.slice(0, 160_000),
+    text: sliceUtf16Head(safeText, 160_000),
     images,
     exitCode,
   });
@@ -153,14 +155,14 @@ async function findChrome(dataDir: string): Promise<string> {
     join(dataDir, "runtime", "chrome"),
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
   ];
-  for (const dir of (process.env.PATH ?? "").split(delimiter).filter(Boolean)) {
-    for (const name of [
-      "google-chrome",
-      "google-chrome-stable",
-      "chromium",
-      "chromium-browser",
-    ])
-      candidates.push(join(dir, name));
+  for (const name of [
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+  ]) {
+    const executable = hostToolchain.resolve(name);
+    if (executable !== null) candidates.push(executable);
   }
   for (const candidate of candidates) {
     try {
@@ -205,11 +207,15 @@ export async function createRuntime(args: {
     closed = true;
     stopped.abort();
     preview?.close();
-    closing = (async () => {
+    const attempt = (async () => {
       await Promise.all(processes.map((child) => child.close()));
       await rm(home, { recursive: true, force: true });
-    })();
-    return closing;
+    })().catch((error: unknown) => {
+      if (closing === attempt) closing = null;
+      throw error;
+    });
+    closing = attempt;
+    return attempt;
   };
   const startup = AbortSignal.any([args.signal, AbortSignal.timeout(30_000)]);
   async function waitForFile(path: string): Promise<string> {
@@ -242,6 +248,7 @@ export async function createRuntime(args: {
             `--user-data-dir=${profile}`,
             "--no-first-run",
             "--no-default-browser-check",
+            "--disable-features=MacAppCodeSignClone",
             "--window-size=1280,720",
             "about:blank",
           ],
@@ -308,6 +315,12 @@ export async function createRuntime(args: {
           if (output.exitCode === 124) await close();
           return output;
         } catch (error) {
+          if (error instanceof OutputLimitError)
+            return {
+              text: `${error.message}, so the run was stopped. The session is still open; return or print less output.`,
+              images: [],
+              exitCode: 1,
+            };
           await close();
           throw error;
         }

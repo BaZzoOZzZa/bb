@@ -1,7 +1,7 @@
 import { useCallback } from "react";
-import { normalizeProjectPathInput } from "@bb/domain";
+import { normalizeProjectPathInput, type Host } from "@bb/domain";
 import type { HostPlatform } from "@bb/host-daemon-contract";
-import { useDialogState } from "@/hooks/useDialogState";
+import { useDialogState } from "@bb/shared-ui/use-dialog-state";
 import { useHostDaemon } from "@/hooks/useHostDaemon";
 import {
   selectHosts,
@@ -13,6 +13,7 @@ import type {
   ProjectPathDialogSubmitHandler,
   ProjectPathDialogTarget,
 } from "@/components/dialogs/ProjectPathDialog";
+import { projectPathDialogTargetHostId } from "@/components/dialogs/project-path-dialog-target";
 
 export interface LocalPathSubmitParams {
   path: string;
@@ -47,12 +48,15 @@ interface PathPickerHost {
 export function usePathPickerHost(): PathPickerHost {
   const { localDaemonHostId, supportsNativeFolderPicker } = useHostDaemon();
   const primaryHost = usePrimaryHost();
+  const { data: hosts } = useHosts();
+  const localHost = hosts?.find(
+    (host) => host.id === localDaemonHostId && host.status === "connected",
+  );
 
   const connectedPrimaryHostId =
     primaryHost?.status === "connected" ? primaryHost.id : null;
-  const hostId = connectedPrimaryHostId ?? localDaemonHostId;
-  const hostName =
-    primaryHost && primaryHost.id === hostId ? primaryHost.name : null;
+  const hostId = localHost?.id ?? connectedPrimaryHostId ?? localDaemonHostId;
+  const hostName = hosts?.find((host) => host.id === hostId)?.name ?? null;
   const canUseNativeFolderPicker =
     supportsNativeFolderPicker &&
     localDaemonHostId !== null &&
@@ -66,6 +70,17 @@ export function usePathPickerHost(): PathPickerHost {
   };
 }
 
+export function shouldOpenPathEntryDialog(
+  hosts: readonly Host[] | undefined,
+  isLoadingHosts: boolean,
+): boolean {
+  if (isLoadingHosts) return true;
+  const connectedHostCount = selectHosts(hosts, "all").filter(
+    (host) => host.status === "connected",
+  ).length;
+  return connectedHostCount > 1;
+}
+
 export function useLocalPathPicker({
   isPending,
   submit,
@@ -74,10 +89,10 @@ export function useLocalPathPicker({
   const { canUseNativeFolderPicker, clientHostId, hostId, hostName } =
     usePathPickerHost();
   const hostsQuery = useHosts();
-  const isLoadingHosts = hostsQuery.isPending;
-  const connectedHostCount = selectHosts(hostsQuery.data, "all").filter(
-    (host) => host.status === "connected",
-  ).length;
+  const opensPathEntryDialog = shouldOpenPathEntryDialog(
+    hostsQuery.data,
+    hostsQuery.isPending,
+  );
   const projectPathDialog = useDialogState<ProjectPathDialogTarget>();
   const closeDialog = projectPathDialog.onClose;
 
@@ -95,21 +110,33 @@ export function useLocalPathPicker({
 
   const openPicker = useCallback(
     (target: ProjectPathDialogTarget) => {
-      if (isPending || !hostId) return;
+      const targetHostId = projectPathDialogTargetHostId(target) ?? hostId;
+      if (isPending || !targetHostId) return;
 
-      if (canUseNativeFolderPicker && clientHostId !== null) {
+      if (
+        canUseNativeFolderPicker &&
+        clientHostId !== null &&
+        targetHostId === hostId
+      ) {
         void (async () => {
           let selectedPath: string | null;
           try {
             selectedPath = (
-              await sdk.hosts.pickFolder({ hostId, clientHostId })
+              await sdk.hosts.pickFolder({
+                hostId: targetHostId,
+                clientHostId,
+              })
             ).path;
           } catch {
             projectPathDialog.onOpen(target);
             return;
           }
           if (!selectedPath) return;
-          submitPath(normalizeProjectPathInput(selectedPath), target, hostId);
+          submitPath(
+            normalizeProjectPathInput(selectedPath),
+            target,
+            targetHostId,
+          );
         })();
         return;
       }
@@ -135,13 +162,13 @@ export function useLocalPathPicker({
 
   const openPathEntry = useCallback(
     (target: ProjectPathDialogTarget) => {
-      if (isLoadingHosts || connectedHostCount > 1) {
+      if (opensPathEntryDialog) {
         projectPathDialog.onOpen(target);
         return;
       }
       openPicker(target);
     },
-    [connectedHostCount, isLoadingHosts, openPicker, projectPathDialog],
+    [opensPathEntryDialog, openPicker, projectPathDialog],
   );
 
   return {

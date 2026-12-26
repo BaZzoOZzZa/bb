@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { SettingsPage } from "@/components/settings/SettingsPage";
+import { useMemo, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import type { Host, PermissionMode } from "@bb/domain";
 import type { SystemMachineProvider } from "@bb/server-contract";
@@ -12,6 +13,7 @@ import {
   targetsResourceAction,
 } from "@bb/shared-ui/resource-list";
 import { AddMachineDialog } from "@/components/dialogs/AddMachineDialog";
+import { AttentionBanner } from "@/components/ui/attention-banner";
 import { appToast } from "@/components/ui/app-toast";
 import { machineActions } from "@/components/machines/machine-actions";
 import { MachineReconnectDialog } from "@/components/machines/MachineReconnectDialog";
@@ -30,7 +32,7 @@ import {
   SettingsRow,
   SettingsRowList,
   SettingsSection,
-} from "@/components/ui/settings-section";
+} from "@bb/shared-ui/settings-section";
 import {
   useRenameHost,
   useResumeHost,
@@ -43,10 +45,12 @@ import { useSystemMachineProviders } from "@/hooks/queries/machine-provider-quer
 import { useServerMoveStatus } from "@/hooks/queries/server-move-queries";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
+import { machineAttentionIssue } from "@/hooks/useMachineAttention";
 import { useHostDaemon } from "@/hooks/useHostDaemon";
-import { getSettingsMachineRoutePath } from "@/lib/route-paths";
 import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
 import { getMutationErrorMessage } from "@/lib/mutation-errors";
+import { getSettingsTargetPath } from "@/components/settings/settings-sections";
+import { SettingsInfoNote } from "./SettingsInfoNote";
 
 const PERMISSION_MODE_PRESENTATION: Record<
   PermissionMode,
@@ -109,7 +113,7 @@ export function MachineRowContent({
   machineProvider,
 }: MachineRowProps) {
   const navigate = useNavigate();
-  const detailPath = getSettingsMachineRoutePath(host.id);
+  const detailPath = getSettingsTargetPath({ machineId: host.id });
   const permission = PERMISSION_MODE_PRESENTATION[host.maxPermissionMode];
   const projectLabel = `${projectCount} ${projectCount === 1 ? "project" : "projects"}`;
   const connectionLabel = machineStatusLabel({ host, now });
@@ -122,11 +126,11 @@ export function MachineRowContent({
           className="group group/machine -mx-2 flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-2 py-2 transition-colors hover:bg-state-hover focus-within:bg-state-hover"
           onClick={(event) => {
             if (targetsResourceAction(event)) return;
-            navigate(detailPath);
+            void navigate(detailPath);
           }}
         >
           <Link
-            to={getSettingsMachineRoutePath(host.id)}
+            to={getSettingsTargetPath({ machineId: host.id })}
             aria-label={`Open ${host.name}`}
             className="flex min-w-0 flex-1 items-center rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
@@ -147,6 +151,9 @@ export function MachineRowContent({
                   <MachineStatusDot tone={machineStatusTone(host)} />
                   <span className="min-w-0 truncate">{connectionLabel}</span>
                 </span>
+                {host.status === "connected" && host.route !== null ? (
+                  <span className="truncate">via {host.route.displayName}</span>
+                ) : null}
                 {platformLabel === null ? null : (
                   <span className="truncate">{platformLabel}</span>
                 )}
@@ -191,8 +198,13 @@ export function MachineRowContent({
   );
 }
 
-export function MachinesSettingsSection() {
+export function MachinesSettingsSection({
+  children,
+}: {
+  children?: ReactNode;
+}) {
   const systemConfig = useSystemConfig();
+  const [openedAt] = useState(Date.now);
   const hostsQuery = useHosts({ includeCreating: true });
   const { providers: machineProviders } = useSystemMachineProviders();
   const { localDaemonHostId, platform: localDaemonPlatform } = useHostDaemon();
@@ -228,9 +240,19 @@ export function MachinesSettingsSection() {
     return counts;
   }, [projects]);
 
-  const now = Date.now();
+  const now = Math.max(openedAt, hostsQuery.dataUpdatedAt);
   const primaryHostPlatform = systemConfig.data?.primaryHostPlatform ?? null;
   const persistentHosts = hosts?.filter((host) => host.type === "persistent");
+  const attentionHosts = (hosts ?? []).flatMap((host) => {
+    const issue = machineAttentionIssue(host);
+    return issue === null ? [] : [{ host, issue }];
+  });
+  const allAttentionHostsOffline = attentionHosts.every(
+    ({ issue }) => issue.offline,
+  );
+  const [firstAttentionHost] = attentionHosts;
+  const singleAttentionHost =
+    attentionHosts.length === 1 ? firstAttentionHost : undefined;
   const sandboxHosts = hosts?.filter((host) => host.type === "ephemeral");
   const visibleHosts =
     showAllMachines && sandboxHosts !== undefined
@@ -328,50 +350,77 @@ export function MachinesSettingsSection() {
   );
 
   return (
-    <>
-      <SettingsSection
-        title="Machines"
-        bodyClassName="space-y-3 border-0 bg-transparent p-0"
-        action={
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => setAddDialogOpen(true)}
-          >
-            <Icon name="Plus" className="size-3.5" />
-            Add a machine
-          </Button>
-        }
-      >
-        <div
-          role="note"
-          aria-label="About the bb server"
-          className="flex items-start gap-3 rounded-lg border border-border bg-muted/40 px-4 py-3"
+    <SettingsPage
+      section="machines"
+      action={
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => setAddDialogOpen(true)}
         >
-          <Icon
-            name="Info"
-            className="mt-0.5 size-4 shrink-0 text-subtle-foreground"
-            aria-hidden
-          />
-          <div className="min-w-0 space-y-1 text-xs leading-relaxed text-subtle-foreground">
-            <p className="font-medium text-foreground">How machines connect</p>
+          <Icon name="Plus" className="size-3.5" />
+          Add a machine
+        </Button>
+      }
+    >
+      <SettingsSection bodyClassName="space-y-3 border-0 bg-transparent p-0">
+        {attentionHosts.length > 0 ? (
+          <AttentionBanner
+            title={
+              singleAttentionHost !== undefined
+                ? singleAttentionHost.issue.label
+                : allAttentionHostsOffline
+                  ? `${attentionHosts.length} machines are offline`
+                  : `${attentionHosts.length} machines need attention`
+            }
+          >
+            {singleAttentionHost !== undefined ? (
+              singleAttentionHost.issue.offline ||
+              singleAttentionHost.host.lifecycle.message === null ? null : (
+                <p className="line-clamp-3 whitespace-pre-wrap text-xs text-muted-foreground">
+                  {singleAttentionHost.host.lifecycle.message}
+                </p>
+              )
+            ) : (
+              <ul className="space-y-2">
+                {attentionHosts.map(({ host, issue }) => (
+                  <li key={host.id} className="min-w-0">
+                    <p className="font-medium">{host.name}</p>
+                    {allAttentionHostsOffline ? null : (
+                      <p className="line-clamp-2 whitespace-pre-wrap text-xs text-muted-foreground">
+                        {issue.offline
+                          ? "Offline"
+                          : host.lifecycle.message === null
+                            ? "Cleanup failed"
+                            : `Cleanup failed: ${host.lifecycle.message}`}
+                      </p>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </AttentionBanner>
+        ) : null}
+        <SettingsInfoNote
+          ariaLabel="About the bb server"
+          title="How machines connect"
+        >
+          <p>
+            All your machines connect to one central bb server, where your
+            threads and settings are stored. Choose a machine that can stay
+            awake and online to run the server.
+          </p>
+          {serverMoveEnabled ? (
             <p>
-              All your machines connect to one central bb server, where your
-              threads and settings are stored. Choose a machine that can stay
-              awake and online to run the server.
+              To change which machine runs the server, open the ⋯ menu on
+              another machine below and choose{" "}
+              <span className="font-medium text-foreground">
+                Move server here
+              </span>
+              .
             </p>
-            {serverMoveEnabled ? (
-              <p>
-                To change which machine runs the server, open the ⋯ menu on
-                another machine below and choose{" "}
-                <span className="font-medium text-foreground">
-                  Move server here
-                </span>
-                .
-              </p>
-            ) : null}
-          </div>
-        </div>
+          ) : null}
+        </SettingsInfoNote>
         <div
           className={cn(
             "rounded-lg border border-border bg-card px-4 py-3.5",
@@ -407,6 +456,7 @@ export function MachinesSettingsSection() {
           ) : null}
         </div>
       </SettingsSection>
+      {children}
 
       <AddMachineDialog open={addDialogOpen} onOpenChange={setAddDialogOpen} />
 
@@ -452,6 +502,6 @@ export function MachinesSettingsSection() {
           if (!open) setMoveServerTarget(null);
         }}
       />
-    </>
+    </SettingsPage>
   );
 }

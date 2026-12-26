@@ -2,10 +2,10 @@
 
 import { useEffect } from "react";
 import { act, cleanup, render } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { registerComposerPlugin } from "@/test/fixtures/composer-plugin";
+import { ComposerTestProviders } from "@/test/fixtures/composer-test-providers";
 import { defaultAppSettings, pluginCommandId } from "@bb/domain";
-import { EMPTY_ORDERED_MENTION_SUGGESTIONS } from "@bb/client-core";
 import {
   AppCommandProvider,
   useAppCommandContext,
@@ -21,10 +21,12 @@ import {
   PluginComposerHostProvider,
   type PluginComposerHost,
 } from "@/components/plugin/plugin-composer-host";
-import {
-  INERT_TYPEAHEAD_COMMAND_CONFIG,
-  PromptBoxInternal,
-} from "./PromptBoxInternal";
+import { ControlledComposerBox } from "@/test/fixtures/controlled-composer-box";
+import { testTypeaheadConfig } from "@/test/fixtures/composer-search";
+import type {
+  ExperimentalComposerCommandRegistration,
+  PluginComposerScope,
+} from "@get-bb/plugin-sdk";
 
 const SHORTCUT = {
   mod: false,
@@ -37,6 +39,7 @@ const SHORTCUT = {
 vi.mock("@/hooks/queries/system-queries", () => ({
   useSystemConfig: () => ({
     data: {
+      experiments: {},
       generalSettings: { ...defaultAppSettings },
       keybindings: [
         {
@@ -60,7 +63,13 @@ vi.mock("@/lib/bb-desktop", () => ({
 const PLUGIN_COMMAND = pluginCommandId("saved-prompts", "search");
 const EMPTY_DRAFT = { text: "", mentions: [], attachments: [] };
 
-function registerPluginCommand(runs: string[]) {
+function registerPluginCommand(
+  runs: string[],
+  availability: Pick<
+    ExperimentalComposerCommandRegistration,
+    "scopes" | "isAvailable"
+  > = {},
+) {
   setPluginSlotRegistrations(
     "saved-prompts",
     makePluginRegistrationSet({
@@ -70,6 +79,7 @@ function registerPluginCommand(runs: string[]) {
           id: "search",
           title: "Search saved prompts",
           defaultShortcut: { ...SHORTCUT, key: "r" },
+          ...availability,
           run: ({ composer }) => {
             runs.push(composer.key);
           },
@@ -82,14 +92,18 @@ function registerPluginCommand(runs: string[]) {
 function Composer({
   composerKey,
   role,
+  scope = { kind: "new-thread", projectId: null },
   onFocusCommand,
+  suppressPluginComposerCustomizations = false,
 }: {
   composerKey: string;
   role: "primary" | "secondary";
+  scope?: PluginComposerScope;
   onFocusCommand(): void;
+  suppressPluginComposerCustomizations?: boolean;
 }) {
   const host: PluginComposerHost = {
-    scope: { kind: "new-thread", projectId: null },
+    scope,
     textEffectKey: composerKey,
     getCurrent: () => EMPTY_DRAFT,
     subscribeDraft: () => () => {},
@@ -103,23 +117,19 @@ function Composer({
         data-app-composer=""
         data-app-composer-role={role}
       >
-        <PromptBoxInternal
+        <ControlledComposerBox
+          surface="thread"
           value=""
           mentionRanges={[]}
           onChange={vi.fn()}
           onSubmit={vi.fn()}
           onFocusCommand={onFocusCommand}
+          suppressPluginComposerCustomizations={
+            suppressPluginComposerCustomizations
+          }
           autoFocus={false}
           mentionMenuPlacement="bottom"
-          typeahead={{
-            mention: {
-              results: EMPTY_ORDERED_MENTION_SUGGESTIONS,
-              isLoading: false,
-              isError: false,
-              onQueryChange: vi.fn(),
-            },
-            command: INERT_TYPEAHEAD_COMMAND_CONFIG,
-          }}
+          typeahead={testTypeaheadConfig()}
         />
       </div>
     </PluginComposerHostProvider>
@@ -145,7 +155,7 @@ function renderComposers() {
   const focused: string[] = [];
   const runner: { current: AppCommandRunner | null } = { current: null };
   const view = render(
-    <MemoryRouter>
+    <ComposerTestProviders>
       <AppCommandProvider>
         <PromptAvailable />
         <RunnerProbe
@@ -161,14 +171,26 @@ function renderComposers() {
         <Composer
           composerKey="side"
           role="secondary"
+          scope={{
+            kind: "thread",
+            threadId: "thr_side",
+            projectId: "proj_side",
+            environmentId: null,
+          }}
           onFocusCommand={() => focused.push("side")}
+        />
+        <Composer
+          composerKey="sent-message"
+          role="secondary"
+          onFocusCommand={() => focused.push("sent-message")}
+          suppressPluginComposerCustomizations
         />
         <button type="button">Elsewhere</button>
         <div data-app-terminal="" tabIndex={-1}>
           Terminal
         </div>
       </AppCommandProvider>
-    </MemoryRouter>,
+    </ComposerTestProviders>,
   );
   const editorIn = (composerKey: string) => {
     const editor = view
@@ -199,6 +221,10 @@ afterEach(() => {
   resetPluginSlotStoreForTest();
 });
 
+beforeEach(async () => {
+  await registerComposerPlugin();
+});
+
 describe("composer commands", () => {
   it("runs core and plugin commands in the composer holding the caret", () => {
     const runs: string[] = [];
@@ -226,6 +252,61 @@ describe("composer commands", () => {
     expect(runs).toEqual(["side", "main"]);
     expect(focused).toEqual(["side", "main"]);
     expect(event.defaultPrevented).toBe(true);
+  });
+
+  it("runs in a composer that mounts no plugin customizations, like the sent-message editor", () => {
+    const runs: string[] = [];
+    registerPluginCommand(runs);
+    const { editorIn } = renderComposers();
+
+    press(editorIn("sent-message"), "r");
+
+    expect(runs).toEqual(["sent-message"]);
+  });
+
+  it("runs a scoped command only in composers of its scopes and leaves other composers' keys to bb", () => {
+    const runs: string[] = [];
+    registerPluginCommand(runs, { scopes: ["thread"] });
+    const { runner, editorIn } = renderComposers();
+
+    const outOfScope = press(editorIn("main"), "r");
+    press(editorIn("side"), "r");
+
+    expect(runs).toEqual(["side"]);
+    expect(outOfScope.defaultPrevented).toBe(false);
+    expect(
+      runner.current?.isCommandAvailable(PLUGIN_COMMAND, editorIn("main")),
+    ).toBe(false);
+    expect(
+      runner.current?.isCommandAvailable(PLUGIN_COMMAND, editorIn("side")),
+    ).toBe(true);
+  });
+
+  it("asks isAvailable with the handling composer before the palette lists it or a key runs it", () => {
+    const runs: string[] = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    registerPluginCommand(runs, {
+      isAvailable: ({ composer }) => {
+        if (composer.key === "sent-message") throw new Error("boom");
+        return composer.key !== "main";
+      },
+    });
+    const { runner, editorIn } = renderComposers();
+
+    const unavailable = press(editorIn("main"), "r");
+    const throwing = press(editorIn("sent-message"), "r");
+    press(editorIn("side"), "r");
+
+    expect(runs).toEqual(["side"]);
+    expect(unavailable.defaultPrevented).toBe(false);
+    expect(throwing.defaultPrevented).toBe(false);
+    expect(
+      runner.current?.isCommandAvailable(PLUGIN_COMMAND, editorIn("main")),
+    ).toBe(false);
+    expect(warn).toHaveBeenCalledWith(
+      expect.stringContaining('composer command "search" isAvailable failed'),
+    );
+    warn.mockRestore();
   });
 
   it("leaves the terminal's shortcut alone", () => {

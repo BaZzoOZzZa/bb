@@ -14,9 +14,13 @@ import {
   ModelReasoningPicker,
   type ModelReasoningPickerHandoff,
 } from "@/components/pickers/ModelReasoningPicker";
-import { type PickerOption } from "@/components/pickers/OptionPicker";
+import { type PickerOption } from "@bb/shared-ui/option-picker";
 import type { ModelPickerOption } from "@/components/pickers/model-picker-option";
 import type { ProviderPickerOption } from "@/components/pickers/model-brand-prefix";
+import type {
+  SessionOptionChoice,
+  SessionOptionMenuSection,
+} from "@/components/pickers/SessionOptionsMenu";
 
 const EMPTY_SERVICE_TIER_OPTIONS: readonly ProviderOptionDescriptor[] = [];
 
@@ -49,6 +53,7 @@ interface ExecutionServiceTierConfig {
 interface ExecutionReasoningConfig {
   value: ReasoningLevel;
   options: readonly PickerOption<ReasoningLevel>[];
+  isLoading: boolean;
   onChange: (value: ReasoningLevel) => void;
 }
 
@@ -59,11 +64,17 @@ export interface ExecutionPermissionConfig {
   supported: boolean;
 }
 
+export interface ExecutionAgentOptionsConfig {
+  sections: readonly SessionOptionMenuSection[];
+  onChange: (optionId: string, value: SessionOptionChoice) => void;
+}
+
 export interface ExecutionControlsProps {
   providerRouting?: SystemProvidersQuery;
   provider: ExecutionProviderConfig;
   model: ExecutionModelConfig;
   serviceTier?: ExecutionServiceTierConfig;
+  agentOptions?: ExecutionAgentOptionsConfig;
   reasoning: ExecutionReasoningConfig;
   handoff?: ModelReasoningPickerHandoff;
   disabled?: boolean;
@@ -74,6 +85,7 @@ export const ExecutionControls = memo(function ExecutionControls({
   providerRouting,
   model,
   serviceTier,
+  agentOptions,
   reasoning,
   handoff,
   disabled,
@@ -114,6 +126,7 @@ export const ExecutionControls = memo(function ExecutionControls({
           formatModelLabel={formatModelLabel}
           reasoningValue={reasoning.value}
           reasoningOptions={reasoning.options}
+          reasoningIsLoading={reasoning.isLoading}
           onReasoningChange={reasoning.onChange}
           serviceTierValue={serviceTier?.value}
           serviceTierOptions={
@@ -123,6 +136,8 @@ export const ExecutionControls = memo(function ExecutionControls({
           }
           onServiceTierChange={handleServiceTierChange}
           serviceTierSupportByProvider={serviceTier?.supportByProvider}
+          agentSections={agentOptions?.sections}
+          onAgentOptionChange={agentOptions?.onChange}
           muted
           disabled={disabled}
           handoff={handoff}

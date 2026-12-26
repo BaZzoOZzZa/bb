@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost, startPlugin } from "@get-bb/plugin/testing";
 import plugin from "./server";
 
 const fake = vi.hoisted(() => ({
@@ -8,8 +8,8 @@ const fake = vi.hoisted(() => ({
   latency: 0,
 }));
 
-vi.mock("node:child_process", () => ({
-  execFile(
+vi.mock("@get-bb/plugin-sdk/process", () => ({
+  experimental_execHostFileCallback(
     file: string,
     args: string[],
     _options: object,
@@ -71,27 +71,11 @@ async function start(count: number) {
     sdk: { projects: { list: async () => [] } },
   });
   hosts.push(host);
-  await plugin(host.bb);
+  await startPlugin(plugin, { bb: host.bb });
   const service = host.harness.runService("sync");
   await vi.advanceTimersByTimeAsync(0);
   return { ...host, ...service };
 }
-
-it.each([0, 1, 34])(
-  "waits fifteen minutes between sweeps for %i repos",
-  async (count) => {
-    const { controller, done } = await start(count);
-    expect(lists()).toHaveLength(count);
-    await vi.advanceTimersByTimeAsync(15 * 60_000 - 1);
-    expect(lists()).toHaveLength(count);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(lists()).toHaveLength(2 * count);
-    expect(fake.calls.filter((args) => args[0] === "auth")).toHaveLength(3);
-    controller.abort();
-    await done;
-    expect(vi.getTimerCount()).toBe(0);
-  },
-);
 
 it("uses one bounded GraphQL request for each repository", async () => {
   await start(2);

@@ -1,48 +1,39 @@
-import type {
-  AvailableModel,
-  Environment,
-  Host,
-  PendingInteraction,
-  Thread,
-  ThreadExecutionOptions,
-  ThreadEventRow,
-  ThreadGitDiffResponse,
-} from "@bb/domain";
 import {
+  type AvailableModel,
+  type Environment,
+  type Host,
+  type PendingInteraction,
+  type Thread,
+  type ThreadExecutionOptions,
+  type ThreadEventRow,
   environmentSchema,
   hostSchema,
   pendingInteractionSchema,
   resolveEnvironmentMergeBaseBranch,
   threadEventRowSchema,
   threadSchema,
+  type JsonValue,
+  gitBranchOptionsSchema,
+  type GitBranchOptions,
+  GIT_PLUGIN_ID,
 } from "@bb/domain";
 import { listPreferredTestModels } from "@bb/test-helpers";
-import type {
-  CreateProjectRequest,
-  CreateThreadRequest,
-  EnvironmentActionRequest,
-  EnvironmentActionResponse,
-  EnvironmentDiffBranchesResponse,
-  EnvironmentDiffFilesResponse,
-  EnvironmentDiffPatchResponse,
-  EnvironmentStatusResponse,
-  ProjectResponse,
-  ResolvePendingInteractionRequest,
-  SendMessageRequest,
-  ThreadPendingInteractionsResponse,
-  ThreadTimelineResponse,
-  ThreadResponse,
-  UpdateThreadRequest,
-  WorkspaceArgs,
-} from "@bb/server-contract";
 import {
+  type CreateProjectRequest,
+  type CreateThreadRequest,
+  type EnvironmentActionRequest,
+  type EnvironmentActionResponse,
+  type ProjectResponse,
+  type ResolvePendingInteractionRequest,
+  type SendMessageRequest,
+  type ThreadPendingInteractionsResponse,
+  type ThreadTimelineResponse,
+  type ThreadResponse,
+  type UnmanagedBranchSpec,
+  type UpdateThreadRequest,
+  type WorkspaceArgs,
   createPublicApiClient,
   environmentActionResponseSchema,
-  environmentDiffBranchesResponseSchema,
-  environmentDiffFilesResponseSchema,
-  environmentDiffPatchResponseSchema,
-  environmentDiffResponseSchema,
-  environmentStatusResponseSchema,
   projectResponseSchema,
   systemExecutionOptionsResponseSchema,
   threadPendingInteractionsResponseSchema,
@@ -50,6 +41,20 @@ import {
   threadTimelineResponseSchema,
   THREAD_EVENT_LIST_PAGE_SIZE,
 } from "@bb/server-contract";
+import {
+  type ThreadGitDiffResponse,
+  gitDiffResultSchema,
+  gitFilesResultSchema,
+  gitPatchKey,
+  gitPatchResultSchema,
+  gitStatusResultSchema,
+  type GitFilesResult,
+  type GitPatchResult,
+  type GitStatusResult,
+} from "bb-plugin-bb--git/contract";
+import { z } from "zod";
+import { createNodeBbSdk } from "@bb/sdk/node";
+import { createIntegrationFetch } from "./fetch.js";
 
 export interface CreateHostThreadOptions {
   execution?: ThreadExecutionRequestOptions;
@@ -62,7 +67,7 @@ export interface CreateHostThreadOptions {
   workspace:
     | { type: "managed-worktree" }
     | { type: "personal" }
-    | { path: string | null; type: "unmanaged" };
+    | { branch?: UnmanagedBranchSpec; path: string | null; type: "unmanaged" };
 }
 
 export interface CreateReuseThreadOptions {
@@ -83,6 +88,7 @@ export type ThreadExecutionRequestOptions = Pick<
 export interface SendTextMessageOptions {
   execution?: ThreadExecutionRequestOptions;
   mode?: "auto" | "start" | "steer";
+  senderThreadId?: string;
   text: string;
 }
 
@@ -254,91 +260,97 @@ export async function getEnvironment(
   return environmentSchema.parse(await response.json());
 }
 
-export async function getEnvironmentBranches(
-  api: PublicApiClient,
-  environmentId: string,
-): Promise<EnvironmentDiffBranchesResponse> {
-  const response = await api.environments[":id"].diff.branches.$get({
-    param: { id: environmentId },
-    query: {},
+export interface IntegrationServerAccess {
+  baseUrl: string;
+  localAuthorization: string;
+}
+
+function callGitPlugin(
+  server: IntegrationServerAccess,
+  method: string,
+  input: JsonValue,
+): Promise<unknown> {
+  return createNodeBbSdk({
+    baseUrl: server.baseUrl,
+    fetch: createIntegrationFetch(server.localAuthorization),
+  }).plugins.callRpc({
+    pluginId: GIT_PLUGIN_ID,
+    method,
+    input,
+    outputSchema: z.unknown(),
   });
-  await expectStatus(
-    response,
-    200,
-    `get environment branches ${environmentId}`,
+}
+
+export async function getEnvironmentBranches(
+  server: IntegrationServerAccess,
+  environmentId: string,
+): Promise<GitBranchOptions> {
+  return gitBranchOptionsSchema.parse(
+    await callGitPlugin(server, "branches", { environmentId }),
   );
-  return environmentDiffBranchesResponseSchema.parse(await response.json());
 }
 
 export async function getEnvironmentDiff(
   api: PublicApiClient,
+  server: IntegrationServerAccess,
   environmentId: string,
 ): Promise<ThreadGitDiffResponse> {
   const mergeBaseBranch = await requireMergeBaseBranch(api, environmentId);
-  const response = await api.environments[":id"].diff.$get({
-    param: { id: environmentId },
-    query: {
-      mergeBaseBranch,
-      target: "all",
-    },
-  });
-  await expectStatus(response, 200, `get environment diff ${environmentId}`);
-  const diffResponse = environmentDiffResponseSchema.parse(
-    await response.json(),
+  const result = gitDiffResultSchema.parse(
+    await callGitPlugin(server, "diff", {
+      environmentId,
+      target: { type: "all", mergeBaseBranch },
+    }),
   );
-  if (diffResponse.outcome === "available") {
-    return diffResponse.diff;
-  }
-  if (diffResponse.outcome === "not_applicable") {
-    throw new Error(diffResponse.message);
-  }
-  throw new Error(diffResponse.failure.message);
+  if (result.outcome === "available") return result.diff;
+  if (result.outcome === "not_applicable") throw new Error(result.message);
+  throw new Error(result.failure.message);
 }
 
 export async function getEnvironmentDiffFiles(
-  api: PublicApiClient,
+  server: IntegrationServerAccess,
   environmentId: string,
-): Promise<EnvironmentDiffFilesResponse> {
-  const response = await api.environments[":id"].diff.files.$get({
-    param: { id: environmentId },
-    query: { target: "uncommitted" },
-  });
-  await expectStatus(
-    response,
-    200,
-    `get environment diff files ${environmentId}`,
+): Promise<GitFilesResult> {
+  return gitFilesResultSchema.parse(
+    await callGitPlugin(server, "files", {
+      environmentId,
+      target: { type: "uncommitted" },
+      ignoreWhitespace: false,
+    }),
   );
-  return environmentDiffFilesResponseSchema.parse(await response.json());
 }
 
-export async function getEnvironmentDiffPatch(
-  api: PublicApiClient,
+export async function getEnvironmentDiffPatches(
+  server: IntegrationServerAccess,
   environmentId: string,
-  paths: string[],
-): Promise<EnvironmentDiffPatchResponse> {
-  const response = await api.environments[":id"].diff.patch.$post({
-    param: { id: environmentId },
-    json: { target: { type: "uncommitted" }, paths },
-  });
-  await expectStatus(
-    response,
-    200,
-    `get environment diff patch ${environmentId}`,
+  files: readonly { path: string; revision: string }[],
+): Promise<Record<string, GitPatchResult>> {
+  const keys = files.map((file) =>
+    gitPatchKey({
+      environmentId,
+      target: { type: "uncommitted" },
+      ignoreWhitespace: false,
+      path: file.path,
+      revision: file.revision,
+    }),
   );
-  return environmentDiffPatchResponseSchema.parse(await response.json());
+  return z
+    .record(z.string(), gitPatchResultSchema)
+    .parse(await callGitPlugin(server, "patches", { keys }));
 }
 
 export async function getEnvironmentStatus(
   api: PublicApiClient,
+  server: IntegrationServerAccess,
   environmentId: string,
-): Promise<EnvironmentStatusResponse> {
+): Promise<GitStatusResult> {
   const mergeBaseBranch = await requireMergeBaseBranch(api, environmentId);
-  const response = await api.environments[":id"].status.$get({
-    param: { id: environmentId },
-    query: { mergeBaseBranch },
-  });
-  await expectStatus(response, 200, `get environment status ${environmentId}`);
-  return environmentStatusResponseSchema.parse(await response.json());
+  return gitStatusResultSchema.parse(
+    await callGitPlugin(server, "workspaceStatus", {
+      environmentId,
+      mergeBaseBranch,
+    }),
+  );
 }
 
 export async function getAvailableModels(
@@ -487,6 +499,9 @@ export async function sendTextMessage(
   const request: SendMessageRequest = {
     input: [{ type: "text", text: options.text, mentions: [] }],
     mode: options.mode ?? "auto",
+    ...(options.senderThreadId === undefined
+      ? {}
+      : { senderThreadId: options.senderThreadId }),
     ...(options.execution ?? {}),
   };
   const response = await api.threads[":id"].send.$post({

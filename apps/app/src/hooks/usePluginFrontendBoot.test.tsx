@@ -1,24 +1,35 @@
 // @vitest-environment jsdom
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { appQueryClient } from "@/lib/app-query-client";
+import { pluginShellSummaryQueryKey } from "@/hooks/queries/query-keys";
+import { makePluginShellSummary } from "@/test/fixtures/plugins";
 import {
   markPluginFrontendBootStarted,
   markPluginFrontendsSettled,
   resetPluginFrontendBootStateForTest,
   usePluginFrontendsSettled,
 } from "@/lib/plugin-frontend-boot-state";
-import {
-  markRouteContentPainted,
-  resetRouteContentPaintForTest,
-} from "@/lib/route-content-paint";
+import { markScreenPainted, resetScreenPaintForTest } from "@/lib/screen-paint";
 
 const mocks = vi.hoisted(() => ({
   bootPluginFrontends: vi.fn(async () => {}),
+  preloadPluginFrontend: vi.fn(),
+  releaseSplitPreloads: vi.fn(),
   systemConfigData: undefined as unknown,
 }));
 
-vi.mock("@/lib/plugin-frontend-lazy", () => ({
+vi.mock("@/lib/split-prefetch", () => ({
+  holdSplitPreloads: () => mocks.releaseSplitPreloads,
+}));
+
+vi.mock("@/lib/plugin-frontend-lazy", async (importOriginal) => ({
+  createRetryingModuleLoader: (
+    await importOriginal<typeof import("@/lib/plugin-frontend-lazy")>()
+  ).createRetryingModuleLoader,
   bootPluginFrontends: mocks.bootPluginFrontends,
+  preloadPluginFrontend: mocks.preloadPluginFrontend,
+  whenPriorityPluginFrontendsLoaded: () => new Promise(() => {}),
 }));
 
 vi.mock("@/hooks/queries/system-queries", () => ({
@@ -33,43 +44,69 @@ import {
 const flushMicrotasks = () => act(async () => {});
 
 beforeEach(() => {
+  appQueryClient.setQueryData(pluginShellSummaryQueryKey(), []);
   vi.useFakeTimers();
   mocks.systemConfigData = { generalSettings: {} };
-  resetRouteContentPaintForTest();
+  resetScreenPaintForTest();
   window.history.replaceState(null, "", "/");
 });
 
 afterEach(() => {
   cleanup();
+  appQueryClient.clear();
+  document.head
+    .querySelectorAll(
+      'link[rel="modulepreload"], link[data-bb-plugin-css-prefetch]',
+    )
+    .forEach((link) => link.remove());
   vi.useRealTimers();
-  mocks.bootPluginFrontends.mockClear();
+  mocks.bootPluginFrontends.mockReset();
+  mocks.bootPluginFrontends.mockImplementation(async () => {});
+  mocks.releaseSplitPreloads.mockClear();
+  mocks.preloadPluginFrontend.mockClear();
   resetPluginFrontendBootStateForTest();
 });
 
 describe("usePluginFrontendBoot", () => {
-  it("does not boot on system config alone; boots after route paint plus idle", async () => {
+  it("downloads priority bundles and starts the runtime before the screen paints", async () => {
+    const plugins = ["bb--composer", "thread-list", "navigation", "other"].map(
+      (id) =>
+        makePluginShellSummary({
+          id,
+          enabled: true,
+          status: "running",
+          app: {
+            bundle: {
+              jsUrl: `/plugins/${id}.js`,
+              cssUrl: `/plugins/${id}.css`,
+              jsBytes: 100,
+              hash: id,
+              sdkMajor: 0,
+              sdkVersion: "0.0.0",
+              compatible: true,
+              runtimeSlots: [],
+              staticChunkUrls: [],
+              lazyChunkUrls: [],
+              lazyRuntimeSlots: [],
+            },
+          },
+        }),
+    );
+    appQueryClient.setQueryData(pluginShellSummaryQueryKey(), plugins);
     renderHook(() => usePluginFrontendBoot());
     await flushMicrotasks();
-    expect(mocks.bootPluginFrontends).not.toHaveBeenCalled();
-
-    await act(async () => {
-      markRouteContentPainted();
-    });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(50);
-    });
-    expect(mocks.bootPluginFrontends).toHaveBeenCalledTimes(1);
-  });
-
-  it("boots at the 1.5 s timeout when the route never paints", async () => {
-    renderHook(() => usePluginFrontendBoot());
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1_400);
-    });
-    expect(mocks.bootPluginFrontends).not.toHaveBeenCalled();
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(200);
-    });
+    expect(
+      [...document.head.querySelectorAll('link[rel="modulepreload"]')].map(
+        (link) => link.getAttribute("href"),
+      ),
+    ).toEqual([
+      "/plugins/bb--composer.js",
+      "/plugins/thread-list.js",
+      "/plugins/navigation.js",
+    ]);
+    expect(
+      document.head.querySelectorAll("link[data-bb-plugin-css-prefetch]"),
+    ).toHaveLength(3);
     expect(mocks.bootPluginFrontends).toHaveBeenCalledTimes(1);
   });
 
@@ -80,27 +117,23 @@ describe("usePluginFrontendBoot", () => {
     expect(mocks.bootPluginFrontends).toHaveBeenCalledTimes(1);
   });
 
-  it("does nothing until system config resolves", async () => {
+  it("downloads runtime and plugin list before config, but gates activation", async () => {
     mocks.systemConfigData = undefined;
-    renderHook(() => usePluginFrontendBoot());
+    const fetchList = vi.spyOn(appQueryClient, "fetchQuery");
+    const { rerender } = renderHook(() => usePluginFrontendBoot());
     await act(async () => {
-      markRouteContentPainted();
+      markScreenPainted();
       await vi.advanceTimersByTimeAsync(5_000);
     });
     expect(mocks.bootPluginFrontends).not.toHaveBeenCalled();
-  });
-
-  it("settles after the floor even when system config never resolves", () => {
-    mocks.systemConfigData = undefined;
-    const { result } = renderHook(() => {
-      usePluginFrontendBoot();
-      return usePluginFrontendsSettled();
-    });
-    expect(result.current).toBe(false);
-    act(() => vi.advanceTimersByTime(PLUGIN_FRONTEND_SETTLE_FLOOR_MS - 1));
-    expect(result.current).toBe(false);
-    act(() => vi.advanceTimersByTime(1));
-    expect(result.current).toBe(true);
+    expect(mocks.preloadPluginFrontend).toHaveBeenCalledTimes(1);
+    expect(fetchList).toHaveBeenCalledTimes(1);
+    mocks.systemConfigData = {};
+    rerender();
+    await flushMicrotasks();
+    expect(mocks.bootPluginFrontends).toHaveBeenCalledTimes(1);
+    expect(fetchList).toHaveBeenCalledTimes(1);
+    fetchList.mockRestore();
   });
 
   it("never settles a boot that is still in flight when the floor elapses", async () => {
@@ -131,5 +164,20 @@ describe("usePluginFrontendBoot", () => {
       finishBoot();
     });
     expect(result.current).toBe(true);
+  });
+
+  it("holds split preloads until every plugin frontend has loaded", async () => {
+    let finishBoot: () => void = () => {};
+    mocks.bootPluginFrontends.mockImplementation(
+      () => new Promise<void>((resolve) => (finishBoot = resolve)),
+    );
+    window.history.replaceState(null, "", "/plugins/tasks/board");
+    renderHook(() => usePluginFrontendBoot());
+    await flushMicrotasks();
+    expect(mocks.bootPluginFrontends).toHaveBeenCalledTimes(1);
+    expect(mocks.releaseSplitPreloads).not.toHaveBeenCalled();
+
+    await act(async () => finishBoot());
+    expect(mocks.releaseSplitPreloads).toHaveBeenCalled();
   });
 });

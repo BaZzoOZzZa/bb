@@ -6,14 +6,14 @@ import {
 } from "@bb/domain";
 import type { Thread } from "@bb/domain";
 import {
-  createConnection,
   createProject,
   createThread,
   insertEvents,
-  migrate,
   noopNotifier,
   upsertHost,
+  getOwnerUserId,
 } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import type { DbConnection } from "@bb/db";
 import type { TimelineRow } from "@bb/server-contract";
 import { buildThreadTimelineWithProfile } from "../../../src/services/threads/timeline.js";
@@ -24,8 +24,7 @@ const PROCESS_EVENT =
   '<process_event kind="success" process_id="proc_551c">Process completed successfully</process_event>';
 
 function setup(): { db: DbConnection; thread: Thread } {
-  const db = createConnection(":memory:");
-  migrate(db);
+  const db = createMigratedConnection();
   const host = upsertHost(db, noopNotifier, {
     name: "test-host",
   });
@@ -34,6 +33,7 @@ function setup(): { db: DbConnection; thread: Thread } {
     source: { type: "local_path", hostId: host.id, path: "/tmp/test" },
   });
   const thread = createThread(db, noopNotifier, {
+    createdByUserId: getOwnerUserId(db),
     originPluginId: "timeline-launcher",
     pluginMetadata: {
       pluginId: "timeline-launcher",
@@ -164,6 +164,8 @@ describe("timeline pages with provider-recorded input", () => {
       eventBudget: 1_000_000,
       includeClearedContextHistory: false,
       includeDiagnosticOperations: false,
+      compactionOfferEnabled: false,
+      summarizeShellCommands: true,
       includeNestedRows: true,
       maxInlineOutputChars: 32_000,
       maxSeq: 0,
@@ -171,10 +173,7 @@ describe("timeline pages with provider-recorded input", () => {
     });
 
     expect(response.timelinePage).toMatchObject({
-      kind: "latest",
-      segmentLimit: 20,
       returnedSegmentCount: 1,
-      hasOlderRows: false,
       olderCursor: null,
     });
     expect(conversationTexts(response.rows)).toEqual([

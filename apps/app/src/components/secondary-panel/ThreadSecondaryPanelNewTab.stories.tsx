@@ -5,7 +5,7 @@ import { makeHost } from "@bb/test-helpers/domain-fixtures";
 import type {
   ThreadStoragePathListResponse,
   WorkspacePathEntry,
-  WorkspacePathListResponse,
+  WorkspaceSearchPathListResponse,
 } from "@bb/server-contract";
 import { StoryCard, StoryRow } from "../../../.ladle/story-card";
 import { WithDesktopBrowser } from "../../../.ladle/story-desktop";
@@ -14,8 +14,10 @@ import {
   environmentPathsQueryKey,
   threadStoragePathsQueryKey,
 } from "@/hooks/queries/query-keys";
-import { ThreadSecondaryPanel } from "./ThreadSecondaryPanel";
-import type { SecondaryPanelRenderableTab } from "./ThreadSecondaryPanel";
+import {
+  ThreadSecondaryPanel,
+  type SecondaryPanelRenderableTab,
+} from "./ThreadSecondaryPanel";
 import { NewTabPage } from "./NewTabPage";
 import type { FileSearchSelection } from "./useThreadFileTabs";
 import { Icon } from "@bb/shared-ui/icon";
@@ -31,7 +33,7 @@ import {
 import {
   getFileNameFromPath,
   resolveRightPanelFileIconName,
-} from "./rightPanelFileVisuals";
+} from "@bb/shared-ui/right-panel-file-visuals";
 import {
   resolveTerminalHost,
   TerminalHostSelector,
@@ -317,9 +319,9 @@ function PanelStage({ children, presentation = "card" }: PanelStageProps) {
 
 function makeWorkspacePathResponse(
   paths: readonly WorkspacePathEntry[],
-): WorkspacePathListResponse {
+): WorkspaceSearchPathListResponse {
   return {
-    paths: [...paths],
+    paths: paths.map((path) => ({ ...path, folderPath: null })),
     truncated: false,
   };
 }
@@ -380,6 +382,7 @@ function useStoryQueryClient({
         STORY_SOURCE_LIMIT,
         true,
         false,
+        "main",
       ),
       makeWorkspacePathResponse(workspacePaths),
     );
@@ -486,7 +489,6 @@ function NewTabPanelStory({
           startTerminalTrailing={
             terminalHosts === undefined ? undefined : (
               <TerminalHostSelector
-                disabled={false}
                 hosts={terminalHosts}
                 isLoading={false}
                 onChange={setPreferredTerminalHostId}
@@ -560,13 +562,9 @@ function NewTabPanelStory({
     <PanelStage presentation={presentation}>
       <ThreadSecondaryPanel
         activeTab={activeTab}
-        canUseGitUi
-        requestedMergeBaseBranch="main"
-        environmentId={ENVIRONMENT_ID}
         tabs={[panelTab]}
         fixedTabs={[]}
         isOpen
-        metadataContent={null}
         onCollapse={noop}
         onClose={noop}
         onTabReorder={noop}

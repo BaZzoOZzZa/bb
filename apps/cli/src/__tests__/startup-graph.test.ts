@@ -1,6 +1,10 @@
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import {
+  createServer,
+  type IncomingMessage,
+  type ServerResponse,
+} from "node:http";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -34,10 +38,6 @@ register(new URL("./resolve-hooks.mjs", import.meta.url), {
 `;
 
 const STRIPPED_ENV_KEYS = new Set(["BB_CLI", "BB_APP_VERSION"]);
-
-const cliPackageJsonSchema = z.object({
-  scripts: z.object({ build: z.string() }),
-});
 
 type CliEntry = "source" | "dist";
 
@@ -120,6 +120,7 @@ describe("bb startup module graph", () => {
     for (const fragment of [
       "/zod/",
       "/undici/",
+      "/execa/",
       "/mime-types/",
       "/node_modules/ws/",
       "/packages/config/",
@@ -191,13 +192,6 @@ describe("bb startup module graph", () => {
       );
     }, 60_000);
 
-    it("is how @bb/cli#build builds the shipped CLI", async () => {
-      const packageJson = cliPackageJsonSchema.parse(
-        JSON.parse(await readFile(join(cliRoot, "package.json"), "utf8")),
-      );
-      expect(packageJson.scripts.build.split(" ")).toContain("--split");
-    });
-
     it("answers --version from the entry and its shared chunks alone", async () => {
       const run = await runCli("dist", ["--version"]);
 
@@ -207,7 +201,8 @@ describe("bb startup module graph", () => {
       const chunks = loaded(run, chunkDirUrl);
       expect(chunks).not.toHaveLength(0);
       for (const url of chunks) {
-        expect(url).toMatch(/\/index-chunks\/chunk-[A-Z0-9]+\.js$/);
+        // `main-*` is the CLI body the entry loads after clearing NO_COLOR.
+        expect(url).toMatch(/\/index-chunks\/(?:chunk|main)-[A-Z0-9]+\.js$/);
       }
     }, 30_000);
 
@@ -225,10 +220,12 @@ describe("bb startup module graph", () => {
         process.execPath,
         [distEntry, "status"],
         { cwd: cliRoot, env },
-      );
+      ).catch((error: { stdout: string; stderr: string }) => error);
 
       expect(stdout).toContain("Project: (not set)");
-      expect(stderr).toBe("");
+      expect(stderr).toBe(
+        "Error: The bb server at http://127.0.0.1:1 did not answer: fetch failed: bad port\n",
+      );
     }, 30_000);
 
     it("loads only the thread chunk for `bb thread`", async () => {
@@ -247,7 +244,10 @@ describe("bb startup module graph", () => {
 
     it("uses registered plugin help from the split artifact", async () => {
       let pluginCalls = 0;
-      const server = createServer(async (request, response) => {
+      const handle = async (
+        request: IncomingMessage,
+        response: ServerResponse,
+      ) => {
         response.setHeader("content-type", "application/json");
         if (request.url === "/api/v1/plugins/contributions") {
           response.end(
@@ -288,6 +288,9 @@ describe("bb startup module graph", () => {
             stderr: "",
           }),
         );
+      };
+      const server = createServer((request, response) => {
+        handle(request, response).catch((error) => response.destroy(error));
       });
       await new Promise<void>((resolvePromise) =>
         server.listen(0, "127.0.0.1", resolvePromise),
@@ -315,6 +318,13 @@ describe("bb startup module graph", () => {
           serverUrl,
         );
         expect(direct.stdout).toBe("fixture ran: inspect fixture-1\n");
+        const coreGroupChunks = direct.urls.filter((url) =>
+          CORE_COMMAND_GROUPS.some((group) =>
+            new RegExp(`/index-chunks/${group.name}-[A-Z0-9]+\\.js$`).test(url),
+          ),
+        );
+        expect(coreGroupChunks).toEqual([]);
+        expect(loaded(direct, `${chunkDirUrl}json-shapes-`)).toEqual([]);
 
         const raw = await runCli(
           "dist",

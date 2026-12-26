@@ -40,28 +40,6 @@ describe("bb thread log command output", () => {
     expect(getEvents).not.toHaveBeenCalled();
   });
 
-  it("bb thread log renders pending steers with default formatting", async () => {
-    const getEvents = vi.fn(async () => []);
-    const getTimeline = vi.fn(async () =>
-      fixtures.makeTimelineResponse([fixtures.makePendingSteerTimelineRow()]),
-    );
-    stubServerApi({
-      "v1.threads.:id.events.$get": getEvents,
-      "v1.threads.:id.timeline.$get": getTimeline,
-    });
-
-    await runCommand(["thread", "log", "thread-log"], register);
-
-    const output = String(vi.mocked(console.log).mock.calls[0]?.[0]);
-    expect(output).toContain("Please switch to the safer plan");
-    expect(output).toContain("steer pending");
-    expect(getTimeline).toHaveBeenCalledWith({
-      param: { id: "thread-log" },
-      query: {},
-    });
-    expect(getEvents).not.toHaveBeenCalled();
-  });
-
   it("bb thread log renders approval state on command and file-change rows", async () => {
     const getEvents = vi.fn(async () => []);
     const getTimeline = vi.fn(async () =>
@@ -76,6 +54,7 @@ describe("bb thread log command output", () => {
           status: "pending",
           callId: "cmd-1",
           command: "git push",
+          description: null,
           cwd: null,
           source: null,
           output: "",
@@ -446,11 +425,10 @@ describe("bb thread log command output", () => {
         fixtures.makePendingSteerTimelineRow(),
       ]),
       timelinePage: {
-        kind: "latest" as const,
-        segmentLimit: 20,
         returnedSegmentCount: 20,
-        hasOlderRows: true,
         olderCursor: { anchorSeq: 12, anchorId: "pending-steer-1" },
+        historySnapshot: "snapshot-1",
+        olderRowsSourceSeqEnd: null,
       },
     }));
     stubServerApi({
@@ -464,28 +442,6 @@ describe("bb thread log command output", () => {
     expect(output).toContain("newest 20 user-message turns");
     expect(output).toContain("older history omitted");
     expect(output).toContain("--all");
-  });
-
-  it("bb thread log --limit sets the timeline segment limit for human output", async () => {
-    const getTimeline = vi.fn(async () =>
-      fixtures.makeTimelineResponse([fixtures.makePendingSteerTimelineRow()]),
-    );
-    stubServerApi({
-      "v1.threads.:id.timeline.$get": getTimeline,
-    });
-
-    await runCommand(
-      ["thread", "log", "thread-log", "--format", "verbose", "--limit", "50"],
-      register,
-    );
-
-    expect(getTimeline).toHaveBeenCalledWith({
-      param: { id: "thread-log" },
-      query: { includeNestedRows: "true", segmentLimit: "50" },
-    });
-    const output = String(vi.mocked(console.log).mock.calls[0]?.[0]);
-    expect(output).toContain("Please switch to the safer plan");
-    expect(output).not.toContain("older history omitted");
   });
 
   it("bb thread log --all walks older timeline pages and prints them oldest first", async () => {
@@ -509,11 +465,10 @@ describe("bb thread log command output", () => {
               makeUserRow("user-3", 30, "third prompt"),
             ]),
             timelinePage: {
-              kind: "latest" as const,
-              segmentLimit: 100,
               returnedSegmentCount: 1,
-              hasOlderRows: true,
               olderCursor: { anchorSeq: 30, anchorId: "user-3" },
+              historySnapshot: "snapshot-1",
+              olderRowsSourceSeqEnd: null,
             },
           };
         }
@@ -523,11 +478,10 @@ describe("bb thread log command output", () => {
               makeUserRow("user-2", 20, "second prompt"),
             ]),
             timelinePage: {
-              kind: "older" as const,
-              segmentLimit: 100,
               returnedSegmentCount: 1,
-              hasOlderRows: true,
               olderCursor: { anchorSeq: 20, anchorId: "user-2" },
+              historySnapshot: "snapshot-1",
+              olderRowsSourceSeqEnd: null,
             },
           };
         }
@@ -536,11 +490,10 @@ describe("bb thread log command output", () => {
             makeUserRow("user-1", 10, "first prompt"),
           ]),
           timelinePage: {
-            kind: "older" as const,
-            segmentLimit: 100,
             returnedSegmentCount: 1,
-            hasOlderRows: false,
             olderCursor: null,
+            historySnapshot: "snapshot-1",
+            olderRowsSourceSeqEnd: null,
           },
         };
       },
@@ -630,24 +583,5 @@ describe("bb thread log command output", () => {
     expect(collectLogLines(vi.mocked(console.error)).join("\n")).toContain(
       "--all cannot be combined with --limit",
     );
-  });
-
-  it("bb thread log --self resolves from BB_THREAD_ID", async () => {
-    vi.stubEnv("BB_THREAD_ID", "thread-log-self");
-    const getEvents = vi.fn(async () => []);
-    const getTimeline = vi.fn(async () => fixtures.makeTimelineResponse([]));
-    stubServerApi({
-      "v1.threads.:id.events.$get": getEvents,
-      "v1.threads.:id.timeline.$get": getTimeline,
-    });
-
-    await runCommand(["thread", "log", "--self"], register);
-
-    expect(getEvents).not.toHaveBeenCalled();
-    expect(getTimeline).toHaveBeenCalledWith({
-      param: { id: "thread-log-self" },
-      query: {},
-    });
-    expect(collectLogLines(vi.mocked(console.error))).toEqual([]);
   });
 });

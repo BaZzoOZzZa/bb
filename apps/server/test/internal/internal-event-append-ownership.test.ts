@@ -4,7 +4,6 @@ import {
   getThread,
   getHighWaterMarks,
   getLastStoredProviderThreadId,
-  listEvents,
   listQueuedThreadMessages,
 } from "@bb/db";
 import { threadScope, turnScope } from "@bb/domain";
@@ -36,6 +35,7 @@ import {
 } from "../helpers/seed.js";
 import { createTestAppHarness } from "../helpers/test-app.js";
 import type { TestAppHarness } from "../helpers/test-app.js";
+import { listEvents } from "@bb/db/testing";
 
 interface PostEventBatchArgs {
   harness: TestAppHarness;
@@ -293,6 +293,8 @@ describe("internal event append ownership", () => {
           eventBudget: 1_000_000,
           includeClearedContextHistory: false,
           includeDiagnosticOperations: true,
+          compactionOfferEnabled: false,
+          summarizeShellCommands: true,
           maxInlineOutputChars: null,
           maxSeq: 1,
           page: {
@@ -752,7 +754,7 @@ describe("internal event append ownership", () => {
       const threadMention = `@thread:${childThread.id}`;
       expect(input.text).toContain(
         [
-          `${threadMention} failed.`,
+          `${threadMention} failed: Provider process exited.`,
           "",
           "Review the thread before deciding next steps.",
         ].join("\n"),
@@ -1103,6 +1105,8 @@ describe("interaction lifecycle records from the daemon", () => {
         eventBudget: 1_000_000,
         includeClearedContextHistory: false,
         includeDiagnosticOperations: true,
+        compactionOfferEnabled: false,
+        summarizeShellCommands: true,
         maxInlineOutputChars: null,
         maxSeq,
         page: { kind: "latest", segmentLimit: Number.MAX_SAFE_INTEGER },

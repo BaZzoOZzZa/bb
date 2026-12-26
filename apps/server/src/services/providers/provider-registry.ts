@@ -10,9 +10,11 @@ import type {
 } from "@bb/domain";
 import { parseExtensionKind } from "@bb/domain";
 import type {
+  experimental_PluginProviderPlacement as PluginProviderPlacement,
   PluginProviderExtensionKindDeclaration,
   PluginProviderOptionsContext,
 } from "@get-bb/plugin-sdk";
+import type { ServerBridgeRuntime } from "./server-bridge-runtime.js";
 import { providerAlreadyRegisteredMessage } from "@get-bb/plugin-sdk/internal/host-policy";
 
 export interface ProviderHealthCacheKey {
@@ -38,9 +40,12 @@ export type ProviderExtensionKindSchemas = Readonly<
 export interface ProviderRegistration {
   info: ProviderInfo;
   serverCapabilities: ProviderServerCapabilities;
+  guidedSignIn: boolean;
   bridgeOptions: Readonly<Record<string, JsonValue>>;
   extensionKinds: ProviderExtensionKindSchemas;
   visibility: "always" | "installed";
+  placement: PluginProviderPlacement;
+  serverBridge: ServerBridgeRuntime | null;
   pluginId: string;
   fallbackModels: readonly AvailableModel[];
   envPassthrough: readonly string[];
@@ -50,8 +55,15 @@ export interface ProviderRegistration {
   deriveProviderOptions: (
     context: Omit<PluginProviderOptionsContext, "settings">,
   ) => Readonly<Record<string, JsonValue>>;
+  reportBridgeFailure: (failure: ProviderBridgeFailure) => void;
   icon?: { bytes: Uint8Array; contentType: string; hash: string };
   iconNames: ReadonlySet<string>;
+}
+
+export interface ProviderBridgeFailure {
+  hostId: string;
+  operation: string;
+  message: string;
 }
 
 const PROVIDER_INSTALLED_CACHE_TTL_MS = 5 * 60_000;
@@ -69,6 +81,7 @@ export interface ProviderRegistryService {
     probe: () => Promise<boolean>,
   ): Promise<void>;
   forgetInstalledKey(key: ProviderHealthCacheKey): void;
+  forgetInstalledForHost(hostId: string): void;
   forgetAllInstalled(): void;
   getServerCapabilities(providerId: string): ProviderServerCapabilities | null;
   getSupportedPermissionModes(
@@ -284,6 +297,10 @@ export function createProviderRegistryService(
       if (hostEntries === undefined) return;
       hostEntries.delete(key.providerId);
       if (hostEntries.size === 0) installedByHostId.delete(key.hostId);
+    },
+
+    forgetInstalledForHost(hostId) {
+      installedByHostId.delete(hostId);
     },
 
     forgetAllInstalled() {

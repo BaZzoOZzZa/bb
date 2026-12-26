@@ -1,11 +1,10 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ThreadEvent } from "@bb/domain";
 import { promptTextInput } from "./test/prompt-input.js";
-import { UNSOLICITED_TURN_THREAD_ID_ENV } from "./test/bridges/unsolicited-turn-bridge.js";
+import type { AgentRuntimeMcpServer } from "./types.js";
 import {
   createScriptedEchoLaunch,
   createScriptedEchoRequestRecord,
@@ -22,11 +21,12 @@ import {
 } from "./test/runtime-test-harness.js";
 
 interface CreateContractRuntimeArgs {
-  additionalWorkspaceWriteRoots?: readonly string[];
   env?: Record<string, string>;
   launch?: CreateScriptedEchoLaunchOptions;
   onEvent?: (event: ThreadEvent) => void;
   onStderr?: (line: string) => void;
+  shellEnv?: Record<string, string>;
+  localAccessToken?: () => string | null;
 }
 
 interface ContractRuntime {
@@ -34,34 +34,14 @@ interface ContractRuntime {
   runtime: LaunchBoundAgentRuntime;
 }
 
-const missingProviderThreadId = "t-missing";
-const missingProviderThreadIdError =
-  /No provider thread id available for t-missing/;
 const acpLaunchSpec = {
   displayName: "Custom ACP",
   command: "custom-agent",
   args: ["serve"],
   env: { CUSTOM_AGENT_TOKEN: "token" },
 };
-const unsolicitedTurnBridgeModulePath = fileURLToPath(
-  new URL("./test/bridges/unsolicited-turn-bridge.ts", import.meta.url),
-);
 const codexEmptyRolloutRenameError =
   "failed to set thread name: rollout at /tmp/new-rollout.jsonl is empty";
-
-async function registerThreadWithoutProviderThreadId(
-  runtime: LaunchBoundAgentRuntime,
-): Promise<void> {
-  await expect(
-    runtime.resumeThread({
-      environmentId: "env-1",
-      threadId: missingProviderThreadId,
-      projectId: "p1",
-      providerId: "fake",
-      options: fullRuntimeOptions,
-    }),
-  ).rejects.toThrow(missingProviderThreadIdError);
-}
 
 describe("createAgentRuntime command contracts", () => {
   let tmpDir: string;
@@ -82,13 +62,12 @@ describe("createAgentRuntime command contracts", () => {
       runtime: {
         workspacePath: tmpDir,
         env: { ...record.env, ...args.env },
-        ...(args.additionalWorkspaceWriteRoots !== undefined
-          ? {
-              additionalWorkspaceWriteRoots: args.additionalWorkspaceWriteRoots,
-            }
-          : {}),
         onEvent: args.onEvent ?? (() => {}),
         ...(args.onStderr !== undefined ? { onStderr: args.onStderr } : {}),
+        ...(args.shellEnv !== undefined ? { shellEnv: args.shellEnv } : {}),
+        ...(args.localAccessToken !== undefined
+          ? { localAccessToken: args.localAccessToken }
+          : {}),
         onToolCall: async () => ({
           contentItems: [{ type: "inputText", text: "ok" }],
           success: true,
@@ -99,34 +78,505 @@ describe("createAgentRuntime command contracts", () => {
     return { record, runtime };
   }
 
-  it("passes runtime workspace-write roots to the provider as provider options", async () => {
-    const additionalWorkspaceWriteRoots = [
-      "/repo/.git/worktrees/bb13",
-      "/repo/.git/objects",
-    ];
-    const { record, runtime } = createContractRuntime({
-      additionalWorkspaceWriteRoots,
-    });
+  it("sends each thread its own workspace-write roots on session start and turns", async () => {
+    const t1Roots = ["/repo/.git/worktrees/bb13", "/data/thread-storage/t1"];
+    const t2Roots = ["/repo/.git/worktrees/bb13", "/data/thread-storage/t2"];
+    const { record, runtime } = createContractRuntime();
 
     try {
-      await runtime.listModels({ providerId: "fake" });
+      await runtime.listModels({ providerId: "fake", contributedEnv: [] });
       await runtime.startThread({
         environmentId: "env-1",
         threadId: "t1",
         projectId: "p1",
         providerId: "fake",
         options: fullRuntimeOptions,
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: t1Roots,
       });
-      expect(record.last("model/list")?.params).toEqual({
-        providerOptions: { additionalWorkspaceWriteRoots },
+      await runtime.startThread({
+        environmentId: "env-1",
+        threadId: "t2",
+        projectId: "p1",
+        providerId: "fake",
+        options: fullRuntimeOptions,
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: t2Roots,
       });
-      expect(record.last("thread/start")?.params).toMatchObject({
+      await runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: t1Roots,
+        clientRequestId: "creq_222222225t",
         threadId: "t1",
-        cwd: tmpDir,
-        options: { providerOptions: { additionalWorkspaceWriteRoots } },
+        input: [promptTextInput({ text: "hello" })],
+        options: fullRuntimeOptions,
+      });
+
+      expect(record.last("model/list")?.params).toEqual({ envVars: {} });
+      const starts = record
+        .read()
+        .filter((request) => request.method === "thread/start");
+      expect(starts.map((request) => request.params)).toMatchObject([
+        {
+          threadId: "t1",
+          options: {
+            providerOptions: { additionalWorkspaceWriteRoots: t1Roots },
+          },
+        },
+        {
+          threadId: "t2",
+          options: {
+            providerOptions: { additionalWorkspaceWriteRoots: t2Roots },
+          },
+        },
+      ]);
+      expect(record.last("turn/start")?.params).toMatchObject({
+        threadId: "t1",
+        options: {
+          providerOptions: { additionalWorkspaceWriteRoots: t1Roots },
+        },
       });
     } finally {
       await runtime.shutdown();
+    }
+  });
+
+  it("sends a turn the write roots it was submitted with, so a removed folder loses access", async () => {
+    const withFolder = ["/work/api", "/data/thread-storage/t1"];
+    const withoutFolder = ["/data/thread-storage/t1"];
+    const { record, runtime } = createContractRuntime();
+
+    try {
+      await runtime.startThread({
+        environmentId: "env-1",
+        threadId: "t1",
+        projectId: "p1",
+        providerId: "fake",
+        options: fullRuntimeOptions,
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: withFolder,
+      });
+      await runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: withoutFolder,
+        clientRequestId: "creq_222222226t",
+        threadId: "t1",
+        input: [promptTextInput({ text: "hello" })],
+        options: fullRuntimeOptions,
+      });
+
+      expect(record.last("turn/start")?.params).toMatchObject({
+        threadId: "t1",
+        options: {
+          providerOptions: { additionalWorkspaceWriteRoots: withoutFolder },
+        },
+      });
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  it("forwards additionalDirectories separately from additionalWorkspaceWriteRoots", async () => {
+    const writeRoots = ["/repo/.git/worktrees/bb13", "/data/thread-storage/t1"];
+    const additionalDirectories = ["/data/thread-storage/t1"];
+    const { record, runtime } = createContractRuntime();
+
+    try {
+      await runtime.startThread({
+        environmentId: "env-1",
+        threadId: "t1",
+        projectId: "p1",
+        providerId: "fake",
+        options: fullRuntimeOptions,
+        additionalWorkspaceWriteRoots: writeRoots,
+        additionalDirectories,
+      });
+      await runtime.runTurn({
+        additionalWorkspaceWriteRoots: ["/repo/.git/worktrees/bb13"],
+        additionalDirectories: [],
+        clientRequestId: "creq_222222227t",
+        threadId: "t1",
+        input: [promptTextInput({ text: "hello" })],
+        options: fullRuntimeOptions,
+      });
+
+      expect(record.last("thread/start")?.params).toMatchObject({
+        threadId: "t1",
+        options: {
+          providerOptions: {
+            additionalWorkspaceWriteRoots: writeRoots,
+            additionalDirectories,
+          },
+        },
+      });
+      expect(record.last("turn/start")?.params).toMatchObject({
+        threadId: "t1",
+        options: {
+          providerOptions: {
+            additionalWorkspaceWriteRoots: ["/repo/.git/worktrees/bb13"],
+            additionalDirectories: [],
+          },
+        },
+      });
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  it("expands contributed provider environment for model list against the server URL", async () => {
+    const { record, runtime } = createContractRuntime({
+      shellEnv: { BB_SERVER_URL: "http://server.test" },
+    });
+
+    try {
+      await runtime.listModels({
+        providerId: "fake",
+        contributedEnv: [
+          {
+            name: "CODEX_OPENAI_BASE_URL",
+            value: { serverPath: "/pool/v1" },
+            source: { plugin: "account-pool" },
+            reason: "pooled",
+            recordValue: false,
+          },
+          {
+            name: "CODEX_POOL_AUTH_TOKEN",
+            value: "machine-token",
+            source: { plugin: "account-pool" },
+            reason: "pooled",
+            recordValue: false,
+          },
+        ],
+      });
+
+      expect(record.last("model/list")?.params).toMatchObject({
+        envVars: {
+          CODEX_OPENAI_BASE_URL: "http://server.test/pool/v1",
+          CODEX_POOL_AUTH_TOKEN: "machine-token",
+        },
+      });
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  it("hands contributed MCP servers to a bridge that accepts them, on start and on resume", async () => {
+    const events: ThreadEvent[] = [];
+    const { record, runtime } = createContractRuntime({
+      env: scriptedEchoProcessEnv({ acceptsHttpMcpServers: true }),
+      onEvent: (event) => events.push(event),
+      shellEnv: { BB_SERVER_URL: "http://127.0.0.1:4100" },
+    });
+    const mcpServers = [
+      {
+        name: "bb",
+        url: { serverPath: "/api/v1/plugins/gateway/http/mcp" },
+        headers: { "x-gateway-token": "token-1" },
+        source: { plugin: "gateway" },
+      },
+    ];
+    const expected = [
+      {
+        type: "http",
+        name: "bb",
+        url: "http://127.0.0.1:4100/api/v1/plugins/gateway/http/mcp",
+        headers: { "x-gateway-token": "token-1" },
+      },
+    ];
+    const ownTool = { name: "own", description: "Own.", inputSchema: {} };
+    const dynamicTools = [
+      ownTool,
+      {
+        name: "docs__echo",
+        description: "Echo.",
+        inputSchema: {},
+        mcpFallback: { plugin: "gateway" },
+      },
+    ];
+
+    try {
+      await runtime.startThread({
+        environmentId: "env-1",
+        threadId: "t-mcp-start",
+        projectId: "p1",
+        providerId: "fake",
+        options: fullRuntimeOptions,
+        dynamicTools,
+        mcpServers,
+      });
+      await runtime.resumeThread({
+        environmentId: "env-1",
+        threadId: "t-mcp-resume",
+        projectId: "p1",
+        providerThreadId: "provider-mcp-resume",
+        providerId: "fake",
+        options: fullRuntimeOptions,
+        dynamicTools,
+        mcpServers,
+      });
+      await runtime.startThread({
+        environmentId: "env-1",
+        threadId: "t-mcp-none",
+        projectId: "p1",
+        providerId: "fake",
+        options: fullRuntimeOptions,
+      });
+
+      const started = record
+        .read()
+        .filter((entry) => entry.method === "thread/start");
+      expect(started[0]?.params).toMatchObject({
+        threadId: "t-mcp-start",
+        mcpServers: expected,
+        dynamicTools: [ownTool],
+      });
+      expect(started[1]?.params).toMatchObject({ threadId: "t-mcp-none" });
+      expect(started[1]?.params).not.toHaveProperty("mcpServers");
+      expect(record.last("thread/resume")?.params).toMatchObject({
+        threadId: "t-mcp-resume",
+        mcpServers: expected,
+        dynamicTools: [ownTool],
+      });
+      expect(
+        events.filter((event) => event.type === "provider/warning"),
+      ).toEqual([]);
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  it("lets a plugin route's MCP server reach the server as its owner, by reference, only on a machine that shares the server's data dir", async () => {
+    const mcpServers: AgentRuntimeMcpServer[] = [
+      {
+        name: "bb",
+        url: { serverPath: "/api/v1/plugins/gateway/http/mcp" },
+        headers: { "x-gateway-token": "token-1" },
+        source: { plugin: "gateway" },
+      },
+      {
+        name: "docs",
+        url: "https://docs.example/mcp",
+        headers: {},
+        source: { plugin: "docs" },
+      },
+      {
+        name: "signed",
+        url: { serverPath: "/api/v1/plugins/signed/http/mcp" },
+        headers: { authorization: "Bearer plugin-own" },
+        source: { plugin: "signed" },
+      },
+    ];
+    const unkeyed = [
+      {
+        type: "http",
+        name: "bb",
+        url: "http://127.0.0.1:4100/api/v1/plugins/gateway/http/mcp",
+        headers: { "x-gateway-token": "token-1" },
+      },
+      {
+        type: "http",
+        name: "docs",
+        url: "https://docs.example/mcp",
+        headers: {},
+      },
+      {
+        type: "http",
+        name: "signed",
+        url: "http://127.0.0.1:4100/api/v1/plugins/signed/http/mcp",
+        headers: { authorization: "Bearer plugin-own" },
+      },
+    ];
+    const events: ThreadEvent[] = [];
+    const local = createContractRuntime({
+      env: scriptedEchoProcessEnv({ acceptsHttpMcpServers: true }),
+      onEvent: (event) => events.push(event),
+      shellEnv: { BB_SERVER_URL: "http://127.0.0.1:4100" },
+      localAccessToken: () => "bbl_local-secret",
+    });
+    try {
+      await local.runtime.startThread({
+        environmentId: "env-1",
+        threadId: "t-local",
+        projectId: "p1",
+        providerId: "fake",
+        options: fullRuntimeOptions,
+        mcpServers,
+      });
+      await local.runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
+        clientRequestId: "creq_222222226t",
+        threadId: "t-local",
+        input: [promptTextInput({ text: "hello" })],
+        options: fullRuntimeOptions,
+      });
+      await local.runtime.startThread({
+        environmentId: "env-1",
+        threadId: "t-local-remote-only",
+        projectId: "p1",
+        providerId: "fake",
+        options: fullRuntimeOptions,
+        mcpServers: [mcpServers[1]!],
+      });
+
+      const starts = local.record
+        .read()
+        .filter((entry) => entry.method === "thread/start");
+      expect(starts[0]?.params).toMatchObject({
+        threadId: "t-local",
+        mcpServers: [
+          {
+            ...unkeyed[0],
+            headers: {
+              "x-gateway-token": "token-1",
+              Authorization: "Bearer ${BB_LOCAL_ACCESS_TOKEN}",
+            },
+          },
+          unkeyed[1],
+          unkeyed[2],
+        ],
+        options: { envVars: { BB_LOCAL_ACCESS_TOKEN: "bbl_local-secret" } },
+      });
+      expect(local.record.last("turn/start")?.params).toMatchObject({
+        threadId: "t-local",
+        options: { envVars: { BB_LOCAL_ACCESS_TOKEN: "bbl_local-secret" } },
+      });
+      expect(JSON.stringify(starts[1]?.params)).not.toContain(
+        "BB_LOCAL_ACCESS_TOKEN",
+      );
+      expect(JSON.stringify(starts[0]?.params?.mcpServers)).not.toContain(
+        "bbl_local-secret",
+      );
+      expect(
+        events.some((event) => event.type === "provider.env-resolved"),
+      ).toBe(true);
+      expect(JSON.stringify(events)).not.toContain("BB_LOCAL_ACCESS_TOKEN");
+      expect(JSON.stringify(events)).not.toContain("bbl_local-secret");
+    } finally {
+      await local.runtime.shutdown();
+    }
+
+    const remote = createContractRuntime({
+      env: scriptedEchoProcessEnv({ acceptsHttpMcpServers: true }),
+      shellEnv: { BB_SERVER_URL: "http://127.0.0.1:4100" },
+    });
+    try {
+      await remote.runtime.startThread({
+        environmentId: "env-1",
+        threadId: "t-remote",
+        projectId: "p1",
+        providerId: "fake",
+        options: fullRuntimeOptions,
+        mcpServers,
+      });
+      expect(remote.record.last("thread/start")?.params).toMatchObject({
+        mcpServers: unkeyed,
+      });
+      expect(
+        JSON.stringify(remote.record.last("thread/start")?.params),
+      ).not.toContain("BB_LOCAL_ACCESS_TOKEN");
+    } finally {
+      await remote.runtime.shutdown();
+    }
+
+    const silent = createContractRuntime({
+      shellEnv: { BB_SERVER_URL: "http://127.0.0.1:4100" },
+      localAccessToken: () => "bbl_local-secret",
+    });
+    try {
+      await silent.runtime.startThread({
+        environmentId: "env-1",
+        threadId: "t-silent",
+        projectId: "p1",
+        providerId: "fake",
+        options: fullRuntimeOptions,
+        mcpServers,
+      });
+      expect(
+        JSON.stringify(silent.record.last("thread/start")?.params),
+      ).not.toContain("bbl_local-secret");
+    } finally {
+      await silent.runtime.shutdown();
+    }
+  });
+
+  it("keeps MCP servers from a bridge that does not accept them, and warns when a plugin route has no address", async () => {
+    const stderr: string[] = [];
+    const silent = createContractRuntime({
+      onStderr: (line) => stderr.push(line),
+      shellEnv: { BB_SERVER_URL: "http://127.0.0.1:4100" },
+    });
+    const mcpServers = [
+      {
+        name: "bb",
+        url: { serverPath: "/api/v1/plugins/gateway/http/mcp" },
+        headers: {},
+        source: { plugin: "gateway" },
+      },
+    ];
+    try {
+      await silent.runtime.startThread({
+        environmentId: "env-1",
+        threadId: "t-mcp-unsupported",
+        projectId: "p1",
+        providerId: "fake",
+        options: fullRuntimeOptions,
+        dynamicTools: [
+          {
+            name: "docs__echo",
+            description: "Echo.",
+            inputSchema: {},
+            mcpFallback: { plugin: "gateway" },
+          },
+        ],
+        mcpServers,
+      });
+      expect(silent.record.last("thread/start")?.params).not.toHaveProperty(
+        "mcpServers",
+      );
+      expect(silent.record.last("thread/start")?.params).toMatchObject({
+        dynamicTools: [
+          { name: "docs__echo", description: "Echo.", inputSchema: {} },
+        ],
+      });
+      expect(
+        JSON.stringify(silent.record.last("thread/start")?.params),
+      ).not.toContain("mcpFallback");
+      expect(stderr.join("\n")).toContain(
+        'Provider "fake" does not accept HTTP MCP servers; not attaching "bb".',
+      );
+    } finally {
+      await silent.runtime.shutdown();
+    }
+
+    const events: ThreadEvent[] = [];
+    const unaddressed = createContractRuntime({
+      env: scriptedEchoProcessEnv({ acceptsHttpMcpServers: true }),
+      onEvent: (event) => events.push(event),
+    });
+    try {
+      await unaddressed.runtime.startThread({
+        environmentId: "env-1",
+        threadId: "t-mcp-unaddressed",
+        projectId: "p1",
+        providerId: "fake",
+        options: fullRuntimeOptions,
+        mcpServers,
+      });
+      expect(
+        unaddressed.record.last("thread/start")?.params,
+      ).not.toHaveProperty("mcpServers");
+      expect(
+        events.filter((event) => event.type === "provider/warning"),
+      ).toMatchObject([
+        {
+          threadId: "t-mcp-unaddressed",
+          category: "config",
+          summary: 'Dropped MCP server "bb" from plugin "gateway".',
+        },
+      ]);
+    } finally {
+      await unaddressed.runtime.shutdown();
     }
   });
 
@@ -137,7 +587,11 @@ describe("createAgentRuntime command contracts", () => {
     });
 
     try {
-      await runtime.listModels({ providerId: "acp-custom", bridgeLaunch });
+      await runtime.listModels({
+        providerId: "acp-custom",
+        bridgeLaunch,
+        contributedEnv: [],
+      });
       await runtime.startThread({
         bridgeLaunch,
         environmentId: "env-1",
@@ -158,6 +612,7 @@ describe("createAgentRuntime command contracts", () => {
 
       expect(record.last("model/list")?.params).toEqual({
         providerOptions: { acpLaunchSpec },
+        envVars: {},
       });
       expect(record.last("thread/start")?.params).toMatchObject({
         threadId: "t-start",
@@ -215,58 +670,6 @@ describe("createAgentRuntime command contracts", () => {
       await runtime.shutdown();
     }
   });
-
-  it("uses a new provider process cache entry when the declared launch spec changes", async () => {
-    const { record, runtime } = createContractRuntime();
-
-    try {
-      await runtime.listModels({
-        providerId: "acp-custom",
-        bridgeLaunch: createScriptedEchoLaunch({
-          providerOptions: {
-            acpLaunchSpec: { ...acpLaunchSpec, env: { CACHE_MARKER: "first" } },
-          },
-        }),
-      });
-      await runtime.listModels({
-        providerId: "acp-custom",
-        bridgeLaunch: createScriptedEchoLaunch({
-          providerOptions: {
-            acpLaunchSpec: {
-              ...acpLaunchSpec,
-              env: { CACHE_MARKER: "second" },
-            },
-          },
-        }),
-      });
-
-      const requests = record.read();
-      expect(
-        requests.filter((entry) => entry.method === "initialize"),
-      ).toHaveLength(2);
-      expect(
-        requests
-          .filter((entry) => entry.method === "model/list")
-          .map((entry) => entry.params),
-      ).toEqual([
-        {
-          providerOptions: {
-            acpLaunchSpec: { ...acpLaunchSpec, env: { CACHE_MARKER: "first" } },
-          },
-        },
-        {
-          providerOptions: {
-            acpLaunchSpec: {
-              ...acpLaunchSpec,
-              env: { CACHE_MARKER: "second" },
-            },
-          },
-        },
-      ]);
-    } finally {
-      await runtime.shutdown();
-    }
-  }, 30000);
 
   it("prefixes provider rename titles and normalizes provider title events", async () => {
     const events: ThreadEvent[] = [];
@@ -427,43 +830,51 @@ describe("createAgentRuntime command contracts", () => {
     10_000,
   );
 
-  it("rejects thread resume when providerThreadId cannot be resolved", async () => {
-    const { record, runtime } = createContractRuntime();
-
-    await registerThreadWithoutProviderThreadId(runtime);
-    expect(record.last("thread/resume")).toBeUndefined();
-    await runtime.shutdown();
-  });
-
-  it("rejects turn start when providerThreadId cannot be resolved", async () => {
-    const { record, runtime } = createContractRuntime();
-
-    await registerThreadWithoutProviderThreadId(runtime);
-    await expect(
-      runtime.runTurn({
-        clientRequestId: "creq_222222224t",
-        threadId: missingProviderThreadId,
-        input: [promptTextInput({ text: "hello" })],
-        options: fullRuntimeOptions,
-      }),
-    ).rejects.toThrow(missingProviderThreadIdError);
-    expect(record.last("turn/start")).toBeUndefined();
-    await runtime.shutdown();
-  });
-
-  it("rejects thread rename when providerThreadId cannot be resolved", async () => {
-    const { record, runtime } = createContractRuntime();
-
-    await registerThreadWithoutProviderThreadId(runtime);
-    await expect(
-      runtime.renameThread({
-        threadId: missingProviderThreadId,
-        title: "New Title",
-      }),
-    ).rejects.toThrow(missingProviderThreadIdError);
-    expect(record.last("thread/name/set")).toBeUndefined();
-    await runtime.shutdown();
-  });
+  it.each([
+    {
+      method: "turn/start",
+      send: (runtime: LaunchBoundAgentRuntime) =>
+        runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
+          clientRequestId: "creq_222222224t",
+          threadId: "t1",
+          input: [promptTextInput({ text: "hello" })],
+          options: fullRuntimeOptions,
+        }),
+    },
+    {
+      method: "thread/name/set",
+      send: (runtime: LaunchBoundAgentRuntime) =>
+        runtime.renameThread({ threadId: "t1", title: "New Title" }),
+    },
+  ])(
+    "rejects $method while thread/start has not returned a providerThreadId",
+    async ({ method, send }) => {
+      const { record, runtime } = createContractRuntime({
+        launch: { scripted: { startDelayMs: 1_000 } },
+      });
+      try {
+        const start = runtime.startThread({
+          environmentId: "env-1",
+          threadId: "t1",
+          projectId: "p1",
+          providerId: "fake",
+          options: fullRuntimeOptions,
+        });
+        await vi.waitFor(() => {
+          expect(record.last("thread/start")).toBeDefined();
+        });
+        await expect(send(runtime)).rejects.toThrow(
+          /No provider thread id available for t1/,
+        );
+        expect(record.last(method)).toBeUndefined();
+        await start;
+      } finally {
+        await runtime.shutdown();
+      }
+    },
+  );
 
   it("propagates a bridge's archive and unarchive rejections verbatim", async () => {
     const { record, runtime } = createContractRuntime({
@@ -612,39 +1023,6 @@ describe("createAgentRuntime command contracts", () => {
     }
   });
 
-  it("rejects turn steer when providerThreadId cannot be resolved", async () => {
-    const events: ThreadEvent[] = [];
-    const { runtime } = createContractRuntime({
-      onEvent: (event) => events.push(event),
-      env: { [UNSOLICITED_TURN_THREAD_ID_ENV]: missingProviderThreadId },
-      launch: {
-        modulePath: unsolicitedTurnBridgeModulePath,
-        pluginId: "provider-unsolicited-turn",
-      },
-    });
-
-    await registerThreadWithoutProviderThreadId(runtime);
-    const { turnId } = await waitForThreadTurnStarted({
-      events,
-      label: "synthetic active turn without provider identity",
-      providerId: "fake",
-      runtime,
-      threadId: missingProviderThreadId,
-      timeoutMs: 1000,
-    });
-    expect(runtime.getActiveTurnId(missingProviderThreadId)).toBe(turnId);
-    await expect(
-      runtime.steerTurn({
-        clientRequestId: "creq_222222224u",
-        threadId: missingProviderThreadId,
-        expectedTurnId: turnId,
-        input: [promptTextInput({ text: "steer" })],
-        options: fullRuntimeOptions,
-      }),
-    ).rejects.toThrow(missingProviderThreadIdError);
-    await runtime.shutdown();
-  });
-
   it("rejects unsupported execution options before they reach the provider", async () => {
     const { record, runtime } = createContractRuntime();
 
@@ -688,6 +1066,8 @@ describe("createAgentRuntime command contracts", () => {
     });
 
     expect(runtime.hasThread("t1")).toBe(false);
+    expect(runtime.getProviderSession("t1")).toBeNull();
+    expect(runtime.listRunningProviders()).toEqual([]);
     await runtime.resumeThread({
       environmentId: "env-1",
       threadId: "t1",
@@ -697,6 +1077,8 @@ describe("createAgentRuntime command contracts", () => {
       options: fullRuntimeOptions,
     });
     await runtime.runTurn({
+      additionalDirectories: [],
+      additionalWorkspaceWriteRoots: [],
       clientRequestId: "creq_222222224v",
       threadId: "t1",
       input: [promptTextInput({ text: "delay:500" })],

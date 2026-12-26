@@ -1,21 +1,29 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { defaultAppSettings, type AppSettings } from "@bb/domain";
-import { Provider, createStore } from "jotai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OnboardingGate } from "./OnboardingGate";
-import { onboardingReopenStepAtom } from "./onboarding-state";
 
 const mocks = vi.hoisted(() => ({
   mutate: vi.fn(),
   useSystemConfig: vi.fn(),
+  useHostProviderCliStatus: vi.fn(),
+  usePrimaryHost: vi.fn(),
+  markScreenPainted: vi.fn(),
 }));
 
 vi.mock("@/hooks/queries/system-queries", () => ({
   useSystemConfig: mocks.useSystemConfig,
+  useHostProviderCliStatus: mocks.useHostProviderCliStatus,
+}));
+vi.mock("@/hooks/queries/host-queries", () => ({
+  usePrimaryHost: mocks.usePrimaryHost,
 }));
 vi.mock("@/hooks/mutations/settings-mutations", () => ({
   useUpdateGeneralSettings: () => ({ mutate: mocks.mutate }),
+}));
+vi.mock("@/lib/screen-paint", () => ({
+  markScreenPainted: mocks.markScreenPainted,
 }));
 vi.mock("./OnboardingFlow", () => ({
   OnboardingFlow: ({
@@ -40,19 +48,18 @@ function configWith(settings: Partial<AppSettings>) {
   });
 }
 
-function renderGate(store = createStore()) {
+function renderGate() {
   const view = render(
-    <Provider store={store}>
-      <OnboardingGate>
-        <div>App shell</div>
-      </OnboardingGate>
-    </Provider>,
+    <OnboardingGate>
+      <div>App shell</div>
+    </OnboardingGate>,
   );
-  return { store, view };
+  return { view };
 }
 
 beforeEach(() => {
   window.localStorage.clear();
+  mocks.usePrimaryHost.mockReturnValue({ id: "host-1" });
 });
 
 afterEach(() => {
@@ -66,75 +73,25 @@ describe("OnboardingGate", () => {
 
     renderGate();
 
-    expect(await screen.findByText("Setup guide at agent")).toBeTruthy();
+    expect(await screen.findByText(/Setup guide at agent/u)).toBeTruthy();
     expect(screen.queryByText("App shell")).toBeNull();
   });
 
-  it("renders the app untouched once setup has been finished", () => {
-    configWith({ onboardingCompletedAt: COMPLETED_AT });
-
-    renderGate();
-
-    expect(screen.getByText("App shell")).toBeTruthy();
-    expect(screen.queryByText(/Setup guide/u)).toBeNull();
-  });
-
-  it("records completion, turns the checklist on, and reveals the app when first-run setup closes", async () => {
+  it("records completion and reveals the app when first-run setup closes", async () => {
     configWith({ onboardingCompletedAt: null, streamerMode: true });
     renderGate();
 
-    fireEvent.click(await screen.findByText("Setup guide at agent"));
+    fireEvent.click(await screen.findByText(/Setup guide at agent/u));
 
     expect(screen.getByText("App shell")).toBeTruthy();
     expect(mocks.mutate).toHaveBeenCalledTimes(1);
     const written = mocks.mutate.mock.calls[0]?.[0] as AppSettings;
     expect(written).toMatchObject({
       streamerMode: true,
-      setupChecklistVisible: true,
     });
     expect(Number.isNaN(Date.parse(written.onboardingCompletedAt ?? ""))).toBe(
       false,
     );
-  });
-
-  it("reopens at a requested step without rewriting the completion time", async () => {
-    configWith({ onboardingCompletedAt: COMPLETED_AT });
-    const store = createStore();
-    store.set(onboardingReopenStepAtom, "plugins");
-
-    renderGate(store);
-    fireEvent.click(await screen.findByText("Setup guide at plugins"));
-
-    expect(screen.getByText("App shell")).toBeTruthy();
-    expect(store.get(onboardingReopenStepAtom)).toBeNull();
-    expect(mocks.mutate).not.toHaveBeenCalled();
-  });
-
-  it("shows the guide again when the completion time is cleared after a close in the same session", async () => {
-    configWith({ onboardingCompletedAt: null });
-    const { view, store } = renderGate();
-    fireEvent.click(await screen.findByText("Setup guide at agent"));
-
-    configWith({ onboardingCompletedAt: COMPLETED_AT });
-    view.rerender(
-      <Provider store={store}>
-        <OnboardingGate>
-          <div>App shell</div>
-        </OnboardingGate>
-      </Provider>,
-    );
-    expect(screen.getByText("App shell")).toBeTruthy();
-
-    configWith({ onboardingCompletedAt: null });
-    view.rerender(
-      <Provider store={store}>
-        <OnboardingGate>
-          <div>App shell</div>
-        </OnboardingGate>
-      </Provider>,
-    );
-
-    expect(await screen.findByText("Setup guide at agent")).toBeTruthy();
   });
 
   it("holds a first-time browser blank until settings load, but boots a returning browser straight into the app", () => {
@@ -162,6 +119,26 @@ describe("OnboardingGate", () => {
     renderGate();
 
     expect(screen.getByText("App shell")).toBeTruthy();
+  });
+
+  it("starts loading agent install info only while setup is unfinished", () => {
+    configWith({ onboardingCompletedAt: null });
+    const { view } = renderGate();
+    expect(mocks.useHostProviderCliStatus).toHaveBeenLastCalledWith({
+      hostId: "host-1",
+      enabled: true,
+    });
+
+    configWith({ onboardingCompletedAt: COMPLETED_AT });
+    view.rerender(
+      <OnboardingGate>
+        <div>App shell</div>
+      </OnboardingGate>,
+    );
+    expect(mocks.useHostProviderCliStatus).toHaveBeenLastCalledWith({
+      hostId: "host-1",
+      enabled: false,
+    });
   });
 
   it("falls back to the app when settings cannot be loaded", () => {

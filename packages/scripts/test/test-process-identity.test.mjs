@@ -1,0 +1,54 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import {
+  findProcessIdentityChecks,
+  isTestSource,
+} from "../../../scripts/check-test-process-identity.mjs";
+
+const cases = JSON.parse(
+  readFileSync(
+    new URL("./test-process-identity-cases.json", import.meta.url),
+    "utf8",
+  ),
+);
+
+const rulesIn = (source) =>
+  [
+    ...new Set(
+      findProcessIdentityChecks(source).map((finding) => finding.rule),
+    ),
+  ].sort();
+
+describe("findProcessIdentityChecks on checks that past fixes removed", () => {
+  it.each(
+    cases.rejected.map(({ name, source, rules }) => [name, source, rules]),
+  )("finds the %s", (_name, source, rules) => {
+    expect(rulesIn(source)).toEqual(rules);
+  });
+});
+
+describe("findProcessIdentityChecks on handle-based checks", () => {
+  it.each(cases.accepted.map(({ name, source }) => [name, source]))(
+    "accepts %s",
+    (_name, source) => {
+      expect(rulesIn(source)).toEqual([]);
+    },
+  );
+
+  it("reports the line of each finding", () => {
+    expect(findProcessIdentityChecks(cases.lineReport.source)).toMatchObject([
+      { line: cases.lineReport.line, rule: cases.lineReport.rule },
+    ]);
+  });
+});
+
+describe("isTestSource", () => {
+  it.each([
+    "packages/config/src/verified-process-stop.ts",
+    "apps/host-daemon/src/server-move/pending-server.ts",
+    "packages/scripts/src/lib/pid-file.ts",
+    "docs/windows-ci.md",
+  ])("leaves production file %s alone", (path) => {
+    expect(isTestSource(path)).toBe(false);
+  });
+});

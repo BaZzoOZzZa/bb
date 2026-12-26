@@ -1,8 +1,14 @@
 import {
+  composerDraftFromInsertParts,
   removeComposerMentions,
   setComposerText,
+  validProviderId,
 } from "./composer-draft-transforms.js";
-export { reconcileComposerMentions } from "./composer-draft-transforms.js";
+export {
+  appendQuoteAndAttachmentsToDraft,
+  appendQuoteToComposerDraft,
+  reconcileComposerMentions,
+} from "./composer-draft-transforms.js";
 import type {
   ComposerDraft,
   ComposerDraftReplacement,
@@ -32,6 +38,15 @@ export interface ComposerEditorState {
   attachmentError: string | null;
 }
 
+export interface ComposerSubmitExtras {
+  sendAt?: number;
+  pluginSubmission?: { pluginId: string; data: JsonValue };
+}
+
+export interface ComposerEditorSubmission extends ComposerSubmitExtras {
+  mode: "enter" | "queue-if-active" | "steer-if-active";
+}
+
 export interface ComposerHandleTarget {
   key: string;
   scope: PluginComposerScope;
@@ -47,10 +62,11 @@ export interface ComposerHandleTarget {
   focus(): void;
   openPopup?(pluginId: string, popupId: string): boolean;
   closePopup?(pluginId: string): boolean;
-  submit?(
-    options: ComposerSubmitOptions,
-    pluginSubmission: { pluginId: string; data: JsonValue } | undefined,
-  ): Promise<void>;
+  /**
+   * Runs the on-screen composer's own Enter, queue or steer handler with the
+   * submission's extras, or returns null when no composer box is mounted.
+   */
+  editorSubmit(submission: ComposerEditorSubmission): Promise<void> | null;
   setSelection?(selection: ComposerSelection): Promise<ComposerSelection>;
 }
 
@@ -111,55 +127,6 @@ export function appendComposerDraft(
       })),
     ],
   };
-}
-
-function validProviderId(provider: string): string | null {
-  const trimmed = provider.trim();
-  return trimmed.length === 0 || trimmed.includes(":") ? null : trimmed;
-}
-
-function insertValue(
-  parts: ComposerInsertPart | readonly ComposerInsertPart[],
-  controller: ComposerHandleController,
-): ComposerDraft {
-  const list: readonly ComposerInsertPart[] = Array.isArray(parts)
-    ? parts
-    : [parts as ComposerInsertPart];
-  let text = "";
-  const mentions: ComposerMention[] = [];
-  for (const part of list) {
-    if (typeof part === "string") {
-      text += part;
-      continue;
-    }
-    let mention: ComposerMention;
-    if ("kind" in part) {
-      mention = part;
-    } else {
-      const provider = validProviderId(part.provider);
-      if (provider === null) {
-        throw new Error(`Invalid mention provider id "${part.provider}".`);
-      }
-      mention = {
-        from: 0,
-        to: 0,
-        label: part.label.trim() || part.id,
-        kind: "plugin",
-        pluginId: controller.pluginId,
-        provider,
-        id: part.id,
-        icon: null,
-      };
-    }
-    const serialized = controller.mentionText(mention);
-    mentions.push({
-      ...mention,
-      from: text.length,
-      to: text.length + serialized.length,
-    });
-    text += serialized;
-  }
-  return { text, mentions };
 }
 
 function isDraftEmpty(draft: ComposerDraft, attachmentCount: number): boolean {
@@ -284,7 +251,7 @@ export function createComposerHandleBinding(
     options: ComposerInsertOptions = {},
   ) => {
     requireAvailable();
-    const value = insertValue(parts, controller);
+    const value = composerDraftFromInsertParts(parts, controller);
     const block = options.block === true;
     if ((options.at ?? "cursor") === "cursor") {
       if (!target().insertAtCursor(value, block)) {
@@ -294,12 +261,8 @@ export function createComposerHandleBinding(
     }
     target().setDraft(appendComposerDraft(target().getDraft(), value, block));
   };
-  const submit = async (options: ComposerSubmitOptions) => {
+  const submit = async (options: ComposerSubmitOptions = {}) => {
     requireAvailable();
-    const hostSubmit = target().submit;
-    if (hostSubmit === undefined) {
-      throw new Error("This composer cannot submit programmatically.");
-    }
     if (
       options.sendAt !== undefined &&
       (!Number.isFinite(options.sendAt) || options.sendAt <= Date.now())
@@ -307,7 +270,7 @@ export function createComposerHandleBinding(
       throw new Error("Pick a time in the future.");
     }
     const errorBefore = editorState().attachmentError;
-    await waitForUploads(target());
+    if (editorState().isAttaching) await waitForUploads(target());
     const state = editorState();
     if (
       state.attachmentError !== null &&
@@ -315,18 +278,20 @@ export function createComposerHandleBinding(
     ) {
       throw new Error(state.attachmentError);
     }
-    if (state.isSubmittingBlocked) {
-      throw new Error(
-        state.submittingBlockedReason ??
-          "This composer can't submit right now.",
-      );
-    }
-    await hostSubmit(
-      options,
-      options.experimental_data === undefined
-        ? undefined
-        : { pluginId: controller.pluginId, data: options.experimental_data },
-    );
+    const submission = target().editorSubmit({
+      mode: options.experimental_mode ?? "enter",
+      ...(options.sendAt === undefined ? {} : { sendAt: options.sendAt }),
+      ...(options.experimental_data === undefined
+        ? {}
+        : {
+            pluginSubmission: {
+              pluginId: controller.pluginId,
+              data: options.experimental_data,
+            },
+          }),
+    });
+    if (submission === null) throw new Error(OFF_SCREEN_MESSAGE);
+    await submission;
   };
   const setSelection = async (selection: ComposerSelection) => {
     requireAvailable();

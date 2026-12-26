@@ -17,11 +17,9 @@ import {
   ThreadSecondaryPanel,
   type SecondaryPanelRenderableTab,
 } from "./ThreadSecondaryPanel";
-import { ThreadMetadataContent } from "./ThreadMetadataContent";
-import { baseProps as baseMetadataProps } from "./ThreadMetadataContent.fixtures";
+import { RepresentativeThreadInfo } from "@/test/fixtures/thread-info";
 import { FilePreview } from "./FilePreview";
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
-import { threadListQueryKey } from "@/hooks/queries/query-keys";
 
 export default {
   title: "right-panel/Compact shelf",
@@ -29,15 +27,16 @@ export default {
 
 const noop = () => {};
 
-const STORY_FILE_PATH = "apps/app/src/views/RootComposeCompactHome.tsx";
-const STORY_FILE_SOURCE = `export function RootComposeCompactHome({
-  children,
+const STORY_FILE_PATH = "apps/app/src/views/RootComposeHome.tsx";
+const STORY_FILE_SOURCE = `export function RootComposeHome({
+  isCompact,
   composer,
-}: RootComposeCompactHomeProps) {
-  const { regionRef, composerRef } = useCompactHomeMetrics();
+  compactScrollContent,
+}: RootComposeHomeProps) {
+  const { regionRef, composerRef } = useCompactHomeMetrics(isCompact);
   return (
     <div ref={regionRef} className="relative min-h-0 flex-1">
-      {children}
+      {compactScrollContent}
       <div ref={composerRef}>{composer}</div>
     </div>
   );
@@ -121,16 +120,14 @@ function ShelfPanel({
   return (
     <ThreadSecondaryPanel
       activeTab={activeTab}
-      canUseGitUi
-      requestedMergeBaseBranch="main"
-      environmentId={undefined}
       isOpen
-      metadataContent={<ThreadMetadataContent {...baseMetadataProps} />}
       tabs={tabs}
       fixedTabs={[
         {
           ariaLabel: "Show thread info panel",
           label: "Info",
+          contentFillsRegion: true,
+          renderContent: () => <RepresentativeThreadInfo />,
           leadingVisual: <Icon name="Info" />,
           onSelect: () => onSelectTab(infoTab),
           tab: infoTab,
@@ -139,6 +136,8 @@ function ShelfPanel({
         {
           ariaLabel: "Show diff panel",
           label: "Diff",
+          contentFillsRegion: true,
+          renderContent: () => null,
           leadingVisual: <Icon name="FileDiff" />,
           onSelect: () => onSelectTab(diffTab),
           tab: diffTab,
@@ -164,15 +163,6 @@ function Stage({ children }: { children: ReactNode }) {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: Infinity } },
     });
-    client.setQueryData(
-      threadListQueryKey({
-        projectId: baseMetadataProps.thread.projectId,
-        sourceThreadId: baseMetadataProps.thread.id,
-        originKind: "fork",
-        archived: false,
-      }),
-      [],
-    );
     return client;
   });
   return (

@@ -4,13 +4,6 @@ import {
   PUSH_NOTIFICATIONS_PLUGIN_DISABLED_STATUS,
 } from "./push-subscriptions-api";
 
-function jsonResponse(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
-}
-
 const subscriptionRef = {
   subscriptionId: "sub_1",
   expoPushToken: "ExponentPushToken[abc]",
@@ -20,7 +13,7 @@ const subscriptionRef = {
 describe("createPushSubscriptionsApi", () => {
   it("registers through the push-notifications plugin RPC", async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
-      jsonResponse(200, {
+      Response.json({
         ok: true,
         result: { id: "sub_1", created: true },
       }),
@@ -49,13 +42,16 @@ describe("createPushSubscriptionsApi", () => {
 
   it("treats a missing row as already removed", async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
-      jsonResponse(500, {
-        ok: false,
-        error: {
-          code: "handler_error",
-          message: "Push subscription not found: sub_1",
+      Response.json(
+        {
+          ok: false,
+          error: {
+            code: "handler_error",
+            message: "Push subscription not found: sub_1",
+          },
         },
-      }),
+        { status: 500 },
+      ),
     );
     const api = createPushSubscriptionsApi(fetchImpl);
 
@@ -65,20 +61,32 @@ describe("createPushSubscriptionsApi", () => {
   });
 
   it.each([
-    { status: 404, message: "unknown plugin" },
+    { status: 404, error: "unknown plugin" },
     {
       status: 503,
-      message: 'plugin "push-notifications" is not running (status: disabled)',
+      error: 'plugin "push-notifications" is not running (status: disabled)',
+    },
+    {
+      status: 404,
+      error: {
+        code: "plugin_not_found",
+        message: 'unknown plugin "push-notifications"',
+      },
+    },
+    {
+      status: 503,
+      error: {
+        code: "plugin_not_running",
+        message:
+          'plugin "push-notifications" is not running (status: disabled)',
+      },
     },
   ])(
     "maps the unavailable plugin response to the settings status",
-    async ({ status, message }) => {
-      const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
-        jsonResponse(status, {
-          ok: false,
-          error: message,
-        }),
-      );
+    async ({ status, error }) => {
+      const fetchImpl = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(Response.json({ ok: false, error }, { status }));
       const api = createPushSubscriptionsApi(fetchImpl);
 
       await expect(

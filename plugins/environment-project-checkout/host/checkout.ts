@@ -1,7 +1,14 @@
 import {
-  detectGitRepo,
+  getWorkspaceGitOperation,
+  hasUncommittedChanges,
+  pathExists,
+  readCheckoutRef,
+  readGitRepo,
+  readRefs,
+  resolveBranchRef,
   runGit,
   WorkspaceError,
+  type GitRepo,
 } from "bb-environment-provider-host/git";
 import { tryWithCheckoutMutationLock } from "bb-environment-provider-host/locks";
 import {
@@ -9,13 +16,6 @@ import {
   throwIfProvisionAborted,
   type ProgressCallback,
 } from "bb-environment-provider-host/transcript";
-import {
-  getCheckoutRef,
-  getWorkspaceGitOperation,
-  hasUncommittedChanges,
-  listLocalBranches,
-  pathExists,
-} from "./git.js";
 import type { CheckoutBranch, CheckoutInspection } from "../contract.js";
 
 interface AttachCheckoutArgs {
@@ -28,6 +28,7 @@ interface AttachCheckoutArgs {
 export interface AttachedCheckout {
   path: string;
   branchName: string | null;
+  mergeBaseBranch: string | null;
 }
 
 function checkoutLabel(
@@ -53,11 +54,39 @@ function checkoutLabel(
   return `${verb} branch ${branch.name}`;
 }
 
+type BranchLocation =
+  | { kind: "local" }
+  | { kind: "origin"; ref: string }
+  | { kind: "missing" };
+
+interface SwitchPlan {
+  switchArgs: string[];
+  startPoint: string | null;
+  existingBranchMissing: boolean;
+}
+
+async function locateBranch(
+  repo: GitRepo,
+  name: string,
+): Promise<BranchLocation> {
+  const localRef = `refs/heads/${name}`;
+  const originRef = `refs/remotes/origin/${name}`;
+  const refs = await readRefs(repo.path, [localRef, originRef]);
+  if (refs.has(localRef)) {
+    return { kind: "local" };
+  }
+  if (refs.has(originRef)) {
+    return { kind: "origin", ref: originRef };
+  }
+  return { kind: "missing" };
+}
+
 async function assertSwitchable(
-  cwd: string,
+  repo: GitRepo,
   branch: CheckoutBranch,
+  plan: SwitchPlan,
 ): Promise<"already-current" | "ready"> {
-  const ref = await getCheckoutRef(cwd);
+  const ref = await readCheckoutRef(repo);
   if (
     (ref.kind === "branch" || ref.kind === "unborn") &&
     ref.branchName === branch.name
@@ -70,7 +99,7 @@ async function assertSwitchable(
     case "detached":
       throw new WorkspaceError(
         "checkout_detached",
-        "Cannot checkout branch while the workspace is on a detached HEAD",
+        "Cannot checkout branch while the checkout is on a detached HEAD",
       );
     case "unborn":
       throw new WorkspaceError(
@@ -83,16 +112,13 @@ async function assertSwitchable(
         `Cannot inspect current checkout: ${ref.reason}`,
       );
   }
-  if (branch.kind === "existing") {
-    const branches = await listLocalBranches(cwd);
-    if (!branches.includes(branch.name)) {
-      throw new WorkspaceError(
-        "checkout_missing_branch",
-        `Cannot checkout missing branch ${branch.name}`,
-      );
-    }
+  if (plan.existingBranchMissing) {
+    throw new WorkspaceError(
+      "checkout_missing_branch",
+      `Cannot checkout missing branch ${branch.name}`,
+    );
   }
-  const operation = await getWorkspaceGitOperation(cwd);
+  const operation = await getWorkspaceGitOperation(repo);
   if (operation.kind !== "none" && operation.hasConflicts) {
     throw new WorkspaceError(
       "checkout_conflicts",
@@ -105,23 +131,45 @@ async function assertSwitchable(
       `Cannot checkout branch while ${operation.kind} is in progress`,
     );
   }
-  if (await hasUncommittedChanges(cwd)) {
+  if (await hasUncommittedChanges(repo.path)) {
     throw new WorkspaceError(
       "checkout_dirty",
-      "Cannot checkout branch while the workspace has uncommitted changes",
+      "Cannot checkout branch while the checkout has uncommitted changes",
     );
   }
   return "ready";
 }
 
+async function planSwitch(
+  repo: GitRepo,
+  branch: CheckoutBranch,
+): Promise<SwitchPlan> {
+  if (branch.kind === "existing") {
+    const location = await locateBranch(repo, branch.name);
+    return {
+      switchArgs:
+        location.kind === "origin"
+          ? ["switch", "--track", location.ref]
+          : ["switch", branch.name],
+      startPoint: null,
+      existingBranchMissing: location.kind === "missing",
+    };
+  }
+  const { ref: startPoint } = await resolveBranchRef(
+    repo.path,
+    branch.baseBranch,
+  );
+  return {
+    switchArgs: ["switch", "--no-track", "-C", branch.name, startPoint],
+    startPoint,
+    existingBranchMissing: false,
+  };
+}
+
 async function switchBranch(
-  args: AttachCheckoutArgs & { branch: CheckoutBranch },
-): Promise<void> {
-  const { path: cwd, branch, onProgress, signal } = args;
-  const switchArgs =
-    branch.kind === "new"
-      ? ["switch", "-C", branch.name, branch.baseBranch]
-      : ["switch", branch.name];
+  args: AttachCheckoutArgs & { branch: CheckoutBranch; repo: GitRepo },
+): Promise<string | null> {
+  const { path: cwd, branch, repo, onProgress, signal } = args;
   const waitingStartedAt = Date.now();
   emitStep({
     onProgress,
@@ -133,6 +181,7 @@ async function switchBranch(
   let startedAt = waitingStartedAt;
   let waitingCompleted = false;
   let alreadyOnTarget = false;
+  let startPoint: string | null = null;
   try {
     const locked = await tryWithCheckoutMutationLock(
       cwd,
@@ -149,7 +198,11 @@ async function switchBranch(
         });
         waitingCompleted = true;
         startedAt = lockAcquiredAt;
-        if ((await assertSwitchable(cwd, branch)) === "already-current") {
+        const plan = await planSwitch(repo, branch);
+        startPoint = plan.startPoint;
+        if (
+          (await assertSwitchable(repo, branch, plan)) === "already-current"
+        ) {
           alreadyOnTarget = true;
           return;
         }
@@ -160,7 +213,7 @@ async function switchBranch(
           status: "started",
           startedAt,
         });
-        await runGit(switchArgs, {
+        await runGit(plan.switchArgs, {
           cwd,
           ...(signal !== undefined ? { signal } : {}),
         });
@@ -170,7 +223,7 @@ async function switchBranch(
     if (locked === null) {
       throw new WorkspaceError(
         "not_git_repo",
-        `Cannot checkout branch on non-git workspace: ${cwd}`,
+        `Cannot checkout branch on non-git folder: ${cwd}`,
       );
     }
     waitingCompleted = true;
@@ -206,6 +259,12 @@ async function switchBranch(
     });
     throw error;
   }
+  return startPoint;
+}
+
+async function readWorkTree(cwd: string): Promise<GitRepo | null> {
+  const repo = await readGitRepo(cwd);
+  return repo?.kind === "work-tree" ? repo : null;
 }
 
 export async function inspectCheckout(args: {
@@ -214,13 +273,14 @@ export async function inspectCheckout(args: {
   if (!(await pathExists(args.path))) {
     return { isGitRepo: false };
   }
-  if (!(await detectGitRepo(args.path))) {
+  const repo = await readWorkTree(args.path);
+  if (repo === null) {
     return { isGitRepo: false };
   }
   const [checkout, dirty, operation] = await Promise.all([
-    getCheckoutRef(args.path),
-    hasUncommittedChanges(args.path),
-    getWorkspaceGitOperation(args.path),
+    readCheckoutRef(repo),
+    hasUncommittedChanges(repo.path),
+    getWorkspaceGitOperation(repo),
   ]);
   return {
     isGitRepo: true,
@@ -237,26 +297,32 @@ export async function attachCheckout(
   if (!(await pathExists(args.path))) {
     throw new WorkspaceError(
       "path_not_found",
-      `Workspace path does not exist: ${args.path}`,
+      `Folder path does not exist: ${args.path}`,
     );
   }
-  const isGitRepo = await detectGitRepo(args.path);
+  const repo = await readWorkTree(args.path);
+  let mergeBaseBranch: string | null = null;
   if (args.branch !== null) {
-    if (!isGitRepo) {
+    if (repo === null) {
       throw new WorkspaceError(
         "not_git_repo",
-        `Cannot checkout branch on non-git workspace: ${args.path}`,
+        `Cannot checkout branch on non-git folder: ${args.path}`,
       );
     }
-    await switchBranch({ ...args, branch: args.branch });
+    mergeBaseBranch = await switchBranch({
+      ...args,
+      branch: args.branch,
+      repo,
+    });
   }
-  if (!isGitRepo) {
-    return { path: args.path, branchName: null };
+  if (repo === null) {
+    return { path: args.path, branchName: null, mergeBaseBranch: null };
   }
-  const ref = await getCheckoutRef(args.path);
+  const ref = await readCheckoutRef(repo);
   return {
     path: args.path,
     branchName:
       ref.kind === "branch" || ref.kind === "unborn" ? ref.branchName : null,
+    mergeBaseBranch,
   };
 }

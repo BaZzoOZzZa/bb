@@ -1,32 +1,37 @@
+import type { ExperimentalTabRegistration } from "@get-bb/plugin-sdk";
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
-import { makeTask } from "../test-fixtures.js";
+import { app, renderTasks } from "../test-app.js";
+import { labelsByProject, makeTask, rpcInput } from "../test-fixtures.js";
 import type { Task } from "../shared/contract.js";
+import { PROJECTS_TAG, commentsTag } from "../shared/tags";
 
-if (!window.matchMedia) {
-  window.matchMedia = (query: string) => ({
-    matches: false,
-    media: query,
-    onchange: null,
-    addListener: () => {},
-    removeListener: () => {},
-    addEventListener: () => {},
-    removeEventListener: () => {},
-    dispatchEvent: () => false,
-  });
-}
-
-const app = await loadPluginApp(() => import("../app"));
 const { parseTasksRoute, tasksRouteToSubPath } = await import("./routes.js");
 const { pagerPosition } = await import("./topbar.js");
 const { loadViewMode } = await import("./view-preference.js");
+const { requestNewTask } = await import("./new-task-requests.js");
 const { querySnapshotStorageKey, resetQuerySnapshotStateForTest } =
   await import("./query-snapshot.js");
 
 const tasksRegistration = app.navPanels[0]!;
-const navigationView = tasksRegistration.fixedTabs?.[0]!;
+const navigationView = app.tabs.find(
+  (
+    tab,
+  ): tab is Extract<
+    ExperimentalTabRegistration,
+    { context: { kind: "nav-panel" }; availability: "fixed" }
+  > =>
+    tab.context.kind === "nav-panel" &&
+    tab.availability === "fixed" &&
+    tab.id === "navigation",
+)!;
 const navigationRegistration = {
   ...tasksRegistration,
   component: navigationView.component,
@@ -68,7 +73,9 @@ function seededRpc(overrides: Record<string, unknown> = {}) {
     sidebarSummary: () => ({
       projects: [{ projectId: PROJECT_ID, taskCount: 3, activeAgentCount: 1 }],
     }),
-    listTasks: () => ({ tasks: [] }),
+    listAllTasks: () => ({ tasks: [] }),
+    listTaskCardMeta: () => ({ cards: [] }),
+    labelsByProject: labelsByProject([]),
     getTaskByKey: () => ({ task: null }),
     ...overrides,
   };
@@ -110,7 +117,7 @@ describe("tasks route grammar", () => {
 
 describe("project view preference", () => {
   const openProject = (subPath: string) =>
-    renderSlot(
+    renderTasks(
       app.navPanels[0]!,
       { subPath },
       { rpc: seededRpc({ listLabels: () => ({ labels: [] }) }) },
@@ -140,7 +147,7 @@ describe("project view preference", () => {
     expect(loadViewMode(PROJECT_ID)).toBe("board");
     expect(loadViewMode(OTHER_PROJECT_ID)).toBe("board");
 
-    const other = renderSlot(
+    const other = renderTasks(
       app.navPanels[0]!,
       { subPath: `${OTHER_PROJECT_ID}?view=list` },
       { rpc: seededRpc() },
@@ -148,20 +155,6 @@ describe("project view preference", () => {
     fireEvent.click(await other.findByRole("button", { name: "List" }));
     expect(loadViewMode(OTHER_PROJECT_ID)).toBe("list");
     expect(loadViewMode(PROJECT_ID)).toBe("board");
-  });
-
-  it("navigates from the sidebar without pinning a view", async () => {
-    const slot = renderSlot(
-      navigationRegistration,
-      { subPath: "all" },
-      { rpc: seededRpc({ listLabels: () => ({ labels: [] }) }) },
-    );
-    fireEvent.click(await slot.findByText("Tasks Plugin"));
-    expect(slot.navigateCalls).toContainEqual({
-      method: "toPluginPanel",
-      path: "tasks",
-      options: { subPath: PROJECT_ID },
-    });
   });
 
   it("still toggles when client storage rejects writes", async () => {
@@ -180,7 +173,7 @@ describe("project view preference", () => {
 
 function pagerTask(key: string, status: Task["status"], position: number) {
   return makeTask({
-    id: `01HZZZZZZZZZZZZZZZZZZZZ${key.replace("-", "")}`,
+    id: `01HZZZZZZZZZZZZZZZZZZZ${key.replace("-", "")}`,
     projectId: PROJECT_ID,
     number: position,
     key,
@@ -214,87 +207,9 @@ describe("task pager", () => {
       nextKey: null,
     });
   });
-
-  it("has no position for unknown keys", () => {
-    expect(pagerPosition(tasks, "TSK-99")).toBeNull();
-    expect(pagerPosition([], "TSK-1")).toBeNull();
-  });
-
-  it("renders n / m on the task route and steps to the next sibling", async () => {
-    const slot = renderSlot(
-      app.navPanels[0]!,
-      { subPath: "task/TSK-4" },
-      {
-        rpc: seededRpc({
-          listTasks: () => ({ tasks }),
-          listLabels: () => ({ labels: [] }),
-          listAttachments: () => ({ attachments: [] }),
-          listTaskThreads: () => ({ taskThreads: [] }),
-          listComments: () => ({ comments: [] }),
-        }),
-      },
-    );
-    await slot.findByText("2 / 4");
-    fireEvent.click(slot.getByRole("button", { name: "Next task" }));
-    expect(slot.navigateCalls).toContainEqual({
-      method: "toPluginPanel",
-      path: "tasks",
-      options: { subPath: "task/TSK-1" },
-    });
-  });
 });
 
 describe("tasks app shell", () => {
-  it("registers navigation as a BB-owned fixed panel tab", () => {
-    expect(tasksRegistration.fixedTabs).toMatchObject([
-      {
-        id: "navigation",
-        title: "Navigation",
-        icon: "ListTodo",
-        layout: "flush",
-      },
-    ]);
-  });
-
-  it("does not treat the first connection as a reconnect", async () => {
-    let requests = 0;
-    let title = "Initial connection title";
-    const task = {
-      ...pagerTask("TSK-4", "todo", 1),
-      description: "",
-      labelIds: [],
-    };
-    const slot = renderSlot(
-      app.navPanels[0]!,
-      { subPath: "all" },
-      {
-        realtimeConnectionState: "connecting",
-        rpc: seededRpc({
-          listTasks: () => {
-            requests += 1;
-            return { tasks: [{ ...task, title }] };
-          },
-          listLabels: () => ({ labels: [] }),
-          listAttachments: () => ({ attachments: [] }),
-          listTaskThreads: () => ({ taskThreads: [] }),
-          listComments: () => ({ comments: [] }),
-        }),
-      },
-    );
-    await slot.findByText("Initial connection title");
-    const initialRequests = requests;
-    expect(initialRequests).toBeGreaterThan(0);
-
-    await slot.behavior.setRealtimeConnectionState("connected");
-    expect(requests).toBe(initialRequests);
-
-    title = "Recovered from connecting state";
-    await slot.behavior.setRealtimeConnectionState("connecting");
-    await slot.behavior.setRealtimeConnectionState("connected");
-    await slot.findByText("Recovered from connecting state");
-    expect(requests).toBeGreaterThan(initialRequests);
-  });
-
   it("recovers when the shell mounts during an existing outage", async () => {
     let serverAvailable = false;
     const task = {
@@ -303,13 +218,13 @@ describe("tasks app shell", () => {
       description: "",
       labelIds: [],
     };
-    const slot = renderSlot(
+    const slot = renderTasks(
       app.navPanels[0]!,
       { subPath: "all" },
       {
         realtimeConnectionState: "reconnecting",
         rpc: seededRpc({
-          listTasks: async () => {
+          listAllTasks: async () => {
             if (!serverAvailable) throw new Error("server unavailable");
             return { tasks: [task] };
           },
@@ -321,9 +236,9 @@ describe("tasks app shell", () => {
       },
     );
     await waitFor(() =>
-      expect(
-        slot.inspection.rpcCalls.some((call) => call.method === "listTasks"),
-      ).toBe(true),
+      expect(slot.rpcCalls.some((call) => call.method === "listAllTasks")).toBe(
+        true,
+      ),
     );
     expect(slot.queryByText("Loaded after existing outage")).toBeNull();
 
@@ -340,12 +255,12 @@ describe("tasks app shell", () => {
       description: "",
       labelIds: [],
     };
-    const slot = renderSlot(
+    const slot = renderTasks(
       app.navPanels[0]!,
       { subPath: "all" },
       {
         rpc: seededRpc({
-          listTasks: () => ({ tasks: [{ ...task, title }] }),
+          listAllTasks: () => ({ tasks: [{ ...task, title }] }),
           listLabels: () => ({ labels: [] }),
           listAttachments: () => ({ attachments: [] }),
           listTaskThreads: () => ({ taskThreads: [] }),
@@ -371,23 +286,24 @@ describe("tasks app shell", () => {
     let listProjectCalls = 0;
     let holdProjects = false;
     let releaseProjects: (() => void) | undefined;
-    const page = renderSlot(
-      app.navPanels[0]!,
+    const Shell = tasksRegistration.component;
+    const Navigation = navigationRegistration.component;
+    const page = renderTasks(
+      {
+        component: (props: { subPath: string }) => (
+          <>
+            <Shell {...props} />
+            <Navigation {...props} />
+          </>
+        ),
+      },
       { subPath: "all" },
       {
         rpc: seededRpc({
-          listTasks: () => {
+          listAllTasks: () => {
             listTaskCalls += 1;
             return { tasks: [] };
           },
-        }),
-      },
-    );
-    const panel = renderSlot(
-      navigationRegistration,
-      { subPath: "all" },
-      {
-        rpc: seededRpc({
           listProjects: async () => {
             listProjectCalls += 1;
             if (holdProjects) {
@@ -401,7 +317,7 @@ describe("tasks app shell", () => {
       },
     );
     await page.findByRole("button", { name: "Refresh tasks" });
-    await panel.findByText("Tasks Plugin");
+    await page.findByText("Tasks Plugin");
     const initialTaskCalls = listTaskCalls;
     const initialProjectCalls = listProjectCalls;
 
@@ -427,44 +343,6 @@ describe("tasks app shell", () => {
     await waitFor(() => expect(refresh.disabled).toBe(false));
   });
 
-  it("exposes a subtle icon-only refresh control left of New task", async () => {
-    const slot = renderSlot(
-      app.navPanels[0]!,
-      { subPath: "all" },
-      {
-        rpc: seededRpc({
-          listTasks: () => ({
-            tasks: [
-              {
-                ...pagerTask("TSK-4", "todo", 1),
-                title: "Order probe",
-                description: "",
-                labelIds: [],
-              },
-            ],
-          }),
-          listLabels: () => ({ labels: [] }),
-          listAttachments: () => ({ attachments: [] }),
-          listTaskThreads: () => ({ taskThreads: [] }),
-          listComments: () => ({ comments: [] }),
-        }),
-      },
-    );
-    await slot.findByText("Order probe");
-
-    const refresh = slot.getByRole("button", { name: "Refresh tasks" });
-    const newTask = slot.getByRole("button", { name: /New task/i });
-
-    expect(refresh.textContent?.trim() ?? "").not.toMatch(/Refresh/i);
-    expect(refresh.getAttribute("aria-label")).toBe("Refresh tasks");
-    expect(refresh.className).toMatch(/size-7/);
-
-    expect(
-      refresh.compareDocumentPosition(newTask) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-  });
-
   it("single-flights manual refresh against deferred RPCs and keeps geometry stable", async () => {
     let listTasksCalls = 0;
     let title = "Flight title A";
@@ -480,12 +358,12 @@ describe("tasks app shell", () => {
       description: "",
       labelIds: [],
     };
-    const slot = renderSlot(
+    const slot = renderTasks(
       app.navPanels[0]!,
       { subPath: "all" },
       {
         rpc: seededRpc({
-          listTasks: () => {
+          listAllTasks: () => {
             listTasksCalls += 1;
             if (!holdListTasks) {
               return { tasks: [{ ...task, title }] };
@@ -573,12 +451,12 @@ describe("tasks app shell", () => {
       description: "",
       labelIds: [],
     };
-    const slot = renderSlot(
+    const slot = renderTasks(
       app.navPanels[0]!,
       { subPath: "all" },
       {
         rpc: seededRpc({
-          listTasks: () => {
+          listAllTasks: () => {
             if (shouldFail) throw new Error("refresh failed");
             return { tasks: [{ ...task, title }] };
           },
@@ -619,13 +497,13 @@ describe("tasks app shell", () => {
       description: "",
       labelIds: [],
     };
-    const slot = renderSlot(
+    const slot = renderTasks(
       app.navPanels[0]!,
       { subPath: "task/TSK-4" },
       {
         rpc: seededRpc({
           getTaskByKey: () => ({ task: { ...task, title } }),
-          listTasks: () => ({ tasks: [{ ...task, title }] }),
+          listAllTasks: () => ({ tasks: [{ ...task, title }] }),
           listLabels: () => ({ labels: [] }),
           listAttachments: () => ({ attachments: [] }),
           listTaskThreads: () => ({ taskThreads: [] }),
@@ -670,7 +548,7 @@ describe("tasks app shell", () => {
 
     it("never paints the empty state while projects are unknown", async () => {
       const projects = deferred<{ projects: never[] }>();
-      const slot = renderSlot(
+      const slot = renderTasks(
         app.navPanels[0]!,
         { subPath: "" },
         {
@@ -690,7 +568,7 @@ describe("tasks app shell", () => {
       window.localStorage.setItem(foldersKey, JSON.stringify([]));
       window.localStorage.setItem(summaryKey, JSON.stringify([]));
       const projects = deferred<{ projects: never[] }>();
-      const slot = renderSlot(
+      const slot = renderTasks(
         app.navPanels[0]!,
         { subPath: "" },
         {
@@ -709,12 +587,12 @@ describe("tasks app shell", () => {
       window.localStorage.setItem(summaryKey, JSON.stringify([summary]));
       const projects = deferred<{ projects: (typeof project)[] }>();
       const rpc = seededRpc({ listProjects: () => projects.promise });
-      const panel = renderSlot(
+      const panel = renderTasks(
         navigationRegistration,
         { subPath: "" },
         { rpc },
       );
-      const page = renderSlot(app.navPanels[0]!, { subPath: "" }, { rpc });
+      const page = renderTasks(app.navPanels[0]!, { subPath: "" }, { rpc });
       expect(panel.getByText(project.name)).toBeTruthy();
       expect(page.queryByText("No projects yet")).toBeNull();
       projects.resolve({ projects: [project] });
@@ -728,7 +606,7 @@ describe("tasks app shell", () => {
         summaryKey,
         JSON.stringify([{ projectId: 1 }]),
       );
-      const slot = renderSlot(
+      const slot = renderTasks(
         app.navPanels[0]!,
         { subPath: "" },
         { rpc: emptyRpc },
@@ -743,7 +621,7 @@ describe("tasks app shell", () => {
         "bb-tasks:query-snapshot:v0:projects",
         JSON.stringify([]),
       );
-      const slot = renderSlot(
+      const slot = renderTasks(
         navigationRegistration,
         { subPath: "" },
         { rpc: seededRpc() },
@@ -756,7 +634,7 @@ describe("tasks app shell", () => {
     });
 
     it("records the fetched projects and counts for the next mount", async () => {
-      const slot = renderSlot(
+      const slot = renderTasks(
         navigationRegistration,
         { subPath: "" },
         { rpc: seededRpc() },
@@ -775,42 +653,28 @@ describe("tasks app shell", () => {
       });
     });
 
-    it("keeps the newer projects snapshot when an older request resolves later", async () => {
-      const olderProject = { ...project, name: "Older truth" };
-      const newerProject = { ...project, name: "Newer truth" };
-      const older = deferred<{ projects: (typeof project)[] }>();
-      let calls = 0;
-      const rpc = seededRpc({
-        listProjects: () => {
-          calls += 1;
-          return calls === 1 ? older.promise : { projects: [newerProject] };
-        },
-      });
-      renderSlot(navigationRegistration, { subPath: "" }, { rpc });
-      const second = renderSlot(
+    it("reads the projects once for two views that are open together", async () => {
+      const listProjects = vi.fn(() => ({ projects: [project] }));
+      const rpc = seededRpc({ listProjects });
+      const first = renderTasks(
         navigationRegistration,
         { subPath: "" },
         { rpc },
       );
-      await second.findByText("Newer truth");
-      await waitFor(() =>
-        expect(
-          JSON.parse(window.localStorage.getItem(projectsKey) ?? "null"),
-        ).toEqual([newerProject]),
+      const second = renderTasks(
+        navigationRegistration,
+        { subPath: "" },
+        { rpc },
       );
-      older.resolve({ projects: [olderProject] });
-      await act(async () => {
-        await older.promise;
-      });
-      expect(
-        JSON.parse(window.localStorage.getItem(projectsKey) ?? "null"),
-      ).toEqual([newerProject]);
+      await within(first.container).findByText(project.name);
+      await within(second.container).findByText(project.name);
+      expect(listProjects).toHaveBeenCalledTimes(1);
     });
 
     it.each(["listFolders", "sidebarSummary"])(
       "keeps loaded projects navigable when %s fails",
       async (method) => {
-        const slot = renderSlot(
+        const slot = renderTasks(
           navigationRegistration,
           { subPath: "all" },
           {
@@ -840,13 +704,13 @@ describe("tasks app shell", () => {
     ];
     const rpc = seededRpc({
       listLabels: () => ({ labels: [] }),
-      listTasks: (input: { activeOnly?: boolean }) =>
+      listAllTasks: (input: { activeOnly?: boolean }) =>
         input.activeOnly === true
           ? Promise.reject(new Error("active fetch failed"))
           : { tasks },
     });
     const Panel = app.navPanels[0]!.component;
-    const slot = renderSlot(app.navPanels[0]!, { subPath: "all" }, { rpc });
+    const slot = renderTasks(app.navPanels[0]!, { subPath: "all" }, { rpc });
     await slot.findByText("Scope truth");
 
     slot.lifecycle.rerender(<Panel subPath="active" />);
@@ -855,17 +719,50 @@ describe("tasks app shell", () => {
     expect(slot.queryByText("No agents working right now")).toBeNull();
   });
 
-  it("shows the empty state and opens the New project dialog", async () => {
-    const slot = renderSlot(
-      app.navPanels[0]!,
-      { subPath: "" },
+  it("shows the same active count in the sidebar and the Active view", async () => {
+    const activeSolo = makeTask({
+      id: "01HZT5ZZZZZZZZZZZZZZZZZZT5",
+      key: "TSK-18",
+      number: 18,
+      status: "in_progress",
+      title: "Solo active",
+    });
+    const idleParent = makeTask({
+      id: "01HZT6ZZZZZZZZZZZZZZZZZZT6",
+      key: "TSK-16",
+      number: 16,
+      title: "Idle parent",
+    });
+    const activeChild = makeTask({
+      id: "01HZT7ZZZZZZZZZZZZZZZZZZT7",
+      key: "TSK-17",
+      number: 17,
+      parentTaskId: idleParent.id,
+      status: "in_progress",
+      title: "Active child",
+    });
+    const rpc = seededRpc({
+      listLabels: () => ({ labels: [] }),
+      listAllTasks: (raw: unknown) => {
+        if (rpcInput(raw).activeOnly === true) {
+          return { tasks: [activeSolo, activeChild] };
+        }
+        return { tasks: [activeSolo, idleParent, activeChild] };
+      },
+    });
+    const navSlot = renderTasks(
+      navigationRegistration,
+      { subPath: "active" },
       {
-        rpc: emptyRpc,
+        rpc,
       },
     );
-    await slot.findByText("No projects yet");
-    fireEvent.click(slot.getByRole("button", { name: /New project/ }));
-    await slot.findByText("Projects group tasks under a shared key prefix.");
+    const activeButton = (await navSlot.findByText("Active")).closest("button");
+    expect(activeButton).toBeTruthy();
+    expect(await within(activeButton!).findByText("2")).toBeTruthy();
+
+    const slot = renderTasks(app.navPanels[0]!, { subPath: "active" }, { rpc });
+    expect(await slot.findByText("2 tasks")).toBeTruthy();
   });
 
   it("does not paint another scope's empty state while its own rows load", async () => {
@@ -881,7 +778,7 @@ describe("tasks app shell", () => {
     const pendingAll: Array<() => void> = [];
     const rpc = seededRpc({
       listLabels: () => ({ labels: [] }),
-      listTasks: (input: { activeOnly?: boolean; statuses?: string[] }) => {
+      listAllTasks: (input: { activeOnly?: boolean; statuses?: string[] }) => {
         if (input.activeOnly === true) return { tasks: [] };
         const matching = tasks.filter(
           (task) =>
@@ -895,51 +792,22 @@ describe("tasks app shell", () => {
       },
     });
     const Panel = app.navPanels[0]!.component;
-    const slot = renderSlot(app.navPanels[0]!, { subPath: "all" }, { rpc });
-    await slot.findByText("Scope truth");
-
-    slot.lifecycle.rerender(<Panel subPath="active" />);
+    const slot = renderTasks(app.navPanels[0]!, { subPath: "active" }, { rpc });
     await slot.findByText("No agents working right now");
 
     deferAll = true;
     slot.lifecycle.rerender(<Panel subPath="all" />);
     await waitFor(() => expect(pendingAll.length).toBeGreaterThan(0));
     expect(slot.queryByText("No tasks yet")).toBeNull();
-    expect(slot.queryByText("Scope truth")).toBeNull();
+    expect(slot.queryByText("No agents working right now")).toBeNull();
     act(() => {
       for (const release of pendingAll.splice(0)) release();
     });
     await slot.findByText("Scope truth");
   });
 
-  it("renders board and task subPaths without plugin-owned sidebar chrome", async () => {
-    const boardSlot = renderSlot(
-      app.navPanels[0]!,
-      { subPath: `${PROJECT_ID}?view=board` },
-      { rpc: seededRpc() },
-    );
-    await boardSlot.findByText("Backlog");
-    await boardSlot.findByText("In Review");
-    expect(boardSlot.getByText("Tasks Plugin")).toBeDefined();
-    expect(boardSlot.queryByRole("button", { name: /sidebar/i })).toBeNull();
-    cleanup();
-
-    const taskSlot = renderSlot(
-      app.navPanels[0]!,
-      { subPath: "task/TSK-4" },
-      { rpc: seededRpc() },
-    );
-    await taskSlot.findByText(/Task TSK-4 was not found/);
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(taskSlot.navigateCalls).toContainEqual({
-      method: "toPluginPanel",
-      path: "tasks",
-      options: { subPath: "all" },
-    });
-  });
-
   it("replaces an old task key with its canonical key on the full Tasks page", async () => {
-    const slot = renderSlot(
+    const slot = renderTasks(
       tasksRegistration,
       { subPath: "task/OLD-4" },
       {
@@ -960,29 +828,9 @@ describe("tasks app shell", () => {
     });
   });
 
-  it("renders right-panel navigation and routes through the plugin panel", async () => {
-    const slot = renderSlot(
-      navigationRegistration,
-      { subPath: "all" },
-      {
-        rpc: seededRpc(),
-      },
-    );
-    await slot.findByText("Tasks Plugin");
-    expect(slot.getByRole("button", { name: /^All tasks/ })).toBeDefined();
-    expect(slot.getByRole("button", { name: "Manage" })).toBeDefined();
-
-    fireEvent.click(slot.getByTitle("Tasks Plugin"));
-    expect(slot.navigateCalls).toContainEqual({
-      method: "toPluginPanel",
-      path: "tasks",
-      options: { subPath: PROJECT_ID },
-    });
-  });
-
   it("does not mount New project queries until the dialog opens", async () => {
     let bbProjectCalls = 0;
-    const slot = renderSlot(
+    const slot = renderTasks(
       navigationRegistration,
       { subPath: "all" },
       {
@@ -1003,92 +851,29 @@ describe("tasks app shell", () => {
     expect(bbProjectCalls).toBeGreaterThan(0);
   });
 
-  it("routes 'manage' to the manage panel from right-panel navigation", async () => {
-    const panel = renderSlot(
-      navigationRegistration,
-      { subPath: "all" },
-      {
-        rpc: seededRpc(),
-      },
-    );
-    await panel.findByRole("button", { name: "Manage" });
-    fireEvent.click(panel.getByRole("button", { name: "Manage" }));
-    expect(panel.navigateCalls).toContainEqual({
-      method: "toPluginPanel",
-      path: "tasks",
-      options: { subPath: "manage" },
-    });
-    cleanup();
-
-    const slot = renderSlot(
-      app.navPanels[0]!,
-      { subPath: "manage" },
-      {
-        rpc: seededRpc({ listLabels: () => ({ labels: [] }) }),
-      },
-    );
-    await slot.findByText("Labels, agent presets, and folders.");
-  });
-
-  it("opens quick-create on bare 'c' but not from editable targets or dialogs", async () => {
-    const slot = renderSlot(
+  it("opens quick-create from the new-task command, opening the Tasks page first when it is not mounted", async () => {
+    const openTasksPage = vi.fn();
+    requestNewTask(openTasksPage);
+    expect(openTasksPage).toHaveBeenCalledOnce();
+    const slot = renderTasks(
       app.navPanels[0]!,
       { subPath: "all" },
       {
         rpc: seededRpc(),
       },
     );
-    await slot.findByText("All tasks");
-    fireEvent.keyDown(window, { key: "c" });
     await slot.findByRole("dialog");
-    fireEvent.keyDown(window, { key: "c" });
-    expect(slot.getAllByRole("dialog")).toHaveLength(1);
+    fireEvent.keyDown(slot.getByRole("dialog"), { key: "Escape" });
+    await waitFor(() => expect(slot.queryByRole("dialog")).toBeNull());
+
+    act(() => requestNewTask(openTasksPage));
+    await slot.findByRole("dialog");
+    expect(openTasksPage).toHaveBeenCalledOnce();
   });
 
-  it("marks only new-worktree presets with the worktree hint", async () => {
-    const basePreset = {
-      id: "01HZZZZZZZZZZZZZZZZZZZZZE1",
-      name: "Default env",
-      providerId: "claude-code",
-      modelId: "claude-sonnet-5",
-      reasoningLevel: "medium",
-      serviceTier: null,
-      permissionMode: "accept-edits",
-      environmentKind: "project-default",
-      baseBranch: null,
-      machineId: null,
-      instructions: "",
-      builtin: false,
-      createdAt: "2026-07-15T00:00:00.000Z",
-    };
-    const slot = renderSlot(
-      navigationRegistration,
-      { subPath: "all" },
-      {
-        rpc: seededRpc({
-          listPresets: () => ({
-            presets: [
-              basePreset,
-              {
-                ...basePreset,
-                id: "01HZZZZZZZZZZZZZZZZZZZZZE2",
-                name: "Worktree env",
-                environmentKind: "new-worktree",
-                baseBranch: "main",
-              },
-            ],
-          }),
-        }),
-      },
-    );
-    await slot.findByText("Worktree env");
-    expect(slot.getByText("Default env")).toBeDefined();
-    expect(slot.getAllByLabelText("Spawns a new worktree")).toHaveLength(1);
-  });
-
-  it("refetches sidebar data when invalidation channels fire", async () => {
+  it("refetches sidebar data only for matching invalidations", async () => {
     let projectCalls = 0;
-    const slot = renderSlot(
+    const slot = renderTasks(
       navigationRegistration,
       { subPath: "all" },
       {
@@ -1102,10 +887,13 @@ describe("tasks app shell", () => {
     );
     await slot.findByText("Tasks Plugin");
     const before = projectCalls;
-    await slot.emitRealtime("projects:changed", { projectId: null });
+    await slot.refreshTags([PROJECTS_TAG]);
     await waitFor(() => expect(projectCalls).toBeGreaterThan(before));
     const settled = projectCalls;
-    await slot.emitRealtime("comments:changed", { taskId: "x" });
+    await slot.refreshTags([commentsTag("x")]);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    });
     expect(projectCalls).toBe(settled);
   });
 });

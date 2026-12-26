@@ -1,14 +1,32 @@
-import { Component, type ErrorInfo, type ReactNode } from "react";
+import {
+  Component,
+  Suspense,
+  useLayoutEffect,
+  type ErrorInfo,
+  type ReactNode,
+} from "react";
 import { Pill } from "@bb/shared-ui/pill";
 import { useRouteAnchorDelegate } from "@/components/ui/app-route-anchor";
 import { usePluginCss } from "@/lib/plugin-css";
+import { pluginRootProps } from "@/lib/portal-scope";
 import {
   PluginContext,
   PluginSlotOwnershipContext,
+  PluginSlotRevealingContext,
   type PluginSlotOwnershipRegistry,
 } from "./plugin-context";
 
-const crashedSlotInstances = new Set<string>();
+const crashedSlotInstances = new Map<string, string | undefined>();
+
+function isSlotInstanceCrashed(
+  instanceKey: string,
+  resetKey: string | undefined,
+): boolean {
+  return (
+    crashedSlotInstances.has(instanceKey) &&
+    crashedSlotInstances.get(instanceKey) === resetKey
+  );
+}
 const ownedStateReleasesBySlotInstance = new Map<
   string,
   Map<symbol, () => void>
@@ -55,7 +73,7 @@ function pluginSlotInstanceKey(
 
 export function resetCrashedPluginSlots(pluginId: string): void {
   const prefix = `${pluginId}/`;
-  for (const key of [...crashedSlotInstances]) {
+  for (const key of [...crashedSlotInstances.keys()]) {
     if (key.startsWith(prefix)) crashedSlotInstances.delete(key);
   }
 }
@@ -72,16 +90,23 @@ function CrashedPluginChip({ pluginId }: { pluginId: string }) {
   );
 }
 
+function MarkSlotRevealed({ onReveal }: { onReveal: () => void }) {
+  useLayoutEffect(onReveal, [onReveal]);
+  return null;
+}
+
 interface PluginSlotBoundaryProps {
   pluginId: string;
   instanceKey: string;
   children: ReactNode;
   fallback?: ReactNode;
+  resetKey?: string;
   onCrash?: (pluginId: string) => void;
 }
 
 interface PluginSlotBoundaryState {
   crashed: boolean;
+  resetKey: string | undefined;
 }
 
 class PluginSlotBoundary extends Component<
@@ -89,6 +114,14 @@ class PluginSlotBoundary extends Component<
   PluginSlotBoundaryState
 > {
   private readonly ownedStateReleases = new Map<symbol, () => void>();
+
+  private revealed = false;
+
+  private readonly isRevealing = () => !this.revealed;
+
+  private readonly markRevealed = () => {
+    this.revealed = true;
+  };
 
   private readonly ownershipRegistry: PluginSlotOwnershipRegistry = {
     register: (owner, release) => {
@@ -103,19 +136,37 @@ class PluginSlotBoundary extends Component<
 
   constructor(props: PluginSlotBoundaryProps) {
     super(props);
-    this.state = { crashed: crashedSlotInstances.has(props.instanceKey) };
+    this.state = {
+      crashed: isSlotInstanceCrashed(props.instanceKey, props.resetKey),
+      resetKey: props.resetKey,
+    };
   }
 
-  static getDerivedStateFromError(): PluginSlotBoundaryState {
+  static getDerivedStateFromError(): Pick<PluginSlotBoundaryState, "crashed"> {
     return { crashed: true };
+  }
+
+  static getDerivedStateFromProps(
+    props: PluginSlotBoundaryProps,
+    state: PluginSlotBoundaryState,
+  ): PluginSlotBoundaryState | null {
+    if (props.resetKey === state.resetKey) {
+      return null;
+    }
+    return {
+      crashed: isSlotInstanceCrashed(props.instanceKey, props.resetKey),
+      resetKey: props.resetKey,
+    };
   }
 
   override componentDidCatch(error: Error, info: ErrorInfo): void {
     releaseSlotInstanceOwnedState(this.props.instanceKey);
     this.ownedStateReleases.clear();
-    crashedSlotInstances.add(this.props.instanceKey);
+    crashedSlotInstances.set(this.props.instanceKey, this.props.resetKey);
     console.warn(
-      `[plugin:${this.props.pluginId}] slot "${this.props.instanceKey}" crashed and is disabled for this session: ${error.message}`,
+      this.props.resetKey === undefined
+        ? `[plugin:${this.props.pluginId}] slot "${this.props.instanceKey}" crashed and is disabled for this session: ${error.message}`
+        : `[plugin:${this.props.pluginId}] slot "${this.props.instanceKey}" crashed and is disabled until its input changes: ${error.message}`,
       info.componentStack,
     );
     try {
@@ -144,7 +195,7 @@ class PluginSlotBoundary extends Component<
   override render(): ReactNode {
     if (
       this.state.crashed ||
-      crashedSlotInstances.has(this.props.instanceKey)
+      isSlotInstanceCrashed(this.props.instanceKey, this.props.resetKey)
     ) {
       return this.props.fallback === undefined ? (
         <CrashedPluginChip pluginId={this.props.pluginId} />
@@ -154,7 +205,12 @@ class PluginSlotBoundary extends Component<
     }
     return (
       <PluginSlotOwnershipContext.Provider value={this.ownershipRegistry}>
-        {this.props.children}
+        <PluginSlotRevealingContext.Provider value={this.isRevealing}>
+          <Suspense fallback={null}>
+            <MarkSlotRevealed onReveal={this.markRevealed} />
+            {this.props.children}
+          </Suspense>
+        </PluginSlotRevealingContext.Provider>
       </PluginSlotOwnershipContext.Provider>
     );
   }
@@ -166,7 +222,9 @@ interface PluginSlotMountProps {
   slotId: string;
   children: ReactNode;
   crashFallback?: ReactNode;
+  crashResetKey?: string;
   instanceId?: string;
+  wrapRoot?: boolean;
   onCrash?: (pluginId: string) => void;
 }
 
@@ -176,7 +234,9 @@ export function PluginSlotMount({
   slotId,
   children,
   crashFallback,
+  crashResetKey,
   instanceId,
+  wrapRoot = true,
   onCrash,
 }: PluginSlotMountProps) {
   const onRouteAnchorClick = useRouteAnchorDelegate();
@@ -192,16 +252,20 @@ export function PluginSlotMount({
           instanceId,
         )}
         fallback={crashFallback}
+        {...(crashResetKey === undefined ? {} : { resetKey: crashResetKey })}
         {...(onCrash ? { onCrash } : {})}
       >
-        <div
-          data-bb-plugin-root=""
-          data-bb-plugin={pluginId}
-          className="contents"
-          onClick={onRouteAnchorClick}
-        >
-          {children}
-        </div>
+        {wrapRoot ? (
+          <div
+            {...pluginRootProps(pluginId)}
+            className="contents"
+            onClick={onRouteAnchorClick}
+          >
+            {children}
+          </div>
+        ) : (
+          children
+        )}
       </PluginSlotBoundary>
     </PluginContext.Provider>
   );

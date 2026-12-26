@@ -1,10 +1,9 @@
-// @vitest-environment jsdom
-
 import { afterEach, expect, it, vi } from "vitest";
 import { QueryClient } from "@tanstack/react-query";
 import { createRealtimeCacheEffects } from "./realtime-cache-effects";
-import { pluginListQueryKey } from "./queries/query-keys";
-import { markEnabledPluginListStale } from "./cache-owners/plugin-cache-owner";
+import { PLUGIN_SHELL_SUMMARY_VERSION } from "@bb/server-contract";
+import { pluginShellSummaryQueryKey } from "./queries/query-keys";
+import { markPluginShellSummaryStale } from "./cache-owners/plugin-cache-owner";
 import {
   createPluginFrontendReconcileState,
   fetchFrontendCandidates,
@@ -12,10 +11,11 @@ import {
   type PluginFrontendReconcileDeps,
 } from "@/lib/plugin-frontend";
 import { definePluginApp } from "@/lib/plugin-app-definition";
-import { makeInstalledPlugin } from "@/test/fixtures/plugins";
+import { makePluginShellSummary } from "@/test/fixtures/plugins";
 
 const scheduled = vi.hoisted(() => ({ run: () => {} }));
-vi.mock("@/lib/plugin-frontend-lazy", () => ({
+vi.mock(import("@/lib/plugin-frontend-lazy"), async (importOriginal) => ({
+  ...(await importOriginal()),
   schedulePluginFrontendReconcile: () => scheduled.run(),
 }));
 
@@ -31,7 +31,7 @@ it.each(["initial connect", "reconnect", "reload notification"])(
       defaultOptions: { queries: { retry: false, gcTime: Infinity } },
     });
     const plugins = ["first", "second"].map((id) =>
-      makeInstalledPlugin({
+      makePluginShellSummary({
         id,
         app: {
           hasApp: true,
@@ -43,38 +43,53 @@ it.each(["initial connect", "reconnect", "reload notification"])(
             sdkMajor: 0,
             sdkVersion: "0.1.0",
             compatible: true,
+            runtimeSlots: [],
+            staticChunkUrls: [],
+            lazyChunkUrls: [],
+            lazyRuntimeSlots: [],
           },
         },
       }),
     );
     queryClient.setQueryData(
-      pluginListQueryKey(true),
+      pluginShellSummaryQueryKey(),
       plugins.map((plugin) => ({
         ...plugin,
         status: "starting",
         statusDetail: null,
       })),
     );
-    const fetch = vi.fn(async () => Response.json({ plugins }));
+    const fetch = vi.fn(async () =>
+      Response.json({ version: PLUGIN_SHELL_SUMMARY_VERSION, plugins }),
+    );
     vi.stubGlobal("fetch", fetch);
     const state = createPluginFrontendReconcileState();
     const register = vi.fn();
     const deps: PluginFrontendReconcileDeps = {
-      fetchCandidates: () => fetchFrontendCandidates(queryClient),
+      fetchCandidates: () =>
+        fetchFrontendCandidates(queryClient, "await-refresh"),
       importModule: async () => ({ default: definePluginApp(() => {}) }),
+      importRetryDelaysMs: [],
       applyCss: () => {},
+      prefetchCss: () => {},
+      prefetchModule: () => {},
       retainCss: () => () => {},
       resetCrashedSlots: () => {},
       setRegistrations: register,
       removeRegistrations: () => {},
+      setLoadingPlugins: () => {},
+      settlePluginLoad: () => {},
       beginSlotBatch: () => () => {},
+      flushSlotBatch: () => {},
       warn: () => {},
-      routePluginId: () => null,
+      priorityPluginIds: () => [],
+      restoredLazyParts: () => [],
+      whenScreenPainted: () => Promise.resolve(),
     };
     const effects = createRealtimeCacheEffects({ queryClient });
     let reconcile = Promise.resolve();
     scheduled.run = () => {
-      reconcile = markEnabledPluginListStale({ queryClient }).then(() =>
+      reconcile = markPluginShellSummaryStale({ queryClient }).then(() =>
         reconcilePluginFrontends(state, deps),
       );
     };

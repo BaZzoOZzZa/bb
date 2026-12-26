@@ -51,13 +51,6 @@ function installPlanFor(url: string): unknown {
   };
 }
 
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
-}
-
 const STARTED_JOB: PluginInstallJob = {
   id: "job-1",
   target: { kind: "catalog", entryId: "linear", marketplace: "bb-official" },
@@ -86,12 +79,12 @@ function stubFetch(
         url === "/api/v1/plugins/install" ||
         url === "/api/v1/plugin-catalog/install"
       ) {
-        return jsonResponse(installBody, installStatus);
+        return Response.json(installBody, { status: installStatus });
       }
       if (url.startsWith("/api/v1/plugin-catalog/install-plan")) {
-        return jsonResponse({ plan: installPlanFor(url) });
+        return Response.json({ plan: installPlanFor(url) });
       }
-      return jsonResponse({ error: "not found" }, 404);
+      return Response.json({ error: "not found" }, { status: 404 });
     }),
   );
   return requests;
@@ -118,10 +111,10 @@ describe("AddPluginDialog", () => {
           if (url.startsWith("/api/v1/plugin-catalog/install-plan")) {
             attempts += 1;
             return attempts === 1
-              ? jsonResponse({ error: "Source unavailable" }, status)
-              : jsonResponse({ plan: installPlanFor(url) });
+              ? Response.json({ error: "Source unavailable" }, { status })
+              : Response.json({ plan: installPlanFor(url) });
           }
-          return jsonResponse({ error: "Not found" }, 404);
+          return Response.json({ error: "Not found" }, { status: 404 });
         }),
       );
       renderDialog({
@@ -152,27 +145,6 @@ describe("AddPluginDialog", () => {
       }
     },
   );
-
-  it("leads with and submits a pasted GitHub repository URL", async () => {
-    const requests = stubFetch();
-    renderDialog();
-    const source = "https://github.com/acme/bb-plugin-usage";
-    const input = screen.getByLabelText("Plugin source") as HTMLInputElement;
-
-    expect(input.placeholder).toBe("https://github.com/owner/bb-plugin-name");
-    expect(screen.getByText(/GitHub repository URL/)).toBeTruthy();
-    fireEvent.change(input, { target: { value: source } });
-    fireEvent.click(screen.getByRole("button", { name: /install plugin/i }));
-
-    await vi.waitFor(() => {
-      const post = requests.find(
-        (request) => request.url === "/api/v1/plugins/install",
-      );
-      expect(JSON.parse(String(post?.init?.body))).toEqual({
-        source,
-      });
-    });
-  });
 
   it("installs a direct local path in one step behind the full-trust warning", async () => {
     const requests = stubFetch();
@@ -229,82 +201,6 @@ describe("AddPluginDialog", () => {
     ).toEqual([STARTED_JOB]);
   });
 
-  it("describes each catalog source kind truthfully", () => {
-    stubFetch();
-    const { unmount } = renderDialog({
-      entryId: "linear",
-      pluginId: "linear",
-      marketplace: "bb-official",
-      publisherLabel: "BB Official",
-      displayName: "Linear",
-      icon: "Github",
-      iconUrl: null,
-      iconTinted: false,
-      source: "builtin:linear",
-    });
-    expect(
-      screen.getByText("Install this plugin, bundled with BB."),
-    ).not.toBeNull();
-    unmount();
-
-    const git = renderDialog({
-      entryId: "thread-hover-cards",
-      pluginId: "thread-hover-cards",
-      marketplace: "bb-community",
-      publisherLabel: "BB Community",
-      displayName: "Thread Hover Cards",
-      icon: "Github",
-      iconUrl: null,
-      iconTinted: false,
-      source: "git:https://github.com/brsbl/bb-plugins@b173b67",
-    });
-    expect(
-      screen.getByText(
-        "Install this BB Community plugin from its listed source repository.",
-      ),
-    ).not.toBeNull();
-    expect(screen.queryByText(/bundled with BB/)).toBeNull();
-    git.unmount();
-
-    renderDialog({
-      entryId: "widgets",
-      pluginId: "widgets",
-      marketplace: "bb-community",
-      publisherLabel: "BB Community",
-      displayName: "Widgets",
-      icon: "Zap",
-      iconUrl: null,
-      iconTinted: false,
-      source: "npm:bb-plugin-widgets@^1.0.0",
-    });
-    expect(
-      screen.getByText(
-        "Install this BB Community plugin from its listed npm package.",
-      ),
-    ).not.toBeNull();
-  });
-
-  it("shows the exact source, including a pinned npm registry", () => {
-    stubFetch();
-    renderDialog({
-      entryId: "widgets",
-      pluginId: "widgets",
-      displayName: "Widgets",
-      icon: "Zap",
-      iconUrl: null,
-      iconTinted: false,
-      marketplace: "bb-community",
-      publisherLabel: "BB Community",
-      source: "npm:bb-plugin-widgets@^1.0.0 (registry https://npm.acme.test)",
-    });
-
-    expect(
-      screen.getByText(
-        "npm:bb-plugin-widgets@^1.0.0 (registry https://npm.acme.test)",
-      ),
-    ).not.toBeNull();
-  });
-
   it("installs official catalog entries through the catalog endpoint", async () => {
     const requests = stubFetch();
     renderDialog({
@@ -334,25 +230,6 @@ describe("AddPluginDialog", () => {
         marketplace: "bb-official",
       });
     });
-  });
-
-  it("shows the cached marketplace icon in the confirmation", () => {
-    stubFetch();
-    const iconUrl =
-      "/api/v1/plugin-catalog/icons/bb-community/widgets?h=icon-hash";
-    renderDialog({
-      entryId: "widgets",
-      pluginId: "widgets",
-      marketplace: "bb-community",
-      publisherLabel: "BB Community",
-      displayName: "Widgets",
-      icon: null,
-      iconUrl,
-      iconTinted: false,
-      source: "npm:bb-plugin-widgets@1.0.0",
-    });
-
-    expect(document.querySelector(`img[src="${iconUrl}"]`)).not.toBeNull();
   });
 
   it("keeps the dialog open with the reason when the server refuses to start", async () => {

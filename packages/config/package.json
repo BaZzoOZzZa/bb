@@ -53,6 +53,11 @@
       "types": "./src/loopback.ts",
       "default": "./src/loopback.ts"
     },
+    "./local-access-token": {
+      "source": "./src/local-access-token.ts",
+      "types": "./src/local-access-token.ts",
+      "default": "./src/local-access-token.ts"
+    },
     "./runtime": {
       "source": "./src/runtime.ts",
       "types": "./src/runtime.ts",
@@ -108,6 +113,11 @@
       "types": "./src/app-install.ts",
       "default": "./src/app-install.ts"
     },
+    "./cli-command": {
+      "source": "./src/cli-command.ts",
+      "types": "./src/cli-command.ts",
+      "default": "./src/cli-command.ts"
+    },
     "./app-update": {
       "source": "./src/app-update.ts",
       "types": "./src/app-update.ts",
@@ -142,24 +152,36 @@
       "source": "./src/child-process-exit.ts",
       "types": "./src/child-process-exit.ts",
       "default": "./src/child-process-exit.ts"
+    },
+    "./desktop-app-update": {
+      "source": "./src/desktop-app-update.ts",
+      "types": "./src/desktop-app-update.ts",
+      "default": "./src/desktop-app-update.ts"
+    },
+    "./desktop-runtime-ready": {
+      "source": "./src/desktop-runtime-ready.ts",
+      "types": "./src/desktop-runtime-ready.ts",
+      "default": "./src/desktop-runtime-ready.ts"
     }
   },
   "scripts": {
     "clean": "rimraf dist tsconfig.tsbuildinfo",
     "lint": "oxlint src",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsrs --noEmit",
+    "lint:type-aware": "oxlint -c ../../.oxlintrc.type-aware.json",
     "test": "vitest run --config vitest.config.ts"
   },
   "dependencies": {
     "@bb/domain": "workspace:*",
     "@bb/process-utils": "workspace:*",
     "fs-native-extensions": "1.5.0",
-    "zod": "4.6.5"
+    "zod": "4.6.7"
   },
   "devDependencies": {
+    "@bb/test-helpers": "workspace:*",
     "@bb/tsconfig": "workspace:*",
-    "@types/node": "^22.0.0",
-    "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "typescript-7": "npm:typescript@^7.0.2"
+    "@types/node": "^22.20.5",
+    "tsrs": "0.18.0-ts7.1.0-dev.20260929",
+    "typescript": "npm:@typescript/typescript6@^6.0.2"
   }
 }

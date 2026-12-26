@@ -22,6 +22,10 @@ export function createProjectSourceId(): string {
   return createId("src");
 }
 
+export function createProjectSourceFolderId(): string {
+  return createId("psf");
+}
+
 export function createEnvironmentId(): string {
   return createId("env");
 }
@@ -64,4 +68,8 @@ export function createHostDaemonSessionId(): string {
 
 export function createTerminalSessionId(): string {
   return createId("term");
+}
+
+export function createAccessCredentialId(): string {
+  return createId("acc");
 }

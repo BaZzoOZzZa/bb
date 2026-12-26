@@ -19,32 +19,24 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Icon, type IconName } from "@/components/ui/icon";
+import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import {
-  THREAD_ROW_ACTION_IDS,
-  THREAD_ROW_ACTION_LIMIT,
-  type ThreadRowActionId,
-} from "../../shared/preferences.js";
+  Icon as RegisteredIcon,
+  useThreadActionRegistrations,
+} from "@get-bb/plugin/experimental-ui";
+import { THREAD_ROW_ACTION_LIMIT } from "../../shared/preferences.js";
 import { arrayMove } from "../model/array-move.js";
 import { threadRowActionsAtom } from "../preferences/atoms.js";
-import { useSidebarReorderDnd } from "../dnd/useSidebarReorderDnd.js";
-import { useSidebarSortable } from "../rows/sortableMotion.js";
-import { SIDEBAR_CONTROL_BUTTON_CLASS } from "../rows/sidebarRowClasses.js";
-import { THREAD_ROW_ACTIONS } from "../rows/threadRowActions.js";
+import { useSidebarReorderDnd } from "@/components/ui/use-sidebar-reorder-dnd";
+import { SidebarTouchSensor } from "../dnd/sidebarTouchSensor.js";
+import { useSidebarSortable } from "@/components/ui/sortable-motion";
+import { SIDEBAR_CONTROL_BUTTON_CLASS } from "@/components/ui/sidebar-row-classes";
+import { isNonImeKey } from "@/lib/ime-keyboard";
 
-type RowActionSlot = ThreadRowActionId | null;
+type RowActionSlot = string | null;
 
-function isThreadRowActionId(id: unknown): id is ThreadRowActionId {
-  return (
-    typeof id === "string" &&
-    (THREAD_ROW_ACTION_IDS as readonly string[]).includes(id)
-  );
-}
-
-export function getRowActionSlots(
-  enabled: readonly ThreadRowActionId[],
-): RowActionSlot[] {
+export function getRowActionSlots(enabled: readonly string[]): RowActionSlot[] {
   return [
     ...Array.from(
       { length: Math.max(0, THREAD_ROW_ACTION_LIMIT - enabled.length) },
@@ -55,16 +47,16 @@ export function getRowActionSlots(
 }
 
 export function assignRowActionSlot(
-  enabled: readonly ThreadRowActionId[],
+  enabled: readonly string[],
   slotIndex: number,
   value: RowActionSlot,
-): ThreadRowActionId[] {
+): string[] {
   const slots = getRowActionSlots(enabled);
   const previous = slots[slotIndex] ?? null;
   const existingIndex = value === null ? -1 : slots.indexOf(value);
   if (existingIndex !== -1) slots[existingIndex] = previous;
   slots[slotIndex] = value;
-  return slots.filter((slot): slot is ThreadRowActionId => slot !== null);
+  return slots.filter((slot): slot is string => slot !== null);
 }
 
 const CUSTOMIZE_ATTRIBUTE = "data-row-actions-customize";
@@ -82,7 +74,7 @@ function finishOnEscape(
   onDone: (restoreFocus: boolean) => void,
 ) {
   if (
-    event.key !== "Escape" ||
+    !isNonImeKey(event, "Escape") ||
     !(event.target instanceof Node) ||
     !event.currentTarget.contains(event.target)
   )
@@ -98,6 +90,7 @@ export function ThreadRowActionsEditor({
   onDone: (restoreFocus: boolean) => void;
 }) {
   const [enabled, setEnabled] = useAtom(threadRowActionsAtom);
+  const registrations = useThreadActionRegistrations();
   const slots = getRowActionSlots(enabled);
   const groupRef = useRef<HTMLDivElement>(null);
   const focusSlot = useRef<number | null>(null);
@@ -118,8 +111,7 @@ export function ThreadRowActionsEditor({
     (event: DragEndEvent) => {
       const activeId = event.active.id;
       const overId = event.over?.id;
-      if (!isThreadRowActionId(activeId) || !isThreadRowActionId(overId))
-        return;
+      if (typeof activeId !== "string" || typeof overId !== "string") return;
       setEnabled((current) => {
         const from = current.indexOf(activeId);
         const to = current.indexOf(overId);
@@ -133,6 +125,7 @@ export function ThreadRowActionsEditor({
     onDragEnd: handleDragEnd,
     collisionDetection: closestCenter,
     axis: "free",
+    touchSensor: SidebarTouchSensor,
   });
 
   return (
@@ -141,7 +134,11 @@ export function ThreadRowActionsEditor({
       role="group"
       aria-label="Row actions"
       {...{ [CUSTOMIZE_ATTRIBUTE]: "" }}
-      className="relative z-10 flex shrink-0 items-center gap-1 pr-0.5"
+      className={cn(
+        "relative z-10 flex shrink-0 items-center gap-1 pr-0.5",
+        "@max-[14rem]/row-actions:absolute @max-[14rem]/row-actions:inset-y-0 @max-[14rem]/row-actions:right-0",
+        "@max-[14rem]/row-actions:z-[31] @max-[14rem]/row-actions:rounded-r-md @max-[14rem]/row-actions:[background:inherit]",
+      )}
       onClick={(event) => event.stopPropagation()}
       onClickCapture={onClickCapture}
       onKeyDown={(event) => finishOnEscape(event, onDone)}
@@ -156,6 +153,7 @@ export function ThreadRowActionsEditor({
               key={slot ?? `empty-${index}`}
               index={index}
               value={slot}
+              registrations={registrations}
               reorderDisabled={slot === null || enabled.length < 2}
               onChange={(value) => {
                 if (value === slot) return false;
@@ -175,7 +173,7 @@ export function ThreadRowActionsEditor({
         type="button"
         size="sm"
         aria-label="Done"
-        className="ml-0.5 h-6 shrink-0 gap-0.5 rounded-md px-1.5 text-xs font-normal focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-background/60 max-md:pointer-coarse:size-8 max-md:pointer-coarse:px-0"
+        className="ml-0.5 h-6 shrink-0 gap-0.5 rounded-md px-1.5 text-xs font-normal focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-background/60 @max-[10rem]/row-actions:w-6 @max-[10rem]/row-actions:px-0 max-md:pointer-coarse:size-8 max-md:pointer-coarse:px-0"
         onClick={() => onDone(true)}
       >
         <Icon
@@ -183,7 +181,9 @@ export function ThreadRowActionsEditor({
           className="size-3 max-md:pointer-coarse:size-4"
           aria-hidden
         />
-        <span className="max-md:pointer-coarse:hidden">Done</span>
+        <span className="@max-[10rem]/row-actions:hidden max-md:pointer-coarse:hidden">
+          Done
+        </span>
       </Button>
     </div>
   );
@@ -227,11 +227,13 @@ export function useFinishRowActionsOnOutsideClick(
 function RowActionSlotPicker({
   index,
   value,
+  registrations,
   reorderDisabled,
   onChange,
 }: {
   index: number;
   value: RowActionSlot;
+  registrations: ReturnType<typeof useThreadActionRegistrations>;
   reorderDisabled: boolean;
   onChange: (value: RowActionSlot) => boolean;
 }) {
@@ -242,7 +244,11 @@ function RowActionSlotPicker({
     id: value ?? `empty-${index}`,
     disabled: reorderDisabled,
   });
-  const label = `Row action ${index + 1}: ${value === null ? "Empty" : THREAD_ROW_ACTIONS[value].label}`;
+  const registration =
+    value === null
+      ? undefined
+      : registrations.find((candidate) => candidate.key === value);
+  const label = `Row action ${index + 1}: ${value === null ? "Empty" : (registration?.title ?? value)}`;
   return (
     <DropdownMenu open={open} onOpenChange={setOpen}>
       <DropdownMenuTrigger asChild>
@@ -272,8 +278,8 @@ function RowActionSlotPicker({
             onPointerDown={(event) => event.stopPropagation()}
             onClick={() => setOpen(true)}
           >
-            <Icon
-              name={value === null ? "Plus" : THREAD_ROW_ACTIONS[value].icon}
+            <RegisteredIcon
+              name={value === null ? "Plus" : (registration?.icon ?? "Puzzle")}
               className={cn(
                 "size-3.5 max-md:pointer-coarse:size-4",
                 value === null && "text-muted-foreground",
@@ -294,14 +300,14 @@ function RowActionSlotPicker({
           buttonRef.current?.focus();
         }}
       >
-        {THREAD_ROW_ACTION_IDS.map((id) => (
+        {registrations.map((candidate) => (
           <RowActionOption
-            key={id}
-            icon={THREAD_ROW_ACTIONS[id].icon}
-            label={THREAD_ROW_ACTIONS[id].label}
-            selected={value === id}
+            key={candidate.key}
+            icon={candidate.icon}
+            label={candidate.title}
+            selected={value === candidate.key}
             onSelect={() => {
-              focusHandedOff.current = onChange(id);
+              focusHandedOff.current = onChange(candidate.key);
             }}
           />
         ))}
@@ -329,7 +335,7 @@ function RowActionOption({
   selected,
   onSelect,
 }: {
-  icon: IconName;
+  icon: string;
   label: string;
   selected: boolean;
   onSelect: () => void;
@@ -340,7 +346,7 @@ function RowActionOption({
       aria-checked={selected}
       onSelect={onSelect}
     >
-      <Icon name={icon} aria-hidden="true" />
+      <RegisteredIcon name={icon} aria-hidden="true" />
       {label}
       <span className="ml-auto inline-flex size-4 shrink-0 items-center justify-center">
         {selected && <Icon name="Check" className="size-4" />}

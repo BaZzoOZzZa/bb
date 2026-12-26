@@ -1,12 +1,11 @@
-import {
-  getQueuedThreadMessage,
-  listEvents,
-  listQueuedThreadMessages,
-} from "@bb/db";
+import { getQueuedThreadMessage, listQueuedThreadMessages } from "@bb/db";
 import { threadScope, turnScope, turnRequestEventDataSchema } from "@bb/domain";
 import { groupHostDaemonEvents } from "@bb/host-daemon-contract";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { finalizeStoppedThread } from "../../src/services/threads/thread-lifecycle.js";
+import {
+  finalizeStoppedThread,
+  requestThreadStopForCurrentState,
+} from "../../src/services/threads/thread-lifecycle.js";
 import { queueChildThreadTurnNotificationBestEffort } from "../../src/services/threads/child-thread-notifications.js";
 import { interruptEnvironmentProvisioningForHost } from "../../src/services/environments/environment-engine.js";
 import { failThreadProvisioning } from "../../src/services/threads/thread-provisioning-environment.js";
@@ -22,8 +21,13 @@ import {
   seedTurnStarted,
 } from "../helpers/seed.js";
 import { textInput } from "../helpers/prompt-input.js";
-import { internalAuthHeaders } from "../helpers/commands.js";
+import {
+  internalAuthHeaders,
+  reportQueuedCommandSuccess,
+  waitForQueuedCommand,
+} from "../helpers/commands.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
+import { listEvents } from "@bb/db/testing";
 
 function seedParentAndChild(
   harness: TestAppHarness,
@@ -59,6 +63,58 @@ function parentSystemRequests(harness: TestAppHarness, parentThreadId: string) {
 
 afterEach(() => vi.useRealTimers());
 
+async function postChildTurnEvent(
+  harness: TestAppHarness,
+  args: {
+    sessionId: string;
+    threadId: string;
+    turnId: string;
+    status: "completed" | "interrupted" | null;
+  },
+): Promise<void> {
+  const scope = turnScope(args.turnId);
+  const response = await harness.app.request("/internal/session/events", {
+    method: "POST",
+    headers: internalAuthHeaders(harness),
+    body: JSON.stringify({
+      sessionId: args.sessionId,
+      eventGroups: groupHostDaemonEvents([
+        {
+          threadId: args.threadId,
+          event:
+            args.status === null
+              ? {
+                  type: "turn/started",
+                  threadId: args.threadId,
+                  providerThreadId: "provider-child-turn",
+                  scope,
+                }
+              : {
+                  type: "turn/completed",
+                  threadId: args.threadId,
+                  providerThreadId: "provider-child-turn",
+                  scope,
+                  status: args.status,
+                },
+        },
+      ]),
+    }),
+  });
+  expect(response.status).toBe(200);
+}
+
+async function stopChildAndAwaitCommand(
+  harness: TestAppHarness,
+  child: Parameters<typeof requestThreadStopForCurrentState>[1],
+) {
+  requestThreadStopForCurrentState(harness.deps, child);
+  return waitForQueuedCommand(
+    harness,
+    ({ command }) =>
+      command.type === "thread.stop" && command.threadId === child.id,
+  );
+}
+
 describe("child outcomes without provider completion", () => {
   it("keeps a manual Stop silent when it synthesizes an open turn interruption", async () => {
     await withTestHarness(async (harness) => {
@@ -73,8 +129,8 @@ describe("child outcomes without provider completion", () => {
       });
 
       vi.useFakeTimers();
-      finalizeStoppedThread(harness.deps, { threadId: child.id });
-      finalizeStoppedThread(harness.deps, { threadId: child.id });
+      finalizeStoppedThread(harness.deps, { fence: true, threadId: child.id });
+      finalizeStoppedThread(harness.deps, { fence: true, threadId: child.id });
       await vi.advanceTimersByTimeAsync(2_000);
 
       expect(parentSystemRequests(harness, parent.id)).toHaveLength(0);
@@ -174,6 +230,7 @@ describe("child outcomes without provider completion", () => {
         childThread: child,
         parentThreadId: parent.id,
         turnStatus: "interrupted",
+        turnId: null,
         interruption: {
           reason: "host-daemon-restarted",
           cause: "host-connection-lost",
@@ -183,11 +240,13 @@ describe("child outcomes without provider completion", () => {
         childThread: child,
         parentThreadId: parent.id,
         turnStatus: "interrupted",
+        turnId: null,
       });
       await queueChildThreadTurnNotificationBestEffort(harness.deps, {
         childThread: sibling,
         parentThreadId: parent.id,
         turnStatus: "interrupted",
+        turnId: null,
         interruption: { reason: "host-daemon-restarted" },
       });
       await vi.advanceTimersByTimeAsync(2_000);
@@ -236,7 +295,7 @@ describe("child outcomes without provider completion", () => {
       failThreadProvisioning(harness.deps, {
         thread: child,
         environmentId: environment.id,
-        detail: "Workspace setup failed",
+        detail: "Environment setup failed",
       });
       await vi.advanceTimersByTimeAsync(2_000);
 
@@ -247,7 +306,7 @@ describe("child outcomes without provider completion", () => {
       );
       expect(
         JSON.stringify(parentSystemRequests(harness, parent.id)[0]?.input),
-      ).toContain("failed during workspace setup before a turn began");
+      ).toContain("failed during environment setup before a turn began");
     });
   });
 
@@ -325,6 +384,241 @@ describe("child outcomes without provider completion", () => {
         JSON.stringify(parentSystemRequests(harness, parent.id)[0]?.input),
       ).toContain("could not send a queued message after retrying");
       expect(listQueuedThreadMessages(harness.db, parent.id)).toHaveLength(0);
+    });
+  });
+});
+
+describe("child parent-notification policy", () => {
+  it.each([
+    { status: "completed", notifiedPolicies: ["auto"] },
+    { status: "failed", notifiedPolicies: ["auto", "stuck"] },
+  ] as const)(
+    "notifies the parent of a $status turn only for $notifiedPolicies children",
+    async ({ status, notifiedPolicies }) => {
+      await withTestHarness(async (harness) => {
+        const {
+          project,
+          environment,
+          session,
+          thread: parent,
+        } = seedThreadFixture(harness);
+        seedThreadRuntimeState(harness.deps, {
+          threadId: parent.id,
+          environmentId: environment.id,
+          providerThreadId: "parent-provider-thread",
+        });
+        const policies = ["auto", "stuck", "off"] as const;
+        const children = policies.map((parentNotifications) => {
+          const child = seedThread(harness.deps, {
+            projectId: project.id,
+            environmentId: environment.id,
+            parentThreadId: parent.id,
+            parentNotifications,
+            status: "active",
+            title: `${parentNotifications} child`,
+          });
+          seedTurnStarted(harness.deps, {
+            environmentId: environment.id,
+            threadId: child.id,
+            turnId: `${parentNotifications}-turn`,
+          });
+          return { child, parentNotifications };
+        });
+
+        vi.useFakeTimers();
+        const response = await harness.app.request("/internal/session/events", {
+          method: "POST",
+          headers: internalAuthHeaders(harness),
+          body: JSON.stringify({
+            sessionId: session.id,
+            eventGroups: groupHostDaemonEvents(
+              children.map(({ child, parentNotifications }) => ({
+                threadId: child.id,
+                event: {
+                  type: "turn/completed",
+                  threadId: child.id,
+                  providerThreadId: `provider-${parentNotifications}`,
+                  scope: turnScope(`${parentNotifications}-turn`),
+                  status,
+                },
+              })),
+            ),
+          }),
+        });
+        expect(response.status).toBe(200);
+        await vi.advanceTimersByTimeAsync(2_000);
+
+        const expectedThreadIds = children
+          .filter(({ parentNotifications }) =>
+            notifiedPolicies.some((policy) => policy === parentNotifications),
+          )
+          .map(({ child }) => child.id);
+        await vi.waitFor(() =>
+          expect(parentSystemRequests(harness, parent.id)).toHaveLength(1),
+        );
+        const outcomes = parentSystemRequests(harness, parent.id)[0]
+          ?.systemMessageSubject;
+        expect(outcomes).toMatchObject({
+          outcomes: expectedThreadIds.map((threadId) => ({ threadId, status })),
+        });
+      });
+    },
+  );
+});
+
+describe("child provider failures", () => {
+  it("tells the parent why the provider failed the child's turn", async () => {
+    await withTestHarness(async (harness) => {
+      const { parent, child, environment, session } = seedParentAndChild(
+        harness,
+        "active",
+      );
+      seedTurnStarted(harness.deps, {
+        environmentId: environment.id,
+        threadId: child.id,
+        turnId: "refused-turn",
+      });
+      const refusal =
+        "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.";
+
+      vi.useFakeTimers();
+      const response = await harness.app.request("/internal/session/events", {
+        method: "POST",
+        headers: internalAuthHeaders(harness),
+        body: JSON.stringify({
+          sessionId: session.id,
+          eventGroups: groupHostDaemonEvents([
+            {
+              threadId: child.id,
+              event: {
+                type: "provider/error",
+                threadId: child.id,
+                providerThreadId: "provider-child-turn",
+                scope: turnScope("refused-turn"),
+                message: "Provider error",
+                detail: refusal,
+                willRetry: false,
+                errorInfo: {
+                  category: "policy",
+                  providerCode: "cyberPolicy",
+                  httpStatusCode: null,
+                },
+              },
+            },
+            {
+              threadId: child.id,
+              event: {
+                type: "turn/completed",
+                threadId: child.id,
+                providerThreadId: "provider-child-turn",
+                scope: turnScope("refused-turn"),
+                status: "failed",
+              },
+            },
+          ]),
+        }),
+      });
+      expect(response.status).toBe(200);
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      await vi.waitFor(() =>
+        expect(parentSystemRequests(harness, parent.id)).toMatchObject([
+          { systemMessageKind: "child-failed" },
+        ]),
+      );
+      const [request] = parentSystemRequests(harness, parent.id);
+      const text = request?.input
+        .map((part) => (part.type === "text" ? part.text : ""))
+        .join("");
+      expect(text).toContain(
+        `failed: ${refusal} (policy, cyberPolicy).\n\nReview the thread before deciding next steps.`,
+      );
+    });
+  });
+});
+
+describe("child turns that end around a stop", () => {
+  it("tells the parent about a turn that completes before its stop lands", async () => {
+    await withTestHarness(async (harness) => {
+      const { parent, child, environment, session } = seedParentAndChild(
+        harness,
+        "active",
+      );
+      seedTurnStarted(harness.deps, {
+        environmentId: environment.id,
+        threadId: child.id,
+        turnId: "child-turn",
+      });
+      await stopChildAndAwaitCommand(harness, child);
+
+      vi.useFakeTimers();
+      await postChildTurnEvent(harness, {
+        sessionId: session.id,
+        threadId: child.id,
+        turnId: "child-turn",
+        status: "completed",
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      await vi.waitFor(() =>
+        expect(parentSystemRequests(harness, parent.id)).toHaveLength(1),
+      );
+      expect(
+        parentSystemRequests(harness, parent.id)[0]?.systemMessageSubject,
+      ).toMatchObject({
+        outcomes: [{ threadId: child.id, status: "completed" }],
+      });
+    });
+  });
+
+  it("keeps the parent silent about a turn the stop was aimed at that starts after it", async () => {
+    await withTestHarness(async (harness) => {
+      const { parent, child, environment, session } = seedParentAndChild(
+        harness,
+        "active",
+      );
+      seedThreadRuntimeState(harness.deps, {
+        environmentId: environment.id,
+        providerThreadId: "provider-child-aimed",
+        threadId: child.id,
+      });
+      seedTurnStarted(harness.deps, {
+        environmentId: environment.id,
+        threadId: child.id,
+        turnId: "child-turn",
+      });
+      const stop = await stopChildAndAwaitCommand(harness, child);
+      await postChildTurnEvent(harness, {
+        sessionId: session.id,
+        threadId: child.id,
+        turnId: "child-turn",
+        status: "interrupted",
+      });
+      await reportQueuedCommandSuccess(harness, stop, {
+        providerCheckpointId: null,
+      });
+      await postChildTurnEvent(harness, {
+        sessionId: session.id,
+        threadId: child.id,
+        turnId: "late-turn",
+        status: null,
+      });
+      await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "thread.stop" && command.threadId === child.id,
+      );
+
+      vi.useFakeTimers();
+      await postChildTurnEvent(harness, {
+        sessionId: session.id,
+        threadId: child.id,
+        turnId: "late-turn",
+        status: "interrupted",
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      expect(parentSystemRequests(harness, parent.id)).toHaveLength(0);
     });
   });
 });

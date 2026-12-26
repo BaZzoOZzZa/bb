@@ -65,12 +65,11 @@ function Surface({ open, browser }: { open: boolean; browser: boolean }) {
     <PanelGroup direction="horizontal">
       <LazyThreadSecondaryPanel
         activeTab={null}
-        canUseGitUi={false}
         drawerFallback={null}
         fixedTabs={[]}
         isConversationCollapsed={false}
         isOpen={open}
-        metadataContent={null}
+        threadInfo={null}
         onClose={noop}
         onCollapse={noop}
         onOpenNewTab={noop}
@@ -94,6 +93,7 @@ function Surface({ open, browser }: { open: boolean; browser: boolean }) {
         canShowNativeBrowserView={false}
         environmentId="env"
         onUpdate={noop}
+        onOpenInNewTab={null}
         threadId="thread"
       />
     </PanelGroup>

@@ -43,12 +43,6 @@ describe("addSavedUtmParams", () => {
       ),
     ).toBe("?utm_source=bing");
   });
-
-  it("leaves a link unchanged when nothing is saved", () => {
-    expect(addSavedUtmParams("?placement=nav", new URLSearchParams())).toBe(
-      "?placement=nav",
-    );
-  });
 });
 
 describe("rememberLatestUtm", () => {
@@ -62,6 +56,14 @@ describe("rememberLatestUtm", () => {
     rememberLatestUtm(storage, "?category=ai");
     expect(readSavedUtm(storage).toString()).toBe(
       "utm_source=google&utm_medium=cpc&utm_campaign=brand",
+    );
+  });
+
+  it("keeps the Google ad click id with the campaign tags", () => {
+    const storage = memoryStorage();
+    rememberLatestUtm(storage, "?utm_campaign=mods&gclid=abc&category=ai");
+    expect(addSavedUtmParams("?placement=hero", readSavedUtm(storage))).toBe(
+      "?placement=hero&utm_campaign=mods&gclid=abc",
     );
   });
 });

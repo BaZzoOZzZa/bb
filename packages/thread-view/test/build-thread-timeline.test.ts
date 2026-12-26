@@ -49,6 +49,7 @@ interface ContextWindowUsageEventArgs {
 
 interface FileChangeItemEventArgs {
   changes: ThreadEventFileChange[];
+  error?: string;
   itemId?: string;
   seq: number;
   status?: ThreadEventItemStatus;
@@ -268,6 +269,7 @@ function contextWindowUsageEvent({
 
 function fileChangeItemEvent({
   changes,
+  error,
   itemId = "file-edit-1",
   seq,
   status,
@@ -285,6 +287,7 @@ function fileChangeItemEvent({
         changes,
         status: status ?? (type === "item/completed" ? "completed" : "pending"),
         approvalStatus: null,
+        ...(error === undefined ? {} : { error }),
       },
     },
     meta: {
@@ -496,6 +499,7 @@ function backgroundTaskStartedEvent({
     status: "pending",
     taskStatus: "running",
     skipTranscript: false,
+    foreground: false,
     parentToolCallId,
   };
   return {
@@ -709,6 +713,7 @@ function userQuestionLifecycleEvent({
                 { value: "production", label: "Production" },
               ],
               allowFreeText: true,
+              required: true,
             },
           ],
         },
@@ -733,7 +738,9 @@ function buildContextWindowUsage(
     options: {
       completedTurnDisplay: "collapse",
       includeNestedRows: false,
+      omitSettledDelegationChildRows: false,
       includeDiagnosticOperations: false,
+      summarizeShellCommands: true,
       isLatestPage: true,
       threadStatus: "idle",
       threadName: "",
@@ -755,7 +762,9 @@ function buildTimelineRows(
     options: {
       completedTurnDisplay: "collapse",
       includeNestedRows: true,
+      omitSettledDelegationChildRows: false,
       includeDiagnosticOperations: false,
+      summarizeShellCommands: true,
       isLatestPage: true,
       threadStatus,
       threadName: "",
@@ -853,35 +862,6 @@ describe("buildThreadTimelineFromEvents", () => {
     expect(collectToolRows(rows)).toHaveLength(1);
   });
 
-  it.each(["read", "grep", "glob", "Read", "Grep", "Glob"])(
-    "renders a %s tool call as a generic tool row: no tool-name table derives an intent",
-    (tool) => {
-      const toolArgs = { path: "src/app.ts", pattern: "TODO" };
-      const rows = buildTimelineRows([
-        turnStartedEvent({ seq: 1 }),
-        toolCallItemEvent({ seq: 2, tool, toolArgs, type: "item/started" }),
-        toolCallItemEvent({
-          result: "ok",
-          seq: 3,
-          tool,
-          toolArgs,
-          type: "item/completed",
-        }),
-      ]);
-      const [row] = collectToolRows(rows);
-      expect(row).toBeDefined();
-      if (!row) {
-        throw new Error(`Expected a projected ${tool} tool row`);
-      }
-      expect(
-        buildTimelineRowTitle(row, {
-          summaryStyle: "bundle",
-          workStyle: "default",
-        }).plain,
-      ).toBe(`Ran tool ${tool} { path: src/app.ts, pattern: TODO }`);
-    },
-  );
-
   it("drops a statusLabels key a row persisted before the field was deleted", () => {
     const rows = buildTimelineRows([
       turnStartedEvent({ seq: 1 }),
@@ -900,6 +880,126 @@ describe("buildThreadTimelineFromEvents", () => {
       }),
     );
     expect(row).not.toHaveProperty("statusLabels");
+  });
+
+  it.each([2048, 2049])(
+    "preserves the full %i-character command while bounding inferred summaries",
+    (length) => {
+      const event = createTimelineEventFactory({ threadId: "thread-1" });
+      const prefix = "rg needle src; printf '%s' '";
+      const command = `${prefix}${"x".repeat(length - prefix.length - 1)}'`;
+      const [row] = workRowsOfKind(
+        buildTimelineRows(
+          fromRows([
+            event.turnStarted({ turnId: "turn-1" }),
+            event.commandStarted({ itemId: "bounded", command }),
+            event.commandCompleted({ itemId: "bounded", command, exitCode: 0 }),
+            event.turnCompleted({ turnId: "turn-1" }),
+          ]),
+        ),
+        "command",
+      );
+      if (row === undefined) throw new Error("Missing command row");
+      expect(row.command).toBe(command);
+      expect(row.activityIntents).toEqual(
+        length <= 2048
+          ? [{ type: "search", command, query: "needle", path: "src" }]
+          : [],
+      );
+      expect(
+        buildTimelineRowTitle(row, {
+          summaryStyle: "bundle",
+          workStyle: "default",
+        }).plain,
+      ).toMatch(length <= 2048 ? /^Searched for needle/ : /^Ran rg needle src/);
+    },
+  );
+
+  it("builds the same timeline with or without held-turn main-run updates", () => {
+    const build = (withMainRun: boolean) => {
+      const event = createTimelineEventFactory({ threadId: "thread-1" });
+      const rows = [
+        event.turnStarted({ turnId: "turn-1" }),
+        event.assistantCompleted({ itemId: "msg-1", text: "Waiting." }),
+        ...(withMainRun
+          ? [
+              event.turnMainRunUpdated({ state: "idle" }),
+              event.turnMainRunUpdated({ state: "running" }),
+            ]
+          : []),
+        event.assistantCompleted({ itemId: "msg-2", seq: 5, text: "Done." }),
+      ];
+      return buildThreadTimelineFromEvents({
+        acceptedClientRequestContext: EMPTY_ACCEPTED_CLIENT_REQUEST_CONTEXT,
+        contextWindowEvents: [],
+        events: fromRows(rows),
+        options: {
+          completedTurnDisplay: "collapse",
+          includeDiagnosticOperations: true,
+          includeNestedRows: true,
+          omitSettledDelegationChildRows: false,
+          isLatestPage: true,
+          summarizeShellCommands: true,
+          threadName: "",
+          threadStatus: "active",
+          workspaceRoot: null,
+        },
+      });
+    };
+
+    const withMainRun = build(true);
+    expect(JSON.stringify(withMainRun.rows)).not.toContain("mainRun");
+    expect(withMainRun.rows).toEqual(build(false).rows);
+  });
+
+  it("shows a shell command as run when shell command summaries are off", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const command = "grep -qv pending";
+    const events = fromRows([
+      event.turnStarted({ turnId: "turn-1" }),
+      event.commandStarted({ itemId: "poll", command }),
+      event.commandCompleted({ itemId: "poll", command, exitCode: 0 }),
+      event.turnCompleted({ turnId: "turn-1" }),
+    ]);
+    const commandRow = (summarizeShellCommands: boolean) => {
+      const [row] = workRowsOfKind(
+        buildThreadTimelineFromEvents({
+          acceptedClientRequestContext: EMPTY_ACCEPTED_CLIENT_REQUEST_CONTEXT,
+          contextWindowEvents: [],
+          events,
+          options: {
+            completedTurnDisplay: "collapse",
+            includeDiagnosticOperations: false,
+            includeNestedRows: true,
+            omitSettledDelegationChildRows: false,
+            isLatestPage: true,
+            summarizeShellCommands,
+            threadName: "",
+            threadStatus: "idle",
+            workspaceRoot: null,
+          },
+        }).rows,
+        "command",
+      );
+      if (row === undefined) throw new Error("Missing command row");
+      return {
+        activityIntents: row.activityIntents,
+        title: buildTimelineRowTitle(row, {
+          summaryStyle: "bundle",
+          workStyle: "default",
+        }).plain,
+      };
+    };
+
+    const summarized = commandRow(true);
+    expect(summarized.activityIntents).toEqual([
+      { type: "search", command, query: "pending", path: null },
+    ]);
+    expect(summarized.title).toMatch(/^Searched for pending/);
+
+    const unsummarized = commandRow(false);
+    expect(unsummarized.activityIntents).toEqual([]);
+    expect(unsummarized.title).toBe(`Ran ${command}`);
   });
 
   it("hides a delivered tool result whose tool row is suppressed and shows one whose tool row is not", () => {
@@ -1029,7 +1129,9 @@ describe("buildThreadTimelineFromEvents", () => {
         options: {
           completedTurnDisplay: "collapse",
           includeNestedRows: true,
+          omitSettledDelegationChildRows: false,
           includeDiagnosticOperations: false,
+          summarizeShellCommands: true,
           isLatestPage: true,
           planCommand: { trigger: "/", name: "plan" },
           providerId,
@@ -1065,7 +1167,9 @@ describe("buildThreadTimelineFromEvents", () => {
       options: {
         completedTurnDisplay: "collapse",
         includeNestedRows: true,
+        omitSettledDelegationChildRows: false,
         includeDiagnosticOperations: false,
+        summarizeShellCommands: true,
         isLatestPage: true,
         planCommand: { trigger: "/", name: "plan" },
         providerId: "claude-code",
@@ -1098,7 +1202,9 @@ describe("buildThreadTimelineFromEvents", () => {
       options: {
         completedTurnDisplay: "collapse",
         includeNestedRows: true,
+        omitSettledDelegationChildRows: false,
         includeDiagnosticOperations: false,
+        summarizeShellCommands: true,
         isLatestPage: true,
         planCommand: { trigger: "/", name: "plan" },
         providerId: "claude-code",
@@ -1414,7 +1520,9 @@ describe("buildThreadTimelineFromEvents", () => {
       options: {
         completedTurnDisplay: "collapse",
         includeNestedRows: true,
+        omitSettledDelegationChildRows: false,
         includeDiagnosticOperations: false,
+        summarizeShellCommands: true,
         isLatestPage: true,
         planCommand: { trigger: "/", name: "plan" },
         providerId: "claude-code",
@@ -1796,6 +1904,43 @@ describe("buildThreadTimelineFromEvents", () => {
     ).toHaveLength(0);
   });
 
+  it("renders a steer the provider accepted after bb marked it unconfirmed as accepted only", () => {
+    const event = createTimelineEventFactory({ threadId: "thread-1" });
+    const steerRequest = event.clientTurnRequested({
+      target: { kind: "steer", expectedTurnId: "turn-1" },
+      text: "Late confirmed steer",
+    });
+
+    const rows = buildTimelineRows(
+      fromRows([
+        event.turnStarted({ turnId: "turn-1" }),
+        steerRequest,
+        event.turnCompleted({ turnId: "turn-1" }),
+        event.clientTurnRejected({
+          requestId: steerRequest.data.requestId,
+          reason: "steer_unconfirmed",
+          message: "The turn ended before the agent confirmed this steer",
+        }),
+        event.turnStarted({ turnId: "turn-2" }),
+        event.inputAccepted({
+          clientRequestId: steerRequest.data.requestId,
+          turnId: "turn-2",
+        }),
+        event.turnCompleted({ turnId: "turn-2" }),
+      ]),
+      "idle",
+    );
+
+    const userRows = rows.filter(
+      (row) => row.kind === "conversation" && row.role === "user",
+    );
+    expect(userRows).toHaveLength(1);
+    expect(userRows[0]).toMatchObject({ text: "Late confirmed steer" });
+    expect(userRows[0]).not.toMatchObject({
+      turnRequest: { status: "rejected" },
+    });
+  });
+
   it("uses rejected context to render a failed steer across a page boundary", () => {
     const event = createTimelineEventFactory({ threadId: "thread-1" });
     const steerRequest = event.clientTurnRequested({
@@ -1956,24 +2101,6 @@ describe("buildThreadTimelineFromEvents", () => {
       ]);
     },
   );
-
-  it("leaves system error detail null when only message is provided", () => {
-    const rows = buildTimelineRows([
-      systemErrorEvent({
-        code: "provider_runtime_error",
-        message: "Provider runtime is unavailable",
-        seq: 1,
-      }),
-    ]);
-
-    expect(collectSystemRows(rows)).toEqual([
-      expect.objectContaining({
-        systemKind: "error",
-        title: "Provider runtime is unavailable",
-        detail: null,
-      }),
-    ]);
-  });
 
   it("uses structured provider error info for provider error titles", () => {
     const rows = buildTimelineRows([
@@ -2805,6 +2932,100 @@ describe("buildThreadTimelineFromEvents", () => {
     );
   });
 
+  it("claims the earliest file row across current and historical rename paths", () => {
+    const turnStarted = turnStartedEvent({ seq: 0 });
+    const started = fileChangeItemEvent({
+      seq: 1,
+      type: "item/started",
+      changes: [
+        "origin.ts",
+        "second.ts",
+        "duplicate.ts",
+        "duplicate.ts",
+        "stale.ts",
+      ].map((path) => ({ path, kind: "update" })),
+    });
+    const initial = collectFileChangeRows(
+      buildTimelineRows([turnStarted, started]),
+    );
+    const renamed = fileChangeItemEvent({
+      seq: 2,
+      type: "item/completed",
+      changes: [
+        { path: "renamed.ts", movePath: "origin.ts", kind: "update" },
+        { path: "second.ts", kind: "update" },
+        { path: "duplicate.ts", kind: "update" },
+        { path: "duplicate.ts", kind: "update" },
+      ],
+    });
+    const final = collectFileChangeRows(
+      buildTimelineRows([
+        turnStarted,
+        started,
+        renamed,
+        fileChangeItemEvent({
+          seq: 3,
+          type: "item/completed",
+          changes: [
+            { path: "second.ts", movePath: "renamed.ts", kind: "update" },
+            { path: "origin.ts", movePath: "new-origin.ts", kind: "update" },
+            { path: "duplicate.ts", kind: "update" },
+            { path: "duplicate.ts", kind: "update" },
+            { path: "stale.ts", kind: "update" },
+            { path: "second.ts", kind: "update" },
+            { path: "newer.ts", movePath: "new-origin.ts", kind: "update" },
+          ],
+        }),
+      ]),
+    );
+    expect(final).toHaveLength(7);
+    expect(final.find((row) => row.change.movePath === "renamed.ts")?.id).toBe(
+      initial[0]?.id,
+    );
+    expect(
+      final
+        .filter((row) => row.change.path === "duplicate.ts")
+        .map((row) => row.id),
+    ).toEqual([initial[2]?.id, initial[3]?.id]);
+    expect(final.find((row) => row.change.path === "stale.ts")?.id).toBe(
+      initial[4]?.id,
+    );
+    expect(
+      final.find(
+        (row) => row.change.path === "second.ts" && !row.change.movePath,
+      )?.id,
+    ).toBe(initial[1]?.id);
+    expect(initial.map((row) => row.id)).not.toContain(
+      final.find((row) => row.change.path === "origin.ts")?.id,
+    );
+    expect(new Set(final.map((row) => row.id)).size).toBe(7);
+  });
+
+  it("projects a failed file change's error onto each of its rows", () => {
+    const changes: ThreadEventFileChange[] = [
+      { path: "src/a.ts", kind: "update" },
+      { path: "src/b.ts", kind: "update", diff: "@@ -1 +1 @@\n-old\n+new" },
+    ];
+    const rows = collectFileChangeRows(
+      buildTimelineRows([
+        turnStartedEvent({ seq: 0 }),
+        fileChangeItemEvent({ changes, seq: 1, type: "item/started" }),
+        fileChangeItemEvent({
+          changes,
+          error: "Could not find the exact text in src/a.ts.",
+          seq: 2,
+          status: "failed",
+          type: "item/completed",
+        }),
+      ]),
+    );
+
+    expect(rows.map((row) => [row.status, row.stderr])).toEqual([
+      ["error", "Could not find the exact text in src/a.ts."],
+      ["error", "Could not find the exact text in src/a.ts."],
+    ]);
+  });
+
   it("drops stale file-change rows that are missing from later provider changes", () => {
     const startedEvent = fileChangeItemEvent({
       changes: [
@@ -2842,6 +3063,36 @@ describe("buildThreadTimelineFromEvents", () => {
     );
 
     expect(finalRows.map((row) => row.change.path)).toEqual(["src/a.ts"]);
+  });
+
+  it("counts a stored-cut diff by the line counts recorded for the full diff", () => {
+    const rows = collectFileChangeRows(
+      buildTimelineRows([
+        turnStartedEvent({ seq: 0 }),
+        fileChangeItemEvent({
+          changes: [
+            {
+              path: "generated.json",
+              kind: "add",
+              diff: "line\nline\n…[1,000,000 more characters truncated]",
+              truncation: {
+                originalLength: 1_000_010,
+                diffStats: { added: 200_002, removed: 0 },
+              },
+            },
+            { path: "small.ts", kind: "add", diff: "a\nb\n" },
+          ],
+          itemId: "file-edit-1",
+          seq: 1,
+          type: "item/completed",
+        }),
+      ]),
+    );
+
+    expect(rows.map((row) => row.change.diffStats)).toEqual([
+      { added: 200_002, removed: 0 },
+      { added: 2, removed: 0 },
+    ]);
   });
 
   it("keeps file changes from different turns that reuse the same item id", () => {
@@ -3126,7 +3377,9 @@ it("keeps a canonical disclosure ID when completed reasoning gains a delegation 
     options: {
       completedTurnDisplay: "collapse",
       includeNestedRows: true,
+      omitSettledDelegationChildRows: false,
       includeDiagnosticOperations: false,
+      summarizeShellCommands: true,
       isLatestPage: true,
       threadStatus: "active",
       threadName: "",

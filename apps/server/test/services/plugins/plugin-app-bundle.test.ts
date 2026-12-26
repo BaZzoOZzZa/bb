@@ -1,3 +1,4 @@
+import { HOST_TAILWIND_VERSION } from "@bb/plugin-build/host-tailwind-version";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
@@ -58,7 +59,7 @@ const SERVER_SOURCE = `export default function plugin(bb: any) { bb.log.info("lo
 const APP_SOURCE = `export default function App() {\n  return <div className="line-clamp-2">hi</div>;\n}\n`;
 const COMPRESSIBLE_APP_SOURCE = `const payload = ${JSON.stringify(
   "compressible plugin bundle payload ".repeat(200),
-)};\nexport default function App() {\n  return <div className="line-clamp-2" data-payload={payload}>hi</div>;\n}\n`;
+)};\nexport default function App() {\n  return <div className="line-clamp-2 flex flex-col items-center gap-2 rounded-md border p-4 text-sm font-medium shadow-sm" data-payload={payload}>hi</div>;\n}\n`;
 
 async function writeAppPluginFixture(
   rootDir: string,
@@ -105,6 +106,38 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
     await harness.cleanup();
   });
 
+  it.each(["worker", "worker.browser"])(
+    "serves a path-installed plugin's lazy app chunk from %s.ts",
+    async (moduleName) => {
+      const rootDir = join(
+        harness.config.dataDir,
+        "fixtures",
+        "bb-plugin-lazy",
+      );
+      await writeAppPluginFixture(rootDir, {
+        name: "bb-plugin-lazy",
+        appSource: `export default () => import("./${moduleName}");`,
+      });
+      await writeFile(
+        join(rootDir, `${moduleName}.ts`),
+        'export const message = "work completed";',
+      );
+
+      const entry = await harness.pluginService.installPath(rootDir);
+      expect(entry.status).toBe("running");
+      expect(entry.app.hasApp).toBe(true);
+      const bundle = entry.app.bundle;
+      expect(bundle).not.toBeNull();
+      if (bundle === null) throw new Error("unreachable");
+      expect(bundle.lazyChunkUrls).toHaveLength(1);
+
+      const [chunkUrl] = bundle.lazyChunkUrls;
+      const chunk = await harness.app.request(`${BASE}${chunkUrl}`);
+      expect(chunk.status).toBe(200);
+      expect(await chunk.text()).toContain("work completed");
+    },
+  );
+
   it("builds path installs at install time and serves hash-cached assets", async () => {
     const rootDir = join(harness.config.dataDir, "fixtures", "bb-plugin-appy");
     await writeAppPluginFixture(rootDir, {
@@ -121,6 +154,7 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
     expect(bundle.compatible).toBe(true);
     expect(bundle.sdkMajor).toBe(PLUGIN_SDK_MAJOR);
     expect(bundle.sdkVersion).toBe(PLUGIN_SDK_VERSION);
+    expect(bundle.runtimeSlots).toEqual(["jsxRuntime"]);
     expect(bundle.jsUrl).toBe(
       `/api/v1/plugin-app-assets/${bundle.hash}/app.js`,
     );
@@ -178,7 +212,14 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
     );
     expect((await brotliJsHead.arrayBuffer()).byteLength).toBe(0);
 
-    const css = await harness.app.request(`${BASE}${bundle.cssUrl}`);
+    const legacyCss = await harness.app.request(`${BASE}${bundle.cssUrl}`);
+    expect(await legacyCss.text()).toBe(
+      await readFile(join(rootDir, "dist", "app.css"), "utf8"),
+    );
+
+    const css = await harness.app.request(
+      `${BASE}${bundle.cssUrl}?host-tailwind=${HOST_TAILWIND_VERSION}`,
+    );
     expect(css.status).toBe(200);
     expect(css.headers.get("content-type")).toContain("text/css");
     const cssText = await css.text();
@@ -188,14 +229,41 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
     expect(cssText).toContain(`${scope} .line-clamp-2`);
     expect(cssText).toContain(`${scope}.line-clamp-2`);
     expect(cssText).not.toMatch(/@layer utilities\{\./);
+    const builtCss = await readFile(join(rootDir, "dist", "app.css"), "utf8");
+    expect(builtCss).toContain("@property --tw-shadow");
+    expect(builtCss).toContain(":root,:host{");
+    expect(cssText).not.toContain("@property");
+    expect(cssText).not.toContain(":root");
+    expect(cssText).toContain("var(--tw-shadow)");
 
-    const gzipCss = await harness.app.request(`${BASE}${bundle.cssUrl}`, {
-      headers: { "accept-encoding": "br;q=0, gzip;q=1" },
-    });
-    expect(gzipCss.headers.get("content-encoding")).toBe("gzip");
-    const gzipCssBytes = Buffer.from(await gzipCss.arrayBuffer());
-    expect(gzipCssBytes.length).toBeLessThan(Buffer.byteLength(cssText));
-    expect(gunzipSync(gzipCssBytes).toString()).toBe(cssText);
+    for (const url of [
+      `${BASE}${bundle.cssUrl}`,
+      `${BASE}/api/v1/plugins/appy/assets/app.css?h=${bundle.hash}`,
+    ]) {
+      for (const version of [
+        HOST_TAILWIND_VERSION,
+        null,
+        "mismatched-host",
+        HOST_TAILWIND_VERSION,
+      ]) {
+        const requestedUrl =
+          version === null
+            ? url
+            : `${url}${url.includes("?") ? "&" : "?"}host-tailwind=${version}`;
+        const response = await harness.app.request(requestedUrl, {
+          headers: { "accept-encoding": "br;q=0, gzip;q=1" },
+        });
+        expect(response.status).toBe(200);
+        expect(response.headers.get("content-encoding")).toBe("gzip");
+        expect(response.headers.get("cache-control")).toBe(
+          "public, max-age=31536000, immutable",
+        );
+        const compressed = Buffer.from(await response.arrayBuffer());
+        expect(gunzipSync(compressed).toString()).toBe(
+          version === HOST_TAILWIND_VERSION ? cssText : builtCss,
+        );
+      }
+    }
 
     const staleHash = await harness.app.request(
       `${BASE}/api/v1/plugins/appy/assets/app.js?h=deadbeefdeadbeef`,
@@ -221,6 +289,156 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
     );
     expect(unknownFile.status).toBe(404);
   }, 60_000);
+
+  it("serves narrowed CSS only to capable clients with independent compression variants", async () => {
+    const rootDir = join(harness.config.dataDir, "fixtures", "bb-plugin-owned");
+    await writeAppPluginFixture(rootDir, {
+      name: "bb-plugin-owned",
+      appSource: COMPRESSIBLE_APP_SOURCE,
+    });
+    const entry = await harness.pluginService.installPath(rootDir);
+    const bundle = entry.app.bundle;
+    if (bundle === null) throw new Error("missing built app bundle");
+    const legacy = await readFile(join(rootDir, "dist", "app.css"), "utf8");
+    expect(legacy).toContain(",[data-bb-plugin-root]:not([data-bb-plugin])");
+    const owned = legacy.replaceAll(
+      ",[data-bb-plugin-root]:not([data-bb-plugin])",
+      "",
+    );
+    expect(owned).toContain(":where([data-bb-plugin=owned]) .line-clamp-2");
+    const keyed = owned.replaceAll(
+      "[data-bb-plugin=owned]",
+      "[data-bb-plugin-scope-owned]",
+    );
+    expect(keyed).toContain(
+      ":where([data-bb-plugin-scope-owned]) .line-clamp-2",
+    );
+    await writeFile(join(rootDir, "dist", "app.css"), "changed after snapshot");
+    for (const url of [
+      `${BASE}${bundle.cssUrl}`,
+      `${BASE}/api/v1/plugins/owned/assets/app.css?h=${bundle.hash}`,
+    ]) {
+      for (const encoding of ["gzip", "br"]) {
+        for (const scope of [
+          null,
+          "owned-root-v1",
+          "plugin-attribute-v1",
+          "unknown",
+          "owned-root-v1",
+          "plugin-attribute-v1",
+          null,
+        ]) {
+          for (const host of [
+            HOST_TAILWIND_VERSION,
+            "unknown",
+            null,
+            HOST_TAILWIND_VERSION,
+          ]) {
+            const requested = new URL(url);
+            if (scope !== null) requested.searchParams.set("css-scope", scope);
+            if (host !== null)
+              requested.searchParams.set("host-tailwind", host);
+            const response = await harness.app.request(requested.toString(), {
+              headers: { "accept-encoding": encoding },
+            });
+            expect(response.status).toBe(200);
+            expect(response.headers.get("content-encoding")).toBe(encoding);
+            const bytes = Buffer.from(await response.arrayBuffer());
+            const css = (
+              encoding === "br"
+                ? brotliDecompressSync(bytes)
+                : gunzipSync(bytes)
+            ).toString();
+            const full =
+              scope === "plugin-attribute-v1"
+                ? keyed
+                : scope === "owned-root-v1"
+                  ? owned
+                  : legacy;
+            if (host === HOST_TAILWIND_VERSION) {
+              expect(css).not.toContain("@property");
+              expect(css).not.toContain(":root");
+              expect(css).toContain("line-clamp-2");
+              expect(
+                css.includes("[data-bb-plugin-root]:not([data-bb-plugin])"),
+              ).toBe(scope === null || scope === "unknown");
+              expect(css.includes("[data-bb-plugin=owned]")).toBe(
+                scope !== "plugin-attribute-v1",
+              );
+            } else {
+              expect(css).toBe(full);
+            }
+          }
+        }
+      }
+    }
+  }, 60_000);
+
+  it("narrows CSS only as far as the bundle's plugin roots allow", async () => {
+    const rootDir = join(harness.config.dataDir, "fixtures", "bb-plugin-scope");
+    await writeAppPluginFixture(rootDir, { name: "bb-plugin-scope" });
+    const dist = join(rootDir, "dist");
+    await mkdir(dist, { recursive: true });
+    const legacy =
+      "@layer utilities{:where([data-bb-plugin=scope],[data-bb-plugin-root]:not([data-bb-plugin])) .p-2{padding:.5rem}}" +
+      "[data-bb-plugin-root]:not([data-bb-plugin]) .authored{color:red}";
+    const owned =
+      "@layer utilities{:where([data-bb-plugin=scope]) .p-2{padding:.5rem}}" +
+      "[data-bb-plugin-root]:not([data-bb-plugin]) .authored{color:red}";
+    const keyed =
+      "@layer utilities{:where([data-bb-plugin-scope-scope]) .p-2{padding:.5rem}}" +
+      "[data-bb-plugin-root]:not([data-bb-plugin]) .authored{color:red}";
+    await writeFile(join(dist, "app.css"), legacy);
+    await writeFile(
+      join(dist, "app.meta.json"),
+      JSON.stringify({
+        sdkMajor: PLUGIN_SDK_MAJOR,
+        sdkVersion: PLUGIN_SDK_VERSION,
+      }),
+    );
+    upsertInstalledPlugin(harness.db, {
+      ...npmPersistence("bb-plugin-scope", "0.1.0"),
+      id: "scope",
+      source: "npm:bb-plugin-scope@0.1.0",
+      rootDir,
+      version: "0.1.0",
+      enabled: true,
+    });
+    const scenarios = [
+      { js: "export default {};", owned, keyed },
+      {
+        js: 'export const p={"data-bb-plugin-root":"","data-bb-plugin":"scope"};',
+        owned,
+        keyed,
+      },
+      {
+        js: 'export const p={"data-bb-plugin-root":""};',
+        owned: legacy,
+        keyed: legacy,
+      },
+    ];
+    for (const scenario of scenarios) {
+      await writeFile(join(dist, "app.js"), scenario.js);
+      await harness.pluginService.reload("scope");
+      const bundle = harness.pluginService
+        .list()
+        .find((plugin) => plugin.id === "scope")?.app.bundle;
+      if (bundle == null) throw new Error(`missing bundle: ${scenario.js}`);
+      for (const [requested, expected] of [
+        [null, legacy],
+        ["unknown", legacy],
+        ["owned-root-v1", scenario.owned],
+        ["plugin-attribute-v1", scenario.keyed],
+      ] as const) {
+        const url = new URL(`${BASE}${bundle.cssUrl}`);
+        if (requested !== null) url.searchParams.set("css-scope", requested);
+        const response = await harness.app.request(url.toString());
+        expect(await response.text(), `${scenario.js} ${requested}`).toBe(
+          expected,
+        );
+      }
+    }
+  });
 
   it("reports hasApp:false for headless plugins and 404s their assets", async () => {
     const rootDir = join(
@@ -320,6 +538,68 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
     expect(entry?.app.bundle?.compatible).toBe(true);
   }, 120_000);
 
+  it("serves the archived .324 app unchanged while ignoring a stale 0.x server build", async () => {
+    const rootDir = join(
+      harness.config.dataDir,
+      "fixtures",
+      "bb-plugin-archive",
+    );
+    await writeAppPluginFixture(rootDir, {
+      name: "bb-plugin-archive",
+      appSource: 'throw new Error("must not rebuild the npm app");',
+    });
+    const dist = join(rootDir, "dist");
+    await mkdir(dist, { recursive: true });
+    const bundle = await readFile(
+      new URL(
+        "../../../../../packages/plugin-sdk/scripts/regression/archive/0.6.324.bundle",
+        import.meta.url,
+      ),
+    );
+    const meta = JSON.stringify({
+      artifactFormatVersion: 1,
+      pluginId: "archive",
+      pluginVersion: "0.1.0",
+      sdkVersion: "0.6.324",
+      sdkMajor: 0,
+      builtWith: { bbVersion: "0.0.0-test", pluginSdkVersion: "0.6.324" },
+      runtimeSlots: [],
+    });
+    await writeFile(join(dist, "app.js"), bundle);
+    await writeFile(join(dist, "app.meta.json"), meta);
+    await writeFile(
+      join(dist, "server.js"),
+      'throw new Error("stale 0.x prebuild");',
+    );
+    await writeFile(join(dist, "server.meta.json"), meta);
+    upsertInstalledPlugin(harness.db, {
+      ...npmPersistence("bb-plugin-archive", "0.1.0"),
+      id: "archive",
+      source: "npm:bb-plugin-archive@0.1.0",
+      rootDir,
+      version: "0.1.0",
+      enabled: true,
+    });
+    for (let round = 0; round < 2; round++) {
+      await harness.pluginService.reload("archive");
+      const entry = harness.pluginService
+        .list()
+        .find((plugin) => plugin.id === "archive");
+      expect(entry?.status).toBe("running");
+      const app = entry?.app.bundle;
+      expect(app).toMatchObject({
+        sdkVersion: "0.6.324",
+        compatible: true,
+        runtimeSlots: [],
+      });
+      const response = await harness.app.request(BASE + app?.jsUrl);
+      expect(response.status).toBe(200);
+      expect(Buffer.from(await response.arrayBuffer()).equals(bundle)).toBe(
+        true,
+      );
+    }
+  });
+
   it("keeps an npm plugin's backend running with compatible:false on a major mismatch (no rebuild)", async () => {
     const rootDir = join(harness.config.dataDir, "fixtures", "bb-plugin-oldie");
     await writeAppPluginFixture(rootDir, { name: "bb-plugin-oldie" });
@@ -337,7 +617,6 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
       rootDir,
       version: "0.1.0",
       enabled: true,
-      enabledFollowsDefault: false,
     });
     await harness.pluginService.reload("oldie");
 
@@ -350,6 +629,7 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
       sdkMajor: staleMajor,
       sdkVersion: `${staleMajor}.0.0`,
       compatible: false,
+      runtimeSlots: expect.arrayContaining(["pierreDiffs", "pierreDiffsReact"]),
     });
     const meta = JSON.parse(
       await readFile(join(rootDir, "dist", "app.meta.json"), "utf8"),
@@ -380,7 +660,6 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
       rootDir,
       version: "0.1.0",
       enabled: true,
-      enabledFollowsDefault: false,
     });
     await harness.pluginService.reload("devy");
     const before = harness.pluginService
@@ -406,6 +685,101 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
     const js = await harness.app.request(`${BASE}${after?.jsUrl ?? ""}`);
     expect(js.status).toBe(200);
     expect(await js.text()).toContain("export default 2");
+  });
+
+  it("serves a split bundle's chunks only under the hash of the bundle they belong to", async () => {
+    const rootDir = join(harness.config.dataDir, "fixtures", "bb-plugin-split");
+    await writeAppPluginFixture(rootDir, { name: "bb-plugin-split" });
+    const dist = join(rootDir, "dist");
+    await mkdir(join(dist, "chunks"), { recursive: true });
+    await writeFile(
+      join(dist, "app.js"),
+      'import "./chunks/chunk-SHARED.js";\nexport const load = () => import("./chunks/Panel-AAAA.js");\n',
+    );
+    await writeFile(join(dist, "chunks", "chunk-SHARED.js"), "export {};\n");
+    await writeFile(
+      join(dist, "chunks", "Panel-AAAA.js"),
+      'export const panel = "first";\n',
+    );
+    await writeFile(
+      join(dist, "app.meta.json"),
+      JSON.stringify({
+        sdkMajor: PLUGIN_SDK_MAJOR,
+        sdkVersion: PLUGIN_SDK_VERSION,
+        artifactFormatVersion: 2,
+        pluginId: "split",
+        pluginVersion: "0.1.0",
+        builtWith: {
+          bbVersion: "0.0.0-test",
+          pluginSdkVersion: PLUGIN_SDK_VERSION,
+        },
+        runtimeSlots: ["react"],
+        chunks: ["chunks/Panel-AAAA.js", "chunks/chunk-SHARED.js"],
+        entryChunks: ["chunks/chunk-SHARED.js"],
+        chunkRuntimeSlots: ["pierreDiffs"],
+      }),
+    );
+    upsertInstalledPlugin(harness.db, {
+      ...npmPersistence("bb-plugin-split", "0.1.0"),
+      id: "split",
+      source: "npm:bb-plugin-split@0.1.0",
+      rootDir,
+      version: "0.1.0",
+      enabled: true,
+    });
+    await harness.pluginService.reload("split");
+    const bundleOf = () =>
+      harness.pluginService.list().find((plugin) => plugin.id === "split")?.app
+        .bundle;
+    const first = bundleOf();
+    if (first === null || first === undefined) throw new Error("no bundle");
+    const base = `/api/v1/plugin-app-assets/${first.hash}`;
+    expect(first.runtimeSlots).toEqual(["react"]);
+    expect(first.staticChunkUrls).toEqual([`${base}/chunks/chunk-SHARED.js`]);
+    expect(first.lazyChunkUrls).toEqual([`${base}/chunks/Panel-AAAA.js`]);
+    expect(first.lazyRuntimeSlots).toEqual(["pierreDiffs"]);
+    expect(first.jsBytes).toBe(
+      (await stat(join(dist, "app.js"))).size +
+        (await stat(join(dist, "chunks", "chunk-SHARED.js"))).size,
+    );
+
+    const chunk = await harness.app.request(
+      `${BASE}${base}/chunks/Panel-AAAA.js`,
+    );
+    expect(chunk.status).toBe(200);
+    expect(chunk.headers.get("content-type")).toContain("text/javascript");
+    expect(chunk.headers.get("cache-control")).toBe(
+      "public, max-age=31536000, immutable",
+    );
+    expect(await chunk.text()).toContain('"first"');
+    for (const unknown of ["Missing-BBBB.js", "app.js", "..%2Fapp.js"]) {
+      const response = await harness.app.request(
+        `${BASE}${base}/chunks/${unknown}`,
+      );
+      expect(response.status, unknown).toBe(404);
+    }
+
+    await writeFile(
+      join(dist, "chunks", "Panel-AAAA.js"),
+      'export const panel = "second";\n',
+    );
+    const changedOnDisk = await harness.app.request(
+      `${BASE}${base}/chunks/Panel-AAAA.js`,
+    );
+    expect(changedOnDisk.status).toBe(404);
+
+    await harness.pluginService.reload("split");
+    const second = bundleOf();
+    expect(second?.hash).not.toBe(first.hash);
+    const stale = await harness.app.request(
+      `${BASE}${base}/chunks/Panel-AAAA.js`,
+    );
+    expect(stale.status).toBe(404);
+    const fresh = await harness.app.request(
+      `${BASE}${second?.lazyChunkUrls[0] ?? ""}`,
+    );
+    expect(fresh.status).toBe(200);
+    expect(await fresh.text()).toContain('"second"');
   });
 
   it("clears the served bundle and sets a status detail when a required rebuild fails", async () => {
@@ -462,7 +836,6 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
       rootDir,
       version: "0.1.0",
       enabled: true,
-      enabledFollowsDefault: false,
     });
     await harness.pluginService.reload("meta");
     const before = harness.pluginService
@@ -499,13 +872,35 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
       rootDir,
       version: "0.1.0",
       enabled: true,
-      enabledFollowsDefault: false,
     });
     const badMetas = [
       { sdkMajor: -1, sdkVersion: "0.0.0" },
       { sdkMajor: 0.5, sdkVersion: "0.5.0" },
       { sdkMajor: PLUGIN_SDK_MAJOR, sdkVersion: "banana" },
       { sdkMajor: PLUGIN_SDK_MAJOR, sdkVersion: `${PLUGIN_SDK_MAJOR + 1}.0.0` },
+      {
+        sdkMajor: PLUGIN_SDK_MAJOR,
+        sdkVersion: PLUGIN_SDK_VERSION,
+        runtimeSlots: "pierreDiffs",
+      },
+      ...[undefined, 1].map((artifactFormatVersion) => ({
+        sdkMajor: PLUGIN_SDK_MAJOR,
+        sdkVersion: PLUGIN_SDK_VERSION,
+        ...(artifactFormatVersion === undefined
+          ? {}
+          : {
+              artifactFormatVersion,
+              pluginId: "malformed",
+              pluginVersion: "0.1.0",
+              builtWith: {
+                bbVersion: "0.0.0-test",
+                pluginSdkVersion: PLUGIN_SDK_VERSION,
+              },
+            }),
+        chunks: ["chunks/Panel-AAAA.js"],
+        entryChunks: [],
+        chunkRuntimeSlots: [],
+      })),
     ];
     for (const badMeta of badMetas) {
       await writeFile(
@@ -542,7 +937,6 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
       rootDir,
       version: "0.1.0",
       enabled: true,
-      enabledFollowsDefault: false,
     });
     await harness.pluginService.reload("gated");
     const bundle = harness.pluginService
@@ -569,7 +963,6 @@ describe("plugin app bundles (build policy, inventory, asset routes)", () => {
       rootDir,
       version: "0.1.0",
       enabled: true,
-      enabledFollowsDefault: false,
     });
     await harness.pluginService.reload("bare");
 

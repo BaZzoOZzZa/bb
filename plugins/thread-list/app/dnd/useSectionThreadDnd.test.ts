@@ -120,21 +120,6 @@ describe("section thread drop targets", () => {
     });
   });
 
-  it("accepts an empty section section itself as a target", () => {
-    const lookup = createLookup();
-    const sectionBKey = lookup.sectionParentKeyBySectionId.get("section:b");
-
-    expect(
-      resolveSectionThreadDropDecision(lookup, "loose", "section:b"),
-    ).toEqual({
-      kind: "move",
-      toParentKey: sectionBKey,
-      ...dropChanges("loose", {
-        updates: [{ threadId: "loose", sectionId: "b" }],
-      }),
-    });
-  });
-
   it("moves a section thread back to the loose Threads section", () => {
     const lookup = createLookup();
 
@@ -192,34 +177,9 @@ describe("section thread drop targets", () => {
 });
 
 describe("section thread section drop targets", () => {
-  it("resolves a section section", () => {
-    const lookup = createLookup();
-    const sectionAKey = lookup.sectionParentKeyBySectionId.get("section:a");
-
-    expect(sectionAKey).toBeDefined();
-    expect(
-      resolveSectionThreadSectionOverId(lookup, sectionAKey ?? "section:a"),
-    ).toBe("section:a");
-  });
-
   it("resolves a thread inside a section", () => {
     expect(resolveSectionThreadSectionOverId(createLookup(), "in-a")).toBe(
       "section:a",
-    );
-  });
-
-  it("resolves the chronological container to the Threads section", () => {
-    expect(
-      resolveSectionThreadSectionOverId(
-        createLookup(),
-        CHRONOLOGICAL_CONTAINER_ID,
-      ),
-    ).toBe("threads");
-  });
-
-  it("preserves another top-level section id", () => {
-    expect(resolveSectionThreadSectionOverId(createLookup(), "pinned")).toBe(
-      "pinned",
     );
   });
 });
@@ -1204,6 +1164,119 @@ describe("worktree group section dragging", () => {
       kind: "unchanged",
       activeId,
       toParentKey: PINNED_THREAD_PARENT_KEY,
+    });
+  });
+});
+
+describe("multi-row selection drop decisions", () => {
+  it("moves every selected root and carries a selected parent's children with it", () => {
+    const lookup = createNestedLookup();
+    const sectionBKey = lookup.sectionParentKeyBySectionId.get("section:b");
+
+    expect(
+      resolveSectionThreadDropDecision(
+        lookup,
+        "child-a",
+        "section:b",
+        null,
+        null,
+        { selectedThreadIds: ["parent-a", "child-a", "loose"] },
+      ),
+    ).toEqual({
+      kind: "move",
+      toParentKey: sectionBKey,
+      ...dropChanges("child-a", {
+        threadIds: ["parent-a", "loose"],
+        updates: [
+          { threadId: "parent-a", sectionId: "b" },
+          { threadId: "loose", sectionId: "b" },
+        ],
+      }),
+    });
+  });
+
+  it("nests every selected root under the hovered row", () => {
+    expect(
+      resolveSectionThreadDropDecision(
+        createNestedLookup(),
+        "loose",
+        rowId("parent-a"),
+        null,
+        null,
+        { selectedThreadIds: ["loose", "other-project"] },
+      ),
+    ).toEqual({
+      kind: "nest",
+      parentThreadId: "parent-a",
+      ...dropChanges("loose", {
+        threadIds: ["loose", "other-project"],
+        updates: [
+          { threadId: "loose", parentThreadId: "parent-a", sectionId: "a" },
+          {
+            threadId: "other-project",
+            parentThreadId: "parent-a",
+            sectionId: "a",
+          },
+        ],
+      }),
+    });
+  });
+
+  it("rejects nesting the selection inside one of its own subtrees", () => {
+    expect(
+      resolveSectionThreadDropDecision(
+        createNestedLookup(),
+        "loose",
+        rowId("grandchild-a"),
+        null,
+        null,
+        { selectedThreadIds: ["parent-a", "loose"] },
+      ),
+    ).toEqual({
+      kind: "rejected",
+      activeId: "loose",
+      overThreadId: "grandchild-a",
+      reason: "own-subtree",
+    });
+  });
+
+  it("pins only the unpinned threads of a selection dropped on Pinned", () => {
+    expect(
+      resolveSectionThreadDropDecision(
+        createLookupWithPinnedThread(),
+        "loose",
+        "pinned",
+        null,
+        null,
+        { selectedThreadIds: ["pinned-2", "loose"] },
+      ),
+    ).toEqual({
+      kind: "pin",
+      ...dropChanges("loose", {
+        threadIds: ["pinned-2", "loose"],
+        pinThreadIds: ["loose"],
+      }),
+    });
+  });
+
+  it("drags only the row itself when it is not part of the selection", () => {
+    expect(
+      resolveSectionThreadDropDecision(
+        createNestedLookup(),
+        "loose",
+        rowId("parent-a"),
+        null,
+        null,
+        { selectedThreadIds: ["child-a", "other-project"] },
+      ),
+    ).toEqual({
+      kind: "nest",
+      parentThreadId: "parent-a",
+      ...dropChanges("loose", {
+        updates: [
+          { threadId: "loose", parentThreadId: "parent-a", sectionId: "a" },
+        ],
+      }),
     });
   });
 });

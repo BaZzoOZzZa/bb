@@ -9,23 +9,19 @@ import {
   type ComponentPropsWithoutRef,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useAtom, useAtomValue, useStore } from "jotai";
 import { isMacKeyboardPlatform } from "@bb/domain";
 import { useIsCompactViewport } from "@bb/shared-ui/hooks/use-compact-viewport";
 import { Icon } from "@bb/shared-ui/icon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@bb/shared-ui/tooltip";
 import { cn } from "@bb/shared-ui/lib/utils";
-import { threadListIndicatorStateForThread } from "@bb/client-core";
-import { usePromptDraftHasInput } from "@/hooks/usePromptDraftStorage";
+import { useThreadListEntryStatus } from "@/hooks/useThreadListEntryStatus";
 import {
   highlightedText,
   ThreadTitle,
 } from "@/components/thread/ThreadTitleMentions";
-import {
-  ThreadStatusGlyph,
-  resolveThreadStatus,
-} from "@/components/thread/ThreadStatusGlyph";
-import { usePluginThreadRowStatus } from "@/lib/plugin-thread-row-status";
+import { ThreadStatusGlyph } from "@/components/thread/ThreadStatusGlyph";
 import { THREAD_LIFECYCLE_OPTIONS } from "@/components/thread/ThreadLifecycleFilter";
 import {
   paletteThreadLifecyclesAtom,
@@ -37,31 +33,37 @@ import {
   type ThreadArchiveFilter,
 } from "@/lib/thread-lifecycle-filter";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
+import { startThreadOpenReads } from "@/hooks/queries/thread-queries";
 import { usePaletteRecentArchivedThreads } from "@/hooks/queries/palette-thread-queries";
 import {
   hasThreadSearchableQuery,
   useThreadSearch,
-} from "@/hooks/queries/thread-queries";
+} from "@/hooks/queries/thread-search-queries";
 import { useRouteNavigate } from "@/components/ui/app-route-anchor";
 import {
   NO_THREADS_MESSAGE,
   ThreadListEmptyState,
-} from "@/components/thread/ThreadListEmptyState";
-import { getThreadRoutePath } from "@/lib/route-paths";
-import { openThreadInSplit } from "@/lib/split-layout/openThreadInSplit";
+} from "@bb/shared-ui/thread-list-empty-state";
+import { openThread } from "@/lib/split-layout/openThread";
 import { splitLayoutAtom } from "@/lib/split-layout/atoms";
 import { countPanes, findPaneByContent, MAX_PANES } from "@/lib/split-layout";
 import {
-  buildPaletteThreadSearchRows,
+  preparePaletteThreadSearch,
   type PaletteThreadSearchRow,
 } from "@/lib/command-palette/palette-thread-search";
 import { windowPaletteThreadSearchText } from "@/lib/command-palette/palette-thread-search-window";
 import { PaletteThreadViewMenu } from "./PaletteThreadViewMenu";
 import {
+  PaletteStatusMessage,
+  THREAD_SEARCH_INPUT,
+  threadSearchModeChip,
+} from "./ThreadSearchPalettePlaceholder";
+import {
   PALETTE_SECTION_LABEL_CLASS,
   PaletteShell,
   PaletteShortcut,
 } from "./PaletteShell";
+import { isImeComposing, isNonImeKey } from "@bb/shared-ui/lib/ime-keyboard";
 
 const GROUP_LIMIT = 6;
 const ARCHIVED_BESIDE_ACTIVE_LIMIT = 3;
@@ -77,10 +79,29 @@ function optionKey(option: ThreadSearchOption): string {
   return option.row?.id ?? `more:${option.lifecycle}`;
 }
 
+function growShownCounts(
+  current: Partial<Record<ThreadArchiveFilter, number>>,
+  lifecycles: readonly ThreadArchiveFilter[],
+  options: readonly ThreadSearchOption[],
+): Partial<Record<ThreadArchiveFilter, number>> {
+  let next = current;
+  for (const lifecycle of lifecycles) {
+    const shown = options.filter(
+      (option) => option.lifecycle === lifecycle && option.row !== null,
+    ).length;
+    if (shown > (next[lifecycle] ?? 0)) next = { ...next, [lifecycle]: shown };
+  }
+  return next;
+}
+
 export function ThreadSearchPaletteMode({
+  query,
+  onQueryChange: setQuery,
   onExit,
   runAfterClose,
 }: {
+  query: string;
+  onQueryChange: (query: string) => void;
   onExit: () => void;
   runAfterClose: (run: () => void) => void;
 }) {
@@ -89,6 +110,7 @@ export function ThreadSearchPaletteMode({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const navigate = useRouteNavigate();
+  const queryClient = useQueryClient();
   const store = useStore();
   const splitLayout = useAtomValue(splitLayoutAtom);
   const isCompact = useIsCompactViewport();
@@ -103,10 +125,11 @@ export function ThreadSearchPaletteMode({
   const [sortDirection, setSortDirection] = useAtom(
     paletteThreadSortDirectionAtom,
   );
-  const [query, setQuery] = useState("");
   const [highlightedIndex, setHighlightedIndex] = useState(0);
   const [highlightedKey, setHighlightedKey] = useState<string | null>(null);
-  const [expandedGroups, setExpandedGroups] = useState<ThreadArchiveFilter[]>([]);
+  const [expandedGroups, setExpandedGroups] = useState<ThreadArchiveFilter[]>(
+    [],
+  );
   const [shownCounts, setShownCounts] = useState<
     Partial<Record<ThreadArchiveFilter, number>>
   >({});
@@ -119,9 +142,11 @@ export function ThreadSearchPaletteMode({
     setHighlightedKey(null);
   }
   const [now] = useState(() => Date.now());
-  const navigation = useSidebarNavigation();
-  const threadSearch = useThreadSearch({ active: true, query });
   const trimmedQuery = query.trim();
+  const navigation = useSidebarNavigation(
+    trimmedQuery.length === 0 ? { view: "full" } : undefined,
+  );
+  const threadSearch = useThreadSearch({ active: true, query });
   const archived = usePaletteRecentArchivedThreads({
     enabled: trimmedQuery.length === 0 && lifecycles.includes("archived"),
   });
@@ -149,16 +174,14 @@ export function ThreadSearchPaletteMode({
     ],
     [archived.data, lifecycles, navigation.data],
   );
-  const result = useMemo(
+  const buildRows = useMemo(
     () =>
-      buildPaletteThreadSearchRows({
+      preparePaletteThreadSearch({
         lifecycles,
         now,
         projectNamesById,
         query,
         recentThreads,
-        searchResponse: threadSearch.data,
-        searchResultsAreCurrent,
         sort,
         sortDirection,
       }),
@@ -168,11 +191,13 @@ export function ThreadSearchPaletteMode({
       projectNamesById,
       query,
       recentThreads,
-      searchResultsAreCurrent,
       sort,
       sortDirection,
-      threadSearch.data,
     ],
+  );
+  const result = useMemo(
+    () => buildRows(threadSearch.data, searchResultsAreCurrent),
+    [buildRows, threadSearch.data, searchResultsAreCurrent],
   );
   const options = useMemo(() => {
     return lifecycles.flatMap((lifecycle) => {
@@ -200,19 +225,11 @@ export function ThreadSearchPaletteMode({
       return groupOptions;
     });
   }, [expandedGroups, highlightedKey, lifecycles, result, shownCounts]);
-  useLayoutEffect(() => {
-    setShownCounts((current) => {
-      let next = current;
-      for (const lifecycle of lifecycles) {
-        const shown = options.filter(
-          (option) => option.lifecycle === lifecycle && option.row !== null,
-        ).length;
-        if (shown > (next[lifecycle] ?? 0))
-          next = { ...next, [lifecycle]: shown };
-      }
-      return next;
-    });
-  }, [lifecycles, options]);
+  const filterStateIsCurrent = previousFilterKey === filterKey;
+  const grownShownCounts = growShownCounts(shownCounts, lifecycles, options);
+  if (filterStateIsCurrent && grownShownCounts !== shownCounts) {
+    setShownCounts(grownShownCounts);
+  }
   const retainedIndex = options.findIndex(
     (option) => optionKey(option) === highlightedKey,
   );
@@ -222,10 +239,17 @@ export function ThreadSearchPaletteMode({
       : options.length === 0
         ? -1
         : Math.min(highlightedIndex, options.length - 1);
-  useLayoutEffect(() => {
-    setHighlightedIndex(Math.max(activeIndex, 0));
-    setHighlightedKey(activeIndex < 0 ? null : optionKey(options[activeIndex]));
-  }, [activeIndex, options]);
+  const syncedHighlightedIndex = Math.max(activeIndex, 0);
+  const syncedHighlightedKey =
+    activeIndex < 0 ? null : optionKey(options[activeIndex]);
+  if (
+    filterStateIsCurrent &&
+    (highlightedIndex !== syncedHighlightedIndex ||
+      highlightedKey !== syncedHighlightedKey)
+  ) {
+    setHighlightedIndex(syncedHighlightedIndex);
+    setHighlightedKey(syncedHighlightedKey);
+  }
   const highlightOption = useCallback(
     (index: number) => {
       setHighlightedIndex(index);
@@ -286,6 +310,7 @@ export function ThreadSearchPaletteMode({
         inputRef.current?.focus();
         return;
       }
+      if (!isCompact) startThreadOpenReads(queryClient, row.threadId);
       runAfterClose(() => {
         const state =
           row.messageSeq === null
@@ -294,39 +319,28 @@ export function ThreadSearchPaletteMode({
                 searchMessageSeq: row.messageSeq,
                 searchThreadId: row.threadId,
               };
-        if (split) {
-          openThreadInSplit({
-            store,
-            navigate,
-            projectId: row.projectId,
-            threadId: row.threadId,
-            isCompact,
-            state,
-          });
-          return;
-        }
-        navigate(
-          getThreadRoutePath({
-            projectId: row.projectId,
-            threadId: row.threadId,
-          }),
-          { state },
-        );
+        openThread({
+          navigate,
+          projectId: row.projectId,
+          threadId: row.threadId,
+          ...(split ? { split: { zone: "right", store, isCompact } } : {}),
+          ...(state === undefined ? {} : { state }),
+        });
       });
     },
-    [isCompact, navigate, runAfterClose, store],
+    [isCompact, navigate, queryClient, runAfterClose, store],
   );
 
   const handleInputKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLInputElement>) => {
-      if (event.nativeEvent.isComposing) return;
+      if (isImeComposing(event)) return;
       if (event.key === "Backspace" && query.length === 0) {
         event.preventDefault();
         event.stopPropagation();
         onExit();
         return;
       }
-      if (event.key === "Escape") {
+      if (isNonImeKey(event, "Escape")) {
         event.preventDefault();
         event.stopPropagation();
         onExit();
@@ -351,7 +365,7 @@ export function ThreadSearchPaletteMode({
         highlightOption(event.key === "Home" ? 0 : options.length - 1);
         return;
       }
-      if (event.key === "Enter") {
+      if (isNonImeKey(event, "Enter")) {
         const option = options[activeIndex];
         if (option === undefined) return;
         event.preventDefault();
@@ -395,7 +409,7 @@ export function ThreadSearchPaletteMode({
           ? `Use ${splitModifier}+Enter to open in split. Use Escape to return to commands.`
           : "Use Escape to return to commands."
       }
-      inputLabel="Search threads"
+      inputLabel={THREAD_SEARCH_INPUT.label}
       inputAccessory={
         <div className="max-w-[45%] shrink-0">
           <PaletteThreadViewMenu
@@ -415,13 +429,7 @@ export function ThreadSearchPaletteMode({
       listId={listId}
       listLabel="Threads"
       listRef={listRef}
-      modeChip={{
-        icon: "Search",
-        label: "Threads",
-        clearLabel: "Return to commands",
-        onClear: onExit,
-        hideShortcut: isCompact,
-      }}
+      modeChip={threadSearchModeChip(onExit, isCompact)}
       onInputChange={(value) => {
         setQuery(value);
         setHighlightedIndex(0);
@@ -431,7 +439,7 @@ export function ThreadSearchPaletteMode({
         if (listRef.current !== null) listRef.current.scrollTop = 0;
       }}
       onInputKeyDown={handleInputKeyDown}
-      placeholder="Search title, project, or message…"
+      placeholder={THREAD_SEARCH_INPUT.placeholder}
       value={query}
     >
       {emptyMessage === null ? (
@@ -459,9 +467,10 @@ export function ThreadSearchPaletteMode({
                         : `${option.row.id}:${option.row.primaryText}`
                     }
                     className={cn(
-                      "flex min-w-0 items-center rounded-md",
+                      "flex min-w-0 cursor-pointer select-none items-center rounded-md",
                       index === activeIndex && "bg-state-hover text-foreground",
                     )}
+                    onClick={() => selectOption(option, index)}
                     onPointerMove={() => highlightOption(index)}
                   >
                     <div
@@ -476,12 +485,11 @@ export function ThreadSearchPaletteMode({
                             : "Show more threads"
                       }
                       className={cn(
-                        "flex min-w-0 flex-1 cursor-pointer items-center rounded-md px-2 py-1.5",
+                        "flex min-w-0 flex-1 items-center rounded-md px-2 py-1.5",
                         option.row === null
                           ? "gap-1.5 text-xs text-subtle-foreground"
                           : "min-h-11 gap-3 text-left text-sm",
                       )}
-                      onClick={() => selectOption(option, index)}
                     >
                       {option.row === null ? (
                         <>
@@ -510,7 +518,10 @@ export function ThreadSearchPaletteMode({
                           "ml-4 mr-1 inline-flex h-7 shrink-0 items-center gap-1 rounded-sm px-1 text-xs text-subtle-foreground hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring",
                           (index !== activeIndex || !canSplit) && "invisible",
                         )}
-                        onClick={() => selectOption(option, index, true)}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          selectOption(option, index, true);
+                        }}
                       >
                         <span className="mr-1">Open in split</span>
                         <PaletteShortcut>{`${splitModifier} ↵`}</PaletteShortcut>
@@ -529,9 +540,7 @@ export function ThreadSearchPaletteMode({
           className="justify-center px-3 py-4"
         />
       ) : (
-        <p className="px-3 py-4 text-center text-sm text-muted-foreground">
-          {emptyMessage}
-        </p>
+        <PaletteStatusMessage>{emptyMessage}</PaletteStatusMessage>
       )}
     </PaletteShell>
   );
@@ -572,7 +581,11 @@ function ThreadSearchPaletteRow({ row }: { row: PaletteThreadSearchRow }) {
                   className="mr-1 inline-block size-3.5 align-text-bottom"
                   aria-hidden
                 />
-                {highlightedText(row.projectName, 0, row.projectHighlightRanges)}
+                {highlightedText(
+                  row.projectName,
+                  0,
+                  row.projectHighlightRanges,
+                )}
                 {" · "}
               </>
             )}
@@ -609,15 +622,30 @@ function PaletteMatchText({
     if (shouldWindowMatch || highlightRanges.length === 0) return;
     const container = ref.current;
     if (container === null) return;
-    const firstMatch = container.querySelector("mark");
-    if (firstMatch === null) return;
+    const matches = container.querySelectorAll("mark");
+    const firstMatch = matches[0];
+    if (firstMatch === undefined) return;
+    const line = firstMatch.parentElement;
+    const ellipsisWidth =
+      line !== null && line.scrollWidth > line.clientWidth
+        ? Number.parseFloat(getComputedStyle(line).fontSize)
+        : 0;
     const containerRect = container.getBoundingClientRect();
-    const matchRect = firstMatch.getBoundingClientRect();
-    if (
-      matchRect.left < containerRect.left ||
-      matchRect.right > containerRect.right
-    ) {
-      setWindowedMatchKey(matchKey);
+    for (const mark of matches) {
+      if (
+        mark !== firstMatch &&
+        (mark.parentElement !== line ||
+          mark.previousSibling?.textContent?.trim())
+      )
+        break;
+      const matchRect = mark.getBoundingClientRect();
+      if (
+        matchRect.left < containerRect.left ||
+        matchRect.right > containerRect.right - ellipsisWidth
+      ) {
+        setWindowedMatchKey(matchKey);
+        break;
+      }
     }
   }, [highlightRanges.length, matchKey, shouldWindowMatch]);
 
@@ -633,17 +661,7 @@ function PaletteMatchText({
 }
 
 function ThreadSearchPaletteStatus({ row }: { row: PaletteThreadSearchRow }) {
-  const hasUnsubmittedDraft = usePromptDraftHasInput({
-    kind: "thread",
-    projectId: row.projectId,
-    threadId: row.threadId,
-  });
-  const state = threadListIndicatorStateForThread(
-    row.thread,
-    hasUnsubmittedDraft,
-  );
-  const pluginStatus = usePluginThreadRowStatus(row.threadId);
-  const { accessibleLabel: label } = resolveThreadStatus(state, pluginStatus);
+  const { indicator, rowStatus, label } = useThreadListEntryStatus(row.thread);
   if (label === null) return null;
   return (
     <>
@@ -663,8 +681,8 @@ function ThreadSearchPaletteStatus({ row }: { row: PaletteThreadSearchRow }) {
             data-palette-thread-status
           >
             <ThreadStatusGlyph
-              {...state}
-              pluginStatus={pluginStatus}
+              indicator={indicator}
+              rowStatus={rowStatus}
               size="compact"
             />
           </span>

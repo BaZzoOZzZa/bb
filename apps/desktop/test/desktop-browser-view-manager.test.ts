@@ -1,4 +1,9 @@
-import type { RenderProcessGoneDetails, WebContentsView } from "electron";
+import type {
+  MenuItemConstructorOptions,
+  RenderProcessGoneDetails,
+  WebContentsView,
+} from "electron";
+import { clipboard, Menu, shell } from "electron";
 import { once } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -11,13 +16,18 @@ import {
   desktopBrowserRegistrationSchema,
   desktopBrowserChangedSchema,
 } from "@bb/host-daemon-contract";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BbDesktopBrowserViewBounds } from "@bb/desktop-contract";
 import { resolveDesktopBrowserAppCommand } from "../src/desktop-browser-shortcuts.js";
 import { createDesktopBrowserCdpAdapter } from "../src/desktop-browser-cdp-adapter.js";
 import { createDesktopBrowserBroker } from "../src/desktop-browser-broker.js";
 import { createDesktopBrowserBrokerClient } from "../src/desktop-browser-broker-client.js";
 import { captureDesktopBrowserPage } from "../src/desktop-browser-capture.js";
+import { createServerTargetStore } from "../src/server-target.js";
+import {
+  applyServerMove,
+  createServerMoveNoticeStore,
+} from "../src/server-moved.js";
 import type { DesktopBrowserCdpPage } from "../src/desktop-browser-cdp.js";
 import {
   browserPageEvaluationSource,
@@ -96,6 +106,17 @@ type FakeDidFailLoadListener = (
 ) => void;
 
 interface FakeContextMenuParams {
+  linkURL: string;
+  pageURL: string;
+  srcURL: string;
+  isEditable: boolean;
+  misspelledWord: string;
+  dictionarySuggestions: string[];
+  mediaType: "image" | "none";
+  hasImageContents: boolean;
+  selectionText: string;
+  x: number;
+  y: number;
   editFlags: {
     canCopy: boolean;
     canCut: boolean;
@@ -167,12 +188,28 @@ interface FakeWebContentsEventMap {
   "media-started-playing": FakeVoidWebContentsListener;
   "did-navigate": FakeDidNavigateListener;
   "did-navigate-in-page": FakeDidNavigateInPageListener;
-  "did-start-navigation": FakeVoidWebContentsListener;
+  "did-start-navigation": (event: {
+    url: string;
+    isMainFrame: boolean;
+  }) => void;
+  "did-redirect-navigation": (event: {
+    url: string;
+    isMainFrame: boolean;
+  }) => void;
+  "page-favicon-updated": (
+    event: FakeWebContentsEvent,
+    favicons: string[],
+  ) => void;
   "page-title-updated": FakePageTitleUpdatedListener;
   "did-fail-load": FakeDidFailLoadListener;
   "context-menu": FakeContextMenuListener;
   "render-process-gone": FakeRenderProcessGoneListener;
   "found-in-page": FakeFoundInPageListener;
+  "input-event": (event: FakeWebContentsEvent, input: { type: string }) => void;
+  "before-mouse-event": (
+    event: FakeWebContentsEvent,
+    input: { type: string },
+  ) => void;
 }
 
 interface FakeDebuggerEventMap {
@@ -189,17 +226,28 @@ interface FakeSessionEvent {
   preventDefault(): void;
 }
 
-type FakeSessionListener = (event: FakeSessionEvent) => void;
+type FakeSessionListener = (
+  event: FakeSessionEvent,
+  item: { once(event: "done", listener: () => void): void },
+  contents: object | undefined,
+) => void;
 
 type FakePermissionRequestHandler = (
   webContents: unknown,
   permission: string,
   callback: (granted: boolean) => void,
+  details?: {
+    requestingUrl: string;
+    isMainFrame: boolean;
+    mediaTypes?: string[];
+  },
 ) => void;
 
 type FakePermissionCheckHandler = (
   webContents: unknown,
   permission: string,
+  requestingOrigin?: string,
+  details?: { isMainFrame: boolean; mediaType: string },
 ) => boolean;
 
 interface FakeWindowOpenDetails {
@@ -232,6 +280,8 @@ interface FakeBrowserWindowOptions {
 }
 
 interface FakePopupWebContents {
+  audioMuted: boolean;
+  getBackgroundThrottling(): boolean;
   emitWindowOpen(
     url: string,
     details?: Partial<Omit<FakeWindowOpenDetails, "url">>,
@@ -357,6 +407,14 @@ const electronMock = vi.hoisted(() => {
 
   class FakeWebContents {
     public readonly debugger = new FakeDebugger();
+    public readonly downloadURL = vi.fn<(url: string) => void>();
+    public readonly replaceMisspelling = vi.fn<(text: string) => void>();
+    public readonly session = { addWordToSpellCheckerDictionary: vi.fn() };
+    public readonly copyImageAt = vi.fn<(x: number, y: number) => void>();
+    emitContextMenu(params: FakeContextMenuParams): void {
+      for (const listener of this.listeners["context-menu"])
+        listener({}, params);
+    }
     public audioMuted = false;
     public readonly mainFrame = {
       framesInSubtree: [
@@ -418,11 +476,15 @@ const electronMock = vi.hoisted(() => {
       "did-navigate": [],
       "did-navigate-in-page": [],
       "did-start-navigation": [],
+      "did-redirect-navigation": [],
+      "page-favicon-updated": [],
       "page-title-updated": [],
       "did-fail-load": [],
       "context-menu": [],
       "render-process-gone": [],
       "found-in-page": [],
+      "input-event": [],
+      "before-mouse-event": [],
     };
     private title = "";
     private url = "";
@@ -432,7 +494,22 @@ const electronMock = vi.hoisted(() => {
       this.id = id;
     }
 
+    public historyCommitted = true;
+
     public readonly navigationHistory = {
+      getAllEntries: () =>
+        this.historyCommitted
+          ? [{ url: this.getURL(), title: this.getTitle() }]
+          : [],
+      getActiveIndex: () => 0,
+      length: () => 1,
+      restore: vi.fn(
+        ({ entries, index }: { entries: { url: string }[]; index: number }) => {
+          const entry = entries[index];
+          if (entry === undefined) throw new Error("Invalid index.");
+          return this.loadURL(entry.url);
+        },
+      ),
       canGoBack: (): boolean => this.canGoBackResult,
       canGoForward: (): boolean => this.canGoForwardResult,
       goBack: (): void => {
@@ -519,8 +596,38 @@ const electronMock = vi.hoisted(() => {
       if (index !== -1) this.listeners[eventName].splice(index, 1);
     }
 
-    emitDidStartNavigation(): void {
-      for (const listener of this.listeners["did-start-navigation"]) listener();
+    emitDidStartNavigation(url = this.url, isMainFrame = true): void {
+      for (const listener of this.listeners["did-start-navigation"])
+        listener({ url, isMainFrame });
+    }
+
+    emitDidRedirectNavigation(url: string, isMainFrame = true): void {
+      for (const listener of this.listeners["did-redirect-navigation"])
+        listener({ url, isMainFrame });
+    }
+
+    emitDidStartLoading(): void {
+      for (const listener of this.listeners["did-start-loading"]) listener();
+    }
+
+    emitInputEvent(type: string): void {
+      for (const listener of this.listeners["input-event"]) {
+        listener(fakeWebContentsEvent, { type });
+      }
+    }
+
+    emitBeforeMouseEvent(type: string): void {
+      for (const listener of this.listeners["before-mouse-event"]) {
+        listener(fakeWebContentsEvent, { type });
+      }
+    }
+
+    listenerCount(event: keyof FakeWebContentsEventMap): number {
+      return this.listeners[event].length;
+    }
+
+    emitDidStopLoading(): void {
+      for (const listener of this.listeners["did-stop-loading"]) listener();
     }
 
     reload(): void {
@@ -638,6 +745,12 @@ const electronMock = vi.hoisted(() => {
       }
     }
 
+    emitPageFaviconUpdated(favicons: string[]): void {
+      for (const listener of this.listeners["page-favicon-updated"]) {
+        listener(fakeWebContentsEvent, favicons);
+      }
+    }
+
     emitPageTitleUpdated(title: string): boolean {
       this.title = title;
       const event = new FakePreventableEventImpl();
@@ -689,6 +802,7 @@ const electronMock = vi.hoisted(() => {
 
     constructor(
       public readonly options: {
+        webContents?: FakeWebContents;
         webPreferences: {
           partition: string;
           preload?: string;
@@ -696,7 +810,11 @@ const electronMock = vi.hoisted(() => {
         };
       },
     ) {
-      this.webContents = new FakeWebContents(nextWebContentsId);
+      this.webContents =
+        options.webContents ?? new FakeWebContents(nextWebContentsId);
+      this.webContents.setBackgroundThrottling(
+        options.webPreferences.backgroundThrottling ?? true,
+      );
       nextWebContentsId += 1;
     }
 
@@ -714,6 +832,7 @@ const electronMock = vi.hoisted(() => {
     public readonly webContents: FakePopupWebContents;
     public closeCalls = 0;
     public destroyCalls = 0;
+    public visible = true;
     public readonly loadURLCalls: string[] = [];
     public readonly titleCalls: string[] = [];
     private closedListener: (() => void) | null = null;
@@ -741,6 +860,14 @@ const electronMock = vi.hoisted(() => {
 
     isDestroyed(): boolean {
       return this.destroyed;
+    }
+
+    hide(): void {
+      this.visible = false;
+    }
+
+    showInactive(): void {
+      this.visible = true;
     }
 
     loadURL(url: string): Promise<void> {
@@ -774,15 +901,60 @@ const electronMock = vi.hoisted(() => {
     }
   }
 
+  class FakeBaseWindow {
+    public readonly contentView = {
+      children: new Array<WebContentsView>(),
+      addChildView(view: WebContentsView): void {
+        this.children.push(view);
+      },
+      removeChildView(view: WebContentsView): void {
+        const index = this.children.indexOf(view);
+        if (index !== -1) this.children.splice(index, 1);
+      },
+    };
+    public excludedFromShownWindowsMenu = false;
+    private destroyed = false;
+
+    constructor(
+      public readonly options: {
+        show: boolean;
+        focusable: boolean;
+        skipTaskbar: boolean;
+      },
+    ) {}
+
+    isDestroyed(): boolean {
+      return this.destroyed;
+    }
+
+    destroy(): void {
+      this.destroyed = true;
+    }
+  }
+
   const fakeSessions: FakeSession[] = [];
   const fakeViews: FakeWebContentsView[] = [];
   const fakeWindows: FakeBrowserWindow[] = [];
+  const fakeParkingWindows: FakeBaseWindow[] = [];
 
   return {
+    showMessageBox: vi.fn(),
+    askForMediaAccess: vi.fn(),
     fakeCapturedImage,
     fakeSessions,
     fakeViews,
     fakeWindows,
+    fakeParkingWindows,
+    BaseWindow: class extends FakeBaseWindow {
+      constructor(options: {
+        show: boolean;
+        focusable: boolean;
+        skipTaskbar: boolean;
+      }) {
+        super(options);
+        fakeParkingWindows.push(this);
+      }
+    },
     createFakeWebContents() {
       const contents = new FakeWebContents(nextWebContentsId);
       nextWebContentsId += 1;
@@ -813,9 +985,19 @@ const electronMock = vi.hoisted(() => {
 });
 
 vi.mock("electron", () => ({
+  clipboard: { writeText: vi.fn() },
+  shell: { openExternal: vi.fn() },
+  Menu: {
+    buildFromTemplate: vi.fn<
+      (template: MenuItemConstructorOptions[]) => { popup(): void }
+    >(() => ({ popup() {} })),
+  },
+  BaseWindow: electronMock.BaseWindow,
   BrowserWindow: electronMock.FakeBrowserWindow,
   WebContentsView: electronMock.FakeWebContentsView,
   session: electronMock.session,
+  dialog: { showMessageBox: electronMock.showMessageBox },
+  systemPreferences: { askForMediaAccess: electronMock.askForMediaAccess },
   nativeImage: { createFromBuffer: () => electronMock.fakeCapturedImage },
 }));
 
@@ -895,9 +1077,13 @@ class FakeHostWindow implements DesktopBrowserHostWindow {
 
 beforeEach(() => {
   vi.useRealTimers();
+  vi.mocked(Menu.buildFromTemplate).mockClear();
+  electronMock.showMessageBox.mockReset().mockResolvedValue({ response: 1 });
+  electronMock.askForMediaAccess.mockReset().mockResolvedValue(true);
   electronMock.fakeSessions.length = 0;
   electronMock.fakeViews.length = 0;
   electronMock.fakeWindows.length = 0;
+  electronMock.fakeParkingWindows.length = 0;
 });
 
 async function settlePendingCaptures(
@@ -1614,6 +1800,53 @@ describe("DesktopBrowserCdpAdapter", () => {
     page.detach();
   });
 
+  it.each(["", "https://example.com/original"])(
+    "reports the destination before navigation commits from %s",
+    (initialUrl) => {
+      const { hostWindow, view } = createRendererRecoveryFixture(91);
+      void view.webContents.loadURL(initialUrl);
+      const expectUrl = (url: string) =>
+        expect(hostWindow.webContents.sentPayloads.at(-1)).toMatchObject({
+          url,
+        });
+
+      view.webContents.emitDidStartNavigation("https://example.com/next");
+      expectUrl("https://example.com/next");
+      view.webContents.emitDidStartNavigation("https://frame.example", false);
+      expectUrl("https://example.com/next");
+      view.webContents.emitDidRedirectNavigation(
+        "https://example.com/redirect",
+      );
+      expectUrl("https://example.com/redirect");
+      view.webContents.emitDidRedirectNavigation(
+        "https://frame.example/redirect",
+        false,
+      );
+      expectUrl("https://example.com/redirect");
+      view.webContents.emitDidNavigate("https://example.com/final");
+      expectUrl("https://example.com/final");
+      view.webContents.emitDidStartNavigation("https://example.com/cancelled");
+      expectUrl("https://example.com/cancelled");
+      view.webContents.emitDidStopLoading();
+      expectUrl("https://example.com/final");
+      view.webContents.emitDidStartNavigation("https://unreachable.example");
+      view.webContents.emitDidFailLoad({
+        errorCode: -105,
+        errorDescription: "ERR_NAME_NOT_RESOLVED",
+        validatedURL: "https://unreachable.example",
+        isMainFrame: true,
+      });
+      view.webContents.emitDidStopLoading();
+      expectUrl("https://unreachable.example");
+      view.webContents.emitDidStartNavigation("https://example.com/recovered");
+      view.webContents.emitDidNavigate("https://example.com/recovered");
+      expect(hostWindow.webContents.sentPayloads.at(-1)).toMatchObject({
+        url: "https://example.com/recovered",
+        errorText: null,
+      });
+    },
+  );
+
   it("routes lifecycle callbacks only for registered scoped tabs and forwards manager notifications", async () => {
     const { manager, adapter, scope, view, createTab, activateTab, closeTab } =
       createCdpAdapterFixture();
@@ -1728,6 +1961,125 @@ describe("DesktopBrowserCdpAdapter", () => {
     }
   });
 
+  it("returns focus a visible tab takes while its page loads on its own", async () => {
+    vi.useFakeTimers();
+    const focusHostWebContents = vi.fn();
+    const manager = createDesktopBrowserViewManager({
+      partition: "persist:test",
+      focusHostWebContents,
+    });
+    const hostWindow = new FakeHostWindow({
+      contentBounds: { width: 700, height: 450 },
+      webContentsId: 92,
+    });
+    attachBrowserTab({
+      manager,
+      hostWindow,
+      tabId: "browser:a",
+      url: "https://example.com",
+    });
+    const view = requireFakeView(0);
+    const focusedPushes = () =>
+      hostWindow.webContents.sentChannels.filter(
+        (channel) => channel === "bb-desktop:browser:focused",
+      ).length;
+    try {
+      view.webContents.emitDidStartLoading();
+      view.webContents.nativelyFocused = true;
+      view.webContents.emitFocus();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(focusHostWebContents).toHaveBeenCalledExactlyOnceWith(92);
+      expect(focusedPushes()).toBe(0);
+
+      view.webContents.nativelyFocused = false;
+      view.webContents.emitDidStartLoading();
+      view.webContents.nativelyFocused = true;
+      view.webContents.emitFocus();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(focusHostWebContents).toHaveBeenCalledTimes(2);
+      expect(focusedPushes()).toBe(0);
+    } finally {
+      manager.destroyAll();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    {
+      name: "a press that lands before the focus",
+      grant: "pressFirst",
+    },
+    { name: "a press that follows the focus", grant: "focusFirst" },
+    {
+      name: "a child-frame mouse press before focus",
+      grant: "childPressFirst",
+    },
+    { name: "a child-frame mouse press after focus", grant: "childFocusFirst" },
+    { name: "a touch press", grant: "touchFirst" },
+    { name: "a gesture press", grant: "gestureFirst" },
+    { name: "an explicit focus", grant: "explicit" },
+  ] as const)(
+    "lets a reloaded visible tab keep focus from $name",
+    async ({ grant }) => {
+      vi.useFakeTimers();
+      const focusHostWebContents = vi.fn();
+      const manager = createDesktopBrowserViewManager({
+        partition: "persist:test",
+        focusHostWebContents,
+      });
+      const hostWindow = new FakeHostWindow({
+        contentBounds: { width: 700, height: 450 },
+        webContentsId: 92,
+      });
+      attachBrowserTab({
+        manager,
+        hostWindow,
+        tabId: "browser:a",
+        url: "https://example.com",
+      });
+      const view = requireFakeView(0);
+      const focusedPushes = () =>
+        hostWindow.webContents.sentChannels.filter(
+          (channel) => channel === "bb-desktop:browser:focused",
+        ).length;
+      try {
+        view.webContents.emitDidStartLoading();
+        view.webContents.emitInputEvent("mouseMove");
+        if (grant === "explicit") {
+          manager.focus({ hostWindow, tabId: "browser:a" });
+          await vi.advanceTimersByTimeAsync(0);
+        } else {
+          if (grant === "pressFirst")
+            view.webContents.emitInputEvent("mouseDown");
+          if (grant === "childPressFirst")
+            view.webContents.emitBeforeMouseEvent("mouseDown");
+          if (grant === "touchFirst")
+            view.webContents.emitInputEvent("touchStart");
+          if (grant === "gestureFirst")
+            view.webContents.emitInputEvent("gestureTapDown");
+          view.webContents.nativelyFocused = true;
+          view.webContents.emitFocus();
+          if (grant === "focusFirst")
+            view.webContents.emitInputEvent("mouseDown");
+          if (grant === "childFocusFirst")
+            view.webContents.emitBeforeMouseEvent("mouseDown");
+          await vi.advanceTimersByTimeAsync(0);
+          expect(focusedPushes()).toBe(1);
+        }
+        view.webContents.nativelyFocused = true;
+        view.webContents.emitFocus();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(focusHostWebContents).not.toHaveBeenCalled();
+        expect(focusedPushes()).toBe(grant === "explicit" ? 1 : 2);
+        expect(view.webContents.listenerCount("before-mouse-event")).toBe(0);
+        expect(view.webContents.listenerCount("input-event")).toBe(0);
+      } finally {
+        manager.destroyAll();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("returns native focus to the host from a hidden tab", async () => {
     vi.useFakeTimers();
     const focusHostWebContents = vi.fn();
@@ -1766,6 +2118,88 @@ describe("DesktopBrowserCdpAdapter", () => {
 });
 
 describe("DesktopBrowserViewManager", () => {
+  it.each([
+    { mediaType: "image", hasImageContents: true, offersCopy: true },
+    { mediaType: "image", hasImageContents: false, offersCopy: true },
+    { mediaType: "none", hasImageContents: false, offersCopy: false },
+  ] as const)(
+    "offers shared browser actions for $mediaType with contents=$hasImageContents",
+    ({ mediaType, hasImageContents, offersCopy }) => {
+      const hostWindow = new FakeHostWindow({
+        webContentsId: 1,
+        contentBounds: { width: 1000, height: 800 },
+      });
+      const manager = createDesktopBrowserViewManager();
+      attachBrowserTab({
+        hostWindow,
+        manager,
+        tabId: "browser:image",
+        url: "https://example.com/image.png",
+      });
+      const contents = requireFakeView(0).webContents;
+      contents.emitContextMenu({
+        linkURL: "https://example.com/full.png",
+        pageURL: "https://example.com/",
+        srcURL: "https://example.com/thumb.png",
+        isEditable: true,
+        misspelledWord: "teh",
+        dictionarySuggestions: ["the"],
+        mediaType,
+        hasImageContents,
+        x: 42,
+        y: 63,
+        selectionText: "",
+        editFlags: {
+          canCopy: false,
+          canCut: false,
+          canPaste: false,
+          canRedo: false,
+          canSelectAll: true,
+          canUndo: false,
+        },
+      });
+      const template = vi.mocked(Menu.buildFromTemplate).mock.calls.at(-1)?.[0];
+      const item = template?.find((entry) => entry.label === "Copy Image");
+      expect(Boolean(item)).toBe(offersCopy);
+      if (offersCopy) {
+        expect(item?.enabled).toBe(hasImageContents);
+        if (hasImageContents) {
+          if (!item?.click) throw new Error("Missing image copy action");
+          Reflect.apply(item.click, undefined, []);
+          expect(contents.copyImageAt).toHaveBeenCalledWith(42, 63);
+        }
+      }
+      for (const [label, action, value] of [
+        ["Open in Browser", shell.openExternal, "https://example.com/full.png"],
+        ["Copy Link", clipboard.writeText, "https://example.com/full.png"],
+        ["the", contents.replaceMisspelling, "the"],
+        ...(offersCopy
+          ? ([
+              [
+                "Save Image As…",
+                contents.downloadURL,
+                "https://example.com/thumb.png",
+              ],
+            ] as const)
+          : []),
+      ] as const) {
+        const actionItem = template?.find((entry) => entry.label === label);
+        expect(actionItem, label).toBeDefined();
+        if (!actionItem?.click) throw new Error(`Missing ${label}`);
+        vi.mocked(action).mockClear();
+        Reflect.apply(actionItem.click, undefined, []);
+        expect(action).toHaveBeenCalledWith(value);
+        vi.mocked(action).mockClear();
+      }
+      manager.destroyAll();
+      for (const entry of template ?? []) {
+        if (entry.click) Reflect.apply(entry.click, undefined, []);
+      }
+      expect(contents.downloadURL).not.toHaveBeenCalled();
+      expect(contents.replaceMisspelling).not.toHaveBeenCalled();
+    },
+  );
+
   it("pauses media inside nested open shadow roots when hidden", async () => {
     const hostWindow = new FakeHostWindow({
       webContentsId: 1,
@@ -1885,11 +2319,11 @@ describe("DesktopBrowserViewManager", () => {
   );
 
   it.each(["local", "enrolled"])(
-    "preserves same-server reconnect tabs but clears them before a different server registration (%s daemon)",
+    "preserves native pages across server switches without publishing them to another server (%s daemon)",
     async (daemon) => {
       const threadId = "thr_23456789ab";
       const newServerThreadId = "thr_3456789abc";
-      const { manager, hostWindow } = createRendererRecoveryFixture(
+      const { manager, hostWindow, view } = createRendererRecoveryFixture(
         91,
         threadId,
       );
@@ -1929,7 +2363,13 @@ describe("DesktopBrowserViewManager", () => {
           }),
         );
       });
-      let serverUrl = "https://first.example";
+      const targetStore = createServerTargetStore({
+        storagePath: join(dataDir, "server-target.json"),
+      });
+      const getServerUrl = () => {
+        const target = targetStore.getTarget();
+        return target.kind === "custom" ? target.url : "https://first.example";
+      };
       if (daemon === "enrolled") {
         await writeFile(
           join(dataDir, DESKTOP_BROWSER_BROKER_DESCRIPTOR_FILE),
@@ -1944,6 +2384,7 @@ describe("DesktopBrowserViewManager", () => {
         );
       }
       const writeDescriptor = async () => {
+        const serverUrl = getServerUrl();
         const directory =
           daemon === "local"
             ? dataDir
@@ -1966,7 +2407,7 @@ describe("DesktopBrowserViewManager", () => {
         broker,
         dataDir,
         homeDir: dataDir,
-        getServerUrl: () => serverUrl,
+        getServerUrl,
       });
       const hasOriginalTab = (peer: number) =>
         messages.some(
@@ -1994,7 +2435,26 @@ describe("DesktopBrowserViewManager", () => {
           controllerLabel: "Test",
           expiresAt: Date.now() + 60_000,
         });
-        serverUrl = "https://second.example";
+        client.suspend();
+        expect(broker.getControl(91, "browser:a")).toMatchObject({
+          control: null,
+        });
+        expect(broker.getTarget(91)).toBeNull();
+        expect(view.webContents.isDestroyed()).toBe(false);
+        await applyServerMove({
+          move: {
+            moveId: "move-browser-server",
+            oldCopyKept: true,
+            target: { kind: "custom", url: "https://second.example" },
+            toHostName: "Second machine",
+          },
+          targetStore,
+          noticeStore: createServerMoveNoticeStore({
+            storagePath: join(dataDir, "move-notice.json"),
+          }),
+          showNotice: () => undefined,
+        });
+        expect(peers).toBe(2);
         await writeDescriptor();
         client.reconnect();
         expect(
@@ -2007,7 +2467,7 @@ describe("DesktopBrowserViewManager", () => {
               ({ peer, frame }) =>
                 peer === 3 &&
                 frame.type === "register" &&
-                frame.serverUrl === serverUrl,
+                frame.serverUrl === getServerUrl(),
             ),
           ).toBe(true),
         );
@@ -2041,6 +2501,34 @@ describe("DesktopBrowserViewManager", () => {
             ),
         ).toBe(true);
         expect(hasOriginalTab(3)).toBe(false);
+        expect(view.webContents.isDestroyed()).toBe(false);
+        expect(view.visible).toBe(false);
+        expect(view.webContents.audioMuted).toBe(true);
+        await targetStore.setCustomServerUrl("https://first.example");
+        await writeDescriptor();
+        client.reconnect();
+        await vi.waitFor(() => expect(hasOriginalTab(4)).toBe(true));
+        expect(
+          manager.getAutomationTabs({ hostWebContentsId: 91, threadId }),
+        ).toEqual([{ tabId: "browser:a", webContents: view.webContents }]);
+        manager.attach({
+          hostWindow,
+          request: {
+            tabId: "browser:a",
+            threadId,
+            url: "https://stale.example",
+            bounds: { x: 0, y: 0, width: 640, height: 400 },
+            visible: true,
+            existingOnly: true,
+          },
+        });
+        expect(view.visible).toBe(true);
+        expect(view.webContents.loadURLCalls).toEqual([
+          "https://example.com/original",
+        ]);
+        expect(
+          manager.listTabs({ hostWebContentsId: 91, threadId: null }),
+        ).toHaveLength(1);
       } finally {
         client.stop();
         broker.dispose();
@@ -2048,6 +2536,173 @@ describe("DesktopBrowserViewManager", () => {
         for (const socket of server.clients) socket.terminate();
         await new Promise<void>((resolve) => server.close(() => resolve()));
         await rm(dataDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each(["releaseWindow", "destroyAll"] as const)(
+    "isolates colliding server tabs and background events, then cleans up every server through %s",
+    (cleanup) => {
+      const manager = createDesktopBrowserViewManager({
+        pagePreloadPath: "/browser-preload.js",
+      });
+      const hostWindow = new FakeHostWindow({
+        contentBounds: { width: 700, height: 450 },
+        webContentsId: 91,
+      });
+      const attach = (url: string) =>
+        attachBrowserTab({ manager, hostWindow, tabId: "browser:a", url });
+      manager.setServerOrigin("https://first.example");
+      attach("https://example.com/first");
+      const first = requireFakeView(0);
+      const popup = first.webContents.emitWindowOpen(
+        "https://example.com/login",
+        {
+          disposition: "new-window",
+        },
+      );
+      popup.createWindow?.({});
+      const popupWindow = electronMock.fakeWindows[0]!;
+      manager.setServerOrigin("https://second.example");
+      expect(popupWindow.visible).toBe(false);
+      expect(popupWindow.webContents.audioMuted).toBe(true);
+      expect(popupWindow.webContents.getBackgroundThrottling()).toBe(true);
+      attach("https://example.com/second");
+      const second = requireFakeView(1);
+      const notify = vi.fn();
+      manager.subscribeAutomationTabs(notify);
+      const pushes = hostWindow.webContents.sentPayloads.length;
+      first.webContents.emitDidNavigate("https://example.com/redirected");
+      first.webContents.emitIpc(BB_DESKTOP_BROWSER_GUEST_MESSAGE_CHANNEL, {
+        channel: "background",
+        data: { secret: "first server" },
+      });
+      expect(
+        first.webContents.emitWindowOpen("https://example.com/new"),
+      ).toEqual({
+        action: "deny",
+      });
+      expect(hostWindow.webContents.sentPayloads).toHaveLength(pushes);
+      expect(notify).not.toHaveBeenCalled();
+      expect(
+        manager.getAutomationTabs({
+          hostWebContentsId: 91,
+          threadId: "thread-1",
+        }),
+      ).toEqual([{ tabId: "browser:a", webContents: second.webContents }]);
+      manager.setServerOrigin("https://first.example");
+      attach("https://stale.example");
+      expect(first.visible).toBe(true);
+      expect(popupWindow.visible).toBe(true);
+      expect(popupWindow.webContents.audioMuted).toBe(false);
+      expect(second.visible).toBe(false);
+      expect(first.webContents.getURL()).toBe("https://example.com/redirected");
+      second.webContents.close();
+      expect(
+        manager.getAutomationTabs({
+          hostWebContentsId: 91,
+          threadId: "thread-1",
+        }),
+      ).toEqual([{ tabId: "browser:a", webContents: first.webContents }]);
+      manager.setServerOrigin("https://second.example");
+      attach("https://example.com/reopened");
+      manager[cleanup](91);
+      expect(first.webContents.isDestroyed()).toBe(true);
+      expect(requireFakeView(2).webContents.isDestroyed()).toBe(true);
+      expect(popupWindow.isDestroyed()).toBe(true);
+      expect(
+        electronMock.fakeParkingWindows.every((window) => window.isDestroyed()),
+      ).toBe(true);
+    },
+  );
+
+  it.each(["automation", "capture"])(
+    "keeps an inactive server throttled when %s releases the page",
+    async (owner) => {
+      const { manager, hostWindow } = createRendererRecoveryFixture(91);
+      manager.setServerOrigin("https://first.example");
+      manager.createTab({
+        hostWindow,
+        tabId: "browser:automated",
+        threadId: "thread-1",
+        url: "https://example.com/animated",
+        viewport: { width: 640, height: 400 },
+      });
+      const view = requireFakeView(1);
+      const adapter = createDesktopBrowserCdpAdapter({
+        manager,
+        createTab: async () => "browser:automated",
+        activateTab: async () => undefined,
+        closeTab: async () => undefined,
+      });
+      const page = adapter
+        .listTabs({ hostWebContentsId: 91, threadId: "thread-1" })
+        .find((tab) => tab.tabId === "browser:automated");
+      const contents = manager
+        .getAutomationTabs({ hostWebContentsId: 91, threadId: "thread-1" })
+        .find((tab) => tab.tabId === "browser:automated")?.webContents;
+      if (!page || !contents) throw new Error("Expected automation page");
+      const debuggerApi = view.webContents.debugger;
+      let completeCapture: () => void = () => undefined;
+      const captureResult = new Promise<{ data: string }>((resolve) => {
+        completeCapture = () =>
+          resolve({ data: Buffer.from("jpeg").toString("base64") });
+      });
+      const capture = vi.spyOn(view.webContents, "capturePage");
+      let pendingCapture: ReturnType<typeof captureDesktopBrowserPage> | null =
+        null;
+      try {
+        if (owner === "automation") {
+          page.attach();
+        } else {
+          capture.mockRejectedValue(new Error("No display surface"));
+          debuggerApi.sendCommand.mockImplementation((method) =>
+            method === "Page.captureScreenshot"
+              ? captureResult
+              : Promise.resolve({}),
+          );
+          pendingCapture = captureDesktopBrowserPage(contents);
+          await vi.waitFor(() => expect(debuggerApi.isAttached()).toBe(true));
+        }
+        expect(view.webContents.getBackgroundThrottling()).toBe(false);
+        const attached = hostWindow.contentView.addedViews.slice();
+        manager.setServerOrigin("https://second.example");
+        expect(hostWindow.contentView.removedViews).toEqual(attached);
+        const parkingWindow = electronMock.fakeParkingWindows[0]!;
+        expect(parkingWindow.contentView.children).toEqual(attached);
+        expect(parkingWindow.options).toEqual({
+          show: false,
+          focusable: false,
+          skipTaskbar: true,
+        });
+        expect(parkingWindow.excludedFromShownWindowsMenu).toBe(true);
+        expect(view.webContents.getBackgroundThrottling()).toBe(true);
+        if (owner === "automation") page.detach();
+        else {
+          completeCapture();
+          await pendingCapture;
+        }
+        expect(view.webContents.getBackgroundThrottling()).toBe(true);
+        expect(view.webContents.isDestroyed()).toBe(false);
+        manager.setServerOrigin("https://first.example");
+        expect(hostWindow.contentView.addedViews).toEqual([
+          ...attached,
+          ...attached,
+        ]);
+        expect(parkingWindow.isDestroyed()).toBe(true);
+        expect(view.webContents.getBackgroundThrottling()).toBe(true);
+        expect(requireFakeView(0).webContents.getBackgroundThrottling()).toBe(
+          true,
+        );
+        expect(view.webContents.getURL()).toBe("https://example.com/animated");
+        page.attach();
+        await expect(page.send("Runtime.enable", {})).resolves.toEqual({});
+        page.detach();
+      } finally {
+        completeCapture();
+        await pendingCapture;
+        capture.mockRestore();
+        manager.destroyAll();
       }
     },
   );
@@ -2183,6 +2838,94 @@ describe("DesktopBrowserViewManager", () => {
     }
   });
 
+  it("adds a tab a controlled page opens to its lease and keeps the lease when that tab closes itself", async () => {
+    const { manager, hostWindow, view } = createRendererRecoveryFixture(91);
+    const broker = createDesktopBrowserBroker({
+      manager,
+      product: "Chrome/test",
+    });
+    broker.registerWindow(
+      Object.assign(hostWindow, {
+        focus() {},
+        show() {},
+        restore() {},
+        isMinimized: () => false,
+      }),
+    );
+    broker.setHostId("host-1");
+    const instance = broker.listInstances()[0]!;
+    const scope = {
+      instanceId: instance.instanceId,
+      generation: instance.generation,
+      threadId: "thread-1",
+    };
+    let socket: WebSocket | null = null;
+    try {
+      await broker.execute({
+        type: "desktop.browser.acquire_control",
+        ...scope,
+        leaseId: "lease",
+        tabIds: ["browser:a"],
+        controllerLabel: "Agent",
+        expiresAt: Date.now() + 60_000,
+      });
+      const connection = await broker.execute({
+        type: "desktop.browser.open_connection",
+        ...scope,
+        leaseId: "lease",
+        tabIds: ["browser:a"],
+      });
+      if (!("wsEndpoint" in connection)) throw new Error("Expected connection");
+      socket = new WebSocket(connection.wsEndpoint);
+      await once(socket, "open");
+      const events: Array<{ method?: string; params?: unknown }> = [];
+      socket.on("message", (data) => events.push(JSON.parse(String(data))));
+      socket.send(
+        JSON.stringify({
+          id: 1,
+          method: "Target.setDiscoverTargets",
+          params: { discover: true, filter: [{ type: "page" }] },
+        }),
+      );
+      const created = () =>
+        events.filter((event) => event.method === "Target.targetCreated");
+      await vi.waitFor(() => expect(created()).toHaveLength(1));
+      const childContents = electronMock.createFakeWebContents();
+      view.webContents
+        .emitWindowOpen("https://example.com/confirm", {
+          frameName: "confirm",
+        })
+        .createWindow?.({ webContents: childContents });
+      const child = manager
+        .listTabs({ hostWebContentsId: 91, threadId: "thread-1" })
+        .find((tab) => tab.tabId !== "browser:a");
+      if (!child) throw new Error("Missing child");
+      expect(broker.getControl(91, child.tabId)?.control?.leaseId).toBe(
+        "lease",
+      );
+      await vi.waitFor(() => expect(created()).toHaveLength(2));
+
+      childContents.close();
+      await vi.waitFor(() =>
+        expect(events).toContainEqual(
+          expect.objectContaining({ method: "Target.targetDestroyed" }),
+        ),
+      );
+      expect(broker.getControl(91, "browser:a")?.control?.leaseId).toBe(
+        "lease",
+      );
+      expect(socket.readyState).toBe(WebSocket.OPEN);
+
+      const closed = once(socket, "close");
+      view.webContents.close();
+      await closed;
+    } finally {
+      socket?.terminate();
+      broker.dispose();
+      manager.destroyAll();
+    }
+  });
+
   it("revokes native debugger control synchronously on takeover and fences reconnect generations", async () => {
     const { manager, hostWindow, view } = createRendererRecoveryFixture(91);
     const broker = createDesktopBrowserBroker({
@@ -2288,7 +3031,7 @@ describe("DesktopBrowserViewManager", () => {
       expect(view.options.webPreferences.partition).toBe(
         userTab.options.webPreferences.partition,
       );
-      expect(view.options.webPreferences.backgroundThrottling).toBe(false);
+      expect(view.options.webPreferences.backgroundThrottling).toBe(true);
     }
     expect(userTab.options.webPreferences.backgroundThrottling).toBe(true);
     expect(electronMock.fakeSessions).toHaveLength(1);
@@ -2407,7 +3150,7 @@ describe("DesktopBrowserViewManager", () => {
     expect(observedLoads).toEqual([["about:blank"]]);
   });
 
-  it("preserves background navigation when revealing a tab with a stale persisted URL", () => {
+  it("preserves navigation when revealing a tab but loads every explicit navigation", () => {
     const { manager, hostWindow, view } = createRendererRecoveryFixture(91);
     manager.setVisible({
       hostWindow,
@@ -2441,6 +3184,16 @@ describe("DesktopBrowserViewManager", () => {
     });
     expect(view.webContents.loadURLCalls).toEqual([
       "https://example.com/original",
+      "https://example.com/explicit",
+    ]);
+
+    manager.navigate({
+      hostWindow,
+      request: { tabId: "browser:a", url: "https://example.com/explicit" },
+    });
+    expect(view.webContents.loadURLCalls).toEqual([
+      "https://example.com/original",
+      "https://example.com/explicit",
       "https://example.com/explicit",
     ]);
   });
@@ -2533,6 +3286,136 @@ describe("DesktopBrowserViewManager", () => {
         threadId: "thread-1",
       }),
     ).toEqual([]);
+  });
+
+  it("publishes favicons, retains them within an origin, and restores cached icons when returning", () => {
+    const manager = createDesktopBrowserViewManager();
+    const hostWindow = new FakeHostWindow({
+      contentBounds: { width: 700, height: 450 },
+      webContentsId: 91,
+    });
+    attachBrowserTab({
+      manager,
+      hostWindow,
+      tabId: "browser:a",
+      url: "https://example.com",
+    });
+    const view = requireFakeView(0);
+    const favicon = () =>
+      hostWindow.webContents.sentPayloads
+        .slice()
+        .reverse()
+        .find((payload) => "faviconUrl" in payload);
+    view.webContents.emitPageFaviconUpdated([
+      "file:///private/icon.png",
+      "https://example.com/icon.png",
+      "https://example.com/icon-large.png",
+    ]);
+    expect(favicon()).toMatchObject({
+      tabId: "browser:a",
+      faviconUrl: "https://example.com/icon.png",
+      faviconUrls: [
+        "https://example.com/icon.png",
+        "https://example.com/icon-large.png",
+      ],
+    });
+    view.webContents.emitDidNavigate("https://example.com");
+    expect(favicon()).toMatchObject({
+      faviconUrl: "https://example.com/icon.png",
+    });
+    view.webContents.emitDidNavigateInPage("https://example.com/#section");
+    expect(favicon()).toMatchObject({
+      faviconUrl: "https://example.com/icon.png",
+    });
+    view.webContents.emitDidNavigate("https://example.com/another-page");
+    expect(favicon()).toMatchObject({
+      faviconUrl: "https://example.com/icon.png",
+    });
+    view.webContents.emitPageFaviconUpdated([]);
+    expect(favicon()).toMatchObject({
+      faviconUrl: "https://example.com/icon.png",
+    });
+    view.webContents.emitPageFaviconUpdated([
+      "https://example.com/favicon.ico",
+    ]);
+    expect(favicon()).toMatchObject({
+      faviconUrls: [
+        "https://example.com/favicon.ico",
+        "https://example.com/icon.png",
+        "https://example.com/icon-large.png",
+      ],
+    });
+    view.webContents.emitPageFaviconUpdated(["https://example.com/icon.png"]);
+    view.webContents.emitDidNavigate("https://other.example");
+    expect(favicon()).toMatchObject({ faviconUrl: null });
+    view.webContents.emitDidNavigate("https://example.com/return");
+    expect(favicon()).toMatchObject({
+      faviconUrl: "https://example.com/icon.png",
+    });
+    attachBrowserTab({
+      manager,
+      hostWindow,
+      tabId: "browser:reopened",
+      url: "https://example.com/reopened",
+    });
+    requireFakeView(1).webContents.emitDidNavigate(
+      "https://example.com/reopened",
+    );
+    expect(favicon()).toMatchObject({
+      tabId: "browser:reopened",
+      faviconUrl: "https://example.com/icon.png",
+    });
+
+    view.webContents.emitPageFaviconUpdated(["javascript:alert(1)"]);
+    expect(favicon()).toMatchObject({ faviconUrl: null });
+  });
+
+  it("bounds cached favicon origins and isolates them between servers", () => {
+    const manager = createDesktopBrowserViewManager();
+    manager.setServerOrigin("https://server-a.example");
+    const hostWindow = new FakeHostWindow({
+      contentBounds: { width: 700, height: 450 },
+      webContentsId: 91,
+    });
+    attachBrowserTab({
+      manager,
+      hostWindow,
+      tabId: "browser:cache",
+      url: "https://site-0.example",
+    });
+    const view = requireFakeView(0);
+    for (let index = 0; index <= 40; index++) {
+      view.webContents.emitDidNavigate(`https://site-${index}.example`);
+      view.webContents.emitPageFaviconUpdated([
+        `https://site-${index}.example/icon.png`,
+      ]);
+    }
+    const latest = () =>
+      hostWindow.webContents.sentPayloads
+        .slice()
+        .reverse()
+        .find((payload) => "faviconUrl" in payload);
+    view.webContents.emitDidNavigate("https://site-0.example");
+    expect(latest()).toMatchObject({ faviconUrl: null, faviconUrls: [] });
+    view.webContents.emitDidNavigate("https://site-40.example");
+    expect(latest()).toMatchObject({
+      faviconUrl: "https://site-40.example/icon.png",
+    });
+    manager.setServerOrigin("https://server-b.example");
+    attachBrowserTab({
+      manager,
+      hostWindow,
+      tabId: "browser:cache",
+      url: "https://site-40.example",
+    });
+    requireFakeView(1).webContents.emitDidNavigate("https://site-40.example");
+    expect(latest()).toMatchObject({ faviconUrl: null, faviconUrls: [] });
+    manager.setServerOrigin("https://server-a.example");
+    view.webContents.emitDidNavigate("https://site-39.example");
+    expect(latest()).toMatchObject({
+      faviconUrl: "https://site-39.example/icon.png",
+    });
+    manager.destroyAll();
   });
 
   it("notifies subscribers of native creation and hidden navigation until unsubscribed", () => {
@@ -3025,6 +3908,89 @@ describe("DesktopBrowserViewManager", () => {
       ]);
     },
   );
+
+  it("adopts a Chromium child tab of a controlled page without replaying its URL", () => {
+    const { manager, hostWindow, view } = createRendererRecoveryFixture(91);
+    const scope = { hostWebContentsId: 91, threadId: "thread-1" };
+    const [source] = manager.listTabs(scope);
+    if (!source) throw new Error("Missing source");
+    manager.setTabLeased(
+      { ...scope, tabId: source.tabId, generation: source.generation },
+      true,
+    );
+    const observed = vi.fn();
+    manager.subscribeAutomationTabs(observed);
+    const decision = view.webContents.emitWindowOpen(
+      "https://example.com/confirm",
+      { frameName: "confirm" },
+    );
+    expect(decision.action).toBe("allow");
+    const contents = electronMock.createFakeWebContents();
+    expect(decision.createWindow?.({ webContents: contents })).toBe(contents);
+    const [child] = manager
+      .listTabs(scope)
+      .filter((tab) => tab.tabId !== source.tabId);
+    if (!child) throw new Error("Missing child");
+    expect(observed).toHaveBeenCalledWith({
+      ...scope,
+      tabId: child.tabId,
+      generation: child.generation,
+      openerTabId: source.tabId,
+    });
+    expect(contents.loadURLCalls).toEqual([]);
+    expect(openTabPushesOf(hostWindow)).toEqual([]);
+    expect(manager.listTabs({ ...scope, threadId: "another-thread" })).toEqual(
+      [],
+    );
+  });
+
+  it("keeps a hidden child of an agent tab resident and adopts the tabs it opens", () => {
+    vi.useFakeTimers();
+    try {
+      const manager = createDesktopBrowserViewManager();
+      const hostWindow = new FakeHostWindow({
+        webContentsId: 92,
+        contentBounds: { width: 1000, height: 800 },
+      });
+      manager.createTab({
+        hostWindow,
+        tabId: "browser:agent",
+        threadId: "thread-1",
+        url: "https://example.com/start",
+        viewport: { width: 800, height: 600 },
+      });
+      const scope = { hostWebContentsId: 92, threadId: "thread-1" };
+      const childContents = electronMock.createFakeWebContents();
+      requireFakeView(0)
+        .webContents.emitWindowOpen("https://example.com/confirm", {
+          frameName: "confirm",
+        })
+        .createWindow?.({ webContents: childContents });
+      const child = manager
+        .listTabs(scope)
+        .find((tab) => tab.tabId !== "browser:agent");
+      if (!child) throw new Error("Missing child");
+      manager.setVisible({
+        hostWindow,
+        request: { tabId: child.tabId, visible: true },
+      });
+      manager.setVisible({
+        hostWindow,
+        request: { tabId: child.tabId, visible: false },
+      });
+      vi.advanceTimersByTime(6 * 60_000);
+      expect(childContents.isDestroyed()).toBe(false);
+      const nested = childContents.emitWindowOpen(
+        "https://example.com/nested",
+        { frameName: "nested" },
+      );
+      expect(nested.action).toBe("allow");
+      expect(openTabPushesOf(hostWindow)).toEqual([]);
+      manager.destroyAll();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("opens popup dispositions in a hardened native window", () => {
     const manager = createDesktopBrowserViewManager({
@@ -3843,6 +4809,70 @@ describe("DesktopBrowserViewManager", () => {
     expect(reloadingView.visible).toBe(true);
   });
 
+  it.each(["allow", "deny", "navigate", "system-deny", "dialog-error"])(
+    "handles microphone consent: %s",
+    async (outcome) => {
+      const { view } = createRendererRecoveryFixture(74);
+      const browserSession = electronMock.fakeSessions.at(-1)!;
+      const request = browserSession.permissionRequestHandler!;
+      const check = browserSession.permissionCheckHandler!;
+      const url = view.webContents.getURL();
+      const origin = new URL(url).origin;
+      const details = {
+        requestingUrl: url,
+        isMainFrame: true,
+        mediaTypes: ["audio"],
+      };
+      const checkDetails = { isMainFrame: true, mediaType: "audio" };
+      expect(check(view.webContents, "media", origin, checkDetails)).toBe(
+        false,
+      );
+      electronMock.showMessageBox.mockImplementation(async () => {
+        if (outcome === "navigate")
+          await view.webContents.loadURL("https://other.example/");
+        if (outcome === "dialog-error") throw new Error("Dialog unavailable");
+        return { response: outcome === "deny" ? 0 : 1 };
+      });
+      electronMock.askForMediaAccess.mockResolvedValue(
+        outcome !== "system-deny",
+      );
+      const granted = await new Promise<boolean>((resolve) =>
+        request(view.webContents, "media", resolve, details),
+      );
+      const expected =
+        outcome === "allow" ||
+        (outcome === "system-deny" && process.platform !== "darwin");
+      expect(granted).toBe(expected);
+      expect(electronMock.showMessageBox).toHaveBeenCalledWith(
+        expect.objectContaining({ detail: expect.stringContaining(origin) }),
+      );
+      expect(check(view.webContents, "media", origin, checkDetails)).toBe(
+        expected,
+      );
+      expect(
+        check(view.webContents, "media", "https://other.example", checkDetails),
+      ).toBe(false);
+      expect(
+        check(view.webContents, "media", origin, {
+          ...checkDetails,
+          mediaType: "video",
+        }),
+      ).toBe(false);
+      for (const deniedDetails of [
+        { ...details, mediaTypes: ["video"] },
+        { ...details, mediaTypes: ["audio", "video"] },
+        { ...details, mediaTypes: [] },
+        { ...details, isMainFrame: false },
+      ]) {
+        expect(
+          await new Promise<boolean>((resolve) =>
+            request(view.webContents, "media", resolve, deniedDetails),
+          ),
+        ).toBe(false);
+      }
+    },
+  );
+
   it("allows clipboard-sanitized-write but denies clipboard-read and device permissions", () => {
     const manager = createDesktopBrowserViewManager({
       partition: "persist:test",
@@ -3884,10 +4914,604 @@ describe("DesktopBrowserViewManager", () => {
 
     const requestGrants: boolean[] = [];
     for (const permission of permissions) {
-      requestHandler(null, permission, (granted) => {
-        requestGrants.push(granted);
-      });
+      requestHandler(
+        requireFakeView(0).webContents,
+        permission,
+        (granted) => {
+          requestGrants.push(granted);
+        },
+        { requestingUrl: "https://example.com/", isMainFrame: true },
+      );
     }
     expect(requestGrants).toEqual([true, false, false, false, false]);
   });
+});
+describe("hidden browser retention", () => {
+  const SWEEP_MS = 30_000;
+
+  function hideTab(
+    manager: DesktopBrowserViewManager,
+    hostWindow: FakeHostWindow,
+    tabId: string,
+  ): void {
+    manager.setVisible({ hostWindow, request: { tabId, visible: false } });
+  }
+
+  function liveViewCount(): number {
+    return electronMock.fakeViews.filter(
+      (view) => !view.webContents.isDestroyed(),
+    ).length;
+  }
+
+  function evictedFixture() {
+    vi.useFakeTimers();
+    const fixture = createRendererRecoveryFixture(91);
+    hideTab(fixture.manager, fixture.hostWindow, "browser:a");
+    vi.advanceTimersByTime(6 * 60_000);
+    expect(fixture.view.webContents.isDestroyed()).toBe(true);
+    const tab = fixture.manager.listTabs({
+      hostWebContentsId: 91,
+      threadId: null,
+    })[0]!;
+    return { ...fixture, tab };
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("evicts the oldest hidden renderers, restores navigation on reveal, and forgets closed cold tabs", () => {
+    vi.useFakeTimers();
+    const manager = createDesktopBrowserViewManager();
+    const hostWindow = new FakeHostWindow({
+      webContentsId: 1,
+      contentBounds: { width: 1000, height: 800 },
+    });
+    for (let index = 0; index < 7; index++) {
+      attachBrowserTab({
+        hostWindow,
+        manager,
+        tabId: `browser:${index}`,
+        url: `https://example.com/${index}`,
+      });
+      if (index < 6) hideTab(manager, hostWindow, `browser:${index}`);
+      vi.advanceTimersByTime(10);
+    }
+    vi.advanceTimersByTime(SWEEP_MS);
+    expect(liveViewCount()).toBe(5);
+    expect(requireFakeView(0).webContents.isDestroyed()).toBe(true);
+    expect(requireFakeView(1).webContents.isDestroyed()).toBe(true);
+    expect(requireFakeView(6).webContents.isDestroyed()).toBe(false);
+    const tabs = manager.listTabs({ hostWebContentsId: 1, threadId: null });
+    expect(tabs).toHaveLength(7);
+    const bounds = { x: 10, y: 20, width: 400, height: 300 };
+    manager.setBounds({ hostWindow, request: { tabId: "browser:0", bounds } });
+    manager.stop({ hostWindow, tabId: "browser:0" });
+    manager.focus({ hostWindow, tabId: "browser:0" });
+    expect(electronMock.fakeViews).toHaveLength(7);
+    manager.setVisibleWithoutFocus({
+      hostWindow,
+      request: { tabId: "browser:0", visible: true },
+    });
+    const restored = requireFakeView(7);
+    expect(restored.visible).toBe(true);
+    expect(restored.boundsCalls.at(-1)).toEqual(bounds);
+    expect(restored.webContents.navigationHistory.restore).toHaveBeenCalledWith(
+      { entries: [{ url: "https://example.com/0", title: "" }], index: 0 },
+    );
+    expect(
+      manager
+        .listTabs({ hostWebContentsId: 1, threadId: null })
+        .find((tab) => tab.tabId === "browser:0")?.generation,
+    ).toBe(tabs.find((tab) => tab.tabId === "browser:0")?.generation);
+    manager.detach({ hostWindow, tabId: "browser:1" });
+    manager.attach({
+      hostWindow,
+      request: {
+        tabId: "browser:1",
+        threadId: "thread-1",
+        url: "https://example.com/1",
+        bounds: { x: 0, y: 0, width: 500, height: 400 },
+        visible: true,
+        existingOnly: true,
+      },
+    });
+    expect(electronMock.fakeViews).toHaveLength(8);
+    manager.destroyAll();
+  });
+
+  it("keeps a hidden page with no committed navigation alive so revealing it cannot fail", () => {
+    vi.useFakeTimers();
+    const { manager, hostWindow, view } = createRendererRecoveryFixture(92);
+    view.webContents.historyCommitted = false;
+    hideTab(manager, hostWindow, "browser:a");
+    vi.advanceTimersByTime(6 * 60_000);
+    expect(view.webContents.isDestroyed()).toBe(false);
+    manager.setVisibleWithoutFocus({
+      hostWindow,
+      request: { tabId: "browser:a", visible: true },
+    });
+    expect(electronMock.fakeViews).toHaveLength(1);
+    expect(view.visible).toBe(true);
+    manager.destroyAll();
+  });
+
+  it("keeps a page restored for an agent hidden and muted", async () => {
+    const { manager, tab } = evictedFixture();
+    const capture = manager.captureTab({
+      hostWebContentsId: 91,
+      ...tab,
+      maxWidth: 640,
+      maxHeight: 640,
+      quality: 70,
+    });
+    const restored = requireFakeView(1);
+    expect(restored.visible).toBe(false);
+    expect(restored.webContents.audioMuted).toBe(true);
+    await vi.waitFor(() =>
+      expect(restored.webContents.pendingCaptureResolvers).toHaveLength(1),
+    );
+    restored.webContents.pendingCaptureResolvers.shift()!(
+      electronMock.fakeCapturedImage,
+    );
+    await capture;
+    manager.destroyAll();
+  });
+
+  it("reattaches a hidden cold tab without recreating its page", () => {
+    const { manager, hostWindow } = evictedFixture();
+    const sent = hostWindow.webContents.sentPayloads.length;
+    manager.attach({
+      hostWindow,
+      request: {
+        tabId: "browser:a",
+        threadId: "thread-1",
+        url: "https://example.com/original",
+        bounds: { x: 0, y: 0, width: 300, height: 200 },
+        visible: false,
+      },
+    });
+    expect(electronMock.fakeViews).toHaveLength(1);
+    expect(hostWindow.webContents.sentPayloads.slice(sent)).toEqual([
+      expect.objectContaining({
+        tabId: "browser:a",
+        url: "https://example.com/original",
+        isLoading: false,
+      }),
+    ]);
+    manager.destroyAll();
+  });
+
+  it("closes a cold tab without recreating its page", () => {
+    const { manager, tab } = evictedFixture();
+    manager.closeTab({ hostWebContentsId: 91, ...tab });
+    expect(electronMock.fakeViews).toHaveLength(1);
+    expect(
+      manager.listTabs({ hostWebContentsId: 91, threadId: null }),
+    ).toHaveLength(0);
+    manager.destroyAll();
+  });
+
+  it("pins a user page from lease acquisition until release even before a CDP connection opens", async () => {
+    vi.useFakeTimers();
+    const { manager, hostWindow, view } = createRendererRecoveryFixture(91);
+    const broker = createDesktopBrowserBroker({
+      manager,
+      product: "Chrome/test",
+    });
+    broker.registerWindow(hostWindow);
+    broker.setHostId("host-1");
+    const instance = broker.listInstances()[0]!;
+    const scope = {
+      instanceId: instance.instanceId,
+      generation: instance.generation,
+      threadId: "thread-1",
+    };
+    try {
+      await broker.execute({
+        type: "desktop.browser.acquire_control",
+        ...scope,
+        leaseId: "retention",
+        tabIds: ["browser:a"],
+        controllerLabel: "Agent",
+        expiresAt: Date.now() + 10 * 60_000,
+      });
+      hideTab(manager, hostWindow, "browser:a");
+      vi.advanceTimersByTime(6 * 60_000);
+      expect(view.webContents.isDestroyed()).toBe(false);
+      expect(view.webContents.debugger.isAttached()).toBe(false);
+      await broker.execute({
+        type: "desktop.browser.release_control",
+        ...scope,
+        leaseId: "retention",
+      });
+      vi.advanceTimersByTime(SWEEP_MS);
+      expect(view.webContents.isDestroyed()).toBe(true);
+    } finally {
+      broker.dispose();
+      manager.destroyAll();
+    }
+  });
+
+  it("keeps downloads, control leases, debugger sessions, and agent-created pages alive beyond the idle deadline", () => {
+    vi.useFakeTimers();
+    const manager = createDesktopBrowserViewManager();
+    const hostWindow = new FakeHostWindow({
+      webContentsId: 1,
+      contentBounds: { width: 1000, height: 800 },
+    });
+    for (const tabId of [
+      "download",
+      "lease",
+      "automation",
+      "debugger",
+      "ordinary",
+    ]) {
+      attachBrowserTab({
+        hostWindow,
+        manager,
+        tabId,
+        url: `https://example.com/${tabId}`,
+      });
+      hideTab(manager, hostWindow, tabId);
+    }
+    const download = requireFakeView(0).webContents;
+    const completions: Array<() => void> = [];
+    for (let index = 0; index < 2; index++) {
+      electronMock.fakeSessions[0]!.willDownloadListeners[0]!(
+        { preventDefault() {} },
+        {
+          once(_event, listener) {
+            completions.push(listener);
+          },
+        },
+        download,
+      );
+    }
+    const lease = manager
+      .listTabs({ hostWebContentsId: 1, threadId: null })
+      .find((tab) => tab.tabId === "lease")!;
+    manager.setTabLeased({ hostWebContentsId: 1, ...lease }, true);
+    const automation = manager
+      .getAutomationTabs({ hostWebContentsId: 1, threadId: "thread-1" })
+      .find((tab) => tab.tabId === "automation")!;
+    manager.setAutomationControlled(automation.webContents, true);
+    requireFakeView(3).webContents.debugger.attach("1.3");
+    manager.createTab({
+      hostWindow,
+      tabId: "agent",
+      threadId: "thread-1",
+      url: "https://example.com/agent",
+      viewport: { width: 800, height: 600 },
+    });
+    vi.advanceTimersByTime(6 * 60_000);
+    expect(requireFakeView(4).webContents.isDestroyed()).toBe(true);
+    for (const index of [0, 1, 2, 3, 5])
+      expect(requireFakeView(index).webContents.isDestroyed()).toBe(false);
+    completions[0]!();
+    vi.advanceTimersByTime(SWEEP_MS);
+    expect(download.isDestroyed()).toBe(false);
+    completions[1]!();
+    manager.setTabLeased({ hostWebContentsId: 1, ...lease }, false);
+    manager.setAutomationControlled(automation.webContents, false);
+    requireFakeView(3).webContents.debugger.detach();
+    vi.advanceTimersByTime(SWEEP_MS);
+    for (const index of [0, 1, 2, 3])
+      expect(requireFakeView(index).webContents.isDestroyed()).toBe(true);
+    expect(requireFakeView(5).webContents.isDestroyed()).toBe(false);
+    manager.destroyAll();
+  });
+
+  it.each(["capture", "evaluate"] as const)(
+    "keeps a page alive through an in-flight %s and counts it as use",
+    async (operation) => {
+      vi.useFakeTimers();
+      const { manager, hostWindow, view } = createRendererRecoveryFixture(91);
+      hideTab(manager, hostWindow, "browser:a");
+      vi.advanceTimersByTime(SWEEP_MS - 1000);
+      const tab = manager.listTabs({
+        hostWebContentsId: 91,
+        threadId: null,
+      })[0]!;
+      let release = () => {};
+      const evaluation = new Promise<unknown>((resolve) => {
+        release = () => resolve({ ok: true, value: null });
+      });
+      const evaluate = vi
+        .spyOn(view.webContents, "executeJavaScript")
+        .mockReturnValue(evaluation);
+      const pending =
+        operation === "capture"
+          ? manager.captureTab({
+              hostWebContentsId: 91,
+              ...tab,
+              maxWidth: 640,
+              maxHeight: 640,
+              quality: 70,
+            })
+          : manager.evaluate({
+              hostWindow,
+              request: {
+                tabId: tab.tabId,
+                expression: "null",
+                world: "main",
+                channel: "test",
+              },
+            });
+      for (let index = 0; index < 5; index++) {
+        const tabId = `pressure:${index}`;
+        attachBrowserTab({
+          hostWindow,
+          manager,
+          tabId,
+          url: `https://example.com/${index}`,
+        });
+        hideTab(manager, hostWindow, tabId);
+        vi.advanceTimersByTime(10);
+      }
+      try {
+        vi.advanceTimersByTime(1000);
+        expect(view.webContents.isDestroyed()).toBe(false);
+        expect(requireFakeView(1).webContents.isDestroyed()).toBe(true);
+        if (operation === "capture") {
+          await vi.waitFor(() =>
+            expect(view.webContents.pendingCaptureResolvers).toHaveLength(1),
+          );
+          view.webContents.pendingCaptureResolvers.shift()!(
+            electronMock.fakeCapturedImage,
+          );
+        } else release();
+        await pending;
+        vi.advanceTimersByTime(SWEEP_MS);
+        expect(view.webContents.isDestroyed()).toBe(false);
+        expect(requireFakeView(2).webContents.isDestroyed()).toBe(true);
+      } finally {
+        evaluate.mockRestore();
+        manager.destroyAll();
+      }
+    },
+  );
+
+  it("still sweeps while another page is used more often than the sweep interval", async () => {
+    vi.useFakeTimers();
+    const manager = createDesktopBrowserViewManager();
+    const hostWindow = new FakeHostWindow({
+      webContentsId: 1,
+      contentBounds: { width: 1000, height: 800 },
+    });
+    attachBrowserTab({
+      hostWindow,
+      manager,
+      tabId: "busy",
+      url: "https://example.com/busy",
+    });
+    attachBrowserTab({
+      hostWindow,
+      manager,
+      tabId: "idle",
+      url: "https://example.com/idle",
+    });
+    hideTab(manager, hostWindow, "idle");
+    const busy = requireFakeView(0).webContents;
+    const evaluate = vi
+      .spyOn(busy, "executeJavaScript")
+      .mockResolvedValue({ ok: true, value: null });
+    try {
+      for (let elapsed = 0; elapsed < 6 * 60_000; elapsed += 500) {
+        await manager.evaluate({
+          hostWindow,
+          request: {
+            tabId: "busy",
+            expression: "null",
+            world: "main",
+            channel: "test",
+          },
+        });
+        vi.advanceTimersByTime(500);
+      }
+      expect(requireFakeView(1).webContents.isDestroyed()).toBe(true);
+    } finally {
+      evaluate.mockRestore();
+      manager.destroyAll();
+    }
+  });
+
+  it("evicts parked server pages and discards cold entries when their window closes", () => {
+    vi.useFakeTimers();
+    const manager = createDesktopBrowserViewManager();
+    const hostWindow = new FakeHostWindow({
+      webContentsId: 1,
+      contentBounds: { width: 1000, height: 800 },
+    });
+    manager.setServerOrigin("https://first.example");
+    attachBrowserTab({
+      hostWindow,
+      manager,
+      tabId: "parked",
+      url: "https://example.com/parked",
+    });
+    manager.setServerOrigin("https://second.example");
+    vi.advanceTimersByTime(6 * 60_000);
+    expect(requireFakeView(0).webContents.isDestroyed()).toBe(true);
+    manager.setServerOrigin("https://first.example");
+    expect(
+      manager.listTabs({ hostWebContentsId: 1, threadId: null }),
+    ).toHaveLength(1);
+    manager.releaseWindow(1);
+    expect(
+      manager.listTabs({ hostWebContentsId: 1, threadId: null }),
+    ).toHaveLength(0);
+    manager.destroyAll();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("archived thread discarding", () => {
+  const SWEEP_MS = 30_000;
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function setDiscarded(
+    manager: DesktopBrowserViewManager,
+    hostWindow: FakeHostWindow,
+    discarded: boolean,
+  ): void {
+    manager.setThreadDiscarded({
+      hostWindow,
+      request: { threadId: "thread-1", discarded },
+    });
+  }
+
+  function hideTab(
+    manager: DesktopBrowserViewManager,
+    hostWindow: FakeHostWindow,
+    tabId: string,
+  ): void {
+    manager.setVisible({ hostWindow, request: { tabId, visible: false } });
+  }
+
+  it("evicts the thread's hidden pages at once, including agent tabs and downloads, and keeps leased pages until the lease ends", () => {
+    vi.useFakeTimers();
+    const manager = createDesktopBrowserViewManager();
+    const hostWindow = new FakeHostWindow({
+      webContentsId: 1,
+      contentBounds: { width: 1000, height: 800 },
+    });
+    for (const [tabId, threadId] of [
+      ["ordinary", "thread-1"],
+      ["download", "thread-1"],
+      ["leased", "thread-1"],
+      ["other", "thread-other"],
+    ] as const) {
+      attachBrowserTab({
+        hostWindow,
+        manager,
+        tabId,
+        threadId,
+        url: `https://example.com/${tabId}`,
+      });
+      hideTab(manager, hostWindow, tabId);
+    }
+    manager.createTab({
+      hostWindow,
+      tabId: "agent",
+      threadId: "thread-1",
+      url: "https://example.com/agent",
+      viewport: { width: 800, height: 600 },
+    });
+    electronMock.fakeSessions[0]!.willDownloadListeners[0]!(
+      { preventDefault() {} },
+      { once() {} },
+      requireFakeView(1).webContents,
+    );
+    const leased = manager
+      .listTabs({ hostWebContentsId: 1, threadId: "thread-1" })
+      .find((tab) => tab.tabId === "leased")!;
+    manager.setTabLeased({ hostWebContentsId: 1, ...leased }, true);
+
+    setDiscarded(manager, hostWindow, true);
+
+    for (const index of [0, 1, 4])
+      expect(requireFakeView(index).webContents.isDestroyed()).toBe(true);
+    for (const index of [2, 3])
+      expect(requireFakeView(index).webContents.isDestroyed()).toBe(false);
+    expect(
+      manager
+        .listTabs({ hostWebContentsId: 1, threadId: "thread-1" })
+        .map((tab) => tab.tabId)
+        .sort(),
+    ).toEqual(["agent", "download", "leased", "ordinary"]);
+
+    manager.setTabLeased({ hostWebContentsId: 1, ...leased }, false);
+    vi.advanceTimersByTime(SWEEP_MS);
+    expect(requireFakeView(2).webContents.isDestroyed()).toBe(true);
+    expect(requireFakeView(3).webContents.isDestroyed()).toBe(false);
+    manager.destroyAll();
+  });
+
+  it("evicts a visible page once it is hidden, and leaves pages to the idle rule after unarchiving", async () => {
+    vi.useFakeTimers();
+    const { manager, hostWindow, view } = createRendererRecoveryFixture(91);
+
+    setDiscarded(manager, hostWindow, true);
+    expect(view.webContents.isDestroyed()).toBe(false);
+    hideTab(manager, hostWindow, "browser:a");
+    await Promise.resolve();
+    expect(view.webContents.isDestroyed()).toBe(true);
+
+    manager.setVisible({
+      hostWindow,
+      request: { tabId: "browser:a", visible: true },
+    });
+    const restored = requireFakeView(1);
+    expect(restored.webContents.navigationHistory.restore).toHaveBeenCalled();
+    setDiscarded(manager, hostWindow, false);
+    hideTab(manager, hostWindow, "browser:a");
+    await Promise.resolve();
+    expect(restored.webContents.isDestroyed()).toBe(false);
+    vi.advanceTimersByTime(6 * 60_000);
+    expect(restored.webContents.isDestroyed()).toBe(true);
+    manager.destroyAll();
+  });
+
+  it.each([false, true])(
+    "resumes throttling after automation ends and retains agent ownership (restored: %s)",
+    async (restored) => {
+      vi.useFakeTimers();
+      const manager = createDesktopBrowserViewManager();
+      const hostWindow = new FakeHostWindow({
+        webContentsId: 1,
+        contentBounds: { width: 1000, height: 800 },
+      });
+      manager.createTab({
+        hostWindow,
+        tabId: "agent",
+        threadId: "thread-1",
+        url: "https://example.com/agent",
+        viewport: { width: 800, height: 600 },
+      });
+      if (restored) {
+        setDiscarded(manager, hostWindow, true);
+        expect(requireFakeView(0).webContents.isDestroyed()).toBe(true);
+        setDiscarded(manager, hostWindow, false);
+      }
+
+      await manager.evaluate({
+        hostWindow,
+        request: {
+          tabId: "agent",
+          expression: "null",
+          world: "main",
+          channel: "test",
+        },
+      });
+      const view = requireFakeView(restored ? 1 : 0);
+      const adapter = createDesktopBrowserCdpAdapter({
+        manager,
+        createTab: async () => "agent",
+        activateTab: async () => undefined,
+        closeTab: async () => undefined,
+      });
+      const [page] = adapter.listTabs({
+        hostWebContentsId: 1,
+        threadId: "thread-1",
+      });
+      if (!page) throw new Error("Expected the agent page");
+      try {
+        page.attach();
+        expect(view.webContents.getBackgroundThrottling()).toBe(false);
+        await expect(page.send("Runtime.enable", {})).resolves.toEqual({});
+        page.detach();
+        expect(view.visible).toBe(false);
+        expect(view.webContents.getBackgroundThrottling()).toBe(true);
+        vi.advanceTimersByTime(6 * 60_000);
+        expect(view.webContents.isDestroyed()).toBe(false);
+      } finally {
+        page.detach();
+        manager.destroyAll();
+      }
+    },
+  );
 });

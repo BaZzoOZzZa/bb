@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
-  createConnection,
   createEnvironment,
   createProject,
   createThread,
-  migrate,
   noopNotifier,
   upsertHost,
+  getOwnerUserId,
 } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import { getThreadProvisionContext } from "../../src/services/threads/thread-startup-store.js";
 import { requestThreadProvision } from "../../src/services/threads/thread-provisioning.js";
 import { NotificationHub } from "../../src/ws/hub.js";
@@ -15,8 +15,7 @@ import { assertPromptHistoryForTurnRequest } from "../helpers/prompt-history.js"
 import { textInput } from "../helpers/prompt-input.js";
 
 function setup() {
-  const db = createConnection(":memory:");
-  migrate(db);
+  const db = createMigratedConnection();
   const host = upsertHost(db, noopNotifier, {
     name: "test-host",
   });
@@ -31,6 +30,7 @@ function setup() {
     status: "ready",
   });
   const thread = createThread(db, noopNotifier, {
+    createdByUserId: getOwnerUserId(db),
     projectId: project.id,
     environmentId: environment.id,
     providerId: "codex",
@@ -45,9 +45,12 @@ describe("thread provisioning state", () => {
     const { db, host, hub, thread } = setup();
     const input = textInput("start this workspace");
 
-    const context = requestThreadProvision(
+    const { context } = requestThreadProvision(
       { db, hub },
       {
+        senderUserId: null,
+        originPluginId: null,
+        author: { initiator: "user", senderThreadId: null },
         thread,
         environmentIntent: {
           type: "provider",

@@ -1,21 +1,42 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import type { PluginProviderDeclaration } from "@get-bb/plugin-sdk";
+import { defineService, method } from "@get-bb/plugin";
 import {
   experimental_filterResolvedNativeRoots,
+  experimental_nativeRootsResolveInputSchema,
+  experimental_nativeRootsResolveOutputSchema,
   type ExperimentalNativeRootsResolveAnswer,
 } from "@get-bb/plugin-sdk/host";
 import { z } from "zod";
+import type { ProviderDeclaration } from "@get-bb/plugin/server";
+
+export const PiNativeRoots = defineService(
+  "provider-pi/native-roots",
+  {
+    resolveNativeRoots: method({
+      input: experimental_nativeRootsResolveInputSchema,
+      output: experimental_nativeRootsResolveOutputSchema,
+      alias: "resolveNativeRoots",
+    }),
+  },
+  { on: "host" },
+);
 
 export const PI_NATIVE_ROOTS_DECLARATION: Pick<
-  PluginProviderDeclaration,
-  "experimental_nativeSkillRoots" | "experimental_resolvesNativeRoots"
+  ProviderDeclaration,
+  "nativeSkillRoots" | "resolvesNativeRoots"
 > = {
-  experimental_nativeSkillRoots: {
-    user: [".pi/agent/skills", ".agents/skills"],
-    project: [".pi/skills", ".agents/skills"],
+  nativeSkillRoots: {
+    user: [
+      { path: ".pi/agent/skills", recursive: true },
+      { path: ".agents/skills", recursive: true },
+    ],
+    project: [
+      { path: ".pi/skills", recursive: true },
+      { path: ".agents/skills", recursive: true, ancestors: true },
+    ],
   },
-  experimental_resolvesNativeRoots: true,
+  resolvesNativeRoots: true,
 };
 
 const piSettingsSchema = z
@@ -86,6 +107,7 @@ export async function resolvePiNativeRoots(
         skills: [...roots].sort().map((rootPath) => ({
           path: rootPath,
           origin: "user" as const,
+          recursive: true,
           shape: "skills" as const,
         })),
       },

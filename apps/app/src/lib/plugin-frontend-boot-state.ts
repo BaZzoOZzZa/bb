@@ -6,9 +6,13 @@ let phase: PluginFrontendBootPhase = "idle";
 let settleFloorReached = false;
 let serverPluginsStarting = false;
 let reconcilePending = false;
+let loadFailed = false;
+let settledOnce = false;
+let loadingDeadlineReached = false;
 const listeners = new Set<() => void>();
 
 function notify(): void {
+  if (!settledOnce && getSettledSnapshot()) settledOnce = true;
   for (const listener of listeners) listener();
 }
 
@@ -30,6 +34,12 @@ export function markPluginFrontendSettleFloorReached(): void {
   notify();
 }
 
+export function markPluginFrontendLoadingDeadlineReached(): void {
+  if (loadingDeadlineReached) return;
+  loadingDeadlineReached = true;
+  notify();
+}
+
 export function setServerPluginsStarting(starting: boolean): void {
   if (serverPluginsStarting === starting) return;
   serverPluginsStarting = starting;
@@ -39,6 +49,12 @@ export function setServerPluginsStarting(starting: boolean): void {
 export function setPluginFrontendReconcilePending(pending: boolean): void {
   if (reconcilePending === pending) return;
   reconcilePending = pending;
+  notify();
+}
+
+export function setPluginFrontendLoadFailed(failed: boolean): void {
+  if (loadFailed === failed) return;
+  loadFailed = failed;
   notify();
 }
 
@@ -69,6 +85,42 @@ export function usePluginFrontendsSettled(): boolean {
   );
 }
 
+function getSettledOnceSnapshot(): boolean {
+  return settledOnce;
+}
+
+export function usePluginFrontendsSettledOnce(): boolean {
+  return useSyncExternalStore(
+    subscribe,
+    getSettledOnceSnapshot,
+    getSettledOnceSnapshot,
+  );
+}
+
+function getLoadingDeadlineReachedSnapshot(): boolean {
+  return loadingDeadlineReached;
+}
+
+export function usePluginFrontendLoadingDeadlineReached(): boolean {
+  return useSyncExternalStore(
+    subscribe,
+    getLoadingDeadlineReachedSnapshot,
+    getLoadingDeadlineReachedSnapshot,
+  );
+}
+
+function getLoadFailedSnapshot(): boolean {
+  return loadFailed;
+}
+
+export function usePluginFrontendLoadFailed(): boolean {
+  return useSyncExternalStore(
+    subscribe,
+    getLoadFailedSnapshot,
+    getLoadFailedSnapshot,
+  );
+}
+
 export function usePluginFrontendBootComplete(): boolean {
   return useSyncExternalStore(
     subscribe,
@@ -82,4 +134,7 @@ export function resetPluginFrontendBootStateForTest(): void {
   settleFloorReached = false;
   serverPluginsStarting = false;
   reconcilePending = false;
+  loadFailed = false;
+  settledOnce = false;
+  loadingDeadlineReached = false;
 }

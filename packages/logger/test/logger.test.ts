@@ -2,9 +2,39 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { pathToFileURL } from "node:url";
+import { build } from "esbuild";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 
-const LOGGER_IMPORT_SPECIFIER = "@bb/logger";
+const PACKAGE_DIR = path.resolve(import.meta.dirname, "..");
+let bundleDir: string;
+let loggerBundleUrl: string;
+
+beforeAll(async () => {
+  bundleDir = fs.mkdtempSync(
+    path.join(PACKAGE_DIR, "node_modules", ".logger-subprocess-"),
+  );
+  const outfile = path.join(bundleDir, "logger.mjs");
+  await build({
+    entryPoints: [path.join(PACKAGE_DIR, "src", "index.ts")],
+    outfile,
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    conditions: ["source"],
+    external: ["pino", "pino-pretty", "pino-roll"],
+    logLevel: "silent",
+  });
+  loggerBundleUrl = pathToFileURL(outfile).href;
+});
 
 const tempDirs: string[] = [];
 
@@ -29,13 +59,14 @@ async function runLoggerInSubprocess(args: {
   dataDir: string;
   component: string;
   message: string;
+  stdoutFd?: number;
   timestampMs: number;
   timezone: string;
 }): Promise<SubprocessLoggerResult> {
   const script = `
     (async () => {
       Date.now = () => ${JSON.stringify(args.timestampMs)};
-      const { createLogger } = await import(${JSON.stringify(LOGGER_IMPORT_SPECIFIER)});
+      const { createLogger } = await import(${JSON.stringify(loggerBundleUrl)});
       const logger = createLogger({ component: ${JSON.stringify(args.component)} });
       logger.info({ marker: ${JSON.stringify(args.message)} }, ${JSON.stringify(args.message)});
       // Worker transport is async. Pino's flush callback only waits for the
@@ -56,23 +87,19 @@ async function runLoggerInSubprocess(args: {
   delete childEnv.VITEST;
 
   return new Promise((resolve, reject) => {
-    const child = spawn(
-      process.execPath,
-      ["--conditions=source", "--import", "tsx", "-e", script],
-      {
-        env: childEnv,
-        stdio: ["ignore", "pipe", "pipe"],
-      },
-    );
+    const child = spawn(process.execPath, ["-e", script], {
+      env: childEnv,
+      stdio: ["ignore", args.stdoutFd ?? "pipe", "pipe"],
+    });
 
     let stdout = "";
     let stderr = "";
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (chunk: string) => {
       stdout += chunk;
     });
-    child.stderr.on("data", (chunk: string) => {
+    child.stderr?.on("data", (chunk: string) => {
       stderr += chunk;
     });
     child.once("error", reject);
@@ -146,6 +173,7 @@ afterAll(async () => {
   for (const tempDir of tempDirs.splice(0)) {
     fs.rmSync(tempDir, { force: true, recursive: true });
   }
+  fs.rmSync(bundleDir, { force: true, recursive: true });
 });
 
 describe("createLogger", () => {
@@ -168,6 +196,47 @@ describe("createLogger", () => {
     );
 
     expect(getComponentLogFiles(logDir, "server").length).toBeGreaterThan(1);
+  });
+
+  it("keeps the most recently written rotated files from earlier processes regardless of their numbers", async () => {
+    const dataDir = createTempDir();
+    const logDir = path.join(dataDir, "logs");
+    fs.mkdirSync(logDir, { recursive: true });
+    const hoursAgoByFile = {
+      "server.1.log": 1,
+      "server.104.log": 2,
+      "server.2.log": 3,
+      "server.3.log": 4,
+      "server.103.log": 5,
+      "server.100.log": 6,
+      "server.101.log": 7,
+      "server.102.log": 8,
+    };
+    for (const [entry, hoursAgo] of Object.entries(hoursAgoByFile)) {
+      const filePath = path.join(logDir, entry);
+      fs.writeFileSync(filePath, "");
+      const mtime = new Date(Date.now() - hoursAgo * 60 * 60 * 1000);
+      fs.utimesSync(filePath, mtime, mtime);
+    }
+    fs.writeFileSync(path.join(logDir, "server-stdio.log"), "capture");
+    fs.writeFileSync(path.join(logDir, "host-daemon.1.log"), "");
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("BB_DATA_DIR", dataDir);
+
+    const { createLogger } = await importFreshLogger();
+    createLogger({ component: "server" });
+
+    expect(getComponentLogFiles(logDir, "server")).toEqual([
+      "server.1.log",
+      "server.2.log",
+      "server.3.log",
+      "server.103.log",
+      "server.104.log",
+    ]);
+    expect(fs.readFileSync(path.join(logDir, "server-stdio.log"), "utf8")).toBe(
+      "capture",
+    );
+    expect(fs.existsSync(path.join(logDir, "host-daemon.1.log"))).toBe(true);
   });
 
   it("delivers log lines to both the file and the process stdout in worker mode", async () => {
@@ -196,6 +265,33 @@ describe("createLogger", () => {
       msg: message,
       time: timestampMs,
     });
+  });
+
+  it("keeps log lines out of stdout when stdout is a plain file", async () => {
+    const dataDir = createTempDir();
+    const logDir = path.join(dataDir, "logs");
+    const stdoutPath = path.join(dataDir, "server-stdio.log");
+    const message = `stdout-file-${Date.now()}`;
+    const stdoutFd = fs.openSync(stdoutPath, "a");
+
+    try {
+      const result = await runLoggerInSubprocess({
+        component: "behavior-check",
+        dataDir,
+        message,
+        stdoutFd,
+        timestampMs: Date.parse("2026-08-08T02:53:23.000Z"),
+        timezone: "UTC",
+      });
+      expect(result.exitCode).toBe(0);
+    } finally {
+      fs.closeSync(stdoutFd);
+    }
+
+    expect(fs.readFileSync(stdoutPath, "utf8")).toBe("");
+    expect(readComponentLogLines(logDir, "behavior-check")).toMatchObject([
+      { msg: message },
+    ]);
   });
 
   it("uses an explicit data directory when provided", async () => {

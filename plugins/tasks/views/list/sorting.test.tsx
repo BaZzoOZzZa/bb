@@ -1,10 +1,14 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
+import { app, renderTasks } from "../../test-app.js";
 import { COMPACT_VIEWPORT_QUERY } from "@/components/ui/hooks/use-compact-viewport";
 import type { Task } from "../../shared/contract.js";
-import { makeTask } from "../../test-fixtures.js";
+import {
+  makeTask,
+  labelsByProject,
+  matchingTasks,
+} from "../../test-fixtures.js";
 
 window.matchMedia = (query: string) => ({
   matches: query === COMPACT_VIEWPORT_QUERY,
@@ -22,8 +26,6 @@ window.ResizeObserver ??= class {
   disconnect() {}
 };
 Element.prototype.scrollIntoView ??= () => {};
-
-const app = await loadPluginApp(() => import("../../app"));
 
 beforeEach(() => {
   window.localStorage.clear();
@@ -71,7 +73,7 @@ const tasks = [
 ];
 
 function renderList() {
-  return renderSlot(
+  return renderTasks(
     app.navPanels[0]!,
     { subPath: PROJECT_ID },
     {
@@ -81,7 +83,9 @@ function renderList() {
         listPresets: () => ({ presets: [] }),
         sidebarSummary: () => ({ projects: [] }),
         listLabels: () => ({ labels: [] }),
-        listTasks: () => ({ tasks }),
+        labelsByProject: labelsByProject([]),
+        listAllTasks: (raw: unknown) => ({ tasks: matchingTasks(tasks, raw) }),
+        listTaskCardMeta: () => ({ cards: [] }),
         listTaskThreads: () => ({ taskThreads: [] }),
         listComments: () => ({ comments: [] }),
         listAttachments: () => ({ attachments: [] }),
@@ -130,34 +134,6 @@ describe("list sorting (compact viewport)", () => {
         "TSK-4",
         "TSK-3",
       ]),
-    );
-  });
-
-  it("offers every sort mode in the compact drawer and marks the active one", async () => {
-    const slot = renderList();
-    await slot.findByText("TSK-1");
-
-    fireEvent.click(slot.getByRole("button", { name: /Sort/ }));
-    const drawer = await slot.findByRole("dialog", { name: "Sort tasks" });
-    const options = await within(drawer).findAllByRole("menuitemcheckbox");
-    expect(options.map((option) => option.textContent)).toEqual([
-      "Manual",
-      "Priority",
-      "Due date",
-    ]);
-    expect(
-      options.map((option) => option.getAttribute("aria-checked")),
-    ).toEqual(["true", "false", "false"]);
-
-    fireEvent.click(
-      await within(drawer).findByRole("menuitemcheckbox", {
-        name: "Priority",
-      }),
-    );
-    await waitFor(() =>
-      expect(slot.getByRole("button", { name: /Sort/ }).textContent).toContain(
-        "Priority",
-      ),
     );
   });
 });

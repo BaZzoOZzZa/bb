@@ -1,5 +1,8 @@
 #!/usr/bin/env node
+
+import { experimental_selectedSkillMentions as selectedSkillMentions } from "@get-bb/plugin-sdk/provider-bridge";
 import { ClaudeContextUsageCollector } from "./context-usage.js";
+import { readIsolatedClaudeContextUsage } from "./context-usage-probe.js";
 
 import {
   type PendingInteractionGrantedPermissionProfile,
@@ -24,17 +27,27 @@ import {
   decodeBridgeJsonRpcResponse,
   runBridgeRequest,
   shouldAutoDenyInteractiveRequest,
-  withoutBridgeRuntimeEnv,
+  experimental_buildProviderCliEnv as buildProviderCliEnv,
+  type BridgeJsonRpcResponse,
   type BridgeToolCallRequest,
+  type McpElicitation,
+  type UnansweredInteractionCause,
+  experimental_buildMcpElicitationResult as buildMcpElicitationResult,
   experimental_defineProviderBridge,
+  experimental_mcpElicitationResponseSchema as mcpElicitationResponseSchema,
+  experimental_normalizeMcpElicitation as normalizeMcpElicitation,
+  experimental_unansweredInteractionErrorMessage,
+  experimental_unansweredInteractionWarning,
+  PLUGIN_INTERACTION_MAX_TITLE_LENGTH,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import { randomUUID } from "node:crypto";
 import { join as joinPath, resolve as resolvePath } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
-  forkSession,
   type CanUseTool,
+  type ElicitationResult,
   type HookCallback,
+  type OnElicitation,
   type PermissionResult,
   type SDKMessage,
 } from "@anthropic-ai/claude-agent-sdk";
@@ -60,7 +73,21 @@ import {
   type SdkSessionOptions,
 } from "./sdk-session.js";
 import { MissingClaudeCliError } from "./missing-cli-error.js";
-import { createClaudeCodeBridgeModelListMemo } from "./model-list.js";
+import {
+  claudeConfigDirectory,
+  forkClaudeSession,
+  readClaudeForkBoundary,
+} from "./session-fork.js";
+import {
+  createClaudeCodeBridgeModelListMemo,
+  listClaudeCodeBridgeModels,
+} from "./model-list.js";
+import {
+  PROVIDER_COMMANDS_STATE_KIND,
+  createClaudeCodeBridgeCommandListMemo,
+  listClaudeCodeBridgeCommands,
+  toProviderCommandsState,
+} from "./provider-commands.js";
 import {
   claudeThreadForkParamsSchema,
   claudeThreadResumeParamsSchema,
@@ -69,6 +96,7 @@ import {
   claudeTurnSteerParamsSchema,
   decodeClaudeCodeJsonRpcRequest,
   type ClaudeCodeJsonRpcRequest,
+  type ThreadBackgroundTaskStopParams,
   type ThreadForkParams,
   type ThreadResumeParams,
   type ThreadStartParams,
@@ -84,6 +112,7 @@ import {
 } from "./provider-maintenance.js";
 import {
   buildChromeExtraArgs,
+  buildClaudeFeatureEnv,
   buildReadonlyDenialMessage,
   buildMutableFlagSettings,
   buildSessionOptions,
@@ -95,12 +124,15 @@ import {
 import {
   createClaudeSkillPluginsRoot,
   ensureClaudeSkillPlugin,
+  filterClaudeSkillRoots,
+  claudeSkillsConfigDirectory,
 } from "./skill-plugins.js";
 import {
   buildBridgeMcpServer,
   getAllowedToolNames,
   type ToolCallForwarder,
 } from "./tool-proxy-mcp.js";
+import { buildContributedMcpServers } from "./contributed-mcp-servers.js";
 import { BB_BRIDGE_MCP_SERVER_NAME } from "../tool-classification.js";
 import {
   type ClaudeInteractiveResponse,
@@ -158,7 +190,19 @@ const promptInputItemSchema = z.discriminatedUnion("type", [
   }),
 ]);
 
-const CLAUDE_PROVIDER_SUBAGENT_TOOL_NAMES = new Set(["Agent", "Task"]);
+const CLAUDE_PROVIDER_SUBAGENT_TOOL_NAMES = new Set([
+  "Agent",
+  "Task",
+  "ListAgents",
+]);
+
+function subagentDisallowedTools(
+  providerSubagentsEnabled: boolean,
+): string[] | undefined {
+  return providerSubagentsEnabled
+    ? undefined
+    : [...CLAUDE_PROVIDER_SUBAGENT_TOOL_NAMES];
+}
 const CLAUDE_WORKFLOW_TOOL_NAME = "Workflow";
 
 interface BridgeEventNotification {
@@ -199,9 +243,17 @@ interface PendingUserQuestionRequest extends PendingInteractiveRequestBase {
   kind: "user_question";
 }
 
+type PendingToolRequest = PendingPermissionRequest | PendingUserQuestionRequest;
+
+interface PendingMcpElicitationRequest {
+  kind: "mcp_elicitation";
+  answer: (response: BridgeJsonRpcResponse) => void;
+  cancel: () => void;
+}
+
 type PendingInteractiveRequest =
-  | PendingPermissionRequest
-  | PendingUserQuestionRequest;
+  | PendingToolRequest
+  | PendingMcpElicitationRequest;
 
 interface ClaudeSessionPermissionGrant {
   permissions: PendingInteractionGrantedPermissionProfile;
@@ -226,6 +278,7 @@ interface ClaudeSessionRestart {
 }
 
 interface ThreadSession {
+  commandListGeneration: number;
   contextUsageCollector: ClaudeContextUsageCollector;
   session: SdkSession;
   attachment: ThreadAttachment;
@@ -236,6 +289,7 @@ interface ThreadSession {
   recoveryHintRaisedThisTurn: "authRequired" | "rateLimited" | null;
   streamEnded: boolean;
   translator: ClaudeDeltaTranslator;
+  checkMcpServerStatusAfterTurn: boolean;
   pendingInteractiveRequests: Map<string | number, PendingInteractiveRequest>;
   permissionEscalationByAgentId: Map<string, PermissionEscalation | null>;
   permissionEscalationByPromptId: Map<string, PermissionEscalation | null>;
@@ -247,6 +301,7 @@ interface ThreadSession {
 }
 
 interface ThreadAttachment {
+  canResumeProviderSession: boolean;
   envSignature: string;
   sessionConstructionConfig: SessionConstructionConfig;
   sessionOptions: SdkSessionOptions;
@@ -256,16 +311,21 @@ interface ThreadAttachment {
   permissionMode: ClaudePermissionMode;
   liveSettings: ClaudeLiveSessionSettings;
   approvedPlanPermissionMode: ClaudePermissionMode;
+  forkBoundary: string | null;
   providerThreadId?: string;
+  publishedProviderCommands: string | null;
+  mcpServersNeedingSignIn: Set<string>;
   sessionPermissionGrants: ClaudeSessionPermissionGrant[];
   threadIdRef: ThreadIdRef;
 }
 
 interface CreateThreadAttachmentArgs {
+  canResumeProviderSession: boolean;
   permissionEscalation: PermissionEscalation | null;
   permissionMode: ClaudePermissionMode;
   liveSettings: ClaudeLiveSessionSettings;
   approvedPlanPermissionMode: ClaudePermissionMode;
+  forkBoundary: string | null;
   providerThreadId?: string;
   sessionConstructionConfig: SessionConstructionConfig;
   sessionOptions: SdkSessionOptions;
@@ -283,6 +343,7 @@ interface CanonicalTurnAcceptance {
 interface SessionConstructionConfig {
   config: ThreadResumeParams["config"];
   dynamicTools: ThreadResumeParams["dynamicTools"];
+  mcpServers: ThreadResumeParams["mcpServers"];
   sessionOptions: Omit<
     BuildSessionOptionsArgs,
     | "memoryEnabled"
@@ -294,6 +355,8 @@ interface SessionConstructionConfig {
 }
 
 interface ClaudeLiveSessionSettings {
+  commandDescriptionsEnabled: boolean;
+  fullAccessApprovalsEnabled: boolean;
   memoryEnabled: boolean;
   model?: string;
   providerSubagentsEnabled: boolean;
@@ -360,7 +423,7 @@ function nextInteractiveRequestId(): string {
   interactiveRequestIdCounter += 1;
   return `interaction-${interactiveRequestIdCounter}`;
 }
-let configuredSkillRoots: ClaudeCodeSkillRoot[] | null = null;
+let configuredSkillRoots: { id: string; path: string }[] | null = null;
 let skillPluginsRoot: string | null = null;
 let bridgeTempDir: string | null = null;
 
@@ -413,6 +476,7 @@ function resolvePendingSessionWork(
   threadSession: ThreadSession,
   message: string,
 ): void {
+  threadSession.contextUsageCollector.cancel();
   toolCallTracker.resolvePendingToolCalls(threadSession, message);
   resolvePendingInteractiveRequests(threadSession, message);
 }
@@ -440,6 +504,34 @@ function applyChromeSetting(
   }
 }
 
+function applySubagentSetting(
+  attachment: ThreadAttachment,
+  enabled: boolean | undefined,
+): void {
+  if (
+    enabled === undefined ||
+    attachment.liveSettings.providerSubagentsEnabled === enabled
+  ) {
+    return;
+  }
+  const disallowedTools = subagentDisallowedTools(enabled);
+  if (disallowedTools === undefined) {
+    delete attachment.sessionOptions.disallowedTools;
+  } else {
+    attachment.sessionOptions.disallowedTools = disallowedTools;
+  }
+  attachment.liveSettings = {
+    ...attachment.liveSettings,
+    providerSubagentsEnabled: enabled,
+  };
+  if (attachment.residentSession) {
+    attachment.residentSession.restartBeforeNextTurn = {
+      reason: "Claude Code subagent setting changed",
+      showRuntimeNote: false,
+    };
+  }
+}
+
 function applyContextWindowSetting(
   attachment: ThreadAttachment,
   disabled: boolean | undefined,
@@ -449,16 +541,49 @@ function applyContextWindowSetting(
     return;
   }
   sessionOptions.disable1MContext = disabled;
-  attachment.sessionOptions.env = {
-    ...attachment.sessionOptions.env,
-    CLAUDE_CODE_DISABLE_1M_CONTEXT: disabled ? "1" : "0",
-  };
+  refreshSessionEnv(attachment);
   if (attachment.residentSession) {
     attachment.residentSession.restartBeforeNextTurn = {
       reason: "Claude Code 1M context setting changed",
       showRuntimeNote: false,
     };
   }
+}
+
+function applyArtifactSetting(
+  attachment: ThreadAttachment,
+  enabled: boolean | undefined,
+): void {
+  const sessionOptions = attachment.sessionConstructionConfig.sessionOptions;
+  if (enabled === undefined || sessionOptions.artifactsEnabled === enabled) {
+    return;
+  }
+  sessionOptions.artifactsEnabled = enabled;
+  refreshSessionEnv(attachment);
+  if (attachment.residentSession) {
+    attachment.residentSession.restartBeforeNextTurn = {
+      reason: "Claude Artifacts setting changed",
+      showRuntimeNote: false,
+    };
+  }
+}
+
+function refreshSessionEnv(attachment: ThreadAttachment): void {
+  attachment.sessionOptions.env = {
+    ...buildSessionEnv(
+      readConfigEnvOverrides(attachment.sessionConstructionConfig.config),
+    ),
+    ...buildClaudeFeatureEnv(
+      attachment.sessionConstructionConfig.sessionOptions,
+    ),
+    ...forkBoundaryEnv(attachment.forkBoundary),
+  };
+}
+
+function forkBoundaryEnv(forkBoundary: string | null): NodeJS.ProcessEnv {
+  return forkBoundary === null
+    ? {}
+    : { CLAUDE_CODE_RESUME_SOURCE_ALIVE: forkBoundary };
 }
 
 async function applyPermissionSettings(
@@ -482,6 +607,12 @@ async function applyPermissionSettings(
   ) {
     return false;
   }
+  const writeRootRemoved =
+    construction.permissionScope === "workspace" &&
+    params.permissionScope === "workspace" &&
+    (construction.additionalWorkspaceWriteRoots ?? []).some(
+      (root) => !writeRoots.includes(root),
+    );
   const permissionMode =
     attachment.permissionMode === "plan" ? "plan" : params.permissionMode;
   const nextConstruction = {
@@ -499,12 +630,16 @@ async function applyPermissionSettings(
     },
     attachment.sessionOptions.env ?? {},
   );
-  const permissionSettings = {
-    sandbox: rebuilt.sandbox ?? { enabled: false },
-    permissions: {
-      additionalDirectories: [...(rebuilt.additionalDirectories ?? [])],
-    },
+  const permissions = {
+    additionalDirectories: [...(rebuilt.additionalDirectories ?? [])],
   };
+  const permissionSettings = {
+    ...(rebuilt.sandbox ? { sandbox: rebuilt.sandbox } : {}),
+    permissions,
+  };
+  const sandboxTurnedOff =
+    attachment.sessionOptions.sandbox !== undefined &&
+    rebuilt.sandbox === undefined;
   attachment.sessionPermissionGrants = [];
   const resident = attachment.residentSession;
   const needsRestart =
@@ -525,10 +660,7 @@ async function applyPermissionSettings(
     typeof attachment.sessionOptions.settings === "object"
       ? attachment.sessionOptions.settings
       : {};
-  attachment.sessionOptions.settings = {
-    ...currentSettings,
-    ...permissionSettings,
-  };
+  attachment.sessionOptions.settings = { ...currentSettings, permissions };
   attachment.sessionOptions.permissionMode = permissionMode;
   attachment.sessionOptions.allowBypassPermissions =
     rebuilt.allowBypassPermissions;
@@ -546,6 +678,16 @@ async function applyPermissionSettings(
   if (resident && needsRestart) {
     resident.restartBeforeNextTurn = {
       reason: "Claude Code permissions changed",
+      showRuntimeNote: false,
+    };
+  } else if (resident && sandboxTurnedOff) {
+    resident.restartBeforeNextTurn = {
+      reason: "Claude Code sandbox turned off",
+      showRuntimeNote: false,
+    };
+  } else if (resident && writeRootRemoved) {
+    resident.restartBeforeNextTurn = {
+      reason: "Claude Code writable folders changed",
       showRuntimeNote: false,
     };
   }
@@ -724,20 +866,23 @@ function logBridgeError(message: string): void {
   process.stderr.write(`claude-code bridge: ${message}\n`);
 }
 
-function pushPromptInput(
+async function pushPromptInput(
   threadSession: ThreadSession,
   input: string,
   permissionEscalation: PermissionEscalation | null,
-): Promise<void> {
+): Promise<string> {
   const promptId = randomUUID();
   threadSession.permissionEscalationByPromptId.set(
     promptId,
     permissionEscalation,
   );
-  return threadSession.session.pushInput(input, promptId).catch((error) => {
+  try {
+    await threadSession.session.pushInput(input, promptId);
+  } catch (error) {
     threadSession.permissionEscalationByPromptId.delete(promptId);
     throw error;
-  });
+  }
+  return promptId;
 }
 
 async function applyLiveSessionSettings(
@@ -772,12 +917,21 @@ async function applyLiveSessionSettings(
     });
   }
 
+  threadSession.translator.configureCommandDescriptions(
+    next.commandDescriptionsEnabled,
+  );
   threadSession.attachment.liveSettings = next;
 }
 
-const MODEL_LIST_MEMO_TTL_MS = 2 * 60_000;
+const PROVIDER_CATALOG_MEMO_TTL_MS = 2 * 60_000;
+const listCommandsMemoized = createClaudeCodeBridgeCommandListMemo({
+  list: (cwd, envVars) =>
+    listClaudeCodeBridgeCommands(cwd, buildSessionEnv(envVars)),
+  ttlMs: PROVIDER_CATALOG_MEMO_TTL_MS,
+});
 const listModelsMemoized = createClaudeCodeBridgeModelListMemo({
-  ttlMs: MODEL_LIST_MEMO_TTL_MS,
+  list: (envVars) => listClaudeCodeBridgeModels(buildSessionEnv(envVars)),
+  ttlMs: PROVIDER_CATALOG_MEMO_TTL_MS,
 });
 
 function sendThreadDeltas(
@@ -794,15 +948,22 @@ function sendThreadDeltas(
   });
 }
 
-function sendSessionReset(threadId: string): void {
+function sendSessionReset(
+  threadId: string,
+  context: "kept" | "replaced",
+): void {
   sendThreadDeltas(threadId, [
     { kind: "session.reset" },
-    {
-      kind: "contextWindow",
-      used: null,
-      estimated: true,
-      attach: "currentOrLast",
-    },
+    ...(context === "replaced"
+      ? [
+          {
+            kind: "contextWindow" as const,
+            used: null,
+            estimated: true,
+            attach: "currentOrLast" as const,
+          },
+        ]
+      : []),
   ]);
 }
 
@@ -941,8 +1102,11 @@ function emitCanonicalTurnInputAccepted(
   threadSession: ThreadSession,
   acceptance: CanonicalTurnAcceptance,
   threadId: string,
+  promptId: string,
 ): void {
+  threadSession.attachment.canResumeProviderSession = true;
   threadSession.contextUsageCollector.invalidate();
+  threadSession.translator.trackPushedPrompt(threadId, promptId);
   sendThreadDeltas(
     threadId,
     threadSession.translator.acceptInput(threadId, acceptance.clientRequestId),
@@ -972,11 +1136,13 @@ function toSessionConstructionConfig(
   return {
     config: params.config,
     dynamicTools: params.dynamicTools,
+    mcpServers: params.mcpServers,
     sessionOptions: {
       additionalWorkspaceWriteRoots: params.additionalWorkspaceWriteRoots,
       baseInstructions: params.baseInstructions,
       chromeEnabled: params.chromeEnabled,
       disable1MContext: params.disable1MContext,
+      artifactsEnabled: params.artifactsEnabled,
       cwd: params.cwd,
       instructionMode: params.instructionMode,
       permissionMode: params.permissionMode,
@@ -991,6 +1157,8 @@ function toInitialLiveSessionSettings(
   params: SessionConstructionParams,
 ): ClaudeLiveSessionSettings {
   return {
+    commandDescriptionsEnabled: params.commandDescriptionsEnabled ?? false,
+    fullAccessApprovalsEnabled: params.fullAccessApprovalsEnabled,
     memoryEnabled: params.memoryEnabled ?? true,
     ...(params.model !== undefined ? { model: params.model } : {}),
     providerSubagentsEnabled: params.providerSubagentsEnabled ?? true,
@@ -1009,6 +1177,10 @@ function withTurnLiveSessionSettings(
   const model = params.model ?? current.model;
   const reasoningLevel = params.reasoningLevel ?? current.reasoningLevel;
   return {
+    commandDescriptionsEnabled:
+      params.commandDescriptionsEnabled ?? current.commandDescriptionsEnabled,
+    fullAccessApprovalsEnabled:
+      params.fullAccessApprovalsEnabled ?? current.fullAccessApprovalsEnabled,
     memoryEnabled: params.memoryEnabled ?? current.memoryEnabled,
     ...(model !== undefined ? { model } : {}),
     providerSubagentsEnabled:
@@ -1034,6 +1206,7 @@ function createThreadAttachment(
   args: CreateThreadAttachmentArgs,
 ): ThreadAttachment {
   const attachment: ThreadAttachment = {
+    canResumeProviderSession: args.canResumeProviderSession,
     envSignature: environmentSignature(
       readConfigEnvOverrides(args.sessionConstructionConfig.config),
     ),
@@ -1045,9 +1218,12 @@ function createThreadAttachment(
     permissionMode: args.permissionMode,
     liveSettings: args.liveSettings,
     approvedPlanPermissionMode: args.approvedPlanPermissionMode,
+    forkBoundary: args.forkBoundary,
     ...(args.providerThreadId
       ? { providerThreadId: args.providerThreadId }
       : {}),
+    publishedProviderCommands: null,
+    mcpServersNeedingSignIn: new Set(),
     sessionPermissionGrants: [],
     threadIdRef: args.threadIdRef,
   };
@@ -1072,6 +1248,8 @@ function createThreadSession(attachment: ThreadAttachment): ThreadSession {
   const translator = createClaudeDeltaTranslator({
     cwd: attachment.sessionConstructionConfig.sessionOptions.cwd,
     sandboxEnabled: attachment.sessionOptions.sandbox?.enabled === true,
+    commandDescriptionsEnabled:
+      attachment.liveSettings.commandDescriptionsEnabled,
   });
   translator.configureInjectedTools(
     (attachment.sessionConstructionConfig.dynamicTools ?? []).map((tool) => ({
@@ -1082,6 +1260,7 @@ function createThreadSession(attachment: ThreadAttachment): ThreadSession {
     })),
   );
   const threadSession: ThreadSession = {
+    commandListGeneration: 0,
     contextUsageCollector: new ClaudeContextUsageCollector(),
     session,
     attachment,
@@ -1094,6 +1273,7 @@ function createThreadSession(attachment: ThreadAttachment): ThreadSession {
     recoveryHintRaisedThisTurn: null,
     streamEnded: false,
     translator,
+    checkMcpServerStatusAfterTurn: false,
     pendingInteractiveRequests: new Map(),
     permissionEscalationByAgentId: new Map(),
     permissionEscalationByPromptId: new Map(),
@@ -1355,6 +1535,12 @@ function buildTrackedSessionOptions(
     env,
   );
   sessionOptions.permissionMode = params.permissionMode;
+  const disallowedTools = subagentDisallowedTools(
+    params.providerSubagentsEnabled ?? true,
+  );
+  if (disallowedTools !== undefined) {
+    sessionOptions.disallowedTools = disallowedTools;
+  }
   sessionOptions.hooks = buildSessionTrackingHooks(threadIdRef);
   sessionOptions.recordThreadId = () => threadIdRef.current;
   return sessionOptions;
@@ -1374,9 +1560,14 @@ function replaceThreadSession(args: ReplaceThreadSessionArgs): ThreadSession {
 
   const replacementSession = createThreadSession(args.attachment);
   args.attachment.residentSession = replacementSession;
-  startResidentThreadSession(args.attachment, args.providerThreadId);
+  startResidentThreadSession(
+    args.attachment,
+    args.attachment.canResumeProviderSession
+      ? args.providerThreadId
+      : undefined,
+  );
   sendThreadIdentity(args.threadId, args.providerThreadId);
-  sendSessionReset(args.threadId);
+  sendSessionReset(args.threadId, "kept");
   return replacementSession;
 }
 
@@ -1461,9 +1652,94 @@ function getCurrentThreadSession(
   return threadSession;
 }
 
+function publishProviderCommands(
+  threadSession: ThreadSession,
+  commands: unknown,
+): void {
+  if (threadSession.closing) {
+    return;
+  }
+  const state = toProviderCommandsState(commands);
+  const serialized = JSON.stringify(state);
+  const { attachment } = threadSession;
+  if (
+    attachment.publishedProviderCommands === serialized ||
+    (attachment.publishedProviderCommands === null &&
+      state.commands.length === 0)
+  ) {
+    return;
+  }
+  attachment.publishedProviderCommands = serialized;
+  sendThreadDeltas(attachment.threadIdRef.current, [
+    {
+      kind: "extension.state",
+      extensionKind: PROVIDER_COMMANDS_STATE_KIND,
+      payload: state,
+    },
+  ]);
+}
+
+function refreshProviderCommands(threadSession: ThreadSession): void {
+  threadSession.commandListGeneration += 1;
+  const generation = threadSession.commandListGeneration;
+  void threadSession.session.supportedCommands().then(
+    (commands) => {
+      if (generation === threadSession.commandListGeneration) {
+        publishProviderCommands(threadSession, commands);
+      }
+    },
+    () => {},
+  );
+}
+
+interface ClaudeMcpServerState {
+  name: string;
+  status: string;
+  source?: string | undefined;
+  scope?: string | undefined;
+}
+
+function announceClaudeMcpSignIns(
+  threadSession: ThreadSession,
+  threadId: string,
+  servers: readonly ClaudeMcpServerState[],
+): void {
+  const needingSignIn = threadSession.attachment.mcpServersNeedingSignIn;
+  const deltas: ThreadDelta[] = [];
+  let pending = false;
+  for (const server of servers) {
+    if (server.source === "claudeai" || server.scope === "claudeai") {
+      continue;
+    }
+    if (server.status === "pending") {
+      pending = true;
+    } else if (server.status === "connected") {
+      needingSignIn.delete(server.name);
+    } else if (
+      server.status === "needs-auth" &&
+      !needingSignIn.has(server.name)
+    ) {
+      needingSignIn.add(server.name);
+      deltas.push({
+        kind: "provider.warning",
+        category: "general",
+        summary: `MCP server "${server.name}" needs you to sign in again`,
+        details:
+          "Run /mcp in Claude Code on the machine running this thread and sign in, then send a message.",
+        mcpSignIn: { server: server.name },
+      });
+    }
+  }
+  threadSession.checkMcpServerStatusAfterTurn = pending;
+  if (deltas.length > 0) {
+    sendThreadDeltas(threadId, deltas);
+  }
+}
+
 function createOnSdkMessage(
   args: CreateSdkCallbackArgs,
 ): (message: SDKMessage) => void {
+  let sessionAnnounced = false;
   return (message: SDKMessage) => {
     const threadSession = getCurrentThreadSession({
       sessionSerial: args.sessionSerial,
@@ -1477,7 +1753,12 @@ function createOnSdkMessage(
     ) {
       threadSession.contextUsageCollector.invalidate();
     }
-    const providerThreadId = message.session_id?.trim() ?? "";
+    if (message.type === "system" && message.subtype === "init") {
+      sessionAnnounced = true;
+    }
+    const providerThreadId = sessionAnnounced
+      ? (message.session_id?.trim() ?? "")
+      : "";
     if (
       providerThreadId.length > 0 &&
       threadSession.attachment.providerThreadId !== providerThreadId
@@ -1498,6 +1779,38 @@ function createOnSdkMessage(
       threadId: args.threadIdRef.current,
       message,
     });
+    if (message.type === "system" && message.subtype === "init") {
+      announceClaudeMcpSignIns(
+        threadSession,
+        args.threadIdRef.current,
+        message.mcp_servers,
+      );
+      refreshProviderCommands(threadSession);
+    } else if (
+      message.type === "system" &&
+      message.subtype === "commands_changed"
+    ) {
+      threadSession.commandListGeneration += 1;
+      publishProviderCommands(threadSession, message.commands);
+    }
+    if (
+      message.type === "result" &&
+      threadSession.checkMcpServerStatusAfterTurn
+    ) {
+      threadSession.checkMcpServerStatusAfterTurn = false;
+      void threadSession.session.mcpServerStatus().then(
+        (servers) => {
+          if (!threadSession.closing) {
+            announceClaudeMcpSignIns(
+              threadSession,
+              args.threadIdRef.current,
+              servers,
+            );
+          }
+        },
+        () => {},
+      );
+    }
     if (
       message.type === "result" ||
       (message.type === "system" &&
@@ -1515,7 +1828,15 @@ function createOnSdkMessage(
       }
       if (providerThreadId) {
         void threadSession.contextUsageCollector.capture({
-          read: () => threadSession.session.getContextUsage(),
+          read: (signal) =>
+            readIsolatedClaudeContextUsage({
+              sessionOptions: threadSession.attachment.sessionOptions,
+              providerSessionId: providerThreadId,
+              dynamicTools:
+                threadSession.attachment.sessionConstructionConfig
+                  .dynamicTools ?? [],
+              signal,
+            }),
           providerSessionId: providerThreadId,
           isCurrent: () =>
             getCurrentThreadSession({
@@ -1528,18 +1849,21 @@ function createOnSdkMessage(
                 args.threadIdRef.current,
                 snapshot.contextWindowTokens,
               );
-            sendThreadDeltas(args.threadIdRef.current, [
+            sendThreadDeltas(
+              args.threadIdRef.current,
               snapshotCurrent
-                ? {
-                    kind: "contextWindow",
-                    used: snapshot.usedTokens,
-                    size: snapshot.contextWindowTokens,
-                    estimated: snapshot.estimated,
-                    snapshot,
-                    attach: "currentOrLast",
-                  }
+                ? [
+                    {
+                      kind: "contextWindow",
+                      used: snapshot.usedTokens,
+                      size: snapshot.contextWindowTokens,
+                      estimated: snapshot.estimated,
+                      snapshot,
+                      attach: "currentOrLast",
+                    },
+                  ]
                 : capacity,
-            ]);
+            );
           },
         });
       }
@@ -1567,6 +1891,12 @@ function createOnSdkDone(
     if (!threadSession) return;
 
     threadSession.streamEnded = true;
+    sendThreadDeltas(
+      args.threadIdRef.current,
+      threadSession.translator.buildBackgroundTaskSettlementDeltas(
+        args.threadIdRef.current,
+      ),
+    );
     resolvePendingSessionWork(
       threadSession,
       "Claude SDK stream ended before pending work completed",
@@ -1593,12 +1923,31 @@ function findSessionByPendingInteractiveRequest(
   return undefined;
 }
 
+function withdrawInteractiveRequest(
+  threadSession: ThreadSession,
+  requestId: string | number,
+): boolean {
+  if (!threadSession.pendingInteractiveRequests.delete(requestId)) {
+    return false;
+  }
+  send({
+    jsonrpc: "2.0",
+    method: BRIDGE_NOTIFICATION_METHODS.requestCancelled,
+    params: { requestId },
+  });
+  return true;
+}
+
 function resolvePendingInteractiveRequests(
   threadSession: ThreadSession,
   message: string,
 ): void {
   for (const [requestId, pending] of threadSession.pendingInteractiveRequests) {
-    threadSession.pendingInteractiveRequests.delete(requestId);
+    withdrawInteractiveRequest(threadSession, requestId);
+    if (pending.kind === "mcp_elicitation") {
+      pending.cancel();
+      continue;
+    }
     pending.resolve({
       behavior: "deny",
       interrupt: true,
@@ -1620,11 +1969,10 @@ async function closeClaudeThreadSession(
 }
 
 function buildSessionEnv(
-  envOverrides: Record<string, string>,
+  envVars: Readonly<Record<string, string>>,
 ): NodeJS.ProcessEnv {
   const sessionEnv: NodeJS.ProcessEnv = {
-    ...withoutBridgeRuntimeEnv(process.env),
-    ...envOverrides,
+    ...buildProviderCliEnv(envVars),
     CLAUDE_CODE_ENTRYPOINT: "cli",
   };
   delete sessionEnv.CLAUDE_AGENT_SDK_CLIENT_APP;
@@ -1663,13 +2011,7 @@ function applyTurnEnvironment(
     ...attachment.sessionConstructionConfig,
     config,
   };
-  attachment.sessionOptions.env = {
-    ...buildSessionEnv(envOverrides),
-    CLAUDE_CODE_DISABLE_1M_CONTEXT: attachment.sessionConstructionConfig
-      .sessionOptions.disable1MContext
-      ? "1"
-      : "0",
-  };
+  refreshSessionEnv(attachment);
   if (attachment.residentSession) {
     attachment.residentSession.restartBeforeNextTurn = {
       reason:
@@ -1727,28 +2069,37 @@ function buildUserQuestionRequestParams(
 }
 
 function decodePendingInteractiveResponse(
-  pending: PendingInteractiveRequest,
+  pending: PendingToolRequest,
   result: unknown,
-): ClaudeInteractiveResponse | null {
+):
+  | { response: ClaudeInteractiveResponse }
+  | { unanswered: UnansweredInteractionCause } {
   const outcome = claudeInteractionOutcomeSchema.safeParse({
     payload: pending.payload,
     resolution: result,
   });
   if (!outcome.success) {
-    return null;
+    return { unanswered: { kind: "unreadable-resolution" } };
   }
   try {
-    return buildClaudeInteractiveResponse(
-      outcome.data,
-      pending.kind === "permission_request" ? pending.suggestedRules : [],
-    );
-  } catch {
-    return null;
+    return {
+      response: buildClaudeInteractiveResponse(
+        outcome.data,
+        pending.kind === "permission_request" ? pending.suggestedRules : [],
+      ),
+    };
+  } catch (error) {
+    return {
+      unanswered: {
+        kind: "unmappable-answer",
+        detail: error instanceof Error ? error.message : String(error),
+      },
+    };
   }
 }
 
 function buildInteractivePermissionResult(
-  pending: PendingInteractiveRequest,
+  pending: PendingToolRequest,
   response: ClaudeInteractiveResponse,
 ): PermissionResult {
   switch (pending.kind) {
@@ -1800,6 +2151,24 @@ function buildInteractivePermissionResult(
   }
 }
 
+function denyWithoutUser(
+  threadId: string,
+  toolUseId: string,
+  cause: UnansweredInteractionCause,
+): PermissionResult {
+  sendThreadDeltas(threadId, [
+    experimental_unansweredInteractionWarning({
+      cause,
+      answer: { kind: "error" },
+    }),
+  ]);
+  return {
+    behavior: "deny",
+    message: experimental_unansweredInteractionErrorMessage(cause),
+    toolUseID: toolUseId,
+  };
+}
+
 function createForwardInteractiveRequest(
   threadIdRef: ThreadIdRef,
 ): (args: ForwardInteractiveRequestArgs) => Promise<PermissionResult> {
@@ -1821,11 +2190,12 @@ function createForwardInteractiveRequest(
       try {
         params = buildInteractiveRequestParams(args);
       } catch (error) {
-        resolve({
-          behavior: "deny",
-          message: error instanceof Error ? error.message : String(error),
-          toolUseID: args.toolUseId,
-        });
+        resolve(
+          denyWithoutUser(args.threadId, args.toolUseId, {
+            kind: "unshowable-request",
+            detail: error instanceof Error ? error.message : String(error),
+          }),
+        );
         return;
       }
 
@@ -1837,7 +2207,7 @@ function createForwardInteractiveRequest(
       };
 
       const onAbort = (): void => {
-        if (!threadSession.pendingInteractiveRequests.delete(requestId)) {
+        if (!withdrawInteractiveRequest(threadSession, requestId)) {
           return;
         }
         finish({
@@ -1869,7 +2239,6 @@ function createForwardInteractiveRequest(
           threadId: args.threadId,
           providerThreadId: args.providerThreadId,
           turnId: null,
-          providerNativeIds: true,
           payload,
         },
       });
@@ -1902,7 +2271,7 @@ function createForwardUserQuestionRequest(
       };
 
       const onAbort = (): void => {
-        if (!threadSession.pendingInteractiveRequests.delete(requestId)) {
+        if (!withdrawInteractiveRequest(threadSession, requestId)) {
           return;
         }
         finish({
@@ -1930,8 +2299,161 @@ function createForwardUserQuestionRequest(
           threadId: args.threadId,
           providerThreadId: args.providerThreadId,
           turnId: null,
-          providerNativeIds: true,
           payload,
+        },
+      });
+    });
+}
+
+const CLAUDE_MCP_ELICITATION_KIND = "provider-claude-code/mcp-elicitation";
+
+const requestAnswerResolutionSchema = z.object({
+  kind: z.literal("request_answer"),
+  value: z.unknown(),
+});
+
+type McpElicitationOutcome =
+  | { kind: "answered"; result: ElicitationResult }
+  | { kind: "unanswered"; cause: UnansweredInteractionCause; cancel: boolean };
+
+function mcpElicitationTitle(message: string): string {
+  const title = message.trim();
+  if (title.length <= PLUGIN_INTERACTION_MAX_TITLE_LENGTH) return title;
+  let truncated = "";
+  for (const codePoint of title) {
+    if (
+      truncated.length + codePoint.length >=
+      PLUGIN_INTERACTION_MAX_TITLE_LENGTH
+    )
+      break;
+    truncated += codePoint;
+  }
+  return `${truncated.trimEnd()}…`;
+}
+
+function mcpElicitationOutcome(
+  elicitation: McpElicitation,
+  response: BridgeJsonRpcResponse,
+): McpElicitationOutcome {
+  if ("error" in response) {
+    return {
+      kind: "unanswered",
+      cause: {
+        kind: "runtime-error",
+        message: response.error.message ?? "the interaction failed",
+      },
+      cancel: true,
+    };
+  }
+  const resolution = requestAnswerResolutionSchema.safeParse(response.result);
+  if (!resolution.success) {
+    return {
+      kind: "unanswered",
+      cause: { kind: "unreadable-resolution" },
+      cancel: true,
+    };
+  }
+  try {
+    const result = buildMcpElicitationResult(
+      elicitation,
+      mcpElicitationResponseSchema.parse(resolution.data.value),
+    );
+    return {
+      kind: "answered",
+      result:
+        result.action === "accept" && result.content !== null
+          ? { action: "accept", content: result.content }
+          : { action: result.action },
+    };
+  } catch (error) {
+    return {
+      kind: "unanswered",
+      cause: {
+        kind: "unmappable-answer",
+        detail: error instanceof Error ? error.message : String(error),
+      },
+      cancel: false,
+    };
+  }
+}
+
+function createOnElicitation(threadIdRef: ThreadIdRef): OnElicitation {
+  return (request, { signal }) =>
+    new Promise<ElicitationResult>((resolve, reject) => {
+      const threadId = threadIdRef.current;
+      const attachment = threadAttachments.get(threadId);
+      const threadSession = attachment?.residentSession;
+      if (!threadSession) {
+        reject(new Error("Thread session not found"));
+        return;
+      }
+      if (attachment.closing || threadSession.closing || signal.aborted) {
+        resolve({ action: "cancel" });
+        return;
+      }
+      const elicitation = normalizeMcpElicitation({
+        serverName: request.serverName,
+        message: request.message,
+        mode: request.mode ?? "form",
+        requestedSchema: request.requestedSchema,
+        url: request.url,
+        elicitationId: request.elicitationId,
+      });
+      const requestId = nextInteractiveRequestId();
+      const onAbort = (): void => {
+        if (withdrawInteractiveRequest(threadSession, requestId)) {
+          resolve({ action: "cancel" });
+        }
+      };
+      const settle = (result: ElicitationResult | Error): void => {
+        signal.removeEventListener("abort", onAbort);
+        if (result instanceof Error) {
+          reject(result);
+        } else {
+          resolve(result);
+        }
+      };
+      threadSession.pendingInteractiveRequests.set(requestId, {
+        kind: "mcp_elicitation",
+        cancel: () => settle({ action: "cancel" }),
+        answer: (response) => {
+          const outcome = mcpElicitationOutcome(elicitation, response);
+          if (outcome.kind === "answered") {
+            settle(outcome.result);
+            return;
+          }
+          sendThreadDeltas(threadId, [
+            experimental_unansweredInteractionWarning({
+              cause: outcome.cause,
+              answer: outcome.cancel
+                ? { kind: "value", value: "cancel" }
+                : { kind: "error" },
+            }),
+          ]);
+          settle(
+            outcome.cancel
+              ? { action: "cancel" }
+              : new Error(
+                  experimental_unansweredInteractionErrorMessage(outcome.cause),
+                ),
+          );
+        },
+      });
+      signal.addEventListener("abort", onAbort, { once: true });
+      send({
+        jsonrpc: "2.0",
+        id: requestId,
+        method: BRIDGE_INBOUND_REQUEST_METHODS.interactionRequest,
+        params: {
+          threadId,
+          providerThreadId:
+            threadSession.attachment.providerThreadId ?? threadId,
+          turnId: null,
+          payload: {
+            kind: CLAUDE_MCP_ELICITATION_KIND,
+            title: mcpElicitationTitle(elicitation.message),
+            data: elicitation,
+          },
         },
       });
     });
@@ -1989,11 +2511,10 @@ function createCanUseTool(threadIdRef: ThreadIdRef): CanUseTool {
     if (toolName === CLAUDE_USER_QUESTION_TOOL_NAME) {
       const parsedInput = claudeUserQuestionInputSchema.safeParse(input);
       if (!parsedInput.success) {
-        return {
-          behavior: "deny",
-          message: "Invalid AskUserQuestion input",
-          toolUseID: options.toolUseID,
-        };
+        return denyWithoutUser(threadIdRef.current, options.toolUseID, {
+          kind: "unshowable-request",
+          detail: "the AskUserQuestion input is invalid",
+        });
       }
       return forwardUserQuestionRequest({
         threadId: threadIdRef.current,
@@ -2007,11 +2528,10 @@ function createCanUseTool(threadIdRef: ThreadIdRef): CanUseTool {
 
     if (toolName === CLAUDE_EXIT_PLAN_MODE_TOOL_NAME) {
       if (!claudeExitPlanModeInputSchema.safeParse(input).success) {
-        return {
-          behavior: "deny",
-          message: "Invalid ExitPlanMode input",
-          toolUseID: options.toolUseID,
-        };
+        return denyWithoutUser(threadIdRef.current, options.toolUseID, {
+          kind: "unshowable-request",
+          detail: "the ExitPlanMode input is invalid",
+        });
       }
       return forwardInteractiveRequest({
         threadId: threadIdRef.current,
@@ -2072,7 +2592,11 @@ function createCanUseTool(threadIdRef: ThreadIdRef): CanUseTool {
       };
     }
 
-    if (threadSession.attachment.permissionMode === "bypassPermissions") {
+    if (
+      threadSession.attachment.permissionMode === "bypassPermissions" &&
+      (!isBypassPermissionsAvailable() ||
+        !threadSession.attachment.liveSettings.fullAccessApprovalsEnabled)
+    ) {
       return {
         behavior: "allow",
         updatedInput: input,
@@ -2088,7 +2612,7 @@ function createCanUseTool(threadIdRef: ThreadIdRef): CanUseTool {
           : buildReadonlyDenialMessage();
       return {
         behavior: "deny",
-        message: options.decisionReason ?? policyMessage,
+        message: options.decisionReason?.trim() || policyMessage,
         toolUseID: options.toolUseID,
       };
     }
@@ -2124,13 +2648,39 @@ async function handleRequest(request: ClaudeCodeJsonRpcRequest): Promise<void> {
           grammarVersions: [THREAD_DELTA_GRAMMAR_V3, THREAD_DELTA_GRAMMAR_V3],
           steerMode: "inject",
           skills: { configure: true },
+          commands: { list: true },
+          mcpServers: { http: true },
         },
       };
       sendResult(request.id, result);
       break;
     case "model/list":
       try {
-        sendResult(request.id, await listModelsMemoized());
+        sendResult(
+          request.id,
+          await listModelsMemoized(request.params.envVars ?? {}),
+        );
+      } catch (error) {
+        if (error instanceof MissingClaudeCliError) {
+          sendError(
+            request.id,
+            BRIDGE_JSON_RPC_ERRORS.MISSING_EXECUTABLE,
+            error.message,
+          );
+          break;
+        }
+        throw error;
+      }
+      break;
+    case "commands/list":
+      try {
+        sendResult(
+          request.id,
+          await listCommandsMemoized(
+            request.params.cwd,
+            request.params.envVars ?? {},
+          ),
+        );
       } catch (error) {
         if (error instanceof MissingClaudeCliError) {
           sendError(
@@ -2144,28 +2694,44 @@ async function handleRequest(request: ClaudeCodeJsonRpcRequest): Promise<void> {
       }
       break;
     case "provider/health":
-      sendResult(request.id, await getClaudeProviderHealth());
+      sendResult(
+        request.id,
+        await getClaudeProviderHealth(
+          buildSessionEnv(request.params.envVars ?? {}),
+        ),
+      );
       break;
     case "provider/usage":
-      sendResult(request.id, await getClaudeProviderUsage());
+      sendResult(
+        request.id,
+        await getClaudeProviderUsage(
+          buildSessionEnv(request.params.envVars ?? {}),
+        ),
+      );
       break;
     case "provider/installation/status":
       sendResult(
         request.id,
-        await getClaudeProviderInstallationStatus(request.params.checkUpdates),
+        await getClaudeProviderInstallationStatus(
+          buildSessionEnv(request.params.envVars ?? {}),
+          request.params.checkUpdates,
+        ),
       );
       break;
     case "provider/installation/run":
       sendResult(
         request.id,
-        await getClaudeProviderInstallationRun(request.params.action),
+        await getClaudeProviderInstallationRun(
+          buildSessionEnv(request.params.envVars ?? {}),
+          request.params.action,
+        ),
       );
       break;
     case "thread/start":
       await handleThreadStart(
         request.id,
         claudeThreadStartParamsSchema.parse(
-          toClaudeSessionParams(request.params),
+          await toClaudeSessionParams(request.params),
         ),
       );
       break;
@@ -2173,7 +2739,7 @@ async function handleRequest(request: ClaudeCodeJsonRpcRequest): Promise<void> {
       await handleThreadResume(
         request.id,
         claudeThreadResumeParamsSchema.parse({
-          ...toClaudeSessionParams(request.params),
+          ...(await toClaudeSessionParams(request.params)),
           providerThreadId: request.params.providerThreadId,
         }),
       );
@@ -2182,7 +2748,7 @@ async function handleRequest(request: ClaudeCodeJsonRpcRequest): Promise<void> {
       await handleThreadFork(
         request.id,
         claudeThreadForkParamsSchema.parse({
-          ...toClaudeSessionParams(request.params),
+          ...(await toClaudeSessionParams(request.params)),
           sourceProviderThreadId: request.params.sourceProviderThreadId,
           ...(request.params.sourceProviderCheckpointId !== undefined
             ? {
@@ -2205,26 +2771,35 @@ async function handleRequest(request: ClaudeCodeJsonRpcRequest): Promise<void> {
     case "thread/discard":
       sendResult(request.id, await closeThreadForStop(request.params.threadId));
       break;
+    case "thread/backgroundTask/stop":
+      await handleBackgroundTaskStop(request.id, request.params);
+      break;
     case "skills/configure":
-      configuredSkillRoots = assembleSkillPlugins(request.params.roots);
+      configuredSkillRoots = request.params.roots;
       sendResult(request.id, { ok: true });
       break;
   }
 }
 
-function attachThreadSession(
+async function attachThreadSession(
   id: string | number,
   params: SessionConstructionParams,
   providerThreadId: string,
-  resume: boolean,
-): void {
+  origin: "start" | "resume" | "fork",
+  forkBoundary: string | null,
+  resumeProviderSession = origin !== "start",
+): Promise<void> {
   const threadIdRef = { current: params.threadId };
-  const env = buildSessionEnv(readConfigEnvOverrides(params.config));
+  const env = {
+    ...buildSessionEnv(readConfigEnvOverrides(params.config)),
+    ...forkBoundaryEnv(forkBoundary),
+  };
   const sessionOptions = buildTrackedSessionOptions(params, env, threadIdRef);
-  if (!resume) {
+  if (!resumeProviderSession) {
     sessionOptions.sessionId = providerThreadId;
   }
   sessionOptions.canUseTool = createCanUseTool(threadIdRef);
+  sessionOptions.onElicitation = createOnElicitation(threadIdRef);
   if (params.dynamicTools && params.dynamicTools.length > 0) {
     const mcpServer = buildBridgeMcpServer(
       params.dynamicTools,
@@ -2233,22 +2808,49 @@ function attachThreadSession(
     sessionOptions.mcpServers = { [BB_BRIDGE_MCP_SERVER_NAME]: mcpServer };
     sessionOptions.allowedTools = getAllowedToolNames(params.dynamicTools);
   }
+  const contributedMcpServers = buildContributedMcpServers(
+    params.mcpServers ?? [],
+    (message) => process.stderr.write(`claude bridge: ${message}\n`),
+  );
+  if (Object.keys(contributedMcpServers).length > 0) {
+    sessionOptions.mcpServers = {
+      ...contributedMcpServers,
+      ...sessionOptions.mcpServers,
+    };
+  }
 
   const attachment = createThreadAttachment({
+    canResumeProviderSession: resumeProviderSession,
     liveSettings: toInitialLiveSessionSettings(params),
     permissionEscalation: params.permissionEscalation,
     permissionMode: params.permissionMode,
     approvedPlanPermissionMode: params.approvedPlanPermissionMode,
+    forkBoundary,
     providerThreadId,
     sessionConstructionConfig: toSessionConstructionConfig(params),
     sessionOptions,
     threadIdRef,
   });
   threadAttachments.set(params.threadId, attachment);
-  startResidentThreadSession(attachment, resume ? providerThreadId : undefined);
+  try {
+    const threadSession = startResidentThreadSession(
+      attachment,
+      resumeProviderSession ? providerThreadId : undefined,
+    );
+    if (!resumeProviderSession) {
+      await threadSession.session.waitForInitialization();
+    }
+  } catch (error) {
+    await closeThreadSession({
+      graceful: false,
+      message: "Claude session failed to initialize",
+      threadId: params.threadId,
+    });
+    throw error;
+  }
 
   sendThreadIdentity(params.threadId, providerThreadId);
-  sendSessionReset(params.threadId);
+  sendSessionReset(params.threadId, origin === "resume" ? "kept" : "replaced");
   sendResult(id, { providerThreadId, sessionRestorable: true });
 }
 
@@ -2265,7 +2867,7 @@ async function handleThreadStart(
     });
   }
 
-  attachThreadSession(id, params, randomUUID(), false);
+  await attachThreadSession(id, params, randomUUID(), "start", null);
 }
 
 async function handleThreadResume(
@@ -2313,14 +2915,20 @@ async function handleThreadResume(
     return;
   }
 
-  if (existing) {
-    if (!existing.closing && existingSession) {
+  const forkBoundary =
+    existing?.providerThreadId === requestedProviderThreadId
+      ? existing.forkBoundary
+      : await readSessionForkBoundary(params, requestedProviderThreadId);
+  const replaced = threadAttachments.get(threadId);
+  if (replaced) {
+    const replacedSession = replaced.residentSession;
+    if (!replaced.closing && replacedSession) {
       emitSessionReplacement({
         providerThreadId: requestedProviderThreadId ?? null,
         reason:
           "Claude session restarted: construction-scoped settings changed",
         threadId,
-        threadSession: existingSession,
+        threadSession: replacedSession,
       });
     }
     await closeThreadSession({
@@ -2330,7 +2938,30 @@ async function handleThreadResume(
     });
   }
 
-  attachThreadSession(id, params, requestedProviderThreadId, true);
+  const resumeProviderSession =
+    existing?.providerThreadId !== requestedProviderThreadId ||
+    existing.canResumeProviderSession;
+  await attachThreadSession(
+    id,
+    params,
+    requestedProviderThreadId,
+    "resume",
+    forkBoundary,
+    resumeProviderSession,
+  );
+}
+
+function readSessionForkBoundary(
+  params: SessionConstructionParams,
+  providerThreadId: string,
+): Promise<string | null> {
+  return readClaudeForkBoundary(
+    claudeConfigDirectory(
+      buildSessionEnv(readConfigEnvOverrides(params.config)),
+      params.cwd,
+    ),
+    providerThreadId,
+  );
 }
 
 async function handleThreadFork(
@@ -2349,32 +2980,59 @@ async function handleThreadFork(
   }
 
   let forkedProviderThreadId: string;
+  let forkBoundary: string | null;
   try {
-    const forkResult = await forkSession(params.sourceProviderThreadId, {
-      ...(params.sourceProviderCheckpointId !== undefined
-        ? { upToMessageId: params.sourceProviderCheckpointId }
-        : {}),
+    forkedProviderThreadId = await forkClaudeSession({
+      configDirectory: claudeConfigDirectory(
+        buildSessionEnv(readConfigEnvOverrides(params.config)),
+        params.cwd,
+      ),
+      sourceSessionId: params.sourceProviderThreadId,
+      upToMessageId: params.sourceProviderCheckpointId,
     });
-    forkedProviderThreadId = forkResult.sessionId;
+    forkBoundary = await readSessionForkBoundary(
+      params,
+      forkedProviderThreadId,
+    );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     sendError(id, -32000, message);
     return;
   }
 
-  attachThreadSession(id, params, forkedProviderThreadId, true);
+  await attachThreadSession(
+    id,
+    params,
+    forkedProviderThreadId,
+    "fork",
+    forkBoundary,
+  );
 }
 
-function toClaudeSessionParams(
+async function toClaudeSessionParams(
   params: z.infer<typeof canonicalThreadStartParamsSchema>,
-): Record<string, unknown> {
+): Promise<Record<string, unknown>> {
+  const roots =
+    configuredSkillRoots === null
+      ? undefined
+      : assembleSkillPlugins(
+          await filterClaudeSkillRoots({
+            roots: configuredSkillRoots,
+            cwd: params.cwd,
+            pluginsRoot: requireSkillPluginsRoot(),
+            claudeDir: claudeSkillsConfigDirectory(
+              buildSessionEnv(params.options.envVars ?? {}),
+            ),
+          }),
+        );
   return buildClaudeSessionParams({
     threadId: params.threadId,
     cwd: params.cwd,
     options: params.options,
     instructionMode: params.instructionMode,
     dynamicTools: params.dynamicTools,
-    skillRoots: configuredSkillRoots ?? undefined,
+    mcpServers: params.mcpServers,
+    skillRoots: roots,
   });
 }
 
@@ -2396,7 +3054,9 @@ async function runTurnInput(
       applyTurnEnvironment(attachment, params.config);
     }
     applyChromeSetting(attachment, params.chromeEnabled);
+    applySubagentSetting(attachment, params.providerSubagentsEnabled);
     applyContextWindowSetting(attachment, params.disable1MContext);
+    applyArtifactSetting(attachment, params.artifactsEnabled);
   }
 
   let permissionRestartRequired = false;
@@ -2442,12 +3102,18 @@ async function runTurnInput(
   }
 
   try {
-    await pushPromptInput(
+    await threadSession.session.waitForInitialization();
+    const promptId = await pushPromptInput(
       threadSession,
       promptText,
       params.permissionEscalation,
     );
-    emitCanonicalTurnInputAccepted(threadSession, acceptance, params.threadId);
+    emitCanonicalTurnInputAccepted(
+      threadSession,
+      acceptance,
+      params.threadId,
+      promptId,
+    );
     threadSession.attachment.permissionEscalation = params.permissionEscalation;
     sendResult(id, { threadId: params.threadId });
   } catch (error) {
@@ -2530,6 +3196,23 @@ async function handleThreadStop(
   sendResult(id, await closeThreadForStop(params.threadId));
 }
 
+async function handleBackgroundTaskStop(
+  id: string | number,
+  params: ThreadBackgroundTaskStopParams,
+): Promise<void> {
+  const threadSession = threadAttachments.get(params.threadId)?.residentSession;
+  if (threadSession == null || threadSession.closing) {
+    sendError(
+      id,
+      BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+      `Thread ${params.threadId} has no running Claude session`,
+    );
+    return;
+  }
+  await threadSession.session.stopTask(params.familyId);
+  sendResult(id, {});
+}
+
 function localAttachmentMarker(args: {
   kind: "image" | "file";
   path: string;
@@ -2545,31 +3228,6 @@ function localAttachmentMarker(args: {
   return `[Attached ${args.kind}${namePart}${suffix}. It is on disk at ${args.path} — use the Read tool to view it.]`;
 }
 
-function normalizeClaudeSkillMentions(
-  entry: Extract<z.infer<typeof promptInputItemSchema>, { type: "text" }>,
-): string {
-  const replacements = new Set<number>();
-  for (const mention of entry.mentions) {
-    const resource = mention.resource;
-    if (
-      resource.kind === "command" &&
-      resource.source === "skill" &&
-      resource.trigger === "$" &&
-      typeof resource.name === "string" &&
-      mention.end <= entry.text.length &&
-      entry.text.slice(mention.start, mention.end) === `$${resource.name}`
-    ) {
-      replacements.add(mention.start);
-    }
-  }
-
-  let normalized = entry.text;
-  for (const start of replacements) {
-    normalized = `${normalized.slice(0, start)}/${normalized.slice(start + 1)}`;
-  }
-  return normalized;
-}
-
 function buildPromptText(input: unknown): string | undefined {
   if (typeof input === "string") {
     return input.length > 0 ? input : undefined;
@@ -2577,14 +3235,29 @@ function buildPromptText(input: unknown): string | undefined {
   if (!Array.isArray(input)) return undefined;
 
   const chunks: string[] = [];
+  const skills: {
+    chunkIndex: number;
+    start: number;
+    end: number;
+    name: string;
+  }[] = [];
   for (const item of input) {
     const parsed = promptInputItemSchema.safeParse(item);
     if (!parsed.success) continue;
     const entry = parsed.data;
     switch (entry.type) {
       case "text":
-        if (entry.text.length > 0)
-          chunks.push(normalizeClaudeSkillMentions(entry));
+        if (entry.text.length > 0) {
+          const chunkIndex = chunks.push(entry.text) - 1;
+          for (const mention of selectedSkillMentions(entry)) {
+            skills.push({
+              chunkIndex,
+              start: mention.start,
+              end: mention.end,
+              name: mention.resource.name,
+            });
+          }
+        }
         break;
       case "image":
         chunks.push(`[Attached image: ${entry.url}]`);
@@ -2606,6 +3279,23 @@ function buildPromptText(input: unknown): string | undefined {
     }
   }
 
+  const [skill] = skills;
+  if (skills.length === 1 && skill) {
+    const chunk = chunks[skill.chunkIndex]!;
+    const leading =
+      skill.chunkIndex === 0 && chunk.slice(0, skill.start).trim() === "";
+    const reference = leading ? "" : chunk.slice(skill.start + 1, skill.end);
+    chunks[skill.chunkIndex] =
+      `${chunk.slice(0, skill.start)}${reference}${chunk.slice(skill.end)}`;
+    const argumentsText = chunks.join("\n");
+    const separator = argumentsText.startsWith(" ") ? "" : " ";
+    return `/${skill.name}${argumentsText ? `${separator}${argumentsText}` : ""}`;
+  }
+  for (const { chunkIndex, start } of skills) {
+    const chunk = chunks[chunkIndex]!;
+    chunks[chunkIndex] = `${chunk.slice(0, start)}/${chunk.slice(start + 1)}`;
+  }
+
   return chunks.length > 0 ? chunks.join("\n") : undefined;
 }
 
@@ -2621,27 +3311,29 @@ function handleParsedMessage(parsed: unknown): void {
   if (response && threadSession) {
     const pending = threadSession.pendingInteractiveRequests.get(response.id)!;
     threadSession.pendingInteractiveRequests.delete(response.id);
+    const threadId = threadSession.attachment.threadIdRef.current;
+    if (pending.kind === "mcp_elicitation") {
+      pending.answer(response);
+      return;
+    }
     if ("error" in response) {
-      pending.resolve({
-        behavior: "deny",
-        message: response.error.message ?? "Interactive request failed",
-        toolUseID: pending.itemId,
-      });
+      pending.resolve(
+        denyWithoutUser(threadId, pending.itemId, {
+          kind: "runtime-error",
+          message: response.error.message ?? "the interaction failed",
+        }),
+      );
       return;
     }
 
-    const interactiveResponse = decodePendingInteractiveResponse(
-      pending,
-      response.result,
-    );
-    if (interactiveResponse === null) {
-      pending.resolve({
-        behavior: "deny",
-        message: "Invalid interactive response payload",
-        toolUseID: pending.itemId,
-      });
+    const decoded = decodePendingInteractiveResponse(pending, response.result);
+    if ("unanswered" in decoded) {
+      pending.resolve(
+        denyWithoutUser(threadId, pending.itemId, decoded.unanswered),
+      );
       return;
     }
+    const interactiveResponse = decoded.response;
     if (
       pending.kind === "permission_request" &&
       pending.toolName !== CLAUDE_BASH_TOOL_NAME &&

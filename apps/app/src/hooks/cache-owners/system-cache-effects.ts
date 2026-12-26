@@ -2,15 +2,12 @@ import type { QueryKey } from "@tanstack/react-query";
 import type { Environment, Host } from "@bb/domain";
 import type {
   SystemConfigResponse,
+  SystemExecutionOptionsResponse,
   SystemProviderCatalogEntry,
 } from "@bb/server-contract";
 import {
-  allEnvironmentDiffFilesQueryKeyPrefix,
-  allEnvironmentDiffPatchQueryKeyPrefix,
   allEnvironmentFilePreviewQueryKeyPrefix,
-  allEnvironmentMergeBaseBranchesQueryKeyPrefix,
   allEnvironmentQueryKeyPrefix,
-  allEnvironmentWorkStatusQueryKeyPrefix,
   allHostQueryKeyPrefix,
   allMachineEnvironmentQueryKeyPrefix,
   allProjectPathsQueryKeyPrefix,
@@ -36,9 +33,11 @@ import {
   hostsQueryKey,
   projectsQueryKey,
   serverMoveStatusQueryKey,
+  uiPreferencesQueryKey,
   sidebarNavigationQueryKey,
   systemConfigQueryKey,
   systemProviderCatalogQueryKey,
+  systemProviderStatesQueryKey,
   threadPromptHistoryQueryKeyPrefix,
   threadSearchQueryKeyPrefix,
   threadsQueryKey,
@@ -46,7 +45,6 @@ import {
 import { allThreadDefaultExecutionOptionsQueryKeyPrefix } from "../queries/thread-default-execution-options-query";
 import type { QueryClientArg } from "../cache-effect-types";
 import { clearCachedModelCatalogs } from "@/lib/model-catalog-cache";
-import { bumpAllDiffPatchEvictionGenerations } from "./environment-diff-patch-cache-owner";
 import { invalidateAppUpdateStatus } from "./app-update-cache-owner";
 import { invalidatePluginList } from "./plugin-cache-owner";
 import { invalidateSystemVersion } from "./system-version-cache-owner";
@@ -78,10 +76,6 @@ export function invalidateRealtimeQueriesAfterServerReconnect({
   }
   invalidateSystemVersion({ queryClient });
   invalidateAppUpdateStatus({ queryClient });
-  bumpAllDiffPatchEvictionGenerations();
-  queryClient.removeQueries({
-    queryKey: allEnvironmentDiffPatchQueryKeyPrefix(),
-  });
 }
 
 export function refetchErroredRealtimeQueriesOnInitialConnect({
@@ -102,7 +96,7 @@ export function invalidateRealtimeQueriesFetchedBeforeInitialConnect({
   queryClient,
 }: InitialConnectInvalidationArgs): void {
   for (const queryKey of getServerReconnectInvalidationQueryKeys()) {
-    queryClient.invalidateQueries({
+    void queryClient.invalidateQueries({
       queryKey,
       predicate: (query) =>
         query.state.dataUpdatedAt !== 0 &&
@@ -111,19 +105,41 @@ export function invalidateRealtimeQueriesFetchedBeforeInitialConnect({
   }
 }
 
-export function refetchActiveRealtimeQueriesOnResume({
+export function createResumeRealtimeQueryRefetch({
   queryClient,
-}: QueryClientArg): void {
-  for (const queryKey of [
-    allThreadTimelineQueryKeyPrefix(),
-    allThreadQueryKeyPrefix(),
-    sidebarNavigationQueryKey(),
-  ]) {
-    void queryClient.refetchQueries(
-      { queryKey, type: "active" },
-      { cancelRefetch: false },
-    );
-  }
+}: QueryClientArg): (wakeEpisode: number) => void {
+  let currentEpisode: number | null = null;
+  let caughtUpQueryHashes = new Set<string>();
+  return (wakeEpisode) => {
+    if (wakeEpisode !== currentEpisode) {
+      currentEpisode = wakeEpisode;
+      caughtUpQueryHashes = new Set();
+    }
+    const caughtUp = caughtUpQueryHashes;
+    for (const queryKey of [
+      allThreadTimelineQueryKeyPrefix(),
+      allThreadQueryKeyPrefix(),
+      sidebarNavigationQueryKey(),
+    ]) {
+      for (const query of queryClient
+        .getQueryCache()
+        .findAll({ queryKey, type: "active" })) {
+        if (
+          caughtUp.has(query.queryHash) ||
+          query.isDisabled() ||
+          query.isStatic()
+        ) {
+          continue;
+        }
+        query.fetch(undefined, { cancelRefetch: false }).then(
+          () => {
+            caughtUp.add(query.queryHash);
+          },
+          () => {},
+        );
+      }
+    }
+  };
 }
 
 export function invalidateSystemConfig({ queryClient }: QueryClientArg): void {
@@ -131,6 +147,10 @@ export function invalidateSystemConfig({ queryClient }: QueryClientArg): void {
     queryClient,
     queryKeys: [systemConfigQueryKey(), allSystemThemesQueryKeyPrefix()],
   });
+}
+
+export function invalidateUiPreferences({ queryClient }: QueryClientArg): void {
+  invalidateQueryKeys({ queryClient, queryKeys: [uiPreferencesQueryKey()] });
 }
 
 export function invalidateMachineEnvironment({
@@ -165,6 +185,15 @@ export function invalidateSystemProviders({
   });
 }
 
+export function restartSystemProviderStatesLoad({
+  queryClient,
+  hostId,
+}: QueryClientArg & { hostId: string | null }): Promise<void> {
+  return queryClient.resetQueries({
+    queryKey: systemProviderStatesQueryKey({ environmentId: null, hostId }),
+  });
+}
+
 export function invalidateMachineProviders({
   queryClient,
 }: QueryClientArg): Promise<void> {
@@ -194,6 +223,25 @@ export function invalidateSystemExecutionOptions({
       return primaryHostId === null || primaryHostId === hostId;
     },
   });
+}
+
+export function retryAuthRequiredExecutionOptions({
+  providerId,
+  queryClient,
+}: QueryClientArg & { providerId: string }): void {
+  const entries = queryClient.getQueriesData<SystemExecutionOptionsResponse>({
+    queryKey: allSystemExecutionOptionsQueryKeyPrefix(),
+    type: "active",
+  });
+  for (const [queryKey, data] of entries) {
+    const error = data?.modelLoadError;
+    if (error?.code === "auth_required" && error.providerId === providerId) {
+      void queryClient.refetchQueries(
+        { queryKey, exact: true },
+        { cancelRefetch: false },
+      );
+    }
+  }
 }
 
 export function invalidateGeneralSettingsDependencies({
@@ -244,9 +292,6 @@ function getServerReconnectInvalidationQueryKeys(): QueryKey[] {
     allThreadHostFilePreviewQueryKeyPrefix(),
     allTerminalsQueryKeyPrefix(),
     allEnvironmentQueryKeyPrefix(),
-    allEnvironmentWorkStatusQueryKeyPrefix(),
-    allEnvironmentMergeBaseBranchesQueryKeyPrefix(),
-    allEnvironmentDiffFilesQueryKeyPrefix(),
     allEnvironmentFilePreviewQueryKeyPrefix(),
     hostPathExistenceQueryKeyPrefix(),
     allSystemProvidersQueryKeyPrefix(),

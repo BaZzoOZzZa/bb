@@ -4,7 +4,11 @@ import type {
   HostDaemonOnlineRpcRequestMessage,
   ProviderCliStatusResponse,
 } from "@bb/host-daemon-contract";
-import { systemProviderInfoSchema } from "@bb/server-contract";
+import {
+  hostProviderCliInstallJobListResponseSchema,
+  hostProviderCliInstallJobResponseSchema,
+  systemProviderInfoSchema,
+} from "@bb/server-contract";
 import { DEFAULT_BB_REQUEST_TIMEOUT_MS } from "@bb/sdk";
 import {
   validatePluginProviderDeclaration,
@@ -15,6 +19,7 @@ import { COMMAND_TIMEOUT_MS } from "../../src/constants.js";
 import { buildPluginProviderRegistration } from "../../src/services/providers/plugin-provider-registration.js";
 import {
   aggregateProviderInstallations,
+  PROVIDER_INSTALLATION_STATUS_FRESH_MS,
   PROVIDER_INSTALLATION_STATUS_TIMEOUT_MS,
 } from "../../src/services/system/provider-installations.js";
 import { registerHostRpcResponder } from "../helpers/host-rpc.js";
@@ -37,6 +42,7 @@ function registerInstallationProviders(
   for (const providerId of providerIds) {
     const pluginId = `provider-${providerId}`;
     harness.deps.providerRegistry.register({
+      reportBridgeFailure: () => undefined,
       ...buildPluginProviderRegistration({
         iconHash: null,
         available: true,
@@ -75,8 +81,8 @@ function installationStatus(providerId: string) {
   const executableName =
     providerId === "claude-code"
       ? "claude"
-      : providerId === "acp-cursor"
-        ? "cursor-agent"
+      : providerId === "acp-grok"
+        ? "grok"
         : providerId === "pi"
           ? "pi"
           : "codex";
@@ -150,54 +156,93 @@ function handleProviderInstallationRpc(
 }
 
 describe("public provider installation routes", () => {
-  it("shares concurrent status probes and invalidates after installation, reconnect and TTL expiry", async () => {
+  it("shares status probes, serves a stale status while refreshing it, and pushes changed statuses", async () => {
     await withTestHarness(async (harness) => {
       const { host, session } = seedHostSession(harness.deps, {
         id: "cached-installations",
       });
+      let version = "1.0.0";
       const responder = registerHostRpcResponder(harness, {
         hostId: host.id,
         sessionId: session.id,
         async handle(request) {
+          const { command } = request;
+          if (command.type !== "provider.installation.status") {
+            return handleProviderInstallationRpc(request);
+          }
+          const currentVersion = version;
           await new Promise((resolve) => setTimeout(resolve, 10));
-          return handleProviderInstallationRpc(request);
+          return {
+            ok: true as const,
+            result: {
+              ...installationStatus(command.providerId),
+              currentVersion,
+            },
+          };
         },
       });
+      let pushes = 0;
+      harness.deps.hub.onChangedMessage((message) => {
+        if (
+          message.entity === "host" &&
+          message.id === host.id &&
+          message.changes.includes("provider-cli-status-changed")
+        ) {
+          pushes += 1;
+        }
+      });
       const url = `${API}/hosts/${host.id}/provider-clis/status`;
-      const read = async () => {
-        const response = await harness.app.request(url);
+      const readVersions = async (query = "") => {
+        const response = await harness.app.request(`${url}${query}`);
         expect(response.status).toBe(200);
-        expect(Object.keys(await response.json())).toHaveLength(4);
+        const body: ProviderCliStatusResponse = await response.json();
+        expect(Object.keys(body)).toHaveLength(4);
+        return [...new Set(Object.values(body).map((s) => s.currentVersion))];
       };
       const count = () =>
         responder.requests.filter(
           (request) => request.command.type === "provider.installation.status",
         ).length;
-      await Promise.all(Array.from({ length: 8 }, read));
-      expect(count()).toBe(4);
-      await read();
-      expect(count()).toBe(4);
-      const installed = await harness.app.request(
-        `${API}/hosts/${host.id}/provider-clis/install`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ provider: "codex", actionKind: "update" }),
-        },
-      );
-      expect(installed.status).toBe(200);
-      await read();
-      expect(count()).toBe(8);
-      harness.hub.notifyHost(host.id, ["host-connected"]);
-      await read();
-      expect(count()).toBe(12);
-      const realNow = Date.now();
-      const clock = vi.spyOn(Date, "now").mockReturnValue(realNow + 30_001);
+      let clock = Date.now();
+      const dateNow = vi.spyOn(Date, "now").mockImplementation(() => clock);
       try {
-        await read();
+        await Promise.all(Array.from({ length: 8 }, () => readVersions()));
+        expect(count()).toBe(4);
+        harness.hub.notifyHost(host.id, ["host-connected"]);
+        expect(await readVersions()).toEqual(["1.0.0"]);
+        expect(count()).toBe(4);
+
+        version = "1.1.0";
+        clock += PROVIDER_INSTALLATION_STATUS_FRESH_MS + 1;
+        expect(await readVersions()).toEqual(["1.0.0"]);
+        await vi.waitFor(() => expect(pushes).toBe(4));
+        expect(await readVersions()).toEqual(["1.1.0"]);
+        expect(count()).toBe(8);
+
+        expect(await readVersions("?refresh=true")).toEqual(["1.1.0"]);
+        expect(count()).toBe(12);
+        expect(pushes).toBe(4);
+
+        version = "1.2.0";
+        expect(await readVersions("?refresh=true")).toEqual(["1.2.0"]);
         expect(count()).toBe(16);
+        expect(pushes).toBe(8);
+
+        const installed = await harness.app.request(
+          `${API}/hosts/${host.id}/provider-clis/install`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ provider: "codex", actionKind: "update" }),
+          },
+        );
+        expect(installed.status).toBe(200);
+        version = "1.3.0";
+        expect(await readVersions()).toEqual(["1.3.0"]);
+        expect(count()).toBe(20);
+        expect(pushes).toBe(8);
       } finally {
-        clock.mockRestore();
+        dateNow.mockRestore();
         responder.unregister();
       }
     });
@@ -224,13 +269,13 @@ describe("public provider installation routes", () => {
         "codex",
         "claude-code",
         "pi",
-        "acp-cursor",
+        "acp-grok",
       ]);
       expect(Object.values(body).map((status) => status.displayName)).toEqual([
         "Codex",
         "Claude Code",
         "Pi",
-        "Cursor",
+        "Grok Build",
       ]);
       expect(
         responder.requests
@@ -252,7 +297,7 @@ describe("public provider installation routes", () => {
               ? request.command.providerId
               : null,
           ),
-      ).toEqual(["codex", "claude-code", "pi", "acp-cursor"]);
+      ).toEqual(["codex", "claude-code", "pi", "acp-grok"]);
     });
   });
 
@@ -287,11 +332,11 @@ describe("public provider installation routes", () => {
 
       expect(response.status).toBe(200);
       const body = (await readJson(response)) as ProviderCliStatusResponse;
-      expect(Object.keys(body)).toEqual(["codex", "pi", "acp-cursor"]);
+      expect(Object.keys(body)).toEqual(["codex", "pi", "acp-grok"]);
       expect(Object.values(body).map((status) => status.displayName)).toEqual([
         "Codex",
         "Pi",
-        "Cursor",
+        "Grok Build",
       ]);
       expect(warn).toHaveBeenCalledWith(
         {
@@ -502,6 +547,198 @@ describe("public provider installation routes", () => {
       expect(await readJson(unsupported)).toMatchObject({
         code: "provider_installation_unavailable",
       });
+    });
+  });
+
+  it("runs installs as server jobs that any client can follow to completion", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "provider-installation-job-host",
+      });
+      let finishInstall: () => void = () => {};
+      const installFinished = new Promise<void>((resolve) => {
+        finishInstall = resolve;
+      });
+      const responder = registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        async handle(request) {
+          if (request.command.type === "provider.installation.run") {
+            await installFinished;
+          }
+          return handleProviderInstallationRpc(request);
+        },
+      });
+      let pushes = 0;
+      harness.deps.hub.onChangedMessage((message) => {
+        if (
+          message.entity === "host" &&
+          message.id === host.id &&
+          message.changes.includes("provider-cli-install-jobs-changed")
+        ) {
+          pushes += 1;
+        }
+      });
+      const jobsUrl = `${API}/hosts/${host.id}/provider-clis/install-jobs`;
+      const start = () =>
+        harness.app.request(jobsUrl, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ provider: "codex", actionKind: "update" }),
+        });
+      try {
+        const started = await start();
+        expect(started.status).toBe(202);
+        const { job } = hostProviderCliInstallJobResponseSchema.parse(
+          await readJson(started),
+        );
+        expect(job).toMatchObject({ provider: "codex", state: "running" });
+
+        const duplicate = hostProviderCliInstallJobResponseSchema.parse(
+          await readJson(await start()),
+        );
+        expect(duplicate.job.id).toBe(job.id);
+        const listed = hostProviderCliInstallJobListResponseSchema.parse(
+          await readJson(await harness.app.request(jobsUrl)),
+        );
+        expect(listed.jobs.map((entry) => entry.id)).toEqual([job.id]);
+
+        finishInstall();
+        await vi.waitFor(async () => {
+          const response = await harness.app.request(`${jobsUrl}/${job.id}`);
+          const current = hostProviderCliInstallJobResponseSchema.parse(
+            await readJson(response),
+          );
+          expect(current.job).toMatchObject({
+            state: "completed",
+            events: [{ type: "completed", provider: "codex", success: true }],
+          });
+        });
+        expect(pushes).toBe(2);
+        expect(
+          responder.requests.filter(
+            (request) => request.command.type === "provider.installation.run",
+          ),
+        ).toHaveLength(1);
+
+        const missing = await harness.app.request(`${jobsUrl}/no-such-job`);
+        expect(missing.status).toBe(404);
+        expect(await readJson(missing)).toMatchObject({
+          code: "provider_cli_install_job_not_found",
+        });
+      } finally {
+        responder.unregister();
+      }
+    });
+  });
+
+  it("completes an update the machine no longer needs once its status shows it current", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "provider-installation-already-current-host",
+      });
+      let current = true;
+      const responder = registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle(request) {
+          const { command } = request;
+          if (command.type === "provider.installation.run") {
+            return {
+              ok: true as const,
+              result: {
+                events: [
+                  {
+                    type: "error" as const,
+                    provider: command.providerId,
+                    message:
+                      "Codex update is no longer available on this host.",
+                  },
+                ],
+              },
+            };
+          }
+          if (command.type === "provider.installation.status") {
+            return {
+              ok: true as const,
+              result: {
+                ...installationStatus(command.providerId),
+                currentVersion: current ? "1.1.0" : "1.0.0",
+                needsUpdate: !current,
+                installAction: current
+                  ? null
+                  : installationStatus(command.providerId).installAction,
+              },
+            };
+          }
+          return handleProviderInstallationRpc(request);
+        },
+      });
+      const install = async () =>
+        harness.app.request(`${API}/hosts/${host.id}/provider-clis/install`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ provider: "codex", actionKind: "update" }),
+        });
+      try {
+        expect(await (await install()).text()).toBe(
+          `${JSON.stringify({
+            type: "completed",
+            provider: "codex",
+            exitCode: null,
+            signal: null,
+            success: true,
+          })}\n`,
+        );
+
+        current = false;
+        expect(await (await install()).text()).toContain(
+          '"type":"error","provider":"codex","message":"Codex update is no longer available on this host."',
+        );
+      } finally {
+        responder.unregister();
+      }
+    });
+  });
+
+  it("records a failed install job when the machine cannot run it", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "provider-installation-failed-job-host",
+      });
+      const responder = registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle(request) {
+          if (request.command.type === "provider.installation.run") {
+            throw new Error("npm is not installed");
+          }
+          return handleProviderInstallationRpc(request);
+        },
+      });
+      const jobsUrl = `${API}/hosts/${host.id}/provider-clis/install-jobs`;
+      try {
+        const { job } = hostProviderCliInstallJobResponseSchema.parse(
+          await readJson(
+            await harness.app.request(jobsUrl, {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ provider: "codex", actionKind: "update" }),
+            }),
+          ),
+        );
+        await vi.waitFor(async () => {
+          const current = hostProviderCliInstallJobResponseSchema.parse(
+            await readJson(await harness.app.request(`${jobsUrl}/${job.id}`)),
+          );
+          expect(current.job).toMatchObject({
+            state: "failed",
+            error: expect.stringContaining("npm is not installed"),
+          });
+        });
+      } finally {
+        responder.unregister();
+      }
     });
   });
 

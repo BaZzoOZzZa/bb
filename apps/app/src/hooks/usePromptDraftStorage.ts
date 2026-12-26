@@ -1,10 +1,11 @@
-import { useCallback, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
 import type { PromptTextMention } from "@bb/domain";
 import type { PromptDraftAttachment, PromptDraftState } from "@bb/client-core";
 import {
   arePromptDraftStatesEqual,
   emptyPromptDraftState,
   isPromptDraftEmpty,
+  mergeUnsentPromptDraft,
   parsePromptDraftStorage,
   promptDraftToInput,
   serializePromptDraftStorage,
@@ -18,6 +19,7 @@ export type PromptDraftScope =
   | { kind: "automation-edit"; automationId: string }
   | { kind: "new-thread" }
   | { kind: "plugin-new-thread"; key: string }
+  | { kind: "plugin-follow-up"; key: string }
   | { kind: "thread"; projectId: string; threadId: string };
 
 interface PromptDraftCacheEntry {
@@ -51,8 +53,11 @@ function readPromptDraft(storageKey: string | null): PromptDraftState {
     return promptDraftCache.get(storageKey)?.draft ?? EMPTY_PROMPT_DRAFT;
   }
 
-  const rawValue = window.localStorage.getItem(storageKey);
   const cachedEntry = promptDraftCache.get(storageKey);
+  const rawValue = readStoredPromptDraftValue(
+    storageKey,
+    cachedEntry?.rawValue,
+  );
   if (cachedEntry && cachedEntry.rawValue === rawValue) {
     return cachedEntry.draft;
   }
@@ -82,41 +87,43 @@ function clearPromptDraftPersistTimer(storageKey: string): void {
   promptDraftPersistTimers.delete(storageKey);
 }
 
-function persistPromptDraftCache(storageKey: string): void {
-  if (typeof window === "undefined") return;
+function persistPromptDraftCache(storageKey: string): boolean {
+  if (typeof window === "undefined") return false;
 
   clearPromptDraftPersistTimer(storageKey);
-  pendingPromptDraftStorageKeys.delete(storageKey);
-
   const cachedEntry = promptDraftCache.get(storageKey);
-  if (!cachedEntry) {
-    window.localStorage.removeItem(storageKey);
-    return;
-  }
-
-  const serialized = serializePromptDraftStorage(cachedEntry.draft);
-  cachedEntry.rawValue = serialized;
-  if (serialized === null) {
-    window.localStorage.removeItem(storageKey);
-    return;
-  }
-
+  const serialized = serializePromptDraftStorage(
+    cachedEntry?.draft ?? EMPTY_PROMPT_DRAFT,
+  );
   try {
-    window.localStorage.setItem(storageKey, serialized);
+    if (serialized === null) {
+      window.localStorage.removeItem(storageKey);
+    } else {
+      window.localStorage.setItem(storageKey, serialized);
+    }
+    if (cachedEntry) cachedEntry.rawValue = serialized;
+    pendingPromptDraftStorageKeys.delete(storageKey);
+    return true;
   } catch (error) {
-    cachedEntry.rawValue = readStoredPromptDraftValue(storageKey);
+    pendingPromptDraftStorageKeys.add(storageKey);
+    if (cachedEntry)
+      cachedEntry.rawValue = readStoredPromptDraftValue(storageKey);
     console.warn(
       `[prompt-draft] could not persist draft for ${storageKey}; keeping it in memory only`,
       error,
     );
+    return false;
   }
 }
 
-function readStoredPromptDraftValue(storageKey: string): string | null {
+function readStoredPromptDraftValue(
+  storageKey: string,
+  fallback: string | null = null,
+): string | null {
   try {
     return window.localStorage.getItem(storageKey);
   } catch {
-    return null;
+    return fallback;
   }
 }
 
@@ -131,10 +138,12 @@ function schedulePromptDraftPersist(storageKey: string): void {
   promptDraftPersistTimers.set(storageKey, timerId);
 }
 
-function flushPendingPromptDraftPersists(): void {
+export function flushPendingPromptDraftPersists(): boolean {
+  let persisted = true;
   for (const storageKey of Array.from(pendingPromptDraftStorageKeys)) {
-    persistPromptDraftCache(storageKey);
+    if (!persistPromptDraftCache(storageKey)) persisted = false;
   }
+  return persisted;
 }
 
 function ensurePromptDraftStorageObserver(): void {
@@ -204,7 +213,7 @@ function writePromptDraft(
   emitPromptDraftChange(storageKey);
 }
 
-function restorePromptDraftIfEmpty(
+function seedPromptDraftIfEmpty(
   storageKey: string | null,
   value: PromptDraftState,
 ): boolean {
@@ -236,9 +245,28 @@ function getPromptDraftStorageKey(scope: PromptDraftScope): string {
     const normalizedKey = normalizeStorageSegment(scope.key);
     return `${PROMPT_DRAFT_STORAGE_PREFIX}-plugin-draft-${normalizedKey}-${PROMPT_DRAFT_STORAGE_VERSION}`;
   }
+  if (scope.kind === "plugin-follow-up") {
+    const normalizedKey = normalizeStorageSegment(scope.key);
+    return `${PROMPT_DRAFT_STORAGE_PREFIX}-plugin-follow-up-${normalizedKey}-${PROMPT_DRAFT_STORAGE_VERSION}`;
+  }
   const normalizedProjectId = normalizeStorageSegment(scope.projectId);
   const normalizedThreadId = normalizeStorageSegment(scope.threadId);
   return `${PROMPT_DRAFT_STORAGE_PREFIX}-${normalizedProjectId}-${normalizedThreadId}-${PROMPT_DRAFT_STORAGE_VERSION}`;
+}
+
+export function insertDraftAttachment(
+  draft: PromptDraftState,
+  attachment: PromptDraftAttachment,
+  followingPaths?: readonly string[],
+): PromptDraftState {
+  if (draft.attachments.some((item) => item.path === attachment.path))
+    return draft;
+  const attachments = [...draft.attachments];
+  const index = attachments.findIndex((item) =>
+    followingPaths?.includes(item.path),
+  );
+  attachments.splice(index < 0 ? attachments.length : index, 0, attachment);
+  return { ...draft, attachments };
 }
 
 export interface PromptDraftController {
@@ -251,11 +279,38 @@ export interface PromptDraftController {
     nextMentions: PromptTextMention[],
   ) => void;
   setAttachments: (attachments: PromptDraftAttachment[]) => void;
-  addAttachment: (attachment: PromptDraftAttachment) => void;
-  removeAttachment: (path: string) => void;
+  addAttachment: (
+    attachment: PromptDraftAttachment,
+    followingPaths?: readonly string[],
+  ) => void;
+  updateAttachments: (
+    update: (attachments: PromptDraftAttachment[]) => PromptDraftAttachment[],
+  ) => void;
   clear: () => void;
   clearIfCurrentMatches: (expectedDraft: PromptDraftState) => boolean;
-  restoreIfEmpty: (nextDraft: PromptDraftState) => void;
+  seedIfEmpty: (nextDraft: PromptDraftState) => void;
+  restoreUnsent: (unsentDraft: PromptDraftState) => void;
+}
+
+type PromptDraftSendTarget = Pick<
+  PromptDraftController,
+  "clearIfCurrentMatches" | "restoreUnsent"
+>;
+
+export async function sendPromptDraft<Result>(
+  target: PromptDraftSendTarget,
+  submittedDraft: PromptDraftState,
+  send: () => Promise<Result>,
+): Promise<Result> {
+  const cleared = target.clearIfCurrentMatches(submittedDraft);
+  try {
+    return await send();
+  } catch (error) {
+    if (cleared) {
+      target.restoreUnsent(submittedDraft);
+    }
+    throw error;
+  }
 }
 
 function createPromptDraftController(
@@ -283,30 +338,20 @@ function createPromptDraftController(
         attachments,
       });
     },
-    addAttachment: (attachment) => {
+    addAttachment: (attachment, followingPaths) => {
       const currentDraft = readPromptDraft(storageKey);
-      const alreadyExists = currentDraft.attachments.some(
-        (existingAttachment) => existingAttachment.path === attachment.path,
+      const next = insertDraftAttachment(
+        currentDraft,
+        attachment,
+        followingPaths,
       );
-      if (alreadyExists) return;
-
-      writePromptDraft(storageKey, {
-        ...currentDraft,
-        attachments: [...currentDraft.attachments, attachment],
-      });
+      if (next !== currentDraft) writePromptDraft(storageKey, next);
     },
-    removeAttachment: (path) => {
+    updateAttachments: (update) => {
       const currentDraft = readPromptDraft(storageKey);
-      const nextAttachments = currentDraft.attachments.filter(
-        (attachment) => attachment.path !== path,
-      );
-      if (nextAttachments.length === currentDraft.attachments.length) {
-        return;
-      }
-
       writePromptDraft(storageKey, {
         ...currentDraft,
-        attachments: nextAttachments,
+        attachments: update(currentDraft.attachments),
       });
     },
     clear: () => writePromptDraft(storageKey, EMPTY_PROMPT_DRAFT),
@@ -320,8 +365,14 @@ function createPromptDraftController(
       writePromptDraft(storageKey, EMPTY_PROMPT_DRAFT);
       return true;
     },
-    restoreIfEmpty: (nextDraft) => {
-      restorePromptDraftIfEmpty(storageKey, nextDraft);
+    seedIfEmpty: (nextDraft) => {
+      seedPromptDraftIfEmpty(storageKey, nextDraft);
+    },
+    restoreUnsent: (unsentDraft) => {
+      writePromptDraft(
+        storageKey,
+        mergeUnsentPromptDraft(unsentDraft, readPromptDraft(storageKey)),
+      );
     },
   };
 }
@@ -457,7 +508,7 @@ function createPromptDraftPresenceStore(
 export function usePromptDraftInputThreadIds(
   threads: readonly PromptDraftThreadRef[],
 ): ReadonlySet<string> {
-  const subscriptions = useMemo<PromptDraftThreadSubscription[]>(() => {
+  const nextSubscriptions = useMemo<PromptDraftThreadSubscription[]>(() => {
     const seenStorageKeys = new Set<string>();
     const next: PromptDraftThreadSubscription[] = [];
     for (const thread of threads) {
@@ -473,6 +524,17 @@ export function usePromptDraftInputThreadIds(
     }
     return next;
   }, [threads]);
+  const [subscriptions, setSubscriptions] = useState(nextSubscriptions);
+  if (
+    subscriptions.length !== nextSubscriptions.length ||
+    subscriptions.some(
+      (subscription, index) =>
+        subscription.storageKey !== nextSubscriptions[index]?.storageKey ||
+        subscription.threadId !== nextSubscriptions[index]?.threadId,
+    )
+  ) {
+    setSubscriptions(nextSubscriptions);
+  }
 
   const presenceStore = useMemo(
     () => createPromptDraftPresenceStore(subscriptions),

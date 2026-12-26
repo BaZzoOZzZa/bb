@@ -15,7 +15,7 @@ import {
   SidebarControlButton,
   SidebarRowControls,
 } from "../rows/SidebarRowControls.js";
-import { SIDEBAR_CONTROL_BUTTON_CLASS } from "../rows/sidebarRowClasses.js";
+import { SIDEBAR_CONTROL_BUTTON_CLASS } from "@/components/ui/sidebar-row-classes";
 import { ThreadListVisibilityMenuItems } from "./ThreadListVisibility.js";
 import { SidebarHeaderMenuContents } from "./SidebarViewItems.js";
 
@@ -39,7 +39,7 @@ export function SidebarHeaderControls({
 }: {
   label: string;
   sectionId?: SidebarSectionId;
-  onNewThread?: () => void;
+  onNewThread?: (split: boolean) => void;
   showNewThread?: boolean;
   children?: ReactNode;
   open?: boolean;
@@ -60,7 +60,7 @@ export function SidebarHeaderControls({
           <SidebarControlButton
             label={`New thread in ${label}`}
             icon="MessageSquarePlus"
-            onClick={() => onNewThread?.()}
+            onClick={(event) => onNewThread?.(event.metaKey || event.ctrlKey)}
             disabled={!onNewThread}
           />
         ) : null

@@ -16,6 +16,7 @@ import intellijIcon from "@/assets/workspace-open-target-icons/intellij.png";
 import iterm2Icon from "@/assets/workspace-open-target-icons/iterm2.png";
 import phpstormIcon from "@/assets/workspace-open-target-icons/phpstorm.png";
 import pycharmIcon from "@/assets/workspace-open-target-icons/pycharm.png";
+import rexIcon from "@/assets/workspace-open-target-icons/rex.png";
 import riderIcon from "@/assets/workspace-open-target-icons/rider.png";
 import rustroverIcon from "@/assets/workspace-open-target-icons/rustrover.png";
 import sublimeTextIcon from "@/assets/workspace-open-target-icons/sublime-text.png";
@@ -23,6 +24,7 @@ import terminalIcon from "@/assets/workspace-open-target-icons/terminal.png";
 import textmateIcon from "@/assets/workspace-open-target-icons/textmate.png";
 import vscodeInsidersIcon from "@/assets/workspace-open-target-icons/vscode-insiders.png";
 import vscodeIcon from "@/assets/workspace-open-target-icons/vscode.png";
+import vscodiumIcon from "@/assets/workspace-open-target-icons/vscodium.png";
 import warpIcon from "@/assets/workspace-open-target-icons/warp.png";
 import webstormIcon from "@/assets/workspace-open-target-icons/webstorm.svg";
 import xcodeIcon from "@/assets/workspace-open-target-icons/xcode.png";
@@ -46,6 +48,7 @@ const WORKSPACE_OPEN_TARGET_ICONS: Record<string, string | undefined> = {
   iterm2: iterm2Icon,
   phpstorm: phpstormIcon,
   pycharm: pycharmIcon,
+  rex: rexIcon,
   rider: riderIcon,
   rustrover: rustroverIcon,
   "sublime-text": sublimeTextIcon,
@@ -53,6 +56,7 @@ const WORKSPACE_OPEN_TARGET_ICONS: Record<string, string | undefined> = {
   textmate: textmateIcon,
   "vscode-insiders": vscodeInsidersIcon,
   vscode: vscodeIcon,
+  vscodium: vscodiumIcon,
   warp: warpIcon,
   webstorm: webstormIcon,
   xcode: xcodeIcon,

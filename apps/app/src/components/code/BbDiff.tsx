@@ -1,4 +1,4 @@
-import { DiffLoadingSkeleton } from "@/components/code/code-loading-skeletons";
+import { DiffLoadingSkeleton } from "@bb/shared-ui/diff-loading-skeleton";
 import { useCallback, useMemo, useRef, type CSSProperties } from "react";
 import type { FileDiffOptions, SelectedLineRange } from "@pierre/diffs";
 import { FileDiff as DiffView } from "@pierre/diffs/react";
@@ -10,8 +10,8 @@ import {
   buildFileDiffPatchText,
   buildDiffDomSelectionText,
   buildDiffLineSelectionText,
-} from "@/components/git-diff/git-diff-patch-text";
-import { enrichGitDiffFileForContext } from "@/components/git-diff/git-diff-parsing";
+} from "@bb/shared-ui/git-diff/patch-text";
+import { enrichGitDiffFileForContext } from "@bb/shared-ui/git-diff/parsing";
 import { useResolvedCodeThemePair } from "@/lib/code-theme";
 import { usePreferredTheme } from "@/hooks/useTheme";
 import { cn } from "@bb/shared-ui/lib/utils";
@@ -21,6 +21,9 @@ const DIFF_VIEW_STYLE = {
   "--diffs-font-size": "12px",
   "--diffs-line-height": "18px",
 } as CSSProperties;
+
+const DIFF_CODE_WITHOUT_VERTICAL_SCROLLBAR_GUTTER_CSS =
+  "[data-code]{scrollbar-gutter:auto}";
 
 const DEFAULT_DIFF_EXPANSION_LINE_COUNT = 30;
 
@@ -87,7 +90,7 @@ function BbDiff({
     enabled: onSelectionAddToChat !== undefined,
     onSelectionAddToChat,
   });
-  const baseOptions = useMemo<FileDiffOptions<undefined>>(
+  const baseOptions = useMemo<FileDiffOptions<undefined, undefined>>(
     () => ({
       diffStyle: view,
       overflow,
@@ -107,6 +110,7 @@ function BbDiff({
       onLineSelectionChange: lineSelectionActions.onLineSelectionChange,
       onLineSelectionEnd: lineSelectionActions.onLineSelectionEnd,
       onLineSelectionStart: lineSelectionActions.onLineSelectionStart,
+      unsafeCSS: DIFF_CODE_WITHOUT_VERTICAL_SCROLLBAR_GUTTER_CSS,
     }),
     [
       codeTheme,

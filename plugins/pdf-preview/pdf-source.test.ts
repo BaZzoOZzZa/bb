@@ -36,8 +36,20 @@ describe("resolvePdfUrl", () => {
         threadId: null,
         environmentId: null,
         projectId: "proj_1",
-        experimental_hostId: "host_remote",
+        hostId: "host_remote",
       }),
     ).toBe("/api/v1/projects/proj_1/hosts/host_remote/files/docs/handbook.pdf");
+  });
+
+  it("routes an explicit host file without a thread through that host", () => {
+    expect(
+      resolvePdfUrl("/tmp/a report.pdf", {
+        kind: "host",
+        threadId: null,
+        environmentId: null,
+        projectId: null,
+        hostId: "host_remote",
+      }),
+    ).toBe("/api/v1/hosts/host_remote/files/tmp/a%20report.pdf");
   });
 });

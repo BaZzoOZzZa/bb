@@ -8,9 +8,30 @@ import {
   makeHostResponse,
   makeMessageDispatchHookContext,
   makeThreadResponse,
-} from "@get-bb/plugin-sdk/testing";
+  startPlugin,
+} from "@get-bb/plugin/testing";
 import { describe, expect, it, vi } from "vitest";
-import plugin from "./server.js";
+import { availableParallelism } from "node:os";
+import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
+import worker from "./host.js";
+import entry from "./server.js";
+
+it("reads the machine's processor count without keeping the worker running", async () => {
+  const host = experimental_createHostEntryHarness(worker);
+  try {
+    expect(
+      await host.experimental_call(
+        "svc.concurrency-limit.machine.capacity",
+        null,
+      ),
+    ).toEqual({
+      availableParallelism: availableParallelism(),
+    });
+    expect(host.experimental_getRetainedWorkerLeaseCount()).toBe(0);
+  } finally {
+    await host.experimental_dispose();
+  }
+});
 
 type RunningThread = Awaited<
   ReturnType<BbPluginApi["sdk"]["threads"]["listRunning"]>
@@ -100,7 +121,7 @@ async function setup(options: SetupOptions = {}) {
   if (options.capacities !== undefined) {
     await fake.bb.storage.kv.set("host-capacities", options.capacities);
   }
-  await plugin(fake.bb);
+  await startPlugin(entry, { bb: fake.bb });
   const hook = fake.harness.registrations.hooks["message.dispatch"];
   if (hook === null) throw new Error("message.dispatch was not registered");
   return { ...fake, hook };
@@ -135,12 +156,6 @@ function hostChanges(): {
 }
 
 describe("configuration", () => {
-  it("uses a custom settings section rather than generic setting descriptors", async () => {
-    const { harness } = await setup();
-
-    expect(harness.registrations.settingsDescriptors).toEqual({});
-  });
-
   it("returns each host's detected automatic limit and retained offline capacity", async () => {
     const { harness } = await setup({
       hosts: [
@@ -269,6 +284,63 @@ describe("configuration", () => {
     await service.done;
   });
 
+  it("skips a connected host until its lifecycle is active", async () => {
+    const changes = hostChanges();
+    let phase: HostResponse["lifecycle"]["phase"] = "removing";
+    const { harness } = await setup({
+      hosts: () => {
+        const host = hostRecord("host-a");
+        return [{ ...host, lifecycle: { ...host.lifecycle, phase } }];
+      },
+      subscribe: changes.subscribe,
+    });
+    const service = harness.behavior.runService("capacity-detector");
+    await vi.waitFor(() => {
+      expect(harness.inspection.sdk.callsTo("hosts.list")).toHaveLength(1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(harness.experimental_hostRpcCalls).toHaveLength(0);
+    expect(
+      harness.logEntries.filter((entry) => entry.level === "warn"),
+    ).toEqual([]);
+
+    phase = "active";
+    changes.emitHostChanges("host-a", ["host-connected"]);
+    await vi.waitFor(() => {
+      expect(harness.experimental_hostRpcCalls).toHaveLength(1);
+    });
+
+    service.controller.abort();
+    await service.done;
+  });
+
+  it("detects a host whose cancelled pause returns it to active", async () => {
+    const changes = hostChanges();
+    let phase: HostResponse["lifecycle"]["phase"] = "suspending";
+    const { harness } = await setup({
+      hosts: () => {
+        const host = hostRecord("host-a");
+        return [{ ...host, lifecycle: { ...host.lifecycle, phase } }];
+      },
+      subscribe: changes.subscribe,
+    });
+    const service = harness.behavior.runService("capacity-detector");
+    await vi.waitFor(() => {
+      expect(harness.inspection.sdk.callsTo("hosts.list")).toHaveLength(1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(harness.experimental_hostRpcCalls).toHaveLength(0);
+
+    phase = "active";
+    changes.emitHostChanges("host-a", ["host-disconnected"]);
+    await vi.waitFor(() => {
+      expect(harness.experimental_hostRpcCalls).toHaveLength(1);
+    });
+
+    service.controller.abort();
+    await service.done;
+  });
+
   it("ignores host messages that only report a provider model catalog change", async () => {
     const changes = hostChanges();
     const { harness } = await setup({
@@ -278,20 +350,22 @@ describe("configuration", () => {
     const service = harness.behavior.runService("capacity-detector");
     await vi.waitFor(() => {
       expect(harness.experimental_hostRpcCalls).toHaveLength(1);
-      expect(harness.realtimeSignals).toHaveLength(1);
+      expect(harness.experimental_rpcInvalidations).toHaveLength(1);
     });
     const hostListCalls = harness.inspection.sdk.callsTo("hosts.list").length;
 
     changes.emitHostChanges("host-a", ["provider-model-catalog-changed"]);
     await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(harness.realtimeSignals).toHaveLength(1);
+    expect(harness.experimental_rpcInvalidations).toHaveLength(1);
     expect(harness.experimental_hostRpcCalls).toHaveLength(1);
     expect(harness.inspection.sdk.callsTo("hosts.list")).toHaveLength(
       hostListCalls,
     );
 
     changes.emitHostChanges("host-a", ["host-disconnected"]);
-    expect(harness.realtimeSignals).toHaveLength(2);
+    await vi.waitFor(() =>
+      expect(harness.experimental_rpcInvalidations).toHaveLength(2),
+    );
 
     service.controller.abort();
     await service.done;

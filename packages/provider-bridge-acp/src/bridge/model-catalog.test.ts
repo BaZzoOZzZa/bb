@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { SAMPLE_LIST } from "./model-catalog.fixture.js";
 import {
@@ -73,24 +72,6 @@ describe("acp model catalog", () => {
     });
     expect(
       codex?.supportedReasoningEfforts.map((e) => e.reasoningEffort),
-    ).toEqual(["low", "medium", "high", "xhigh"]);
-  });
-
-  it("keys a real Cursor list's Grok 4.6 family by its -medium variant (#1688)", () => {
-    const catalog = buildAgentModelCatalog(
-      parseAgentModelLines(
-        readFileSync(
-          new URL("./issue-1688-cursor-list-models.txt", import.meta.url),
-          "utf8",
-        ),
-      ),
-    );
-    const grok46 = catalog?.models.find(
-      (m) => m.displayName === "Cursor Grok 4.6",
-    );
-    expect(grok46?.id).toBe("cursor-grok-4.6-medium");
-    expect(
-      grok46?.supportedReasoningEfforts.map((e) => e.reasoningEffort),
     ).toEqual(["low", "medium", "high", "xhigh"]);
   });
 
@@ -201,7 +182,7 @@ describe("acp model catalog", () => {
     ).toEqual(["Opus 4.8 1M Medium", "Opus 4.8 1M"]);
   });
 
-  it("strips 1M, NO ZDR, and Cursor's default/current annotations", () => {
+  it("strips 1M, NO ZDR, and default/current annotations", () => {
     const catalog = buildAgentModelCatalog(
       parseAgentModelLines(
         [
@@ -334,10 +315,6 @@ describe("acp model catalog", () => {
       catalog.resolveVariant({ model: "auto", reasoningLevel: "high" }),
     ).toBeUndefined();
   });
-
-  it("returns null for an empty list", () => {
-    expect(buildAgentModelCatalog([])).toBeNull();
-  });
 });
 
 describe("acp configOptions model catalog", () => {
@@ -359,23 +336,43 @@ describe("acp configOptions model catalog", () => {
     expect(findAcpModelConfigOption([byId])).toBe(byId);
   });
 
+  it("picks the model id among several model-category selects, as fx sends", () => {
+    const provider = {
+      id: "provider",
+      category: "model",
+      type: "select",
+      options: [{ value: "gateway", name: "Vercel AI Gateway" }],
+    };
+    const model = {
+      id: "model",
+      category: "model",
+      type: "select",
+      options: [{ value: "anthropic/claude-sonnet-4.6", name: "Sonnet" }],
+    };
+
+    expect(findAcpModelConfigOption([provider, model])).toBe(model);
+  });
+
   it("maps model configOptions values, names, and currentValue into picker models", () => {
-    const reasoningByModel = new Map([
+    const supportByModel = new Map([
       [
         "opencode/deepseek-v4-flash-free",
-        buildAcpNativeReasoningSupport({
-          id: "effort",
-          category: "thought_level",
-          type: "select",
-          currentValue: "high",
-          options: [
-            { value: "none" },
-            { value: "low" },
-            { value: "medium" },
-            { value: "high" },
-            { value: "xhigh" },
-          ],
-        }),
+        {
+          supportedServiceTiers: [],
+          ...buildAcpNativeReasoningSupport({
+            id: "effort",
+            category: "thought_level",
+            type: "select",
+            currentValue: "high",
+            options: [
+              { value: "none" },
+              { value: "low" },
+              { value: "medium" },
+              { value: "high" },
+              { value: "xhigh" },
+            ],
+          }),
+        },
       ],
     ]);
     const models = buildModelCatalogFromConfigOptions(
@@ -396,7 +393,7 @@ describe("acp configOptions model catalog", () => {
           },
         ],
       },
-      reasoningByModel,
+      supportByModel,
     );
 
     expect(models).toMatchObject([
@@ -442,6 +439,9 @@ describe("acp configOptions model catalog", () => {
     expect(
       acpNativeReasoningLevelToValue("high", thoughtLevel),
     ).toBeUndefined();
+    expect(
+      acpNativeReasoningLevelToValue("think-hard", thoughtLevel),
+    ).toBeUndefined();
   });
 
   it("preserves an explicit empty thought_level option as no reasoning control", () => {
@@ -453,24 +453,43 @@ describe("acp configOptions model catalog", () => {
         options: [],
       }),
     ).toEqual({
+      reasoningDiscovery: "known",
       supportedReasoningEfforts: [],
       defaultReasoningEffort: "medium",
     });
   });
 
-  it("returns no reasoning control for declared values that bb cannot map", () => {
-    expect(
-      buildAcpNativeReasoningSupport({
-        id: "mode",
-        category: "thought_level",
-        type: "select",
-        currentValue: "smart",
-        options: [{ value: "smart" }, { value: "fast" }],
-      }),
-    ).toEqual({
-      supportedReasoningEfforts: [],
-      defaultReasoningEffort: "medium",
+  it("offers the agent's own thought levels under the ids and names the agent gave them", () => {
+    const thoughtLevel = {
+      id: "mode",
+      category: "thought_level",
+      type: "select",
+      currentValue: "smart",
+      options: [
+        { value: "fast", name: "Fast", description: "Answer quickly" },
+        { value: "smart", name: "Smart" },
+        { value: "smart", name: "Duplicate" },
+        { value: "deep" },
+      ],
+    };
+
+    expect(buildAcpNativeReasoningSupport(thoughtLevel)).toEqual({
+      reasoningDiscovery: "known",
+      supportedReasoningEfforts: [
+        {
+          reasoningEffort: "fast",
+          label: "Fast",
+          description: "Answer quickly",
+        },
+        { reasoningEffort: "smart", label: "Smart", description: "Smart" },
+        { reasoningEffort: "deep", description: "deep" },
+      ],
+      defaultReasoningEffort: "smart",
     });
+    expect(acpNativeReasoningLevelToValue("smart", thoughtLevel)).toBe("smart");
+    expect(
+      acpNativeReasoningLevelToValue("medium", thoughtLevel),
+    ).toBeUndefined();
   });
 
   it("maps Hermes-style ACP reasoning values", () => {
@@ -499,17 +518,21 @@ describe("acp configOptions model catalog", () => {
       ]),
     ).toEqual([
       ["none", "none"],
+      ["minimal", "Minimal"],
       ["low", "Low"],
       ["medium", "medium"],
       ["high", "high"],
       ["xhigh", "xhigh"],
       ["max", "max"],
     ]);
+    expect(acpNativeReasoningLevelToValue("minimal", thoughtLevel)).toBe(
+      "minimal",
+    );
     expect(acpNativeReasoningLevelToValue("low", thoughtLevel)).toBe("low");
     expect(acpNativeReasoningLevelToValue("max", thoughtLevel)).toBe("max");
   });
 
-  it("uses Hermes minimal as bb low when ACP does not advertise low", () => {
+  it("still sends Hermes minimal for a stored low when ACP does not advertise low", () => {
     const thoughtLevel = {
       id: "reasoning_effort",
       category: "thought_level",
@@ -523,7 +546,7 @@ describe("acp configOptions model catalog", () => {
     };
 
     const support = buildAcpNativeReasoningSupport(thoughtLevel);
-    expect(support.defaultReasoningEffort).toBe("low");
+    expect(support.defaultReasoningEffort).toBe("minimal");
     expect(acpNativeReasoningLevelToValue("low", thoughtLevel)).toBe("minimal");
   });
 
@@ -552,18 +575,6 @@ describe("acp configOptions model catalog", () => {
         ],
       }).map((model) => model.isDefault),
     ).toEqual([true, false]);
-  });
-
-  it("returns no models when the session has no model select options", () => {
-    expect(buildModelCatalogFromConfigOptions(undefined)).toEqual([]);
-    expect(
-      buildModelCatalogFromConfigOptions({
-        id: "model",
-        category: "model",
-        type: "select",
-        options: [],
-      }),
-    ).toEqual([]);
   });
 });
 

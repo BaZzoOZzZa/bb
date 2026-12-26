@@ -2,36 +2,48 @@
   "extends": ["//"],
   "tasks": {
     "typecheck": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "topo"],
+      "dependsOn": [
+        "@get-bb/plugin#build",
+        "@get-bb/plugin-sdk#build:types",
+        "topo"
+      ],
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/packages/plugin-registry/flavors/**"
       ]
     },
     "build": {
-      "dependsOn": ["@get-bb/plugin-sdk#build:types", "@bb/cli#build"],
-      "cache": false
+      "dependsOn": [
+        "@get-bb/plugin#build",
+        "@get-bb/plugin-sdk#build:types",
+        "@bb/cli#build",
+        "topo"
+      ],
+      "inputs": [
+        "$TURBO_EXTENDS$",
+        "$TURBO_ROOT$/packages/plugin-registry/flavors/**"
+      ]
     },
     "test": {
       "dependsOn": [
         "//#ensure-native-modules",
+        "@get-bb/plugin#build",
         "@get-bb/plugin-sdk#build",
         "topo"
       ],
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/packages/plugin-registry/flavors/**"
-      ],
-      "cache": false
+      ]
     },
     "smoke": {
       "cache": false,
-      "dependsOn": ["@get-bb/plugin-sdk#build"],
+      "dependsOn": ["@get-bb/plugin#build", "@get-bb/plugin-sdk#build"],
       "passThroughEnv": ["DEV_BROWSER_SMOKE_BINARY", "DEV_BROWSER_SMOKE_CHROME"]
     },
     "smoke:install": {
       "cache": false,
-      "dependsOn": ["@get-bb/plugin-sdk#build"],
+      "dependsOn": ["@get-bb/plugin#build", "@get-bb/plugin-sdk#build"],
       "passThroughEnv": ["DEV_BROWSER_SMOKE_CHROME"]
     }
   }

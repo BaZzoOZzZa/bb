@@ -35,8 +35,17 @@ export const bridgeCapabilitiesSchema = z
     ]),
     steerMode: bridgeSteerModeSchema.default("queue"),
     skills: z
-      .object({ configure: z.boolean().default(false) })
+      .object({
+        configure: z.boolean().default(false),
+        reconfigure: z.boolean().optional(),
+      })
       .default({ configure: false }),
+    commands: z
+      .object({ list: z.boolean().default(false) })
+      .default({ list: false }),
+    mcpServers: z
+      .object({ http: z.boolean().default(false) })
+      .default({ http: false }),
   })
   .passthrough();
 

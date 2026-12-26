@@ -2,19 +2,19 @@ import { eq } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import {
   closeSession,
-  createConnection,
   createEnvironment,
   createProject,
   createThread,
   hostDaemonSessions,
-  migrate,
   markProjectDeleted,
   noopNotifier,
   openSession,
   updateHost,
   upsertHost,
   type DbConnection,
+  getOwnerUserId,
 } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import type { Host, Project } from "@bb/domain";
 import { makeHost } from "@bb/test-helpers/domain-fixtures";
 import { ApiError } from "../../src/errors.js";
@@ -39,8 +39,7 @@ interface SetupResult {
 type ThrowingCallback = () => void;
 
 function setup(): SetupResult {
-  const db = createConnection(":memory:");
-  migrate(db);
+  const db = createMigratedConnection();
   const hub = new NotificationHub();
   const hostRow = upsertHost(db, noopNotifier, {
     id: "host_entity_lookup",
@@ -147,6 +146,7 @@ describe("entity lookup lifecycle errors", () => {
     const { db, host, project } = setup();
     try {
       const unattachedThread = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
       });
@@ -178,6 +178,7 @@ describe("entity lookup lifecycle errors", () => {
         status: "destroyed",
       });
       const destroyedEnvironmentThread = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         environmentId: environment.id,
         providerId: "codex",
@@ -257,32 +258,6 @@ describe("entity lookup lifecycle errors", () => {
           hostStatus: null,
           suspendedAt: null,
           destroyedAt: 456,
-        },
-      });
-    } finally {
-      db.$client.close();
-    }
-  });
-
-  it("returns project_unavailable for pending project deletion", () => {
-    const { db, project } = setup();
-    try {
-      markProjectDeleted(db, noopNotifier, {
-        deletedAt: 123,
-        projectId: project.id,
-      });
-
-      const error = captureApiError(() => {
-        requirePublicProject(db, project.id);
-      });
-
-      expect(error.status).toBe(404);
-      expect(error.body).toEqual({
-        code: "project_unavailable",
-        message: "Project is unavailable",
-        details: {
-          reason: "pending_deletion",
-          deletedAt: 123,
         },
       });
     } finally {

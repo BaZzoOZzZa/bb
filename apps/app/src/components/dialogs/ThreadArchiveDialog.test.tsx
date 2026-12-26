@@ -11,19 +11,19 @@ afterEach(() => {
 
 function renderDialog({
   childThreadCount = 1,
-  status = "idle",
+  stopsRunningWork = false,
   pending = false,
 }: {
   pending?: boolean;
   childThreadCount?: number;
-  status?: "idle" | "starting" | "active" | "stopping";
+  stopsRunningWork?: boolean;
 } = {}) {
   const onArchive = vi.fn();
   const onOpenChange = vi.fn();
-  const thread = makeThread({ status });
+  const thread = makeThread({ status: "idle" });
   const view = render(
     <ThreadArchiveDialog
-      target={{ thread, childThreadCount }}
+      target={{ threads: [thread], childThreadCount, stopsRunningWork }}
       pending={pending}
       onOpenChange={onOpenChange}
       onArchive={onArchive}
@@ -33,47 +33,10 @@ function renderDialog({
 }
 
 describe("ThreadArchiveDialog", () => {
-  it("announces the cascade with singular and plural child counts", () => {
-    const { view } = renderDialog({ childThreadCount: 1 });
-    expect(
-      screen.getByText(/1 child thread will be archived with this thread\./),
-    ).toBeTruthy();
-
-    view.unmount();
-    renderDialog({ childThreadCount: 3 });
-    expect(
-      screen.getByText(/3 child threads will be archived with this thread\./),
-    ).toBeTruthy();
-  });
-
-  it("names the total number of threads in the title and action", () => {
-    renderDialog({ childThreadCount: 3 });
-
-    expect(
-      screen.getByRole("heading", { name: "Archive 4 threads?" }),
-    ).toBeTruthy();
-    expect(
-      screen.getByRole("button", { name: "Archive 4 threads" }),
-    ).toBeTruthy();
-  });
-
-  it.each(["starting", "active", "stopping"] as const)(
-    "warns that current work will stop for a %s thread",
-    (status) => {
-      renderDialog({ status });
-      expect(screen.getByText(/This will stop current work\./)).toBeTruthy();
-    },
-  );
-
-  it("omits the active-work warning for an idle thread", () => {
-    renderDialog();
-    expect(screen.queryByText(/This will stop current work\./)).toBeNull();
-  });
-
   it("focuses the archive action when opened for keyboard confirmation", () => {
     renderDialog();
     expect(document.activeElement).toBe(
-      screen.getByRole("button", { name: "Archive 2 threads" }),
+      screen.getByRole("button", { name: "Archive" }),
     );
   });
 
@@ -86,7 +49,7 @@ describe("ThreadArchiveDialog", () => {
 
   it("ignores confirmation while archiving is pending", () => {
     const { onArchive } = renderDialog({ pending: true });
-    fireEvent.click(screen.getByRole("button", { name: "Archive 2 threads" }));
+    fireEvent.click(screen.getByRole("button", { name: "Archive" }));
     expect(onArchive).not.toHaveBeenCalled();
   });
 
@@ -99,7 +62,11 @@ describe("ThreadArchiveDialog", () => {
     expect(onArchive).not.toHaveBeenCalled();
     expect(onOpenChange).toHaveBeenCalledWith(false);
 
-    fireEvent.click(screen.getByRole("button", { name: "Archive 3 threads" }));
-    expect(onArchive).toHaveBeenCalledWith({ thread, childThreadCount: 2 });
+    fireEvent.click(screen.getByRole("button", { name: "Archive" }));
+    expect(onArchive).toHaveBeenCalledWith({
+      threads: [thread],
+      childThreadCount: 2,
+      stopsRunningWork: false,
+    });
   });
 });

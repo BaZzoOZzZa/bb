@@ -110,7 +110,6 @@ async function openImportedDataDir() {
     rootDir: `${SOURCE_DATA_DIR}/plugins/npm/tasks`,
     version: "1.0.0",
     enabled: true,
-    enabledFollowsDefault: false,
   });
   const registrationDir = join(dataDir, "plugins", "snapshots", "tasks", "1");
   await mkdir(registrationDir, { recursive: true });
@@ -575,6 +574,7 @@ function sessionOpenRequest(hostId: string, hostName: string) {
       localApiPort: 38_888,
       protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
       activeThreads: [],
+      openThreadWork: [],
       loadedEnvironments: [],
     }),
   };
@@ -751,10 +751,12 @@ describe("pending server mode", () => {
 
       expect(await readJson(await pendingApp.request("/health"))).toEqual({
         ok: true,
+        serverId: expect.stringMatching(/^srv_/u),
         serverMove: { state: "pending", moveId: "move-1" },
       });
       expect(await readJson(await harness.app.request("/health"))).toEqual({
         ok: true,
+        serverId: expect.stringMatching(/^srv_/u),
       });
 
       const sessionOpen = await pendingApp.request("/internal/session/open", {
@@ -773,6 +775,7 @@ describe("pending server mode", () => {
           localApiPort: 38_888,
           protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
           activeThreads: [],
+          openThreadWork: [],
           loadedEnvironments: [],
         }),
       });
@@ -862,6 +865,7 @@ describe("pending server mode", () => {
 
       expect(await readJson(await pendingApp.request("/health"))).toEqual({
         ok: true,
+        serverId: expect.stringMatching(/^srv_/u),
         serverMove: { moveId: "move-1", state: "pending" },
       });
       await writeLastServerMoveFile(harness.config.dataDir, {
@@ -876,6 +880,7 @@ describe("pending server mode", () => {
       });
       expect(await readJson(await pendingApp.request("/health"))).toEqual({
         ok: true,
+        serverId: expect.stringMatching(/^srv_/u),
         serverMove: { moveId: "move-1", state: "activating" },
       });
 
@@ -884,6 +889,7 @@ describe("pending server mode", () => {
       });
       expect(await readJson(ready)).toEqual({
         ok: true,
+        serverId: expect.stringMatching(/^srv_/u),
         serverMove: { moveId: "move-1", state: "ready" },
       });
       expect(ready.headers.get("access-control-allow-origin")).toBe("*");
@@ -898,6 +904,7 @@ describe("pending server mode", () => {
       );
       expect(await readJson(await harness.app.request("/health"))).toEqual({
         ok: true,
+        serverId: expect.stringMatching(/^srv_/u),
       });
     }));
 });

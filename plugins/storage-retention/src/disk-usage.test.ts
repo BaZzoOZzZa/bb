@@ -2,7 +2,8 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { DiskUsageInput } from "./host-contract.js";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { experimental_trackChildProcesses } from "@get-bb/plugin/testing";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { DiskUsageError } from "./fs-errors.js";
 import { measureDiskUsage, type DiskUsageOptions } from "./disk-usage.js";
 
@@ -64,15 +65,6 @@ function measure(
   largeFileMinBytes: number | null = null,
 ) {
   return measureDiskUsage({ targets, timeoutMs, largeFileMinBytes }, options);
-}
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 afterEach(async () => {
@@ -149,7 +141,7 @@ describe.each([
     );
 
     it.runIf(enabled)(
-      "sums nested directories and breaks a target down per child, including top-level files",
+      "sums nested directories and breaks a target down per child, including top-level files and empty folders",
       async () => {
         const root = await makeTempDir();
         const storage = path.join(root, "thread-storage");
@@ -160,6 +152,7 @@ describe.each([
         );
         await writeFile(path.join(storage, "thread-b", "image.png"), 20_000);
         await writeFile(path.join(storage, "stray.txt"), 3_000);
+        await fs.mkdir(path.join(storage, "thread-c"));
 
         const threadA = await allocatedBytes(
           path.join(storage, "thread-a"),
@@ -172,6 +165,7 @@ describe.each([
           path.join(storage, "thread-b"),
           path.join(storage, "thread-b", "image.png"),
         );
+        const threadC = await allocatedBytes(path.join(storage, "thread-c"));
         const stray = await allocatedBytes(path.join(storage, "stray.txt"));
         const own = await allocatedBytes(storage);
 
@@ -190,11 +184,12 @@ describe.each([
             {
               outcome: "measured",
               path: storage,
-              sizeBytes: own + threadA + threadB + stray,
+              sizeBytes: own + threadA + threadB + threadC + stray,
               children: expect.arrayContaining([
-                { name: "thread-a", sizeBytes: threadA },
-                { name: "thread-b", sizeBytes: threadB },
-                { name: "stray.txt", sizeBytes: stray },
+                { name: "thread-a", sizeBytes: threadA, empty: false },
+                { name: "thread-b", sizeBytes: threadB, empty: false },
+                { name: "thread-c", sizeBytes: threadC, empty: true },
+                { name: "stray.txt", sizeBytes: stray, empty: false },
               ]),
             },
             {
@@ -205,7 +200,7 @@ describe.each([
             },
           ],
         });
-        expect(result.targets[0]).toMatchObject({ children: { length: 3 } });
+        expect(result.targets[0]).toMatchObject({ children: { length: 4 } });
       },
     );
 
@@ -281,9 +276,9 @@ describe.each([
             path: target,
             sizeBytes: total,
             children: expect.arrayContaining([
-              { name: "linked-dir", sizeBytes: linkedDir },
-              { name: "linked-file", sizeBytes: linkedFile },
-              { name: "nested", sizeBytes: nested },
+              { name: "linked-dir", sizeBytes: linkedDir, empty: false },
+              { name: "linked-file", sizeBytes: linkedFile, empty: false },
+              { name: "nested", sizeBytes: nested, empty: false },
             ]),
           },
           {
@@ -543,9 +538,9 @@ describe("measureDiskUsage", () => {
             path: target,
             sizeBytes: own + 4 * 1024 + b + top,
             children: [
-              { name: "a", sizeBytes: 4 * 1024 },
-              { name: "b", sizeBytes: b },
-              { name: "top.txt", sizeBytes: top },
+              { name: "a", sizeBytes: 4 * 1024, empty: false },
+              { name: "b", sizeBytes: b, empty: false },
+              { name: "top.txt", sizeBytes: top, empty: false },
             ],
           },
           {
@@ -630,8 +625,12 @@ describe("measureDiskUsage", () => {
       expect(result.targets[0]).toMatchObject({
         outcome: "measured",
         children: expect.arrayContaining([
-          { name: "line\nbreak", sizeBytes: await childSize("line\nbreak") },
-          { name: "one", sizeBytes: await childSize("one") },
+          {
+            name: "line\nbreak",
+            sizeBytes: await childSize("line\nbreak"),
+            empty: false,
+          },
+          { name: "one", sizeBytes: await childSize("one"), empty: false },
         ]),
       });
     },
@@ -647,11 +646,12 @@ describe("measureDiskUsage", () => {
           recursive: true,
         });
       }
-      const pidFile = path.join(root, "du.pid");
-      const duCommand = await writeFakeDu(
-        root,
-        `echo $$ >> '${pidFile}'\nexec sleep 30`,
-      );
+      const duCommand = await writeFakeDu(root, "exec sleep 30");
+      const children = experimental_trackChildProcesses();
+      onTestFinished(() => {
+        children.killRunning();
+        children.dispose();
+      });
 
       const startedAt = Date.now();
       await expect(
@@ -667,14 +667,13 @@ describe("measureDiskUsage", () => {
       });
       expect(Date.now() - startedAt).toBeLessThan(10_000);
 
-      const pids = (await fs.readFile(pidFile, "utf8"))
-        .trim()
-        .split("\n")
-        .map(Number);
-      expect(pids).toHaveLength(1);
-      await expect
-        .poll(() => pids.some(isProcessAlive), { timeout: 2_000 })
-        .toBe(false);
+      const duRuns = children.children.filter(
+        (child) =>
+          child.spawnfile === duCommand || child.spawnargs.includes(duCommand),
+      );
+      expect(duRuns).toHaveLength(1);
+      await children.waitForExit();
+      expect(children.running()).toEqual([]);
     },
   );
 });

@@ -11,6 +11,7 @@ import type {
 import {
   THREAD_CONTEXT_CLEAR_OPERATION,
   THREAD_CONTEXT_CLEARED_DETAIL,
+  WORKSPACE_FOLDERS_MISSING_OPERATION,
   isApprovalInteractionLifecycle,
   isPluginInteractionLifecycle,
   isUserQuestionInteractionLifecycle,
@@ -132,6 +133,8 @@ function threadInterruptedTitle(
       return "Stopped — host daemon restarted";
     case "provider-turn-idle":
       return "Stopped — provider turn stopped responding";
+    case "server-restarted":
+      return "Stopped because the bb server restarted";
     default:
       return assertNever(reason);
   }
@@ -203,6 +206,9 @@ function threadOperationTitle(
         meta.status === "completed"
       ) {
         return "Context cleared";
+      }
+      if (meta.rawOperation === WORKSPACE_FOLDERS_MISSING_OPERATION) {
+        return "Folders missing on this machine";
       }
       return `${capitalize(meta.rawOperation.replace(/_/g, " "))} ${
         meta.rawStatus
@@ -585,9 +591,9 @@ export function parseOperationMessage(
             : "plugin" in entry.source
               ? entry.source.plugin
               : entry.source.core;
-        const value = typeof entry.value === "string" ? entry.value : "••••••";
         const reason = entry.reason ? ` — ${entry.reason}` : "";
-        return `${entry.name}=${value} (${source})${reason}`;
+        const value = entry.value === undefined ? "" : `=${entry.value}`;
+        return `${entry.name}${value} (${source})${reason}`;
       })
       .join("\n");
     return op(decoded, meta, "provider-environment", {
@@ -619,6 +625,9 @@ export function parseOperationMessage(
       title,
       detail: detail.length > 0 ? detail : undefined,
       status: "completed",
+      ...(decoded.mcpSignIn !== undefined
+        ? { mcpSignIn: { server: decoded.mcpSignIn.server } }
+        : {}),
     });
   }
 

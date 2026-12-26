@@ -1,22 +1,204 @@
 // @vitest-environment jsdom
 
+import { TestQueryClientProvider } from "@/test/queryClientTestHarness";
+import {
+  createApplicationLinkApprovals,
+  APPLICATION_LINK_APPROVALS_STORAGE_KEY,
+} from "@bb/domain/application-link-approvals";
+import { ApplicationLinkApprovalsSettings } from "@/components/settings/ApplicationLinkApprovalsSettings";
+import { appQueryClient as approvalQueryClient } from "./app-query-client";
+
+import { LazyPluginMarkdown } from "@/components/plugin/lazy-plugin-renderers";
 import { LazyMarkdownHtml } from "@/components/ui/lazy-markdown-html";
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
-import { beforeAll, afterEach, describe, expect, it, vi } from "vitest";
-import { PluginSlotMount } from "@/components/plugin/PluginSlotMount";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, useLocation } from "react-router-dom";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ThreadTimelineNavigationProvider } from "@/components/thread/timeline/ThreadTimelineNavigationContext";
 import { pluginSdkAppImplementation } from "./plugin-sdk-app-impl";
 import { AppNavigationHostProvider } from "./app-navigation-host";
+import { RouteNavigationProvider } from "@/components/ui/app-route-anchor";
+import { ThreadTitleMentionResourcesProvider } from "@/components/thread/ThreadTitleMentions";
 
-beforeAll(() => LazyMarkdownHtml.preload());
+await Promise.all([LazyMarkdownHtml.preload(), LazyPluginMarkdown.preload()]);
 
 afterEach(cleanup);
 
 describe("plugin SDK Markdown", () => {
-  it("uses the surrounding thread detail navigation for file and web links", () => {
-    const onOpenLink = vi.fn(() => false);
+  it.each([
+    {
+      name: "GitHub PR tables with inline code",
+      content:
+        "## Changes\n\n| Action | Pinned SHA | Version |\n| --- | --- | --- |\n| `actions/checkout` | `11d5960a…` | v4.4.0 |\n| `actions/setup-node` | `49933ea5…` | v4.4.0 |",
+      elements: {
+        h2: ["Changes"],
+        th: ["Action", "Pinned SHA", "Version"],
+        td: [
+          "actions/checkout",
+          "11d5960a…",
+          "v4.4.0",
+          "actions/setup-node",
+          "49933ea5…",
+          "v4.4.0",
+        ],
+        "td code": [
+          "actions/checkout",
+          "11d5960a…",
+          "actions/setup-node",
+          "49933ea5…",
+        ],
+      },
+    },
+    {
+      name: "aligned tables, escaped pipes, and following paragraphs",
+      content:
+        "Name | Notes | Total\n:--- | :---: | ---:\ncheckout | uses \\| safely | 2\n\nAfter the table.",
+      elements: {
+        'th[style*="left"]': ["Name"],
+        'th[style*="center"]': ["Notes"],
+        'th[style*="right"]': ["Total"],
+        'td[style*="left"]': ["checkout"],
+        'td[style*="center"]': ["uses | safely"],
+        'td[style*="right"]': ["2"],
+        p: ["After the table."],
+      },
+    },
+    {
+      name: "GitHub issue links and inline formatting",
+      content:
+        "[Open issue](https://github.com/get-bb/bb/issues/1) **strong** *emphasis* `code`",
+      elements: {
+        'a[href="https://github.com/get-bb/bb/issues/1"][target="_blank"]': [
+          "Open issue",
+        ],
+        strong: ["strong"],
+        em: ["emphasis"],
+        code: ["code"],
+      },
+    },
+    {
+      name: "headings, fenced code, and dash lists",
+      content: "# Heading\n\n```text\n<literal>\n```\n\n- First\n- Second",
+      elements: {
+        h1: ["Heading"],
+        "pre code": ["<literal>"],
+        "ul > li": ["First", "Second"],
+      },
+    },
+    {
+      name: "numbered, star, nested, and task lists",
+      content:
+        "1. First\n2. Second\n\n* Parent\n  * Child\n\n- [x] Done\n- [ ] Pending",
+      elements: {
+        "ol > li": ["First", "Second"],
+        "ul ul > li": ["Child"],
+        'input[type="checkbox"][checked][disabled]': [""],
+        'input[type="checkbox"]:not([checked])[disabled]': [""],
+      },
+    },
+    {
+      name: "quotes, strikethrough, autolinks, and hidden HTML comments",
+      content:
+        "> Quoted\n\n~~Removed~~ https://example.com\n\n<!-- hidden template -->",
+      elements: {
+        "blockquote p": ["Quoted"],
+        del: ["Removed"],
+        'a[href="https://example.com"]': ["https://example.com"],
+        p: ["Quoted", "Removed https://example.com"],
+      },
+    },
+    {
+      name: "Markdown and HTML images with sanitized attributes",
+      content:
+        '![Chart](https://example.com/chart.png)\n\n<img src="https://example.com/screen.png" alt="Screen" width="320" onerror="alert(1)">',
+      elements: {
+        'img[alt="Chart"][src="https://example.com/chart.png"]': [""],
+        'img[alt="Screen"][width="320"]': [""],
+        "[onerror]": [],
+      },
+    },
+  ])(
+    "renders $name through the shared host path",
+    async ({ content, elements }) => {
+      const Markdown = pluginSdkAppImplementation.Markdown;
+      const { container } = render(<Markdown content={content} />, {
+        wrapper: TestQueryClientProvider,
+      });
+      await waitFor(() => {
+        for (const [selector, expected] of Object.entries(elements)) {
+          expect(
+            [...container.querySelectorAll(selector)].map((node) =>
+              node.textContent?.trim(),
+            ),
+          ).toEqual(expected);
+        }
+      });
+    },
+  );
+
+  it.each([
+    ["@thread:thr_1234567890", "/projects/proj_demo/threads/thr_1234567890"],
+    [
+      "@thread:thr_1234567890#msg=42",
+      "/projects/proj_demo/threads/thr_1234567890#msg=42",
+    ],
+  ])(
+    "renders %s as a titled, navigable thread mention",
+    async (mention, destination) => {
+      const Markdown = pluginSdkAppImplementation.Markdown;
+      function Location() {
+        const location = useLocation();
+        return (
+          <output>{location.pathname + location.search + location.hash}</output>
+        );
+      }
+
+      render(
+        <MemoryRouter>
+          <RouteNavigationProvider>
+            <ThreadTitleMentionResourcesProvider
+              sectionNamesById={new Map()}
+              projectNamesById={new Map()}
+              threadById={
+                new Map([
+                  [
+                    "thr_1234567890",
+                    {
+                      id: "thr_1234567890",
+                      projectId: "proj_demo",
+                      title: "Rendering regression",
+                      titleFallback: "Rendering regression",
+                    },
+                  ],
+                ])
+              }
+            >
+              <Markdown content={`Continue in ${mention}.`} />
+              <Location />
+            </ThreadTitleMentionResourcesProvider>
+          </RouteNavigationProvider>
+        </MemoryRouter>,
+        { wrapper: TestQueryClientProvider },
+      );
+
+      const link = await screen.findByRole("link", {
+        name: /Rendering regression/,
+      });
+      expect(link.getAttribute("href")).toBe(destination);
+      fireEvent.click(link);
+      expect(screen.getByRole("status").textContent).toBe(destination);
+    },
+  );
+
+  it("uses the surrounding thread detail navigation for file and web links", async () => {
     const openUrl = vi.fn(() => true);
     const onOpenLocalFileLink = vi.fn(() => true);
     const Markdown = pluginSdkAppImplementation.Markdown;
@@ -25,7 +207,7 @@ describe("plugin SDK Markdown", () => {
       <AppNavigationHostProvider capabilities={{ openUrl }}>
         <ThreadTimelineNavigationProvider
           environmentId={null}
-          onOpenLink={onOpenLink}
+          hostId={null}
           onOpenLocalFileLink={onOpenLocalFileLink}
           resolveMentionLink={() => null}
           threadId="thr_plugin"
@@ -34,9 +216,10 @@ describe("plugin SDK Markdown", () => {
           <Markdown content="Open [README](README.md), ![chart](images/chart.png), or [the docs](https://example.com/docs)." />
         </ThreadTimelineNavigationProvider>
       </AppNavigationHostProvider>,
+      { wrapper: TestQueryClientProvider },
     );
 
-    const fileLink = screen.getByRole("link", { name: "README" });
+    const fileLink = await screen.findByRole("link", { name: "README" });
     expect(fileLink.getAttribute("href")).toBe("file:///workspace/README.md");
     fireEvent.click(fileLink);
     expect(onOpenLocalFileLink).toHaveBeenCalledWith({
@@ -52,12 +235,11 @@ describe("plugin SDK Markdown", () => {
     expect(openUrl).toHaveBeenCalledWith({
       url: "https://example.com/docs",
     });
-    expect(onOpenLink).not.toHaveBeenCalled();
   });
 
   it.each(["workspace", "thread-storage"] as const)(
     "resolves nested %s document destinations independently of message context",
-    (kind) => {
+    async (kind) => {
       const openFilePreview = vi.fn(() => true);
       const openUrl = vi.fn(() => true);
       const Markdown = pluginSdkAppImplementation.Markdown;
@@ -80,22 +262,27 @@ describe("plugin SDK Markdown", () => {
         experimental_document: { target, rootPath, threadId: "thr_document" },
       };
       render(
-        <AppNavigationHostProvider capabilities={{ openFilePreview, openUrl }}>
-          <ThreadTimelineNavigationProvider
-            environmentId="env_other"
-            onOpenLink={() => false}
-            onOpenLocalFileLink={() => {
-              throw new Error("Used ambient workspace");
-            }}
-            resolveMentionLink={() => null}
-            threadId="thr_other"
-            workspaceRootPath="/wrong-workspace"
+        <QueryClientProvider client={new QueryClient()}>
+          <AppNavigationHostProvider
+            capabilities={{ openFilePreview, openUrl }}
           >
-            <Markdown {...props} />
-          </ThreadTimelineNavigationProvider>
-        </AppNavigationHostProvider>,
+            <ThreadTimelineNavigationProvider
+              environmentId="env_other"
+              hostId={null}
+              onOpenLocalFileLink={() => {
+                throw new Error("Used ambient workspace");
+              }}
+              resolveMentionLink={() => null}
+              threadId="thr_other"
+              workspaceRootPath="/wrong-workspace"
+            >
+              <Markdown {...props} />
+            </ThreadTimelineNavigationProvider>
+          </AppNavigationHostProvider>
+        </QueryClientProvider>,
+        { wrapper: TestQueryClientProvider },
       );
-      fireEvent.click(screen.getByRole("link", { name: "Sibling" }));
+      fireEvent.click(await screen.findByRole("link", { name: "Sibling" }));
       expect(openFilePreview).toHaveBeenLastCalledWith({
         target: { ...target, path: "reports/nested/sibling.md" },
         location: { kind: "range", startLine: 2, endLine: 4 },
@@ -127,37 +314,42 @@ describe("plugin SDK Markdown", () => {
     },
   );
 
-  it("keeps escaping relative paths out of file navigation and preserves absolute links", () => {
+  it("keeps escaping relative paths out of file navigation and preserves absolute links", async () => {
     const openFilePreview = vi.fn(() => true);
     const onOpenLocalFileLink = vi.fn(() => true);
     const Markdown = pluginSdkAppImplementation.Markdown;
     render(
-      <AppNavigationHostProvider capabilities={{ openFilePreview }}>
-        <ThreadTimelineNavigationProvider
-          environmentId={null}
-          onOpenLink={() => false}
-          onOpenLocalFileLink={onOpenLocalFileLink}
-          resolveMentionLink={() => null}
-          threadId="thr_document"
-          workspaceRootPath="/workspace"
-        >
-          <Markdown
-            content="[Escape](../../../outside.md) ![Escape](../../../outside.svg) [Absolute](/outside.md) ![Absolute](/outside.svg)"
-            experimental_document={{
-              rootPath: "/storage",
-              threadId: "thr_document",
-              target: {
-                kind: "thread-storage",
+      <QueryClientProvider client={new QueryClient()}>
+        <AppNavigationHostProvider capabilities={{ openFilePreview }}>
+          <ThreadTimelineNavigationProvider
+            environmentId={null}
+            hostId={null}
+            onOpenLocalFileLink={onOpenLocalFileLink}
+            resolveMentionLink={() => null}
+            threadId="thr_document"
+            workspaceRootPath="/workspace"
+          >
+            <Markdown
+              content="[Escape](../../../outside.md) ![Escape](../../../outside.svg) [Absolute](/outside.md) ![Absolute](/outside.svg)"
+              experimental_document={{
+                rootPath: "/storage",
                 threadId: "thr_document",
-                path: "reports/report.md",
-              },
-            }}
-          />
-        </ThreadTimelineNavigationProvider>
-      </AppNavigationHostProvider>,
+                target: {
+                  kind: "thread-storage",
+                  threadId: "thr_document",
+                  path: "reports/report.md",
+                },
+              }}
+            />
+          </ThreadTimelineNavigationProvider>
+        </AppNavigationHostProvider>
+      </QueryClientProvider>,
+      { wrapper: TestQueryClientProvider },
     );
     expect(
-      screen.getByRole("link", { name: "Escape" }).getAttribute("href"),
+      (await screen.findByRole("link", { name: "Escape" })).getAttribute(
+        "href",
+      ),
     ).toBe("../../../outside.md");
     expect(
       screen.getByRole("img", { name: "Escape" }).getAttribute("src"),
@@ -174,74 +366,75 @@ describe("plugin SDK Markdown", () => {
     ).toBe("/api/v1/threads/thr_document/host-files/outside.svg");
   });
 
-  it("routes web links without requiring a thread navigation context", () => {
+  it("routes web links without requiring a thread navigation context", async () => {
     const openUrl = vi.fn(() => true);
     const Markdown = pluginSdkAppImplementation.Markdown;
     render(
       <AppNavigationHostProvider capabilities={{ openUrl }}>
         <Markdown content="[Docs](https://example.com/docs)" />
       </AppNavigationHostProvider>,
+      { wrapper: TestQueryClientProvider },
     );
-    fireEvent.click(screen.getByRole("link", { name: "Docs" }));
+    fireEvent.click(await screen.findByRole("link", { name: "Docs" }));
     expect(openUrl).toHaveBeenCalledWith({ url: "https://example.com/docs" });
   });
 });
 
-describe("plugin SDK navigation components", () => {
-  it("sends navigate.openUrl to the navigation host", () => {
-    const openUrl = vi.fn(() => true);
-    const results: boolean[] = [];
-    function Probe() {
-      const navigate = pluginSdkAppImplementation.useBbNavigate();
-      return (
-        <button
-          type="button"
-          onClick={() => {
-            results.push(navigate.openUrl("https://example.com/a"));
-          }}
-        >
-          Open
-        </button>
-      );
-    }
-    render(
-      <MemoryRouter>
-        <AppNavigationHostProvider capabilities={{ openUrl }}>
-          <PluginSlotMount pluginId="demo" slotKind="test" slotId="probe">
-            <Probe />
-          </PluginSlotMount>
-        </AppNavigationHostProvider>
-      </MemoryRouter>,
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Open" }));
-    expect(results).toEqual([true]);
-    expect(openUrl).toHaveBeenCalledWith({ url: "https://example.com/a" });
+describe("application approval management", () => {
+  afterEach(() => {
+    localStorage.removeItem(APPLICATION_LINK_APPROVALS_STORAGE_KEY);
+    approvalQueryClient.clear();
   });
 
-  it("exposes the file link through the real runtime", () => {
-    const openFilePreview = vi.fn(() => true);
-    const FileLink = pluginSdkAppImplementation.experimental_FileLink;
-    render(
-      <AppNavigationHostProvider capabilities={{ openFilePreview }}>
-        <FileLink
-          target={{
-            kind: "thread-storage",
-            threadId: "thr_1",
-            path: "reports/result.md",
-          }}
-        >
-          result.md
-        </FileLink>
-      </AppNavigationHostProvider>,
-    );
-    fireEvent.click(screen.getByRole("link", { name: "result.md" }));
-    expect(openFilePreview).toHaveBeenCalledWith({
-      target: {
-        kind: "thread-storage",
-        threadId: "thr_1",
-        path: "reports/result.md",
-      },
-      location: null,
-    });
-  });
+  it.each(["settings", "plugin"] as const)(
+    "revokes through %s and updates the shared settings list",
+    async (surface) => {
+      const store = createApplicationLinkApprovals({
+        read: () =>
+          localStorage.getItem(APPLICATION_LINK_APPROVALS_STORAGE_KEY),
+        write: (value) =>
+          localStorage.setItem(APPLICATION_LINK_APPROVALS_STORAGE_KEY, value),
+      });
+      store.allow("linear", store.revision());
+      store.allow("reflect", store.revision());
+      render(
+        <QueryClientProvider client={approvalQueryClient}>
+          <ApplicationLinkApprovalsSettings />
+        </QueryClientProvider>,
+        { wrapper: TestQueryClientProvider },
+      );
+      await screen.findByRole("button", { name: "Remove linear approval" });
+      if (surface === "settings") {
+        fireEvent.click(
+          screen.getByRole("button", { name: "Remove linear approval" }),
+        );
+      } else {
+        await act(() =>
+          pluginSdkAppImplementation.experimental_revokeApplicationLinkApproval(
+            "linear",
+          ),
+        );
+      }
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("button", { name: "Remove linear approval" }),
+        ).toBeNull(),
+      );
+      expect(
+        await pluginSdkAppImplementation.experimental_getApplicationLinkApprovals(),
+      ).toEqual(["reflect"]);
+      if (surface === "settings")
+        fireEvent.click(
+          screen.getByRole("button", { name: "Remove reflect approval" }),
+        );
+      else
+        await act(() =>
+          pluginSdkAppImplementation.experimental_revokeApplicationLinkApproval(
+            null,
+          ),
+        );
+      await screen.findByText(/^No apps are always allowed\./u);
+      expect(store.list()).toEqual([]);
+    },
+  );
 });

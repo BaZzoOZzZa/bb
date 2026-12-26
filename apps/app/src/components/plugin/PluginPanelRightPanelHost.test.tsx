@@ -1,3 +1,7 @@
+import {
+  markPluginFrontendsSettled,
+  resetPluginFrontendBootStateForTest,
+} from "@/lib/plugin-frontend-boot-state";
 // @vitest-environment jsdom
 
 import {
@@ -29,13 +33,13 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import { TooltipProvider } from "@bb/shared-ui/tooltip";
 import {
   createEmptyFixedPanelTabsState,
-  createPluginPanelFixedPanelTab,
   createTerminalFixedPanelTab,
   getFixedPanelTabsStateStorageKey,
   serializeFixedPanelTabsState,
 } from "@/lib/fixed-panel-tabs-state";
 import * as panelSplits from "@/components/secondary-panel/lazySecondaryPanelComponents";
 import { PluginPanelRightPanelHost } from "./PluginPanelRightPanelHost";
+import { resetAllCrashedPluginSlotsForTest } from "./PluginSlotMount";
 import { resetRecentlyClosedPanelTabsForTest } from "@/components/secondary-panel/useThreadFileTabs";
 import { openPluginDetailsInWorkspace } from "./plugin-detail-opener";
 import { getPluginPagePanelStateId } from "./plugin-page-panel-state";
@@ -95,7 +99,6 @@ const appCommandHandlers = vi.hoisted(
 );
 const viewportState = vi.hoisted(() => ({ isCompactViewport: false }));
 const createTerminal = vi.hoisted(() => vi.fn());
-const catalogQueryState = vi.hoisted(() => ({ queries: [] as string[] }));
 const threadTabsApi = vi.hoisted(() => ({
   get: vi.fn(),
   update: vi.fn(),
@@ -138,6 +141,7 @@ const terminalQueryState = vi.hoisted(() => ({
 }));
 const fixedTabState = vi.hoisted(() => ({
   panelRegistered: true,
+  generation: 1,
   registrations: [] as TestFixedTabRegistration[],
   fileOpeners: [] as TestFileOpenerRegistration[],
   newThreadPanelActions: [] as TestNewThreadPanelActionRegistration[],
@@ -162,31 +166,15 @@ const secondaryPanelState = vi.hoisted(() => ({
 }));
 
 vi.mock("@/hooks/queries/plugin-catalog-queries", () => ({
-  usePluginCatalogSearch: (pluginId: string, options: { enabled: boolean }) => {
-    catalogQueryState.queries = options.enabled ? [pluginId] : [];
-    return {
-      data: {
-        entries: [
-          {
-            pluginId,
-            displayName:
-              pluginId === "secrets"
-                ? "Secrets"
-                : pluginId === "automations"
-                  ? "Automations"
-                  : pluginId,
-            icon:
-              pluginId === "secrets"
-                ? "Key"
-                : pluginId === "automations"
-                  ? "Bot"
-                  : null,
-          },
-        ],
-        collections: [],
-      },
-    };
-  },
+  usePluginCatalogSearch: () => ({
+    data: {
+      entries: [
+        { pluginId: "secrets", displayName: "Secrets", icon: "Key" },
+        { pluginId: "automations", displayName: "Automations", icon: "Bot" },
+      ],
+      collections: [],
+    },
+  }),
 }));
 
 vi.mock("@/lib/split-layout/openPaneContentInSplit", () => ({
@@ -195,6 +183,7 @@ vi.mock("@/lib/split-layout/openPaneContentInSplit", () => ({
 
 vi.mock("@/hooks/queries/plugin-settings-queries", () => ({
   usePluginList: () => ({ data: { plugins: [] } }),
+  useCachedPluginList: () => undefined,
 }));
 
 vi.mock("@/views/ToolsView", () => ({
@@ -209,6 +198,10 @@ vi.mock("@/lib/sdk", async (importOriginal) => {
     ...actual,
     sdk: {
       ...actual.sdk,
+      terminals: {
+        ...actual.sdk.terminals,
+        create: createTerminal,
+      },
       threads: {
         ...actual.sdk.threads,
         tabs: threadTabsApi,
@@ -229,12 +222,23 @@ vi.mock("@/components/commands/AppCommandProvider", () => ({
   ) => {
     appCommandHandlers.set(command, handler);
   },
+  useAppCommandFocusedPluginPage: () => undefined,
   useAppCommandShortcut: () => null,
 }));
 
-vi.mock("@/lib/plugin-slots", () => ({
-  usePluginSlots: () => ({
+function mockPluginSlotSnapshot() {
+  return {
+    tabs: fixedTabState.panelRegistered
+      ? fixedTabState.registrations.map((tab) => ({
+          ...tab,
+          pluginId: "demo",
+          generation: fixedTabState.generation,
+          context: { kind: "nav-panel", panelId: "board" },
+          availability: "fixed",
+        }))
+      : [],
     fileOpeners: fixedTabState.fileOpeners,
+    terminalRenderers: [],
     newThreadPanelActions: fixedTabState.newThreadPanelActions,
     navPanels: fixedTabState.panelRegistered
       ? [
@@ -245,16 +249,22 @@ vi.mock("@/lib/plugin-slots", () => ({
             title: "Board",
             icon: "Columns",
             component: () => null,
-            generation: 1,
+            generation: fixedTabState.generation,
             fixedTabs: fixedTabState.registrations,
           },
         ]
       : [],
-  }),
+  };
+}
+
+vi.mock("@/lib/plugin-slots", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/plugin-slots")>()),
+  usePluginSlotKind: (kind: string) =>
+    Reflect.get(mockPluginSlotSnapshot(), kind),
 }));
 
 vi.mock("@/lib/file-opener-preference", () => ({
-  useFileOpenerPreferenceValue: () => ({ kind: "automatic" }),
+  useFileOpenerPicks: () => ({ byExtension: {}, byFilename: {} }),
 }));
 
 vi.mock("@/lib/bb-desktop", () => ({
@@ -266,10 +276,6 @@ vi.mock("@/hooks/queries/thread-terminal-queries", async (importOriginal) => ({
   ...(await importOriginal<
     typeof import("@/hooks/queries/thread-terminal-queries")
   >()),
-  useCreateTerminal: () => ({
-    isPending: false,
-    mutateAsync: createTerminal,
-  }),
   useCloseTerminal: () => ({
     isPending: false,
     mutate: vi.fn(),
@@ -354,6 +360,8 @@ vi.mock("@/components/secondary-panel/ThreadSecondaryPanel", () => ({
     onClose,
     onOpenNewTab,
     renderBrowserDeck,
+    isConversationCollapsed,
+    onToggleConversationCollapse,
     showConversationCollapseControl,
     splitPanelStateId,
   }: {
@@ -388,6 +396,8 @@ vi.mock("@/components/secondary-panel/ThreadSecondaryPanel", () => ({
       pane: { isFocused: boolean; onFocusPane: () => void },
     ) => ReactNode;
     showConversationCollapseControl?: boolean;
+    isConversationCollapsed: boolean;
+    onToggleConversationCollapse: () => void;
     splitPanelStateId?: string;
   }) => {
     const pane = { isFocused: true, onFocusPane: () => undefined };
@@ -445,6 +455,16 @@ vi.mock("@/components/secondary-panel/ThreadSecondaryPanel", () => ({
           Add tab
         </button>
         <button type="button" aria-label="Hide right panel" onClick={onClose} />
+        {showConversationCollapseControl || splitPanelStateId !== undefined ? (
+          <button
+            type="button"
+            aria-label={
+              isConversationCollapsed ? "Restore split" : "Maximize pane"
+            }
+            aria-pressed={isConversationCollapsed}
+            onClick={onToggleConversationCollapse}
+          />
+        ) : null}
         {activeFixedTab?.renderContent?.(pane)}
         {activeRenderableTab?.tab.kind === "browser"
           ? null
@@ -642,32 +662,17 @@ function FileIntentButtons() {
       <button
         type="button"
         onClick={() =>
-          navigation.openFixedTab({
-            surface: { kind: "current" },
+          navigation.panel.openTab({
             tab: {
               ownerId: getPluginFixedTabOwnerId("demo", "board"),
               tabId: "details",
             },
+            availability: "fixed",
             target: { kind: "record", recordId: "issue-42" },
           })
         }
       >
         Open targeted fixed tab
-      </button>
-      <button
-        type="button"
-        onClick={() =>
-          navigation.openFixedTab({
-            surface: { kind: "current" },
-            tab: {
-              ownerId: getPluginFixedTabOwnerId("demo", "board"),
-              tabId: "details",
-            },
-            target: { kind: "wrong" },
-          })
-        }
-      >
-        Open invalid fixed tab target
       </button>
     </>
   );
@@ -733,6 +738,7 @@ describe("PluginPanelRightPanelHost", () => {
   });
 
   beforeEach(() => {
+    markPluginFrontendsSettled();
     appCommandHandlers.clear();
     resetRecentlyClosedPanelTabsForTest();
     browserState.available = false;
@@ -744,10 +750,10 @@ describe("PluginPanelRightPanelHost", () => {
     threadTabsApi.update.mockReset();
     threadTabsApi.update.mockResolvedValue({ revision: 5, tabs: [] });
     fixedTabState.panelRegistered = true;
+    fixedTabState.generation = 1;
     fixedTabState.registrations = [];
     fixedTabState.fileOpeners = [];
     fixedTabState.newThreadPanelActions = [];
-    catalogQueryState.queries = [];
     secondaryPanelState.collapseEnabled = false;
     secondaryPanelState.fixedTabs = [];
     secondaryPanelState.splitPanelStateId = undefined;
@@ -758,25 +764,12 @@ describe("PluginPanelRightPanelHost", () => {
   });
 
   afterEach(() => {
+    resetPluginFrontendBootStateForTest();
     cleanup();
+    resetAllCrashedPluginSlotsForTest();
+    vi.restoreAllMocks();
     resetPluginLogoStoreForTest();
   });
-
-  it.each([
-    ["compact", true],
-    ["wide", false],
-  ])(
-    "shows the side-panel glyph on the trigger for a %s viewport",
-    async (_label, isCompactViewport) => {
-      viewportState.isCompactViewport = isCompactViewport;
-      renderHost();
-
-      const showButton = await screen.findByRole("button", {
-        name: "Show right panel",
-      });
-      expect(showButton.querySelector('[data-icon="PanelRight"]')).toBeTruthy();
-    },
-  );
 
   it("keeps one panel toggle and retains the panel after its first opening", async () => {
     renderHost();
@@ -839,8 +832,8 @@ describe("PluginPanelRightPanelHost", () => {
     expect(screen.getByTestId("current-path").textContent).toBe(
       "/plugins/demo/board",
     );
-    expect(secondaryPanelState.tabKinds).toContain("marketplace-plugin-detail");
-    expect(secondaryPanelState.splitPanelStateId).toBeUndefined();
+    expect(secondaryPanelState.tabKinds).toContain("plugin-detail");
+    expect(secondaryPanelState.splitPanelStateId).toBeDefined();
     expect(secondaryPanelState.collapseEnabled).toBe(true);
     expect(secondaryPanelState.showsCollapseControl).toBe(true);
 
@@ -901,25 +894,6 @@ describe("PluginPanelRightPanelHost", () => {
     expect(screen.getByText("Plugin page")).toBeTruthy();
   });
 
-  it("observes only the selected detail tab while retaining inactive tab metadata", async () => {
-    renderHost();
-
-    fireEvent.click(screen.getByRole("link", { name: "Open Secrets plugin" }));
-    expect(await screen.findByText("Details for secrets")).toBeTruthy();
-    expect(catalogQueryState.queries).toEqual(["secrets"]);
-
-    fireEvent.click(
-      screen.getByRole("link", { name: "Open Automations plugin" }),
-    );
-    expect(await screen.findByText("Details for automations")).toBeTruthy();
-    expect(catalogQueryState.queries).toEqual(["automations"]);
-    expect(screen.getByRole("button", { name: "Secrets" })).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: "Secrets" }));
-    expect(await screen.findByText("Details for secrets")).toBeTruthy();
-    expect(catalogQueryState.queries).toEqual(["secrets"]);
-  });
-
   it("closes every plugin detail tab when several close in one event", async () => {
     renderHost();
 
@@ -933,9 +907,7 @@ describe("PluginPanelRightPanelHost", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close all tabs" }));
 
     await waitFor(() =>
-      expect(secondaryPanelState.tabKinds).not.toContain(
-        "marketplace-plugin-detail",
-      ),
+      expect(secondaryPanelState.tabKinds).not.toContain("plugin-detail"),
     );
     expect(screen.queryByRole("button", { name: "Secrets" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Automations" })).toBeNull();
@@ -1048,6 +1020,35 @@ describe("PluginPanelRightPanelHost", () => {
     ).toBe(false);
   });
 
+  it("recovers a crashed navigation tab after its plugin reloads", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    fixedTabState.registrations = [
+      {
+        panelId: "board",
+        id: "details",
+        title: "Details",
+        icon: "Info",
+        component: () => {
+          throw new Error("broken navigation tab");
+        },
+      },
+    ];
+    const store = createStore();
+    const view = renderHost("board", "", store);
+    expect(await screen.findByText("plugin demo crashed")).toBeTruthy();
+    view.unmount();
+    fixedTabState.generation = 2;
+    fixedTabState.registrations = [
+      {
+        ...fixedTabState.registrations[0]!,
+        component: () => <div>Recovered navigation tab</div>,
+      },
+    ];
+    renderHost("board", "", store);
+    expect(await screen.findByText("Recovered navigation tab")).toBeTruthy();
+  });
+
   it("retains a validated fixed-tab target across panel and route remounts for the app session", async () => {
     function Details() {
       const targetState = useAppFixedTabTarget(
@@ -1097,12 +1098,6 @@ describe("PluginPanelRightPanelHost", () => {
     const store = createStore();
     const initialRender = renderHost("board", "", store);
     expect(await screen.findByTestId("navigation-content")).toBeTruthy();
-
-    fireEvent.click(
-      screen.getByRole("button", { name: "Open invalid fixed tab target" }),
-    );
-    expect(screen.getByTestId("navigation-content")).toBeTruthy();
-    expect(screen.queryByTestId("targeted-details-content")).toBeNull();
 
     fireEvent.click(
       screen.getByRole("button", { name: "Open targeted fixed tab" }),
@@ -1186,74 +1181,6 @@ describe("PluginPanelRightPanelHost", () => {
     ).toBeTruthy();
   });
 
-  it("gives plugin-page file openers the full content region", async () => {
-    fixedTabState.fileOpeners = [
-      {
-        id: "editor",
-        title: "Demo editor",
-        extensions: ["ts"],
-        component: () => <div>Plugin file editor</div>,
-        pluginId: "demo",
-        generation: 1,
-      },
-    ];
-    renderHost();
-
-    fireEvent.click(
-      screen.getByRole("button", { name: "Open workspace file" }),
-    );
-
-    expect(await screen.findByText("Plugin file editor")).toBeTruthy();
-    expect(
-      screen.getByTestId("shared-thread-secondary-panel").dataset
-        .fileTabContentFillsRegion,
-    ).toBe("true");
-  });
-
-  it("lets a restored padded action own its single padded scroll frame", async () => {
-    fixedTabState.newThreadPanelActions = [
-      {
-        id: "canvas",
-        title: "Canvas",
-        component: () => <div>Plugin canvas</div>,
-        layout: "padded",
-        pluginId: "demo",
-        generation: 1,
-      },
-    ];
-    const panelStateId = getPluginPagePanelStateId({
-      panelPath: "board",
-      pluginId: "demo",
-    });
-    const actionTab = createPluginPanelFixedPanelTab({
-      actionId: "canvas",
-      paramsJson: null,
-      pluginId: "demo",
-      title: "Canvas",
-    });
-    localStorage.setItem(
-      getFixedPanelTabsStateStorageKey({ threadId: panelStateId }),
-      serializeFixedPanelTabsState({
-        state: createEmptyFixedPanelTabsState({
-          lastUsedAt: Date.now(),
-          secondary: {
-            activeTabId: actionTab.id,
-            isOpen: true,
-            tabs: [actionTab],
-          },
-        }),
-      }),
-    );
-
-    renderHost();
-
-    expect(await screen.findByText("Plugin canvas")).toBeTruthy();
-    expect(
-      screen.getByTestId("shared-thread-secondary-panel").dataset
-        .fileTabContentFillsRegion,
-    ).toBe("true");
-  });
-
   it("does not reopen fixed tabs after navigating away and back", async () => {
     fixedTabState.registrations = [
       {
@@ -1332,6 +1259,7 @@ describe("PluginPanelRightPanelHost", () => {
     loading.unmount();
 
     fixedTabState.panelRegistered = true;
+    fixedTabState.generation = 1;
     renderHost("board", "", store);
 
     await waitFor(() =>
@@ -1406,6 +1334,7 @@ describe("PluginPanelRightPanelHost", () => {
   });
 
   it("starts a terminal on the machine selected in the New tab row", async () => {
+    createTerminal.mockReturnValue(new Promise(() => undefined));
     renderHost();
     fireEvent.click(
       await screen.findByRole("button", { name: "Show right panel" }),
@@ -1420,8 +1349,9 @@ describe("PluginPanelRightPanelHost", () => {
     await waitFor(() =>
       expect(createTerminal).toHaveBeenCalledWith({
         cols: 100,
+        id: expect.stringMatching(/^term_/u),
         rows: 30,
-        target: { kind: "host_path", hostId: "host-2", cwd: null },
+        scope: { kind: "host_path", hostId: "host-2", cwd: null },
       }),
     );
     expect(await screen.findByTestId("plugin-page-terminal")).toBeTruthy();

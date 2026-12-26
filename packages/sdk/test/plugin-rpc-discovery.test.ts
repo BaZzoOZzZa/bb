@@ -54,34 +54,6 @@ it("discovers published methods with filters and calls using a copied response s
   ).rejects.toThrow();
 });
 
-it("omits absent and explicitly undefined discovery filters", async () => {
-  const urls: URL[] = [];
-  const sdk = createBbSdk({
-    transport: createHttpTransport({
-      baseUrl: "http://bb.test",
-      runtime: "node",
-      fetch: async (input) => {
-        urls.push(new URL(String(input)));
-        return Response.json([]);
-      },
-    }),
-  });
-  await sdk.plugins.experimental_discoverRpc();
-  await sdk.plugins.experimental_discoverRpc({
-    method: undefined,
-    pluginId: undefined,
-  });
-  await sdk.plugins.experimental_discoverRpc({
-    pluginId: "pool",
-    method: undefined,
-  });
-  expect(urls.map((url) => Object.fromEntries(url.searchParams))).toEqual([
-    {},
-    {},
-    { pluginId: "pool" },
-  ]);
-});
-
 it("cancels an in-flight discovery request when its signal aborts", async () => {
   const sdk = createBbSdk({
     transport: createHttpTransport({
@@ -102,4 +74,36 @@ it("cancels an in-flight discovery request when its signal aborts", async () => 
   });
   controller.abort(new Error("unmounted"));
   await expect(discovery).rejects.toThrow("unmounted");
+});
+
+it.each([
+  ["forbidden", 403],
+  ["not_found", 404],
+  ["conflict", 409],
+  ["invalid", 422],
+])("callRpc preserves refusal %s and HTTP %s", async (code, status) => {
+  const error = {
+    code,
+    message: "Caller cannot write",
+    issues: [{ path: ["id"], message: "Unavailable" }],
+  };
+  const sdk = createBbSdk({
+    transport: createHttpTransport({
+      baseUrl: "http://bb.test",
+      runtime: "node",
+      fetch: async () => Response.json({ ok: false, error }, { status }),
+    }),
+  });
+  await expect(
+    sdk.plugins.callRpc({
+      pluginId: "private",
+      method: "write",
+      outputSchema: z.null(),
+    }),
+  ).rejects.toMatchObject({
+    code,
+    status,
+    message: `HTTP ${status}: Caller cannot write`,
+    body: { ok: false, error },
+  });
 });

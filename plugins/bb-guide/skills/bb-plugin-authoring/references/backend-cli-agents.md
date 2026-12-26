@@ -34,8 +34,7 @@ every command the behavior agents rely on: `--help` at every level with exit
 0, `unknown option '--x' (Did you mean --y?)`, every missing required option
 in one error, typed value errors, and with `--json` a
 `{"ok": false, "error": {"code", "message", "hint"}}` envelope on stdout while
-stderr keeps the readable text. Hand-written parsers have silently ignored
-unknown flags and lost user data.
+stderr keeps the readable text.
 
 ```ts
 import { PluginCliError, cliCommand, defineCli } from "@get-bb/plugin-sdk";
@@ -91,9 +90,17 @@ Command keys are invocation paths, so `"account add"` declares
 `bb weather account add`. Put every spelling an agent might guess in an
 option's hidden `aliases`, state limits in each `description` because they
 show in `--help`, and express "exactly one of" and "X requires Y" with
-`constraints`. Keep a required ID strict, but when `ctx.projectId` or
+`constraints`. Set `stdin: true` on a secret-bearing string option so
+callers can pipe it: the `bb` CLI reads exactly one non-empty line (at most
+16 KiB) from piped stdin for `--<name>-stdin` and passes it to the plugin as
+`--<name> <value>`, keeping the value out of process arguments. Keep a
+required ID strict, but when `ctx.projectId` or
 `ctx.threadId` holds the value, throw an `PluginCliError` whose `hint`
-prints the exact flag to add. A registration built this way sets
+prints the exact flag to add. Any other error a command throws exits 1 with
+`bb <name> failed: <message>` on stderr and, under `--json`, the core
+`{ "ok": false, "error": { "code": "command_failed", "message" } }`
+envelope on stdout; its stack goes to `bb plugin logs <id>`. Do not wrap
+commands to convert errors yourself. A registration built this way sets
 `rendersHelp`, so `bb weather today --help` reaches the plugin and
 prints its full option help; a hand-written `run` leaves that unset and the
 `bb` CLI answers `--help` from the `commands[].usage` line without calling
@@ -102,10 +109,10 @@ the plugin.
 Agents discover plugin commands through the server-generated
 `plugin-commands` skill, which lists each command's `summary` and the
 `commands` usage lines — fill both in. Combined stdout and stderr must fit
-`PLUGIN_CLI_OUTPUT_MAX_BYTES` from `@get-bb/plugin-sdk` (1,048,576 UTF-8 bytes).
+`PLUGIN_CLI_OUTPUT_MAX_BYTES` from `@get-bb/plugin-sdk` (33,554,432 UTF-8 bytes, 32 MiB).
 The host rejects a larger result atomically as `plugin_cli_output_too_large`;
 it never clips it. Page growing collections, cap verbose fields, and use
-file/streaming commands for large content. Caveat: under the workspace
+file/streaming commands for large content. Caveat: under the folder
 sandbox (Accept Edits / Approve for me), Claude's macOS sandbox permits
 loopback, so `bb` CLI calls (including plugin commands) work sandboxed;
 Linux and other provider sandboxes may still block loopback, in which case
@@ -132,6 +139,9 @@ frontend `pendingInteraction` slot. The promise resolves to
 `{ outcome: "submitted", value }` or `{ outcome: "cancelled", reason }`.
 Payloads and responses are JSON values capped at 64 KiB. `timeoutMs` defaults
 to ten minutes and is capped at seven days.
+The form's `cancel` prop does what Cancel on bb's own question form does: it
+cancels the request (a provider's request stops the turn instead), in the
+thread's composer and in a parent's Active child threads card alike.
 
 Two optional fields control the form's timeline row:
 
@@ -148,7 +158,10 @@ Two optional fields control the form's timeline row:
 Inside a tool's `execute`, opening a form returns a waiting notice to the
 agent while the plugin continues awaiting the answer. BB delivers the tool's
 eventual result separately: success resumes an active or idle agent; errors
-only reach an active agent.
+only reach an active agent. If the plugin is reloaded, updated or disabled
+first, or bb shuts down, BB ignores the tool's result and tells the agent,
+active or idle, that the call failed and can be made again. After a shutdown,
+that notice reaches the agent when bb starts again.
 
 Pass `ctx.signal` to cancel the form with its caller. For CLI commands,
 disconnection cancels it. For tools, request cancellation aborts the signal
@@ -160,8 +173,9 @@ aborts it. For tools that never open a form, request cancellation still aborts
 
 To give agents standing knowledge (conventions, workflows), ship a
 `skills/` directory. For schema'd capabilities, register a native tool.
-For a short, per-resolution instruction block (e.g. "the user is viewing
-bb remotely — share tunnel URLs"), use `contributeInstructions`:
+For a short instruction block that must reflect live plugin state (e.g. "the
+user is viewing bb remotely — share tunnel URLs"), use
+`contributeInstructions`:
 
 ```ts
 import { z } from "zod"; // runtime import — declare zod as a plugin dependency
@@ -169,9 +183,6 @@ bb.agents.registerTool({
   name: "docs_search", // [a-zA-Z0-9_-]+, unique ACROSS plugins
   description: "Search the bundled docs.",
   instructions: "Prefer docs_search over guessing conventions.", // optional, appended to thread instructions
-  // Optional row presentation (grammar v3). Without it, BB shows its normal
-  // tool name and the plugin's branding glyph. Errors/interruptions keep
-  // that standard rendering so the failing tool remains identifiable.
   presentation: {
     label: {
       pending: "Searching bundled docs",
@@ -179,7 +190,8 @@ bb.agents.registerTool({
     },
   },
   parameters: z.object({ query: z.string().min(1) }),
-  async execute({ query }, { threadId, projectId, signal }) {
+  async execute({ query }, { threadId, projectId, callId, signal }) {
+    // callId: the id of this call's timeline row (see experimental_timelineRenderer)
     return excerpts.join("\n"); // or { content: [{ type: "text", text }], isError? }
   },
 });
@@ -192,11 +204,7 @@ bb.agents.configure((context) => ({
   instructions: `Docs selection resolved for ${context.project.name}.`,
 }));
 
-// Dynamic section evaluated at thread.start / turn.submit (sync, fast).
-// Return null to contribute nothing for that resolution. Duplicate factory
-// registrations are rejected. Output is capped at 4096
-// characters; a throw is logged and contributes nothing. Side-chat
-// threads never receive plugin instructions.
+// Return null to contribute nothing for that resolution.
 bb.agents.contributeInstructions(({ threadId, projectId }) => {
   if (!shouldAdviseRemoteUrls()) return null;
   return "The user is viewing bb remotely — share tunnel URLs, not localhost.";
@@ -205,64 +213,126 @@ bb.agents.contributeInstructions(({ threadId, projectId }) => {
 
 `parameters` is a zod schema (zod 4; validated per call — bad model args
 become a tool error, not a plugin crash) or a plain JSON-schema object
-(execute then receives raw `unknown`). Tool-set changes apply on the NEXT
-session start, not mid-session. Name collisions: within one factory execution
-duplicate registrations are rejected; across plugins the earlier plugin wins
-and yours is dropped with the reason in your status detail.
+(execute then receives raw `unknown`). Name collisions: within one factory
+execution duplicate registrations are rejected; across plugins the earlier
+plugin wins and yours is dropped with the reason in your status detail.
 
-`presentation` is optional: `label` supplies static, concise
-titles for the pending and completed states (each limited to 80 characters;
-a longer label rejects the registration), `icon` a host glyph name or one of
-this plugin's declared icons as `{ glyph: "<pluginId>/<name>" }` (see
-`bb.branding.experimental_icons`; another plugin's id or an undeclared name
-rejects the registration), `suppress` collapses low-value rows by default,
-and `tint` accents the row per theme. The server resolves one full presentation per tool and the
-provider bridge stamps it on every call's timeline row (the row's glyph is
-checked at ingest against this plugin's declared icons, whichever plugin
-provides the thread); it is not a frontend
-bundle hook. A state with no label — error, interrupted, or awaiting
-approval — falls back to BB's standard `Running tool …` / `Ran tool …`
-wording, as does omitting the field entirely.
+`presentation` is optional: `label` supplies static, concise titles for the
+pending and completed states (each limited to 80 characters; a longer label
+rejects the registration), `icon` a host glyph name or one of this plugin's
+declared icons as `{ glyph: "<pluginId>/<name>" }` (see
+`bb.branding.experimental_icons` in quickstart.md; another plugin's id or an
+undeclared name rejects the registration), `suppress` collapses low-value rows
+by default, and `tint` accents the row per theme. BB stamps it on every call's
+timeline row, whichever provider runs the thread; it needs no frontend bundle.
+Without it, and in any state with no label — error, interrupted, or awaiting
+approval — rows use BB's standard `Running tool …` / `Ran tool …` wording and
+the plugin's branding glyph.
 
-`contributeInstructions` is synchronous. It runs on `thread.start` and
-`turn.submit`, so keep it fast. Prefer `skills/` for standing knowledge. Use
-this callback only when the text must reflect live plugin state.
+`experimental_alwaysListed: true` keeps a tool in the agent's tool list on
+agents that keep only part of a long list (Antigravity). There bb lists marked
+tools directly, while they fit a 16 KB budget, and serves every other tool
+through `bb_search_tools` and `bb_call_tool`, so unmarked tools still work but
+need a search first. Mark only tools the agent must reach without searching,
+such as a question tool. Other agents list every tool either way.
 
-Ordering is standard BB instructions, selected tools' static snippets,
-`contributeInstructions` output, `configure` dynamic instructions, data-dir
-user instructions, then workspace instructions. Tool snippets are rejected at
-registration above 4096 characters; each legacy/dynamic callback contribution
-is truncated to 4096 characters.
+`configure` and `contributeInstructions` are synchronous, may each be
+registered once per factory execution, and run whenever BB resolves a
+thread's configuration (`thread.start` and `turn.submit`), so keep them fast.
+Prefer `skills/` for standing knowledge. Resolved tools and instructions take
+effect only when the provider session is next constructed; BB never
+hot-mutates a running session. A busy environment keeps its current staged
+skill catalog until a safe relaunch. Side chats also run both callbacks.
 
-`configure` is also synchronous and may be registered only once per factory
-execution. Its context has required, plain-data `thread`, `project`,
+`configure`'s context has required, plain-data `thread`, `project`,
 `environment`, `host`, and `provider` objects. The `provider` object includes
 `id`, `model`, and declared capabilities. The `origin` object has `kind` and
 `pluginId`; genuinely absent values are `null`, not omitted. A side chat has
-`origin: { kind: "fork", pluginId: "side-chat" }`. `tools` names and `skills`
-frontmatter names may select only this plugin's static registrations. A
-`tools` entry may instead be
+`origin: { kind: "fork", pluginId: "side-chat" }`; `contributeInstructions`
+gets only `threadId` and `projectId`, so use `configure` when a contribution
+must recognize side chats. `context.pluginMetadata` is described in
+backend-sdk.md. `tools` names and `skills` frontmatter names may select only
+this plugin's static registrations. A `tools` entry may instead be
 `{ name, parameters }` to override the parameter schema advertised to the
 provider for that resolution only — `parameters` must be a JSON-serializable
 JSON-schema object with root `type: "object"`, at most 128 KiB serialized, and
 should only narrow what the registered schema accepts, since execution-side
 validation still runs the registered parameters. Unknown or duplicate ids,
 malformed output, an invalid override, more than 256 ids in either array, or a
-throwing callback fail closed for that plugin only. Dynamic `instructions` are
-truncated to 4096 characters.
+throwing callback fail closed for that plugin only.
 
-Resolution happens for `thread.start` and `turn.submit`. A selected tool set
-takes effect only when the provider session is next started/resumed; BB never
-hot-mutates a running provider session. Instructions follow the same rule: a
-live provider session keeps the instructions it was constructed with, and
-changed instructions apply when the session is next constructed.
-Skill catalog changes follow the daemon's established runtime policy. A busy
-environment keeps its current staged catalog until a safe relaunch. Side chats
-also evaluate `configure`; inspect `origin` to identify them. Returned tools,
-skills, and dynamic instructions use the same boundaries. The legacy
-`contributeInstructions` also runs for side chats, but its legacy context has
-only `threadId` and `projectId`. Use `configure` when the contribution must
-inspect the side-chat origin.
+Instruction ordering is standard BB instructions, selected tools' static
+snippets, `contributeInstructions` output, `configure` dynamic instructions,
+data-dir user instructions, then folder instructions. Tool snippets above
+4096 characters reject the registration; each `contributeInstructions` and
+`configure` result is truncated to 32768 characters, and a throwing
+`contributeInstructions` is logged and contributes nothing.
+
+#### MCP servers for agent sessions (experimental)
+
+A plugin that serves MCP over HTTP, or knows of a server that does, can add it
+to agent sessions with `bb.agents.experimental_contributeMcpServers`. The
+agent's own MCP client then connects to it, so tools, resources, prompts and
+the agent's own approval flow work as they do for a server the user configured
+by hand:
+
+```ts
+bb.http.route("POST", "/mcp", serveMcp, { auth: "local" });
+
+bb.agents.experimental_contributeMcpServers((context) => {
+  if (context.provider.id === "pi") return null; // nothing for this session
+  return [
+    {
+      name: "docs", // [a-zA-Z0-9_-]{1,64}; Claude Code names tools mcp__docs__<tool>
+      route: "/mcp", // one of this plugin's own bb.http.route paths
+      headers: { "x-docs-token": tokenFor(context.thread.id) },
+    },
+    // or a server elsewhere: { name: "search", url: "https://mcp.example.com/mcp" }
+  ];
+});
+```
+
+Each server has exactly one of `route` and `url`. With `route`, bb builds the
+address the agent's machine uses to reach this plugin's route (a query string
+is kept, so `"/mcp?view=one"` works); the path must already be registered
+with `bb.http.route` when the callback runs. On a remote machine the request
+arrives through that machine's authenticated connection to the server, so it
+passes `auth: "local"`; bb sets `Authorization` and `Host` on the way, and a
+`route` server may not set them. On bb's own machine (a host daemon that
+shares the server's data directory) the agent gets
+`Authorization: Bearer ${BB_LOCAL_ACCESS_TOKEN}` and the server's local access
+key in its environment as `BB_LOCAL_ACCESS_TOKEN`, never in its MCP config.
+Claude Code expands the reference, and Codex reads the variable with
+`bearer_token_env_var` and keeps it out of its tool shells. The request then
+arrives as the owner and passes `auth: "local"` also when Require sign-in is on.
+An agent that sends the reference as written reaches the route unsigned, which
+passes only while sign-in is optional. A `url` is an absolute `http` or
+`https` address without credentials, used as written, and may carry any header.
+
+The callback gets the context `configure` gets, is synchronous, may be
+registered once per factory execution, and runs where `configure` runs. The
+result takes effect when the provider session is next constructed, and a
+running session keeps the servers and headers it started with: a credential
+in a header must outlive the session, and bb does not store it. Return the
+same value for the same thread while nothing changed, because Claude Code
+restarts a session whose servers differ when the thread is next resumed.
+
+Who gets them: Claude Code, Codex, and ACP agents that declare HTTP MCP
+support. Pi and bb harness take no MCP servers, and neither does an ACP agent
+without that support; a provider whose agent runs inside the bb server is
+never asked. Give those agents a native tool or a CLI command instead, and use
+`context.provider.id` to leave out a provider you serve another way.
+
+Limits: at most 16 servers; unknown fields are refused; at most 32 headers of
+at most 8192 characters each. A throw or a malformed result contributes
+nothing for that resolution and is logged against the plugin. A name another
+plugin (earlier by plugin id) already contributed is dropped and logged, and
+so is the name bb uses for its own tool server (`bb-bridge`). In an ACP agent
+a contributed server wins over a server of the same name in the folder's
+`.mcp.json`. Test with
+`harness.behavior.experimental_resolveMcpServers(context)` from
+`@get-bb/plugin-sdk/testing`, which returns what the server would send to a
+machine.
 
 ### bb.experimental_aiServices — titles, commit messages, and voice
 
@@ -312,3 +382,21 @@ bb.experimental_aiServices.register({
 - bb identifies a service by plugin id and service id, so ids only need to be
   unique within your plugin; registering one id twice fails your plugin's
   load. `automatic` and `off` are reserved.
+
+### bb.experimental_experiment — gate a plugin on a bb experiment
+
+`bb.experimental_experiment(key)` returns whether the bb experiment `key` is on
+(Settings → Experiments, or `bb settings experiment <key>`). A key this bb does
+not know is `false`. Read it in the factory and register nothing while it is
+off:
+
+```ts
+export default function plugin(bb: BbPluginApi) {
+  if (!bb.experimental_experiment("myFeature")) return;
+  bb.cli.register({ name: "my-feature", summary: "...", run: async () => "" });
+}
+```
+
+bb remembers each key a plugin's factory read and reloads the plugin when that
+value changes, so the plugin needs no listener and the change takes effect
+without a restart. Experimental: see `docs/api_to_audit.md`.

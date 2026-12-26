@@ -1,17 +1,38 @@
-import { and, eq, sql } from "drizzle-orm";
-import type { DbQueryConnection } from "../connection.js";
+import { placeholder, sql } from "drizzle-orm";
+import { prepareCachedQuery, type DbQueryConnection } from "../connection.js";
 import { threadPruningWork } from "../schema.js";
 import type { ThreadPruningPolicy } from "./thread-pruning.js";
 
 export const THREAD_PRUNING_PENDING_POLICY = "pending";
+
+function pendingWorkQuery(db: DbQueryConnection) {
+  return db
+    .insert(threadPruningWork)
+    .values({
+      policy: THREAD_PRUNING_PENDING_POLICY,
+      threadId: placeholder("threadId"),
+    })
+    .onConflictDoNothing()
+    .prepare();
+}
+
+function policyWorkQuery(db: DbQueryConnection) {
+  return db
+    .insert(threadPruningWork)
+    .values({ policy: placeholder("policy"), threadId: placeholder("threadId") })
+    .onConflictDoUpdate({
+      target: [threadPruningWork.policy, threadPruningWork.threadId],
+      set: { revision: sql`${threadPruningWork.revision} + 1` },
+    })
+    .prepare();
+}
 
 export function markThreadPruningWork(
   db: DbQueryConnection,
   threadIds: Iterable<string>,
 ): void {
   for (const threadId of new Set(threadIds)) {
-    db.run(sql`INSERT OR IGNORE INTO thread_pruning_work (policy, thread_id)
-      VALUES (${THREAD_PRUNING_PENDING_POLICY}, ${threadId})`);
+    prepareCachedQuery(db, pendingWorkQuery).run({ threadId });
   }
 }
 
@@ -21,36 +42,6 @@ export function markThreadPruningPolicyWork(
   policy: ThreadPruningPolicy,
 ): void {
   for (const threadId of new Set(threadIds)) {
-    db.run(sql`INSERT INTO thread_pruning_work (policy, thread_id)
-      VALUES (${policy}, ${threadId})
-      ON CONFLICT (policy, thread_id) DO UPDATE SET revision = revision + 1`);
-  }
-}
-
-export function drainPendingThreadPruningWork(
-  db: DbQueryConnection,
-  threadId?: string,
-): void {
-  const pending = db
-    .select({ threadId: threadPruningWork.threadId })
-    .from(threadPruningWork)
-    .where(
-      and(
-        eq(threadPruningWork.policy, THREAD_PRUNING_PENDING_POLICY),
-        threadId === undefined
-          ? undefined
-          : eq(threadPruningWork.threadId, threadId),
-      ),
-    )
-    .orderBy(threadPruningWork.threadId)
-    .limit(32)
-    .all();
-  for (const { threadId } of pending) {
-    db.run(sql`INSERT INTO thread_pruning_work (policy, thread_id)
-      VALUES ('rate-limits', ${threadId}), ('usage', ${threadId}),
-        ('turn-diffs', ${threadId}), ('resolved-items', ${threadId})
-      ON CONFLICT (policy, thread_id) DO UPDATE SET revision = revision + 1`);
-    db.run(sql`DELETE FROM thread_pruning_work
-      WHERE policy = ${THREAD_PRUNING_PENDING_POLICY} AND thread_id = ${threadId}`);
+    prepareCachedQuery(db, policyWorkQuery).run({ policy, threadId });
   }
 }

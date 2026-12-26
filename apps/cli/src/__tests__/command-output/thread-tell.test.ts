@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { IDEMPOTENCY_KEY_HEADER } from "@bb/server-contract";
 import { describe, expect, it, vi } from "vitest";
 import * as fixtures from "../helpers/command-output-fixtures.js";
 import {
@@ -11,6 +12,12 @@ import {
 } from "../helpers/command-output-harness.js";
 import type { CommandRegistrar } from "../helpers/command-output-harness.js";
 import { registerThreadCommands } from "../../commands/thread/index.js";
+
+const sendOptions = {
+  headers: {
+    [IDEMPOTENCY_KEY_HEADER]: expect.stringMatching(/^[0-9a-f]{32}$/u),
+  },
+};
 
 describe("bb thread tell command output", () => {
   setupCommandOutputTestEnvironment();
@@ -64,16 +71,8 @@ describe("bb thread tell command output", () => {
           input: [expect.objectContaining({ type: "text", text: message })],
         }),
       }),
+      sendOptions,
     );
-  });
-
-  it("bb thread message is an alias for tell", async () => {
-    const post = vi.fn(async () => ({ ok: true, delivery: "sent" }));
-    stubServerApi({ "v1.threads.:id.send.$post": post });
-
-    await runCommand(["thread", "message", "thread-alias", "hello"], register);
-
-    expect(post).toHaveBeenCalledTimes(1);
   });
 
   it("bb thread tell without any message says both ways to pass one", async () => {
@@ -156,6 +155,33 @@ describe("bb thread tell command output", () => {
     },
   );
 
+  it("bb thread send preserves the send error when the hint lookup fails", async () => {
+    stubServerApi({
+      "v1.threads.:id.$get": async () =>
+        new Response(JSON.stringify({ message: "Thread lookup failed" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        }),
+      "v1.threads.:id.send.$post": async () =>
+        new Response(
+          JSON.stringify({
+            code: "thread_environment_unavailable",
+            message: "Thread environment is unavailable",
+            details: { reason: "destroyed", environmentStatus: "destroyed" },
+          }),
+          { status: 409, headers: { "Content-Type": "application/json" } },
+        ),
+    });
+
+    await expect(
+      runCommand(["thread", "send", "thread-gone", "hello"], register),
+    ).rejects.toThrow("process.exit:1");
+
+    expect(
+      vi.mocked(console.error).mock.calls.map((call) => String(call[0])),
+    ).toEqual(["Error: HTTP 409: Thread environment is unavailable"]);
+  });
+
   it("bb thread tell names the plugin a message is waiting on", async () => {
     const post = vi.fn(async () => ({
       ok: true,
@@ -199,13 +225,16 @@ describe("bb thread tell command output", () => {
       register,
     );
 
-    expect(post).toHaveBeenCalledWith({
-      param: { id: "thread-queue-tell" },
-      json: {
-        input: [{ type: "text", text: "hello", mentions: [] }],
-        mode: "queue-if-active",
+    expect(post).toHaveBeenCalledWith(
+      {
+        param: { id: "thread-queue-tell" },
+        json: {
+          input: [{ type: "text", text: "hello", mentions: [] }],
+          mode: "queue-if-active",
+        },
       },
-    });
+      sendOptions,
+    );
   });
 
   it("bb thread tell --mode auto preserves explicit legacy auto delivery", async () => {
@@ -217,13 +246,16 @@ describe("bb thread tell command output", () => {
       register,
     );
 
-    expect(post).toHaveBeenCalledWith({
-      param: { id: "thread-auto-tell" },
-      json: {
-        input: [{ type: "text", text: "hello", mentions: [] }],
-        mode: "auto",
+    expect(post).toHaveBeenCalledWith(
+      {
+        param: { id: "thread-auto-tell" },
+        json: {
+          input: [{ type: "text", text: "hello", mentions: [] }],
+          mode: "auto",
+        },
       },
-    });
+      sendOptions,
+    );
   });
 
   it("bb thread tell forwards execution options", async () => {
@@ -248,17 +280,20 @@ describe("bb thread tell command output", () => {
       register,
     );
 
-    expect(post).toHaveBeenCalledWith({
-      param: { id: "thread-execution-options" },
-      json: {
-        input: [{ type: "text", text: "hello", mentions: [] }],
-        mode: "steer-if-active",
-        model: "gpt-5.5",
-        serviceTier: "fast",
-        reasoningLevel: "high",
-        permissionMode: "accept-edits",
+    expect(post).toHaveBeenCalledWith(
+      {
+        param: { id: "thread-execution-options" },
+        json: {
+          input: [{ type: "text", text: "hello", mentions: [] }],
+          mode: "steer-if-active",
+          model: "gpt-5.5",
+          serviceTier: "fast",
+          reasoningLevel: "high",
+          permissionMode: "accept-edits",
+        },
       },
-    });
+      sendOptions,
+    );
   });
 
   it("bb thread tell --plan sends the composer's /plan command mention", async () => {
@@ -278,34 +313,37 @@ describe("bb thread tell command output", () => {
       register,
     );
 
-    expect(post).toHaveBeenCalledWith({
-      param: { id: "thread-plan" },
-      json: {
-        input: [
-          {
-            type: "text",
-            text: "/plan add a README",
-            mentions: [
-              {
-                start: 0,
-                end: 5,
-                resource: {
-                  kind: "command",
-                  trigger: "/",
-                  name: "plan",
-                  source: "command",
-                  origin: "builtin",
-                  label: "plan",
-                  argumentHint: null,
+    expect(post).toHaveBeenCalledWith(
+      {
+        param: { id: "thread-plan" },
+        json: {
+          input: [
+            {
+              type: "text",
+              text: "/plan add a README",
+              mentions: [
+                {
+                  start: 0,
+                  end: 5,
+                  resource: {
+                    kind: "command",
+                    trigger: "/",
+                    name: "plan",
+                    source: "command",
+                    origin: "builtin",
+                    label: "plan",
+                    argumentHint: null,
+                  },
                 },
-              },
-            ],
-          },
-          { type: "localFile", path: "existing-report.pdf" },
-        ],
-        mode: "steer-if-active",
+              ],
+            },
+            { type: "localFile", path: "existing-report.pdf" },
+          ],
+          mode: "steer-if-active",
+        },
       },
-    });
+      sendOptions,
+    );
   });
 
   it.each([
@@ -381,17 +419,20 @@ describe("bb thread tell command output", () => {
         expect(uploadedFile.name).toBe(filename);
         expect(uploadedFile.type).toBe(mimeType);
         expect(new Uint8Array(await uploadedFile.arrayBuffer())).toEqual(bytes);
-        expect(post).toHaveBeenCalledWith({
-          param: { id: "thread-attachments" },
-          json: {
-            input: [
-              { type: "text", text: "review these", mentions: [] },
-              { type: "localFile", path: "existing-report.pdf" },
-              { type, path: uploadedPath },
-            ],
-            mode: "steer-if-active",
+        expect(post).toHaveBeenCalledWith(
+          {
+            param: { id: "thread-attachments" },
+            json: {
+              input: [
+                { type: "text", text: "review these", mentions: [] },
+                { type: "localFile", path: "existing-report.pdf" },
+                { type, path: uploadedPath },
+              ],
+              mode: "steer-if-active",
+            },
           },
-        });
+          sendOptions,
+        );
       } finally {
         await rm(clientDir, { force: true, recursive: true });
       }
@@ -408,14 +449,38 @@ describe("bb thread tell command output", () => {
       register,
     );
 
-    expect(post).toHaveBeenCalledWith({
-      param: { id: "thread-receiver" },
-      json: {
-        input: [{ type: "text", text: "hello from sender", mentions: [] }],
-        mode: "steer-if-active",
-        senderThreadId: "thread-sender",
+    expect(post).toHaveBeenCalledWith(
+      {
+        param: { id: "thread-receiver" },
+        json: {
+          input: [{ type: "text", text: "hello from sender", mentions: [] }],
+          mode: "steer-if-supported",
+          senderThreadId: "thread-sender",
+        },
       },
-    });
+      sendOptions,
+    );
+  });
+
+  it("bb thread tell from another thread steers with interruption when --mode steer is explicit", async () => {
+    vi.stubEnv("BB_THREAD_ID", "thread-sender");
+    const post = vi.fn(async () => ({ ok: true, delivery: "sent" }));
+    stubServerApi({ "v1.threads.:id.send.$post": post });
+
+    await runCommand(
+      ["thread", "tell", "thread-receiver", "stop that", "--mode", "steer"],
+      register,
+    );
+
+    expect(post).toHaveBeenCalledWith(
+      expect.objectContaining({
+        json: expect.objectContaining({ mode: "steer-if-active" }),
+      }),
+      sendOptions,
+    );
+    expect(vi.mocked(console.log).mock.calls[0]?.[0]).toBe(
+      "Thread thread-receiver steered",
+    );
   });
 
   it("bb thread tell omits sender metadata when targeting the current thread", async () => {
@@ -425,12 +490,15 @@ describe("bb thread tell command output", () => {
 
     await runCommand(["thread", "tell", "thread-self", "self note"], register);
 
-    expect(post).toHaveBeenCalledWith({
-      param: { id: "thread-self" },
-      json: {
-        input: [{ type: "text", text: "self note", mentions: [] }],
-        mode: "steer-if-active",
+    expect(post).toHaveBeenCalledWith(
+      {
+        param: { id: "thread-self" },
+        json: {
+          input: [{ type: "text", text: "self note", mentions: [] }],
+          mode: "steer-if-active",
+        },
       },
-    });
+      sendOptions,
+    );
   });
 });

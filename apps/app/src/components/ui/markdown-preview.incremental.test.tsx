@@ -19,16 +19,21 @@ import { makeThreadListEntry } from "@bb/test-helpers/domain-fixtures";
 import { ThreadTitleMentionResourcesProvider } from "@/components/thread/ThreadTitleMentions";
 import { threadQueryKey } from "@/hooks/queries/query-keys";
 import { makeThreadResponse } from "@/test/fixtures/thread-responses";
-import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
+import {
+  TestQueryClientProvider,
+  createQueryClientTestHarness,
+} from "@/test/queryClientTestHarness";
 import { RouteNavigationProvider } from "./app-route-anchor";
-import { buildMarkdownMessageLinkRouting } from "./markdown-message-link-routing";
+import type { MarkdownLinkRouting } from "./markdown-link-routing";
+import { buildThreadHostFileContentUrl } from "@/lib/file-content-urls";
 import {
   buildMessageDirectiveRegistry,
   MESSAGE_DIRECTIVE_MOUNT_LIMIT,
 } from "./markdown-message-directives";
 import { MarkdownPreview } from "./markdown-preview";
 
-beforeAll(() => LazyMarkdownHtml.preload());
+await LazyMarkdownHtml.preload();
+await import("./markdown-katex.js");
 
 vi.mock("@/lib/sdk", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/sdk")>();
@@ -85,14 +90,21 @@ function countingDirective(leg: PreviewLeg) {
 
 function legMessageDirectives(leg: PreviewLeg) {
   return {
-    registry: buildMessageDirectiveRegistry([
+    registry: buildMessageDirectiveRegistry(
+      [
+        {
+          id: "inline-vis",
+          pluginId: "demo",
+          generation: 1,
+          component: countingDirective(leg),
+        },
+      ],
       {
-        id: "inline-vis",
-        pluginId: "demo",
-        generation: 1,
-        component: countingDirective(leg),
+        unclaimed: "literal",
+        picks: {},
+        boot: { bbPluginIds: new Set(), settledOnce: true },
       },
-    ]),
+    ),
     message: {
       id: "msg_stream",
       threadId: "thr_stream",
@@ -100,7 +112,6 @@ function legMessageDirectives(leg: PreviewLeg) {
       projectId: null,
     },
     openWorkspaceFile: null,
-    openThreadPanel: null,
   };
 }
 
@@ -109,11 +120,20 @@ const messageDirectives = {
   legacy: legMessageDirectives("legacy"),
 };
 
-const linkRouting = buildMarkdownMessageLinkRouting({
-  onOpenLocalFileLink: () => true,
-  threadId: "thr_stream",
-  workspaceRootPath: "/workspace",
-});
+const WORKSPACE_PATHS = { baseDir: "/workspace", rootPath: "/workspace" };
+const linkRouting: MarkdownLinkRouting = {
+  localFile: {
+    hostId: null,
+    absoluteLinks: { kind: "trusted-host" },
+    onOpenLink: () => true,
+    relativeLinks: WORKSPACE_PATHS,
+  },
+  localImage: {
+    absolutePaths: { kind: "trusted-host" },
+    relativePaths: WORKSPACE_PATHS,
+    resolveSrc: ({ path }) => buildThreadHostFileContentUrl("thr_stream", path),
+  },
+};
 
 const threadMentions = { mentions: [], preserveSoftBreaks: false };
 const sectionNamesById = new Map<string, string>();
@@ -211,12 +231,8 @@ function createDifferentialLegs(initialContent = "") {
         views.incremental.container.innerHTML,
         JSON.stringify(content),
       ).toBe(views.legacy.container.innerHTML);
-      return {
-        incrementalMutations: observers.incremental
-          .takeRecords()
-          .map(mutationSignature),
-        legacyMutations: observers.legacy.takeRecords().map(mutationSignature),
-      };
+      observers.legacy.takeRecords();
+      return { incrementalRecords: observers.incremental.takeRecords() };
     },
   };
 }
@@ -265,7 +281,9 @@ const CURATED_DOCUMENTS: ReadonlyArray<readonly [string, string]> = [
 ];
 
 beforeAll(async () => {
-  const view = render(<MarkdownPreview content={"$$\nx\n$$"} />);
+  const view = render(<MarkdownPreview content={"$$\nx\n$$"} />, {
+    wrapper: TestQueryClientProvider,
+  });
   await waitFor(() =>
     expect(view.container.querySelector(".katex-display")).not.toBeNull(),
   );
@@ -295,6 +313,7 @@ describe("MarkdownPreview incremental blocks", () => {
           '<video src="https://example.com/clip.mp4" controls></video>\n\n::inline-vis{file="a.html"}\n\n@thread:thr_mentioned'
         }
       />,
+      { wrapper: TestQueryClientProvider },
     );
     expect(container.querySelector("video")).not.toBeNull();
     expect(
@@ -392,7 +411,7 @@ describe("MarkdownPreview incremental blocks", () => {
     legs.update(`${first}Second paragraph.\n\nThird.`);
   });
 
-  it("re-renders plugin directives with fresh attributes on every new body like a single document", () => {
+  it("renders a settled plugin directive once while later content streams", () => {
     const first = 'Intro.\n\n::inline-vis{file="a.html"}\n\n';
     const legs = createDifferentialLegs(first);
     const steps = [
@@ -402,12 +421,50 @@ describe("MarkdownPreview incremental blocks", () => {
     ];
     for (const step of steps) {
       legs.update(step);
-      expect(counts.incremental).toEqual(counts.legacy);
+      expect(counts.incremental).toEqual({
+        attributeEffects: 1,
+        mounts: 1,
+        renders: 1,
+      });
     }
-    expect(counts.legacy.attributeEffects).toBe(steps.length + 1);
   });
 
-  it("commits the same DOM mutations as a single document while settled content grows", () => {
+  it("keeps an open details element and settled paragraphs from the first render through the next token", () => {
+    const { wrapper } = createQueryClientTestHarness();
+    const body =
+      "Intro paragraph.\n\n<details>\n<summary>More</summary>\n\nHidden **bold**.\n\n</details>\n\nStreaming";
+    const view = render(
+      <PreviewTree
+        allowHtml
+        content={body}
+        leg="incremental"
+        wrapper={wrapper}
+      />,
+    );
+    const details = view.container.querySelector("details");
+    const paragraphs = [...view.container.querySelectorAll("p")];
+    expect(details).not.toBeNull();
+    details!.open = true;
+    view.rerender(
+      <PreviewTree
+        allowHtml
+        content={`${body} tail`}
+        leg="incremental"
+        wrapper={wrapper}
+      />,
+    );
+    expect(view.container.querySelector("details")).toBe(details);
+    expect(details!.open).toBe(true);
+    const nextParagraphs = [...view.container.querySelectorAll("p")];
+    paragraphs.slice(0, -1).forEach((paragraph, index) => {
+      expect(nextParagraphs[index]).toBe(paragraph);
+    });
+    expect([...view.container.querySelectorAll("p")].at(-1)?.textContent).toBe(
+      "Streaming tail",
+    );
+  });
+
+  it("only appends DOM for new blocks and never mutates settled blocks while content grows", () => {
     const blocks = [
       "# Plan\n\n",
       "See [the docs](https://example.com/docs) and [a file](</workspace/src/a.ts:12>).\n\n",
@@ -421,10 +478,24 @@ describe("MarkdownPreview incremental blocks", () => {
     ];
     let body = blocks[0] ?? "";
     const legs = createDifferentialLegs(body);
+    const root = legs.incremental.querySelector("[data-markdown-preview]");
     for (const block of blocks.slice(1)) {
+      const settledNodes = [...(root?.childNodes ?? [])];
       body += block;
-      const { incrementalMutations, legacyMutations } = legs.update(body);
-      expect(incrementalMutations, body).toEqual(legacyMutations);
+      const { incrementalRecords } = legs.update(body);
+      for (const record of incrementalRecords) {
+        expect(
+          settledNodes.some(
+            (node) => node === record.target || node.contains(record.target),
+          ),
+          `${mutationSignature(record)} after ${JSON.stringify(block)}`,
+        ).toBe(false);
+        expect(record.removedNodes.length, mutationSignature(record)).toBe(0);
+      }
+      expect(
+        settledNodes.every((node) => node.parentNode === root),
+        JSON.stringify(block),
+      ).toBe(true);
     }
   });
 });

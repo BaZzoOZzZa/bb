@@ -1,4 +1,9 @@
-import { CreateWithTemplatesButton } from "@/components/create-via-prompt-examples";
+import { ResourceCreateButton } from "@bb/shared-ui/resource-list";
+import {
+  pluginCreateExamples,
+  pluginCreateTemplateGroups,
+} from "@bb/client-core";
+import { recordTelemetryEvent } from "@/components/onboarding/onboarding-telemetry";
 
 export function PluginCreateButton({
   onCreate,
@@ -8,8 +13,9 @@ export function PluginCreateButton({
   onInstallFromSource: () => void;
 }) {
   return (
-    <CreateWithTemplatesButton
-      kind="plugin"
+    <ResourceCreateButton
+      templates={pluginCreateExamples}
+      templateGroups={pluginCreateTemplateGroups}
       compactWhenNarrow
       label="New plugin"
       menuActions={[
@@ -19,7 +25,13 @@ export function PluginCreateButton({
           onSelect: onInstallFromSource,
         },
       ]}
-      onCreate={onCreate}
+      onCreate={(prompt) => {
+        recordTelemetryEvent({
+          name: "plugin_creation_started",
+          properties: {},
+        });
+        onCreate(prompt);
+      }}
     />
   );
 }

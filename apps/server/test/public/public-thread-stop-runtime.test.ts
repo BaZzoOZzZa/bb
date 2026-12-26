@@ -1,10 +1,13 @@
 import {
   getThread,
   isThreadQueueAutoSendPaused,
-  listEvents,
   listQueuedThreadMessages,
 } from "@bb/db";
-import { threadScope, turnScope } from "@bb/domain";
+import {
+  encodeClientTurnRequestIdNumber,
+  threadScope,
+  turnScope,
+} from "@bb/domain";
 import { groupHostDaemonEvents } from "@bb/host-daemon-contract";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -24,15 +27,17 @@ import {
   seedStoredEvent,
   seedThread,
   seedThreadFixture,
+  seedThreadIdentity,
   seedTurnStarted,
 } from "../helpers/seed.js";
 import { withTestHarness } from "../helpers/test-app.js";
-import { applyLoggedThreadLifecycleEvent } from "../../src/services/threads/lifecycle-outcome.js";
+import { moveThreadStatus } from "../helpers/thread-status.js";
 import { runQueuedMessageDispatch } from "../../src/services/threads/queued-message-dispatch.js";
 import {
   requestThreadStopForCurrentState,
   stopThreadForCurrentState,
 } from "../../src/services/threads/thread-lifecycle.js";
+import { listEvents } from "@bb/db/testing";
 
 describe("thread runtime stop", () => {
   it("releases and dismisses a question when the runtime ends during a failed interrupt", async () => {
@@ -67,8 +72,8 @@ describe("thread runtime stop", () => {
           command.type === "thread.stop" && command.threadId === thread.id,
       );
       expect(interrupt.command).toMatchObject({ intent: "interrupt" });
-      applyLoggedThreadLifecycleEvent(harness.deps, {
-        event: { type: "run.succeeded" },
+      moveThreadStatus(harness.deps, {
+        move: "run.succeeded",
         threadId: thread.id,
       });
       await reportQueuedCommandError(harness, interrupt, {
@@ -386,7 +391,13 @@ describe("thread runtime stop", () => {
         errorMessage: "Test interrupt failure",
       });
 
-      expect((await responsePromise).status).toBe(200);
+      const response = await responsePromise;
+      expect(response.status).toBe(200);
+      await expect(readJson(response)).resolves.toEqual({
+        ok: true,
+        progress: "in-progress",
+        status: "stopping",
+      });
       expect(getThread(harness.db, thread.id)?.status).toBe("stopping");
       expect(
         listEvents(harness.db, { threadId: thread.id }).find(
@@ -416,8 +427,8 @@ describe("thread runtime stop", () => {
           command.intent === "release",
       );
 
-      applyLoggedThreadLifecycleEvent(harness.deps, {
-        event: { type: "run.started" },
+      moveThreadStatus(harness.deps, {
+        move: "run.started",
         threadId: thread.id,
       });
       seedTurnStarted(harness.deps, {
@@ -476,8 +487,8 @@ describe("thread runtime stop", () => {
           command.threadId === thread.id &&
           command.intent === "release",
       );
-      applyLoggedThreadLifecycleEvent(harness.deps, {
-        event: { type: "run.started" },
+      moveThreadStatus(harness.deps, {
+        move: "run.started",
         threadId: thread.id,
       });
       seedTurnStarted(harness.deps, {
@@ -547,8 +558,8 @@ describe("thread runtime stop", () => {
           command.threadId === thread.id &&
           command.intent === "release",
       );
-      applyLoggedThreadLifecycleEvent(harness.deps, {
-        event: { type: "run.started" },
+      moveThreadStatus(harness.deps, {
+        move: "run.started",
         threadId: thread.id,
       });
       seedTurnStarted(harness.deps, {
@@ -557,11 +568,7 @@ describe("thread runtime stop", () => {
         threadId: thread.id,
         turnId: "turn-stopped-by-request",
       });
-      requestThreadStopForCurrentState(
-        harness.deps,
-        { ...thread, status: "active" },
-        { hostId: environment.hostId, id: environment.id },
-      );
+      requestThreadStopForCurrentState(harness.deps, thread);
       const dispatched = await waitForQueuedCommand(
         harness,
         ({ command }) =>
@@ -683,6 +690,7 @@ describe("thread runtime stop", () => {
             status: "pending",
             taskStatus: "running",
             skipTranscript: false,
+            foreground: false,
           },
         },
       });
@@ -768,6 +776,7 @@ describe("thread runtime stop", () => {
             status: "pending",
             taskStatus: "running",
             skipTranscript: false,
+            foreground: false,
           },
         },
       });
@@ -793,6 +802,9 @@ describe("thread runtime stop", () => {
       expect(JSON.parse(taskCompletions[0]!.data)).toMatchObject({
         item: { status: "interrupted", taskStatus: "stopped" },
       });
+      expect(JSON.parse(taskCompletions[0]!.data)).not.toHaveProperty(
+        "item.ownerStopped",
+      );
       expect(getThread(harness.db, thread.id)?.status).toBe("idle");
       expect(
         listEvents(harness.db, { threadId: thread.id }).filter(
@@ -834,8 +846,32 @@ describe("thread runtime stop", () => {
 
   it("keeps a startup-parked message paused after a manual stop until explicitly sent", async () => {
     await withTestHarness(async (harness) => {
-      const { session, thread } = seedThreadFixture(harness, {
+      const { environment, session, thread } = seedThreadFixture(harness, {
         thread: { status: "active", visibility: "hidden" },
+      });
+      seedStoredEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        sequence: 1,
+        type: "client/turn/requested",
+        scope: threadScope(),
+        data: {
+          direction: "outbound",
+          requestId: encodeClientTurnRequestIdNumber({ value: 1 }),
+          input: [{ type: "text", text: "Start the thread" }],
+          target: { kind: "new-turn" },
+          execution: {
+            model: "gpt-5",
+            serviceTier: "default",
+            reasoningLevel: "medium",
+            permissionMode: "full",
+            source: "client/turn/requested",
+          },
+          initiator: "user",
+          senderThreadId: null,
+          request: { method: "thread/start", params: {} },
+          source: "spawn",
+        },
       });
       const queueResponse = await harness.app.request(
         `/api/v1/threads/${thread.id}/send`,
@@ -906,31 +942,13 @@ describe("thread runtime stop", () => {
       expect(getThread(harness.db, thread.id)?.status).toBe("idle");
       expect(isThreadQueueAutoSendPaused(harness.db, thread.id)).toBe(true);
 
-      const laterQueueResponse = await harness.app.request(
-        `/api/v1/threads/${thread.id}/queued-messages`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            input: [{ type: "text", text: "Queue after the stop" }],
-            model: "gpt-5",
-            permissionMode: "full",
-            reasoningLevel: "medium",
-            serviceTier: "default",
-          }),
-        },
-      );
-      expect(
-        laterQueueResponse.status,
-        await laterQueueResponse.clone().text(),
-      ).toBe(201);
       await runQueuedMessageDispatch(harness.deps, {
         kind: "thread-ready",
         threadId: thread.id,
       });
-      const pausedMessages = listQueuedThreadMessages(harness.db, thread.id);
-      expect(pausedMessages).toHaveLength(2);
-      expect(pausedMessages[0]?.id).toBe(queuedMessage.id);
+      expect(
+        listQueuedThreadMessages(harness.db, thread.id).map((row) => row.id),
+      ).toEqual([queuedMessage.id]);
       expect(
         listQueuedThreadCommands(harness, "turn.submit", thread.id),
       ).toEqual([]);
@@ -944,9 +962,7 @@ describe("thread runtime stop", () => {
         },
       );
       expect(sendResponse.status).toBe(200);
-      expect(
-        listQueuedThreadMessages(harness.db, thread.id).map((row) => row.id),
-      ).toEqual([pausedMessages[1]!.id]);
+      expect(listQueuedThreadMessages(harness.db, thread.id)).toEqual([]);
       expect(getThread(harness.db, thread.id)?.status).toBe("active");
       expect(
         listQueuedThreadCommands(harness, "turn.submit", thread.id),
@@ -1037,8 +1053,8 @@ describe("thread runtime stop", () => {
 
       await vi.waitFor(() => {
         expect(listQueuedThreadMessages(harness.db, thread.id)).toEqual([]);
+        expect(getThread(harness.db, thread.id)?.status).toBe("active");
       });
-      expect(getThread(harness.db, thread.id)?.status).toBe("active");
     });
   });
 
@@ -1098,9 +1114,62 @@ describe("thread runtime stop", () => {
         expect(
           listQueuedThreadMessages(harness.db, thread.id).map((row) => row.id),
         ).toEqual([heldBack!.id]);
+        expect(getThread(harness.db, thread.id)?.status).toBe("active");
       });
-      expect(getThread(harness.db, thread.id)?.status).toBe("active");
       expect(isThreadQueueAutoSendPaused(harness.db, thread.id)).toBe(true);
+    });
+  });
+
+  it("dispatches a message queued after a manual stop has landed", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedThreadFixture(harness, {
+        thread: { status: "active", visibility: "hidden" },
+      });
+      seedThreadIdentity(harness, {
+        threadId: thread.id,
+        providerThreadId: "provider-stopped-thread",
+      });
+      const stopResponsePromise = harness.app.request(
+        `/api/v1/threads/${thread.id}/stop`,
+        { method: "POST" },
+      );
+      const stop = await waitForQueuedCommand(
+        harness,
+        ({ command }) =>
+          command.type === "thread.stop" && command.threadId === thread.id,
+      );
+      await reportQueuedCommandSuccess(harness, stop, {
+        providerCheckpointId: null,
+      });
+      expect((await stopResponsePromise).status).toBe(200);
+      expect(getThread(harness.db, thread.id)?.status).toBe("idle");
+      expect(isThreadQueueAutoSendPaused(harness.db, thread.id)).toBe(true);
+
+      const queueResponse = await harness.app.request(
+        `/api/v1/threads/${thread.id}/queued-messages`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            input: [{ type: "text", text: "Try again" }],
+            model: "gpt-5",
+            permissionMode: "full",
+            reasoningLevel: "medium",
+            serviceTier: "default",
+          }),
+        },
+      );
+      expect(queueResponse.status, await queueResponse.clone().text()).toBe(
+        201,
+      );
+
+      await vi.waitFor(() => {
+        expect(listQueuedThreadMessages(harness.db, thread.id)).toEqual([]);
+        expect(getThread(harness.db, thread.id)?.status).toBe("active");
+      });
+      expect(
+        listQueuedThreadCommands(harness, "turn.submit", thread.id),
+      ).toHaveLength(1);
     });
   });
 
@@ -1162,8 +1231,8 @@ describe("thread runtime stop", () => {
 
       await vi.waitFor(() => {
         expect(listQueuedThreadMessages(harness.db, thread.id)).toEqual([]);
+        expect(getThread(harness.db, thread.id)?.status).toBe("active");
       });
-      expect(getThread(harness.db, thread.id)?.status).toBe("active");
     });
   });
 
@@ -1282,7 +1351,11 @@ describe("thread runtime stop", () => {
       );
 
       expect(response.status).toBe(200);
-      await expect(readJson(response)).resolves.toEqual({ ok: true });
+      await expect(readJson(response)).resolves.toEqual({
+        ok: true,
+        progress: "complete",
+        status: "idle",
+      });
       expect(getThread(harness.db, thread.id)?.status).toBe("idle");
     });
   });

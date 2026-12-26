@@ -100,7 +100,6 @@ it.each([
       );
       expect(request?.params).toMatchObject({
         threadId,
-        providerNativeIds: true,
         payload: {
           kind: "user_question",
           questions: [
@@ -145,7 +144,7 @@ it.each([
       if (cancelled) {
         expect(response).toMatchObject({
           id: "fx-req-1",
-          error: { message: "Question cancelled" },
+          error: { message: expect.stringContaining("Question cancelled") },
         });
         expect(response).not.toHaveProperty("result");
         return;

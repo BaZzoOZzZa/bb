@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isPathWithinDirectory } from "@bb/process-utils";
+import { isExecExitCode, runGit } from "./workspace-root-ignores.js";
 import type {
   ParcelWatcherEventBatch,
   ParcelWatcherSubscribeOptions,
@@ -17,6 +18,11 @@ export interface WatchSubscriptionSpec {
 interface GitMetadataLayout {
   commonDirPath: string;
   gitDirPath: string;
+}
+
+export interface GitWorkTree {
+  prefix: string;
+  workTreePath: string;
 }
 
 export async function canonicalizePath(inputPath: string): Promise<string> {
@@ -36,7 +42,7 @@ async function resolveGitDirectory(cwd: string): Promise<string | undefined> {
   try {
     const dotGitStat = await fs.lstat(dotGitPath);
     if (dotGitStat.isDirectory()) {
-      return canonicalizePath(dotGitPath);
+      return await canonicalizePath(dotGitPath);
     }
     if (!dotGitStat.isFile()) {
       return undefined;
@@ -50,7 +56,7 @@ async function resolveGitDirectory(cwd: string): Promise<string | undefined> {
     if (relativeGitDir.length === 0) {
       return undefined;
     }
-    return canonicalizePath(path.resolve(cwd, relativeGitDir));
+    return await canonicalizePath(path.resolve(cwd, relativeGitDir));
   } catch {
     return undefined;
   }
@@ -64,16 +70,48 @@ async function resolveGitCommonDirectory(gitDirPath: string): Promise<string> {
     if (relativeCommonDirPath.length === 0) {
       return gitDirPath;
     }
-    return canonicalizePath(path.resolve(gitDirPath, relativeCommonDirPath));
+    return await canonicalizePath(
+      path.resolve(gitDirPath, relativeCommonDirPath),
+    );
   } catch {
     return gitDirPath;
   }
 }
 
+export async function findGitWorkTree(
+  cwd: string,
+): Promise<GitWorkTree | null> {
+  let output: string;
+  try {
+    output = await runGit({
+      cwd: await canonicalizePath(cwd),
+      gitArgs: ["rev-parse", "--show-toplevel", "--show-prefix"],
+      priority: "background",
+    });
+  } catch (error) {
+    if (isExecExitCode(error, 128)) {
+      return null;
+    }
+    throw error;
+  }
+  const [topLevel = "", prefix = ""] = output.split("\n");
+  if (topLevel.length === 0) {
+    return null;
+  }
+  return {
+    prefix: prefix.replace(/\/+$/u, ""),
+    workTreePath: await canonicalizePath(topLevel),
+  };
+}
+
 async function resolveGitMetadataLayout(
   cwd: string,
 ): Promise<GitMetadataLayout | null> {
-  const gitDirPath = await resolveGitDirectory(cwd);
+  const workTree = await findGitWorkTree(cwd);
+  if (!workTree) {
+    return null;
+  }
+  const gitDirPath = await resolveGitDirectory(workTree.workTreePath);
   if (!gitDirPath) {
     return null;
   }
@@ -85,7 +123,7 @@ async function resolveGitMetadataLayout(
 
 function createCommonDirWatchOptions(): ParcelWatcherSubscribeOptions {
   return {
-    ignore: ["hooks", "info", "logs", "modules", "objects", "worktrees"],
+    ignore: ["hooks", "logs", "modules", "objects", "worktrees"],
   };
 }
 
@@ -133,6 +171,35 @@ function classifyCommonDirPath(
   relativePath: string,
 ): WorkspaceStatusChangeEvent["changeKinds"][number] | null {
   return isSharedGitRefPath(relativePath) ? "shared-git-refs-changed" : null;
+}
+
+function isIgnoreRulesPath(
+  kind: WatchSubscriptionSpec["kind"],
+  relativePath: string,
+): boolean {
+  if (kind === "workspace-root") {
+    return path.posix.basename(relativePath) === ".gitignore";
+  }
+  if (relativePath === "info/exclude") {
+    return true;
+  }
+  return kind === "git-dir" && relativePath === "index";
+}
+
+export function changesIgnoreRules(args: {
+  events: ParcelWatcherEventBatch;
+  spec: WatchSubscriptionSpec;
+}): boolean {
+  return args.events.some((event) => {
+    const candidatePath = resolveEventPath(args.spec.rootPath, event.path);
+    return (
+      isPathWithinDirectory(args.spec.rootPath, candidatePath) &&
+      isIgnoreRulesPath(
+        args.spec.kind,
+        normalizeRelativePath(args.spec.rootPath, candidatePath),
+      )
+    );
+  });
 }
 
 export function collectWorkspaceStatusChanges(args: {

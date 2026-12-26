@@ -1,5 +1,7 @@
+import { once } from "node:events";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -7,8 +9,24 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import type { ThreadEvent } from "@bb/domain";
+import { workloadOomScoreAdj } from "@bb/process-utils";
+import {
+  createProcessLifeline,
+  hasExited,
+  trackChildProcesses,
+  type ChildProcessTracker,
+  type ProcessLifeline,
+} from "@bb/test-helpers";
 import { createAgentRuntime } from "./runtime.js";
 import { createProviderForId } from "./provider-registry.js";
 import { RuntimeProviderProcessManager } from "./runtime-provider-process.js";
@@ -27,12 +45,17 @@ import {
   scriptedEchoProcessEnv,
   waitForRuntimeState,
   waitForThreadAgentMessageText,
+  waitForThreadTurnCompleted,
   waitForThreadTurnStarted,
   withBridgeLaunch,
   type ScriptedEchoLaunchScript,
 } from "./test/runtime-test-harness.js";
 import { promptTextInput } from "./test/prompt-input.js";
-import type { AgentRuntimeBridgeLaunch, AgentRuntimeOptions } from "./types.js";
+import type {
+  AgentRuntimeBridgeLaunch,
+  AgentRuntimeOptions,
+  AgentRuntimeProcessExitInfo,
+} from "./types.js";
 
 interface CreateProviderProcessManagerArgs {
   adapterProcessEnv?: Record<string, string>;
@@ -45,20 +68,20 @@ interface CreateProviderProcessManagerArgs {
   workspacePath: string;
 }
 
-function processIsAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function stoppedProcessPids(log: string[]): number[] {
-  return log
-    .filter((line) => line.startsWith("spawn:"))
-    .map((line) => Number(line.slice("spawn:".length)))
-    .filter((pid) => !processIsAlive(pid));
+function stoppedProcessPids(
+  tracker: ChildProcessTracker,
+  log: string[],
+): number[] {
+  const loggedPids = new Set(
+    log
+      .filter((line) => line.startsWith("spawn:"))
+      .map((line) => Number(line.slice("spawn:".length))),
+  );
+  return tracker.children.flatMap((child) =>
+    child.pid !== undefined && loggedPids.has(child.pid) && hasExited(child)
+      ? [child.pid]
+      : [],
+  );
 }
 
 const CODEX_SCRIPT: ScriptedEchoLaunchScript = {
@@ -67,6 +90,13 @@ const CODEX_SCRIPT: ScriptedEchoLaunchScript = {
 };
 
 const MANAGER_BRIDGE_LAUNCH = createScriptedEchoLaunch();
+const SUPERSEDING_BRIDGE_LAUNCH = {
+  ...MANAGER_BRIDGE_LAUNCH,
+  source: {
+    ...MANAGER_BRIDGE_LAUNCH.source,
+    digest: `b${MANAGER_BRIDGE_LAUNCH.source.digest.slice(1)}`,
+  },
+};
 const MANAGER_PROVIDER = {
   bridgeLaunch: MANAGER_BRIDGE_LAUNCH,
   processKey: "fake",
@@ -75,23 +105,21 @@ const MANAGER_PROVIDER = {
 
 describe("createAgentRuntime process lifecycle", () => {
   let tmpDir: string;
-  let fixturePidFile: string | undefined;
+  let tracker: ChildProcessTracker;
+  let lifeline: ProcessLifeline;
+  let idleProviderManager: RuntimeProviderProcessManager | undefined;
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    tracker = trackChildProcesses();
+    lifeline = await createProcessLifeline();
     tmpDir = mkdtempSync(join(tmpdir(), "bb-runtime-test-"));
   });
 
   afterEach(async () => {
-    if (fixturePidFile && existsSync(fixturePidFile)) {
-      const pid = Number(readFileSync(fixturePidFile, "utf8"));
-      if (processIsAlive(pid)) process.kill(pid, "SIGKILL");
-      await waitForRuntimeState({
-        label: "fixture writer exit",
-        predicate: () => !processIsAlive(pid),
-        timeoutMs: 5_000,
-      });
-    }
-    fixturePidFile = undefined;
+    await idleProviderManager?.shutdown();
+    idleProviderManager = undefined;
+    tracker.dispose();
+    await lifeline.close();
     vi.unstubAllEnvs();
     rmSync(tmpDir, { recursive: true, force: true });
   });
@@ -103,7 +131,6 @@ describe("createAgentRuntime process lifecycle", () => {
     >,
   ): BridgeProtocolAdapter {
     const adapter = createProviderForId("fake", {
-      additionalWorkspaceWriteRoots: [],
       bridgeLaunch: createScriptedEchoLaunch(),
     });
     const process =
@@ -128,7 +155,6 @@ describe("createAgentRuntime process lifecycle", () => {
     let nextRequestId = 1;
     const adapter = createManagerAdapter(args);
     return new RuntimeProviderProcessManager({
-      additionalWorkspaceWriteRoots: [],
       createAdapter: args.createAdapter ?? (() => adapter),
       bridgeBundleDir: undefined,
       bridgeNodeExecutablePath: process.execPath,
@@ -143,6 +169,7 @@ describe("createAgentRuntime process lifecycle", () => {
         identityRegistry.createProviderState({ providerId }),
       env: args.env,
       getNextRequestId: () => nextRequestId++,
+      handleDeferredEvents: () => {},
       handleStdoutLine: ({ line, providerProcess }) => {
         args.handleStdoutLine?.(line, providerProcess.child.pid);
         const parsed = parseJsonRpcLine(line);
@@ -197,6 +224,8 @@ describe("createAgentRuntime process lifecycle", () => {
     });
     await expect(
       runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222224w",
         threadId: "t1",
         input: [promptTextInput({ text: "hi" })],
@@ -207,7 +236,10 @@ describe("createAgentRuntime process lifecycle", () => {
   });
 
   it("fires onProcessExit when provider crashes", async () => {
-    const exitInfo = vi.fn();
+    const exitInfo = vi.fn<NonNullable<AgentRuntimeOptions["onProcessExit"]>>();
+    const exited = new Promise<AgentRuntimeProcessExitInfo>((resolve) => {
+      exitInfo.mockImplementation(resolve);
+    });
     const runtime = createScriptedEchoRuntime({
       runtime: {
         workspacePath: tmpDir,
@@ -218,22 +250,60 @@ describe("createAgentRuntime process lifecycle", () => {
     });
 
     await runtime.ensureProvider({ providerId: "fake" });
-    await waitForRuntimeState({
-      label: "provider process exit callback",
-      predicate: () => exitInfo.mock.calls.length === 1,
-    });
 
-    expect(exitInfo).toHaveBeenCalledWith(
-      expect.objectContaining({ providerId: "fake", code: 0, expected: false }),
-    );
+    expect(await exited).toMatchObject({
+      providerId: "fake",
+      code: 0,
+      expected: false,
+    });
+    expect(exitInfo).toHaveBeenCalledOnce();
     await runtime.shutdown();
   });
 
-  it("retires a threadless bridge process superseded by a new artifact hash", async () => {
+  function createIdleAdapter(
+    script = "process.stdin.resume()",
+  ): BridgeProtocolAdapter {
+    return {
+      ...createManagerAdapter({}),
+      process: {
+        command: process.execPath,
+        args: ["-e", script],
+      },
+      buildPostInitializeRequests: () => [],
+    };
+  }
+
+  function createIdleProviderManager(
+    script?: string,
+  ): RuntimeProviderProcessManager {
+    const adapter = createIdleAdapter(script);
     const manager = createProviderProcessManager({
+      createAdapter: () => adapter,
       onProcessExit: vi.fn(),
       workspacePath: tmpDir,
     });
+    idleProviderManager = manager;
+    return manager;
+  }
+
+  it.runIf(process.platform === "linux")(
+    "ranks provider processes ahead of bb for the out-of-memory killer",
+    async () => {
+      const manager = createIdleProviderManager(
+        'process.stdin.once("data", () => process.stdout.write(require("node:fs").readFileSync("/proc/self/oom_score_adj", "utf8")))',
+      );
+      await manager.ensureProvider(MANAGER_PROVIDER);
+      const { child } = manager.requireProviderProcess(MANAGER_PROVIDER);
+      const output = once(child.stdout, "data");
+      child.stdin.write("go\n");
+      const [score] = await output;
+      const ownScore = Number(readFileSync("/proc/self/oom_score_adj", "utf8"));
+      expect(Number(score)).toBe(workloadOomScoreAdj(ownScore));
+    },
+  );
+
+  it("retires a threadless bridge process superseded by a new artifact hash", async () => {
+    const manager = createIdleProviderManager();
 
     const staleKey = "fake#bridge:aaaaaaaaaaaaaaaa";
     const freshKey = "fake#bridge:bbbbbbbbbbbbbbbb";
@@ -248,12 +318,15 @@ describe("createAgentRuntime process lifecycle", () => {
     });
 
     await manager.ensureProvider({
-      bridgeLaunch: MANAGER_BRIDGE_LAUNCH,
+      bridgeLaunch: SUPERSEDING_BRIDGE_LAUNCH,
       processKey: freshKey,
       providerId: "fake",
     });
 
-    expect(processIsAlive(staleProcess.child.pid ?? 0)).toBe(false);
+    expect(
+      staleProcess.child.exitCode !== null ||
+        staleProcess.child.signalCode !== null,
+    ).toBe(true);
     expect(() =>
       manager.requireProviderProcess({
         processKey: staleKey,
@@ -266,15 +339,10 @@ describe("createAgentRuntime process lifecycle", () => {
         providerId: "fake",
       }).child.killed,
     ).toBe(false);
-
-    await manager.shutdown();
   });
 
   it("keeps an old-hash bridge process that still owns a thread", async () => {
-    const manager = createProviderProcessManager({
-      onProcessExit: vi.fn(),
-      workspacePath: tmpDir,
-    });
+    const manager = createIdleProviderManager();
 
     const staleKey = "fake#bridge:aaaaaaaaaaaaaaaa";
     await manager.ensureProvider({
@@ -289,7 +357,7 @@ describe("createAgentRuntime process lifecycle", () => {
     staleProcess.identity.threadIds.add("thread-live");
 
     await manager.ensureProvider({
-      bridgeLaunch: MANAGER_BRIDGE_LAUNCH,
+      bridgeLaunch: SUPERSEDING_BRIDGE_LAUNCH,
       processKey: "fake#bridge:bbbbbbbbbbbbbbbb",
       providerId: "fake",
     });
@@ -306,10 +374,7 @@ describe("createAgentRuntime process lifecycle", () => {
   });
 
   it("waits for provider retirement before starting a same-key replacement", async () => {
-    const manager = createProviderProcessManager({
-      onProcessExit: vi.fn(),
-      workspacePath: tmpDir,
-    });
+    const manager = createIdleProviderManager();
     await manager.ensureProvider(MANAGER_PROVIDER);
     const retiringProcess = manager.requireProviderProcess(MANAGER_PROVIDER);
     await Promise.all([
@@ -325,52 +390,44 @@ describe("createAgentRuntime process lifecycle", () => {
 
   it("does not wait for stalled replacement initialization during full shutdown", async () => {
     const stalledBridge = join(tmpDir, "stalled-provider.cjs");
-    const stalledBridgeStarted = join(tmpDir, "stalled-provider-started");
     writeFileSync(
       stalledBridge,
-      `require("readline").createInterface({input:process.stdin}).once("line",line=>{require("fs").writeFileSync(${JSON.stringify(stalledBridgeStarted)},"");setTimeout(()=>console.log(JSON.stringify({jsonrpc:"2.0",id:JSON.parse(line).id,result:{protocolVersion:2,capabilities:{grammarVersions:[3,3]}}})),3000)});`,
+      `require("readline").createInterface({ input: process.stdin }).once("line", () => {
+        process.stderr.write("stalled-initialize-received\\n");
+      });`,
     );
     let starts = 0;
+    let markInitializing: () => void = () => {};
+    const replacementInitializing = new Promise<void>((resolve) => {
+      markInitializing = resolve;
+    });
     const manager = createProviderProcessManager({
       createAdapter: () =>
-        createManagerAdapter(
-          starts++ === 0 ? {} : { rawScriptPath: stalledBridge },
-        ),
+        starts++ === 0
+          ? createIdleAdapter()
+          : createManagerAdapter({ rawScriptPath: stalledBridge }),
       onProcessExit: vi.fn(),
+      onStderr: (line) => {
+        if (line.includes("stalled-initialize-received")) markInitializing();
+      },
       workspacePath: tmpDir,
     });
     await manager.ensureProvider(MANAGER_PROVIDER);
     const retirement = manager.shutdownProvider(MANAGER_PROVIDER);
     const replacementStart = manager.ensureProvider(MANAGER_PROVIDER);
-    await waitForRuntimeState({
-      label: "the replacement bridge to begin initialization",
-      predicate: () => existsSync(stalledBridgeStarted),
-      timeoutMs: 1_000,
-    });
+    await replacementInitializing;
     expect(starts).toBe(2);
     const replacementProcess = manager.requireProviderProcess(MANAGER_PROVIDER);
-    const fullShutdown = manager.shutdown();
-    const operations = Promise.all([
-      retirement,
-      replacementStart,
-      fullShutdown,
-    ]);
-    let completionTimer: ReturnType<typeof setTimeout> | undefined;
-    const completedPromptly = await Promise.race([
-      operations.then(() => true),
-      new Promise<false>((resolve) => {
-        completionTimer = setTimeout(() => resolve(false), 1_000);
-        completionTimer.unref();
-      }),
-    ]);
-    if (completionTimer !== undefined) clearTimeout(completionTimer);
-    await expect(operations).resolves.toEqual([
-      undefined,
-      undefined,
-      undefined,
-    ]);
-    expect(completedPromptly).toBe(true);
-    expect(processIsAlive(replacementProcess.child.pid ?? 0)).toBe(false);
+    onTestFinished(async () => {
+      await replacementProcess.stop();
+    });
+    const exited = vi.fn();
+    replacementProcess.child.once("exit", exited);
+    expect(replacementProcess.pending.size).toBe(1);
+    await expect(
+      Promise.all([retirement, replacementStart, manager.shutdown()]),
+    ).resolves.toEqual([undefined, undefined, undefined]);
+    expect(exited).toHaveBeenCalledOnce();
     await manager.ensureProvider(MANAGER_PROVIDER);
     expect(manager.listRunningProviders()).toEqual([]);
   });
@@ -413,17 +470,16 @@ describe("createAgentRuntime process lifecycle", () => {
   it("drains provider stderr before reporting process exit", async () => {
     const exitInfo = vi.fn<NonNullable<AgentRuntimeOptions["onProcessExit"]>>();
     const crashScript = join(tmpDir, "delayed-stderr-provider.cjs");
-    const delayedWriter =
-      'setTimeout(() => process.stderr.write("stderr-after-exit"), 50);';
+    const exitWatcher =
+      'process.on("disconnect", () => setTimeout(() => process.stderr.write("stderr-after-exit"), 50)); process.send("ready");';
     writeFileSync(
       crashScript,
       `const { spawn } = require("node:child_process");
-      const writer = spawn(process.execPath, ["-e", ${JSON.stringify(delayedWriter)}], {
+      const writer = spawn(process.execPath, ["-e", ${JSON.stringify(exitWatcher)}], {
         detached: process.platform === "win32",
-        stdio: ["ignore", "ignore", "inherit"],
+        stdio: ["ignore", "ignore", "inherit", "ipc"],
       });
-      writer.unref();
-      process.exit(42);`,
+      writer.once("message", () => process.exit(42));`,
     );
     const manager = createProviderProcessManager({
       onProcessExit: exitInfo,
@@ -439,37 +495,6 @@ describe("createAgentRuntime process lifecycle", () => {
 
     expect(exitInfo.mock.calls[0]?.[0].stderr).toBe("stderr-after-exit");
     await manager.shutdown();
-  });
-
-  it("does not wait for an already-exited provider during shutdown", async () => {
-    const crashScript = join(tmpDir, "open-stderr-provider.cjs");
-    const delayedWriter = "setTimeout(() => {}, 400);";
-    writeFileSync(
-      crashScript,
-      `const { spawn } = require("node:child_process");
-      const writer = spawn(process.execPath, ["-e", ${JSON.stringify(delayedWriter)}], {
-        stdio: ["ignore", "ignore", "inherit"],
-      });
-      writer.unref();
-      setTimeout(() => process.exit(42), 100);`,
-    );
-    const exitInfo = vi.fn<NonNullable<AgentRuntimeOptions["onProcessExit"]>>();
-    const manager = createProviderProcessManager({
-      onProcessExit: exitInfo,
-      rawScriptPath: crashScript,
-      workspacePath: tmpDir,
-    });
-
-    await ensureCrashingProvider(manager);
-    await waitForRuntimeState({
-      label: "exited provider reported",
-      predicate: () => exitInfo.mock.calls.length === 1,
-    });
-
-    const startedAt = Date.now();
-    await manager.shutdown();
-
-    expect(Date.now() - startedAt).toBeLessThan(2_000);
   });
 
   function writeCrashOnceScript(args: {
@@ -504,47 +529,95 @@ describe("createAgentRuntime process lifecycle", () => {
     );
   }
 
-  it("waits for an exited provider to finalize before replacing it", async () => {
-    const crashScript = join(tmpDir, "replace-after-stderr-provider.cjs");
-    const startMarker = join(tmpDir, "replace-after-stderr.started");
-    const startsLog = join(tmpDir, "replace-after-stderr.starts");
-    const delayedWriter = "setTimeout(() => {}, 400);";
+  function writeExitWhileStderrHeldScript(args: {
+    exitFile: string;
+    scriptPath: string;
+    startsLog: string;
+  }): void {
+    const holder = `${lifeline.holdSource("stderr-holder")}
+      setTimeout(() => {}, 30_000);`;
     writeCrashOnceScript({
-      scriptPath: crashScript,
-      startMarker,
+      scriptPath: args.scriptPath,
+      startMarker: `${args.scriptPath}.started`,
+      startsLog: args.startsLog,
+      firstStartBody: `const rl = require("node:readline").createInterface({ input: process.stdin });
+        rl.on("line", (line) => {
+          const msg = JSON.parse(line);
+          if (msg.method !== "initialize") return;
+          spawn(process.execPath, ["-e", ${JSON.stringify(holder)}], {
+            cwd: require("node:os").tmpdir(),
+            detached: process.platform === "win32",
+            stdio: ["ignore", "ignore", "inherit"],
+          }).unref();
+          process.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { protocolVersion: 2, capabilities: { grammarVersions: [3, 3] } },
+          }) + "\\n");
+          setInterval(() => {
+            if (existsSync(${JSON.stringify(args.exitFile)})) process.exit(42);
+          }, 10);
+        });`,
+    });
+  }
+
+  async function startProviderThatExitsWhileStderrHeld(name: string): Promise<{
+    exitInfo: ReturnType<
+      typeof vi.fn<NonNullable<AgentRuntimeOptions["onProcessExit"]>>
+    >;
+    manager: RuntimeProviderProcessManager;
+    startsLog: string;
+  }> {
+    const scriptPath = join(tmpDir, `${name}.cjs`);
+    const startsLog = join(tmpDir, `${name}.starts`);
+    const exitFile = join(tmpDir, `${name}.exit`);
+    writeExitWhileStderrHeldScript({
+      exitFile,
+      scriptPath,
       startsLog,
-      firstStartBody: `const writer = spawn(process.execPath, ["-e", ${JSON.stringify(delayedWriter)}], {
-          stdio: ["ignore", "ignore", "inherit"],
-        });
-        writer.unref();
-        setTimeout(() => process.exit(42), 100);`,
     });
     const exitInfo = vi.fn<NonNullable<AgentRuntimeOptions["onProcessExit"]>>();
     const manager = createProviderProcessManager({
       onProcessExit: exitInfo,
-      rawScriptPath: crashScript,
+      rawScriptPath: scriptPath,
       workspacePath: tmpDir,
     });
+    await manager.ensureProvider(MANAGER_PROVIDER);
+    const { child } = manager.requireProviderProcess(MANAGER_PROVIDER);
+    await lifeline.waitForHolders(1);
+    const exited = new Promise((resolve) => child.once("exit", resolve));
+    writeFileSync(exitFile, "exit");
+    await exited;
+    expect(exitInfo).not.toHaveBeenCalled();
+    return { exitInfo, manager, startsLog };
+  }
+
+  it("does not wait for an already-exited provider during shutdown", async () => {
+    const { manager } =
+      await startProviderThatExitsWhileStderrHeld("shutdown-exited");
+
+    const startedAt = Date.now();
+    await manager.shutdown();
+
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
+  });
+
+  it("waits for an exited provider to finalize before replacing it", async () => {
+    const { exitInfo, manager, startsLog } =
+      await startProviderThatExitsWhileStderrHeld("replace-exited");
 
     try {
-      await ensureCrashingProvider(manager);
-      await waitForRuntimeState({
-        label: "exited provider reported",
-        predicate: () => exitInfo.mock.calls.length === 1,
-      });
-      const [exitedPid] = startedPids(startsLog);
+      await manager.ensureProvider(MANAGER_PROVIDER);
 
-      await manager.ensureProvider({
-        bridgeLaunch: MANAGER_BRIDGE_LAUNCH,
-        processKey: "fake",
+      expect(exitInfo).toHaveBeenCalledTimes(1);
+      expect(exitInfo.mock.calls[0]?.[0]).toMatchObject({
         providerId: "fake",
+        code: 42,
+        expected: false,
       });
-      const replacementProvider = manager.requireProviderProcess({
-        processKey: "fake",
-        providerId: "fake",
-      });
-      expect(exitedPid).toBeDefined();
-      expect(replacementProvider.child.exitCode).toBeNull();
+      expect(
+        manager.requireProviderProcess(MANAGER_PROVIDER).child.exitCode,
+      ).toBeNull();
       expect(startedPids(startsLog)).toHaveLength(2);
     } finally {
       await manager.shutdown();
@@ -552,61 +625,20 @@ describe("createAgentRuntime process lifecycle", () => {
   });
 
   it("starts a single replacement for concurrent callers after an exit", async () => {
-    const crashScript = join(tmpDir, "concurrent-replace-provider.cjs");
-    const startsLog = join(tmpDir, "concurrent-replace.starts");
-    const startMarker = join(tmpDir, "concurrent-replace.started");
-    const delayedWriter = "setTimeout(() => {}, 400);";
-    writeCrashOnceScript({
-      scriptPath: crashScript,
-      startMarker,
-      startsLog,
-      firstStartBody: `const writer = spawn(process.execPath, ["-e", ${JSON.stringify(delayedWriter)}], {
-          stdio: ["ignore", "ignore", "inherit"],
-        });
-        writer.unref();
-        setTimeout(() => process.exit(42), 100);`,
-    });
-    const exitInfo = vi.fn<NonNullable<AgentRuntimeOptions["onProcessExit"]>>();
-    const manager = createProviderProcessManager({
-      onProcessExit: exitInfo,
-      rawScriptPath: crashScript,
-      workspacePath: tmpDir,
-    });
+    const { exitInfo, manager, startsLog } =
+      await startProviderThatExitsWhileStderrHeld("concurrent-replace");
 
     try {
-      await ensureCrashingProvider(manager);
-      await waitForRuntimeState({
-        label: "exited provider reported",
-        predicate: () => exitInfo.mock.calls.length === 1,
-      });
-      const [exitedPid] = startedPids(startsLog);
-
       await Promise.all([
-        manager.ensureProvider({
-          bridgeLaunch: MANAGER_BRIDGE_LAUNCH,
-          processKey: "fake",
-          providerId: "fake",
-        }),
-        manager.ensureProvider({
-          bridgeLaunch: MANAGER_BRIDGE_LAUNCH,
-          processKey: "fake",
-          providerId: "fake",
-        }),
-        manager.ensureProvider({
-          bridgeLaunch: MANAGER_BRIDGE_LAUNCH,
-          processKey: "fake",
-          providerId: "fake",
-        }),
+        manager.ensureProvider(MANAGER_PROVIDER),
+        manager.ensureProvider(MANAGER_PROVIDER),
+        manager.ensureProvider(MANAGER_PROVIDER),
       ]);
 
-      await new Promise((resolve) => setTimeout(resolve, 150));
-
-      const replacementProvider = manager.requireProviderProcess({
-        processKey: "fake",
-        providerId: "fake",
-      });
-      expect(exitedPid).toBeDefined();
-      expect(replacementProvider.child.exitCode).toBeNull();
+      expect(exitInfo).toHaveBeenCalledTimes(1);
+      expect(
+        manager.requireProviderProcess(MANAGER_PROVIDER).child.exitCode,
+      ).toBeNull();
       expect(startedPids(startsLog)).toHaveLength(2);
       expect(manager.listRunningProviders()).toEqual(["fake"]);
     } finally {
@@ -618,10 +650,9 @@ describe("createAgentRuntime process lifecycle", () => {
     const crashScript = join(tmpDir, "stale-descendant-output-provider.cjs");
     const startMarker = join(tmpDir, "stale-descendant-output.started");
     const startsLog = join(tmpDir, "stale-descendant-output.starts");
-    const childPidFile = join(tmpDir, "writer.pid");
-    fixturePidFile = childPidFile;
     const writeMarker = join(tmpDir, "stale-descendant-output.wrote");
-    const delayedWriter = `const fs = require("node:fs");
+    const delayedWriter = `${lifeline.holdSource("delayed-writer")}
+      const fs = require("node:fs");
       const writeMarker = ${JSON.stringify(writeMarker)};
       process.on("SIGTERM", () => {});
       setTimeout(() => {
@@ -637,7 +668,6 @@ describe("createAgentRuntime process lifecycle", () => {
           detached: process.platform === "win32",
           stdio: ["ignore", "inherit", "inherit"],
         });
-        writeFileSync(${JSON.stringify(childPidFile)}, String(writer.pid));
         writer.unref();
         setTimeout(() => process.exit(42), 50);`,
     });
@@ -761,18 +791,20 @@ describe("createAgentRuntime process lifecycle", () => {
     env?: Record<string, string>;
   }) {
     const processLog = createScriptedEchoProcessLog();
+    const processExits: AgentRuntimeProcessExitInfo[] = [];
     const runtime = createScriptedEchoRuntime({
       runtime: {
         workspacePath: tmpDir,
         env: { ...processLog.env, ...args.env },
         onEvent: (event) => args.events.push(event),
+        onProcessExit: (info) => processExits.push(info),
       },
       launch: {
         pluginId: "provider-codex",
         scripted: { ...CODEX_SCRIPT, ...args.scripted },
       },
     });
-    return { processLog, runtime };
+    return { processLog, processExits, runtime };
   }
 
   it("runs every codex thread on one provider process", async () => {
@@ -805,12 +837,16 @@ describe("createAgentRuntime process lifecycle", () => {
     );
     await Promise.all([
       runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222225a",
         threadId: "t1",
         input: [promptTextInput({ text: "first" })],
         options: fullRuntimeOptions,
       }),
       runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222225b",
         threadId: "t2",
         input: [promptTextInput({ text: "second" })],
@@ -850,6 +886,8 @@ describe("createAgentRuntime process lifecycle", () => {
     expect(runtime.hasThread("t1")).toBe(false);
     expect(runtime.listRunningProviders()).toEqual(["codex"]);
     await runtime.runTurn({
+      additionalDirectories: [],
+      additionalWorkspaceWriteRoots: [],
       clientRequestId: "creq_2222222252",
       threadId: "t2",
       input: [promptTextInput({ text: "still alive" })],
@@ -862,7 +900,7 @@ describe("createAgentRuntime process lifecycle", () => {
       text: "still alive",
       threadId: "t2",
     });
-    expect(stoppedProcessPids(processLog.read())).toHaveLength(0);
+    expect(stoppedProcessPids(tracker, processLog.read())).toHaveLength(0);
     await runtime.shutdown();
   });
 
@@ -887,7 +925,7 @@ describe("createAgentRuntime process lifecycle", () => {
     ).rejects.toThrow("no rollout found");
     expect(runtime.getProviderSession("t1")).toBeNull();
     expect(runtime.listRunningProviders()).toEqual([]);
-    expect(stoppedProcessPids(processLog.read())).toHaveLength(1);
+    expect(stoppedProcessPids(tracker, processLog.read())).toHaveLength(1);
     await runtime.shutdown();
   });
 
@@ -908,6 +946,8 @@ describe("createAgentRuntime process lifecycle", () => {
     try {
       await runtime.startThread({
         bridgeLaunch,
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         environmentId: "env-1",
         threadId: "t1",
         projectId: "p1",
@@ -916,6 +956,8 @@ describe("createAgentRuntime process lifecycle", () => {
       });
       await runtime.startThread({
         bridgeLaunch,
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         environmentId: "env-1",
         threadId: "t2",
         projectId: "p1",
@@ -933,6 +975,8 @@ describe("createAgentRuntime process lifecycle", () => {
       };
       await runtime.startThread({
         bridgeLaunch: updatedDeclaration,
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         environmentId: "env-1",
         threadId: "t3",
         projectId: "p1",
@@ -940,6 +984,42 @@ describe("createAgentRuntime process lifecycle", () => {
         options: fullRuntimeOptions,
       });
       expect(initializeCount()).toBe(2);
+    } finally {
+      await runtime.shutdown();
+    }
+  });
+
+  it("starts threads of two skill catalogs at once without retiring either bridge", async () => {
+    const runtime = createAgentRuntime({
+      workspacePath: tmpDir,
+      onEvent: () => {},
+      onToolCall: async () => ({ contentItems: [], success: true }),
+    });
+    const bridgeLaunch = createScriptedEchoLaunch();
+    const stageSkillRoots = (name: string) => {
+      const path = join(tmpDir, `skills-${name}`);
+      mkdirSync(join(path, name), { recursive: true });
+      writeFileSync(join(path, name, "SKILL.md"), `---\nname: ${name}\n---\n`);
+      return [
+        { id: `skills:${name}`, path, skills: [{ name, description: name }] },
+      ];
+    };
+    const start = (threadId: string, skillName: string) =>
+      runtime.startThread({
+        bridgeLaunch,
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
+        skillRoots: stageSkillRoots(skillName),
+        environmentId: "env-1",
+        threadId,
+        projectId: "p1",
+        providerId: "scripted",
+        options: fullRuntimeOptions,
+      });
+    try {
+      await Promise.all([start("t1", "first"), start("t2", "second")]);
+      expect(runtime.hasThread("t1")).toBe(true);
+      expect(runtime.hasThread("t2")).toBe(true);
     } finally {
       await runtime.shutdown();
     }
@@ -961,6 +1041,8 @@ describe("createAgentRuntime process lifecycle", () => {
         throw new Error("Expected a codex session");
       }
       await runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_2222222257",
         threadId: "t1",
         input: [promptTextInput({ text: "prestart_fail:401_Unauthorized" })],
@@ -992,7 +1074,7 @@ describe("createAgentRuntime process lifecycle", () => {
       ]);
       expect(runtime.getProviderSession("t1")).toBeNull();
       expect(runtime.listRunningProviders()).toEqual([]);
-      expect(stoppedProcessPids(processLog.read())).toHaveLength(1);
+      expect(stoppedProcessPids(tracker, processLog.read())).toHaveLength(1);
     } finally {
       await runtime.shutdown();
     }
@@ -1000,7 +1082,9 @@ describe("createAgentRuntime process lifecycle", () => {
 
   it("reaps an idle codex session and resumes it on a new process", async () => {
     const events: ThreadEvent[] = [];
-    const { processLog, runtime } = createCodexRuntime({ events });
+    const { processLog, processExits, runtime } = createCodexRuntime({
+      events,
+    });
     try {
       await runtime.startThread({
         environmentId: "env-1",
@@ -1014,6 +1098,8 @@ describe("createAgentRuntime process lifecycle", () => {
         throw new Error("Expected a codex session");
       }
       await runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_2222222258",
         threadId: "t1",
         input: [promptTextInput({ text: "before reap" })],
@@ -1033,7 +1119,7 @@ describe("createAgentRuntime process lifecycle", () => {
       });
       expect(belowThresholdResult.reapedSessions).toEqual([]);
       expect(runtime.hasThread("t1")).toBe(true);
-      expect(stoppedProcessPids(processLog.read())).toHaveLength(0);
+      expect(processExits).toHaveLength(0);
 
       const result = await runtime.reapIdleProviderSessions({
         idleForMs: 30 * 60 * 1000,
@@ -1053,6 +1139,9 @@ describe("createAgentRuntime process lifecycle", () => {
       expect(runtime.hasThread("t1")).toBe(false);
       expect(runtime.getProviderSession("t1")).toBeNull();
       expect(runtime.listRunningProviders()).toEqual([]);
+      expect(processExits).toEqual([
+        expect.objectContaining({ providerId: "codex", expected: true }),
+      ]);
 
       await runtime.resumeThread({
         environmentId: "env-1",
@@ -1063,6 +1152,8 @@ describe("createAgentRuntime process lifecycle", () => {
         options: fullRuntimeOptions,
       });
       await runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_2222222259",
         threadId: "t1",
         input: [promptTextInput({ text: "after reap" })],
@@ -1079,7 +1170,7 @@ describe("createAgentRuntime process lifecycle", () => {
       expect(logLines.filter((line) => line.startsWith("spawn:"))).toHaveLength(
         2,
       );
-      expect(stoppedProcessPids(logLines)).toHaveLength(1);
+      expect(processExits).toHaveLength(1);
       expect(
         logLines.some(
           (line) =>
@@ -1104,6 +1195,8 @@ describe("createAgentRuntime process lifecycle", () => {
         options: fullRuntimeOptions,
       });
       await runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222226a",
         threadId: "t1",
         input: [promptTextInput({ text: "hold_turn" })],
@@ -1127,47 +1220,7 @@ describe("createAgentRuntime process lifecycle", () => {
       expect(firstResult.reapedSessions).toEqual([]);
       expect(secondResult.reapedSessions).toEqual([]);
       expect(runtime.hasThread("t1")).toBe(true);
-      expect(stoppedProcessPids(processLog.read())).toHaveLength(0);
-    } finally {
-      await runtime.shutdown();
-    }
-  });
-
-  it("reaps a restorable non-Codex session", async () => {
-    const events: ThreadEvent[] = [];
-    const processLog = createScriptedEchoProcessLog();
-    const runtime = createScriptedEchoRuntime({
-      runtime: {
-        env: processLog.env,
-        workspacePath: tmpDir,
-        onEvent: (event) => events.push(event),
-      },
-      launch: {
-        pluginId: "provider-claude-code",
-        scripted: { sessionRestorable: true },
-      },
-    });
-    try {
-      await runtime.startThread({
-        environmentId: "env-1",
-        threadId: "t1",
-        projectId: "p1",
-        providerId: "claude-code",
-        options: fullRuntimeOptions,
-      });
-      const result = await runtime.reapIdleProviderSessions({
-        idleForMs: 0,
-        nowMs: Date.now(),
-      });
-      expect(result.reapedSessions).toEqual([
-        expect.objectContaining({
-          providerId: "claude-code",
-          threadId: "t1",
-        }),
-      ]);
-      expect(runtime.hasThread("t1")).toBe(false);
-      expect(runtime.listRunningProviders()).toEqual([]);
-      expect(stoppedProcessPids(processLog.read())).toHaveLength(1);
+      expect(stoppedProcessPids(tracker, processLog.read())).toHaveLength(0);
     } finally {
       await runtime.shutdown();
     }
@@ -1427,18 +1480,22 @@ describe("createAgentRuntime process lifecycle", () => {
       onEvent: () => {},
       onToolCall: async () => ({ contentItems: [], success: true }),
     });
-    await expect(
-      withBridgeLaunch(
-        runtime,
-        createScriptedEchoLaunch({
-          modulePath: join(tmpDir, "nonexistent-bridge.mjs"),
-        }),
-      ).ensureProvider({ providerId: "fake" }),
-    ).rejects.toThrow(/exited unexpectedly[\s\S]*Cannot find module/);
+    const started = withBridgeLaunch(
+      runtime,
+      createScriptedEchoLaunch({
+        modulePath: join(tmpDir, "nonexistent-bridge.mjs"),
+      }),
+    ).ensureProvider({ providerId: "fake" });
+    await expect(started).rejects.toThrow(
+      /exited unexpectedly[\s\S]*Cannot find module/,
+    );
+    await expect(started).rejects.toMatchObject({
+      code: "provider_process_exited",
+    });
     await runtime.shutdown();
   });
 
-  it("removes the cached provider and retries when startup skill configuration fails", async () => {
+  it("relaunches the provider for the next start after startup skill configuration fails", async () => {
     const record = createScriptedEchoRequestRecord();
     const runtime = createScriptedEchoRuntime({
       runtime: {
@@ -1457,53 +1514,26 @@ describe("createAgentRuntime process lifecycle", () => {
       launch: { pluginId: "provider-codex" },
     });
     try {
-      await expect(
-        runtime.startThread({
-          environmentId: "env-1",
-          threadId: "t1",
-          projectId: "p1",
-          providerId: "codex",
-          options: fullRuntimeOptions,
-        }),
-      ).rejects.toThrow("configure failed");
-      expect(runtime.listRunningProviders()).not.toContain("codex");
-      const requestsBefore = record.read();
-      expect(requestsBefore.map((request) => request.method)).toEqual([
+      for (const threadId of ["t1", "t2"]) {
+        await expect(
+          runtime.startThread({
+            environmentId: "env-1",
+            threadId,
+            projectId: "p1",
+            providerId: "codex",
+            options: fullRuntimeOptions,
+          }),
+        ).rejects.toThrow("configure failed");
+        expect(runtime.listRunningProviders()).not.toContain("codex");
+      }
+      expect(record.read().map((request) => request.method)).toEqual([
+        "initialize",
+        "skills/configure",
         "initialize",
         "skills/configure",
       ]);
-      expect(requestsBefore.some((r) => r.method === "thread/start")).toBe(
-        false,
-      );
     } finally {
       await runtime.shutdown();
-    }
-    const retryRecord = createScriptedEchoRequestRecord();
-    const retryRuntime = createScriptedEchoRuntime({
-      runtime: {
-        workspacePath: tmpDir,
-        env: retryRecord.env,
-        skillRoots: [{ id: "skill-root", path: tmpDir, skills: [] }],
-        onEvent: () => {},
-      },
-      launch: { pluginId: "provider-codex" },
-    });
-    try {
-      await retryRuntime.startThread({
-        environmentId: "env-1",
-        threadId: "t2",
-        projectId: "p1",
-        providerId: "codex",
-        options: fullRuntimeOptions,
-      });
-      expect(retryRuntime.listRunningProviders()).toContain("codex");
-      expect(retryRecord.read().map((request) => request.method)).toEqual([
-        "initialize",
-        "skills/configure",
-        "thread/start",
-      ]);
-    } finally {
-      await retryRuntime.shutdown();
     }
   });
 
@@ -1531,6 +1561,8 @@ describe("createAgentRuntime process lifecycle", () => {
     });
     await expect(
       runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222226b",
         threadId: "t1",
         input: [promptTextInput({ text: "after crash" })],
@@ -1559,6 +1591,8 @@ describe("createAgentRuntime process lifecycle", () => {
       options: fullRuntimeOptions,
     });
     await runtime.runTurn({
+      additionalDirectories: [],
+      additionalWorkspaceWriteRoots: [],
       clientRequestId: "creq_2222222262",
       threadId: "t1",
       input: [promptTextInput({ text: "never starts" })],
@@ -1581,6 +1615,185 @@ describe("createAgentRuntime process lifecycle", () => {
         ],
       }),
     );
+    await runtime.shutdown();
+  });
+
+  async function startIdleThreadWithOpenBackgroundTask(): Promise<{
+    events: ThreadEvent[];
+    processLog: ReturnType<typeof createScriptedEchoProcessLog>;
+    providerThreadId: string;
+    runtime: ReturnType<typeof createScriptedEchoRuntime>;
+    startedTask: Extract<ThreadEvent, { type: "item/started" }>;
+  }> {
+    const events: ThreadEvent[] = [];
+    const processLog = createScriptedEchoProcessLog();
+    const runtime = createScriptedEchoRuntime({
+      runtime: {
+        workspacePath: tmpDir,
+        env: processLog.env,
+        onEvent: (event) => events.push(event),
+      },
+    });
+    const { providerThreadId } = await runtime.startThread({
+      environmentId: "env-1",
+      threadId: "t1",
+      projectId: "p1",
+      providerId: "fake",
+      options: fullRuntimeOptions,
+    });
+    await runtime.runTurn({
+      additionalDirectories: [],
+      additionalWorkspaceWriteRoots: [],
+      clientRequestId: "creq_bgtaskdea2",
+      threadId: "t1",
+      input: [promptTextInput({ text: "bg_task" })],
+      options: fullRuntimeOptions,
+    });
+    await waitForThreadTurnCompleted({ events, threadId: "t1" });
+    const startedTask = events.find(
+      (event): event is Extract<ThreadEvent, { type: "item/started" }> =>
+        event.type === "item/started" && event.item.type === "backgroundTask",
+    );
+    if (!startedTask) {
+      throw new Error("The bg_task turn opened no background task");
+    }
+    expect(runtime.hasOpenBackgroundWork()).toBe(true);
+    return { events, processLog, providerThreadId, runtime, startedTask };
+  }
+
+  function backgroundTaskCompletions(events: ThreadEvent[]): ThreadEvent[] {
+    return events.filter(
+      (event) => event.type === "item/backgroundTask/completed",
+    );
+  }
+
+  it("settles an idle thread's open background task when its provider process dies", async () => {
+    const { events, processLog, providerThreadId, runtime, startedTask } =
+      await startIdleThreadWithOpenBackgroundTask();
+    const [bridgePid] = processLog
+      .read()
+      .filter((line) => line.startsWith("spawn:"))
+      .map((line) => Number(line.slice("spawn:".length)));
+    if (bridgePid === undefined) {
+      throw new Error("The scripted bridge logged no spawn");
+    }
+
+    const bridge = tracker.running().find((child) => child.pid === bridgePid);
+    if (bridge === undefined)
+      throw new Error("The scripted bridge is not running");
+    bridge.kill("SIGKILL");
+    await waitForRuntimeState({
+      label: "the dead bridge's background task settled",
+      predicate: () => backgroundTaskCompletions(events).length > 0,
+      timeoutMs: 5_000,
+    });
+
+    expect(backgroundTaskCompletions(events)).toEqual([
+      {
+        type: "item/backgroundTask/completed",
+        threadId: "t1",
+        providerThreadId,
+        scope: { kind: "thread" },
+        item: {
+          ...startedTask.item,
+          ownerStopped: true,
+          status: "interrupted",
+          taskStatus: "stopped",
+        },
+      },
+    ]);
+    expect(runtime.hasOpenBackgroundWork()).toBe(false);
+    await runtime.shutdown();
+    expect(backgroundTaskCompletions(events)).toHaveLength(1);
+  });
+
+  it("settles open background tasks when the runtime shuts down", async () => {
+    const { events, providerThreadId, runtime, startedTask } =
+      await startIdleThreadWithOpenBackgroundTask();
+
+    await runtime.shutdown();
+
+    expect(backgroundTaskCompletions(events)).toEqual([
+      {
+        type: "item/backgroundTask/completed",
+        threadId: "t1",
+        providerThreadId,
+        scope: { kind: "thread" },
+        item: {
+          ...startedTask.item,
+          ownerStopped: true,
+          status: "interrupted",
+          taskStatus: "stopped",
+        },
+      },
+    ]);
+  });
+
+  it("does not settle a background task its provider already settled", async () => {
+    const { events, runtime } = await startIdleThreadWithOpenBackgroundTask();
+    await runtime.runTurn({
+      additionalDirectories: [],
+      additionalWorkspaceWriteRoots: [],
+      clientRequestId: "creq_bgtaskdeb3",
+      threadId: "t1",
+      input: [promptTextInput({ text: "bg_task_done" })],
+      options: fullRuntimeOptions,
+    });
+    await waitForRuntimeState({
+      label: "the provider settled its background task",
+      predicate: () => !runtime.hasOpenBackgroundWork(),
+      timeoutMs: 5_000,
+    });
+
+    await runtime.shutdown();
+
+    expect(
+      backgroundTaskCompletions(events).map((event) =>
+        event.type === "item/backgroundTask/completed"
+          ? event.item.taskStatus
+          : null,
+      ),
+    ).toEqual(["completed"]);
+  });
+
+  it("stops one background task through the provider and leaves the thread running", async () => {
+    const { events, providerThreadId, runtime, startedTask } =
+      await startIdleThreadWithOpenBackgroundTask();
+
+    await expect(
+      runtime.stopBackgroundTask({ threadId: "t1", itemId: "unknown-item" }),
+    ).resolves.toEqual({ stopped: false });
+    await expect(
+      runtime.stopBackgroundTask({
+        threadId: "t1",
+        itemId: startedTask.item.id,
+      }),
+    ).resolves.toEqual({ stopped: true });
+    await waitForRuntimeState({
+      label: "the provider settled the stopped background task",
+      predicate: () => !runtime.hasOpenBackgroundWork(),
+      timeoutMs: 5_000,
+    });
+
+    expect(backgroundTaskCompletions(events)).toEqual([
+      expect.objectContaining({
+        type: "item/backgroundTask/completed",
+        threadId: "t1",
+        providerThreadId,
+        item: expect.objectContaining({
+          id: startedTask.item.id,
+          status: "interrupted",
+          taskStatus: "stopped",
+        }),
+      }),
+    ]);
+    expect(runtime.listRunningProviders()).toEqual(["fake"]);
+    await expect(
+      runtime.stopBackgroundTask({
+        threadId: "t1",
+        itemId: startedTask.item.id,
+      }),
+    ).resolves.toEqual({ stopped: false });
     await runtime.shutdown();
   });
 

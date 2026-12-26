@@ -6,11 +6,13 @@ import type {
 import {
   SplitButton,
   type SplitButtonAction,
+  type SplitButtonMenuAction,
 } from "@/components/ui/split-button.js";
 import { WorkspaceOpenTargetIcon } from "@/components/workspace-open-target/WorkspaceOpenTargetIcon";
 import { useAppCommandShortcut } from "@/components/commands/AppCommandProvider";
 import { AppCommandShortcutHint } from "@/components/commands/AppCommandShortcutHint";
 import { CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS } from "@bb/shared-ui/chrome-style-tokens";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
 import { cn } from "@bb/shared-ui/lib/utils";
 
 interface ThreadWorkspaceOpenButtonProps {
@@ -18,6 +20,19 @@ interface ThreadWorkspaceOpenButtonProps {
   onOpenTarget: (targetId: WorkspaceOpenTargetId) => Promise<void>;
   preferredTarget: WorkspaceOpenTarget | null;
   targets: WorkspaceOpenTarget[];
+}
+
+async function runWorkspaceOpen(
+  targetId: WorkspaceOpenTargetId,
+  action: () => Promise<void>,
+  setPendingTargetId: (targetId: WorkspaceOpenTargetId | null) => void,
+): Promise<void> {
+  setPendingTargetId(targetId);
+  try {
+    await action();
+  } finally {
+    setPendingTargetId(null);
+  }
 }
 
 export function ThreadWorkspaceOpenButton({
@@ -37,12 +52,7 @@ export function ThreadWorkspaceOpenButton({
         return;
       }
 
-      setPendingTargetId(target.id);
-      try {
-        await action();
-      } finally {
-        setPendingTargetId(null);
-      }
+      await runWorkspaceOpen(target.id, action, setPendingTargetId);
     },
     [pendingTargetId],
   );
@@ -54,19 +64,23 @@ export function ThreadWorkspaceOpenButton({
   const primaryAction: SplitButtonAction = {
     ariaKeyshortcuts: shortcut?.ariaKeyshortcuts,
     label: shortcut
-      ? `Open workspace in ${preferredTarget.label} (${shortcut.label})`
-      : `Open workspace in ${preferredTarget.label}`,
+      ? `Open folder in ${preferredTarget.label} (${shortcut.label})`
+      : `Open folder in ${preferredTarget.label}`,
     onSelect: () => {
       void openTarget(preferredTarget, onOpenPreferredTarget);
     },
     content: (
-      <WorkspaceOpenTargetIcon
-        target={preferredTarget}
-        className={cn("size-4", isPending && "animate-shine-icon")}
-      />
+      <ActivityMotion
+        motion="shine"
+        active={isPending}
+        className="inline-flex shrink-0"
+      >
+        <WorkspaceOpenTargetIcon target={preferredTarget} className="size-4" />
+      </ActivityMotion>
     ),
   };
-  const secondaryActions: SplitButtonAction[] = targets.map((target) => ({
+  const secondaryActions: SplitButtonMenuAction[] = targets.map((target) => ({
+    id: target.id,
     label: target.label,
     onSelect: () => {
       void openTarget(target, () => onOpenTarget(target.id));
@@ -91,9 +105,9 @@ export function ThreadWorkspaceOpenButton({
         primaryAction={primaryAction}
         primaryTooltip={`Open in ${preferredTarget.label}`}
         secondaryActions={secondaryActions}
-        triggerLabel="Choose another app to open workspace"
+        triggerLabel="Choose another app to open folder"
         triggerTooltip="Choose another app"
-        mobileTitle="Open Workspace"
+        mobileTitle="Open Folder"
       />
     </span>
   );

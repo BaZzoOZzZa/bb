@@ -33,6 +33,11 @@
       "types": "./src/testing/index.ts",
       "default": "./src/testing/index.ts"
     },
+    "./scenarios": {
+      "source": "./src/testing/scenario-replay.ts",
+      "types": "./src/testing/scenario-replay.ts",
+      "default": "./src/testing/scenario-replay.ts"
+    },
     "./bridge-worker-entry": {
       "source": "./src/bridge-worker-entry.ts",
       "types": "./src/bridge-worker-entry.ts",
@@ -43,21 +48,23 @@
   "scripts": {
     "clean": "rimraf dist tsconfig.tsbuildinfo",
     "lint": "oxlint --ignore-pattern \"**/*.mjs\" src",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsrs --noEmit",
+    "lint:type-aware": "oxlint -c ../../.oxlintrc.type-aware.json",
     "test": "vitest run --config vitest.config.ts"
   },
   "dependencies": {
     "@bb/domain": "workspace:*",
     "@bb/process-utils": "workspace:*",
     "@bb/text-utils": "workspace:*",
-    "semver": "^7.7.4",
-    "zod": "^4.3.6"
+    "semver": "^7.8.6",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@bb/test-helpers": "workspace:*",
     "@bb/tsconfig": "workspace:*",
-    "@types/node": "^22.0.0",
-    "@types/semver": "^7.7.1",
-    "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "typescript-7": "npm:typescript@^7.0.2"
+    "@types/node": "^22.20.5",
+    "@types/semver": "^7.8.0",
+    "tsrs": "0.18.0-ts7.1.0-dev.20260929",
+    "typescript": "npm:@typescript/typescript6@^6.0.2"
   }
 }

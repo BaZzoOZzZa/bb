@@ -2,9 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import {
   createFakePluginHost,
+  startPlugin,
   type FakePluginHost,
   makePluginAgentConfigurationContext,
-} from "@get-bb/plugin-sdk/testing";
+} from "@get-bb/plugin/testing";
 import plugin, { TOOL_NAME } from "./server.js";
 import { TOO_FEW_OPTIONS_MESSAGE } from "./tool-definition.js";
 import {
@@ -14,9 +15,9 @@ import {
   type ToolResult,
 } from "./contracts.js";
 
-function createHost(): FakePluginHost {
+async function createHost(): Promise<FakePluginHost> {
   const host = createFakePluginHost({ pluginId: "ask-user-question" });
-  plugin(host.bb as unknown as Parameters<typeof plugin>[0]);
+  await startPlugin(plugin, { bb: host.bb });
   return host;
 }
 
@@ -61,7 +62,7 @@ describe("provider gating", () => {
   it.each(["claude-code", "some-plugin-provider"])(
     "withholds the tool from %s, which declares it natively",
     async (providerId) => {
-      const host = createHost();
+      const host = await createHost();
       const resolved = await host.harness.resolveAgentConfiguration(
         configurationContext(providerId, true),
       );
@@ -69,10 +70,10 @@ describe("provider gating", () => {
     },
   );
 
-  it.each(["codex", "pi", "acp-cursor"])(
+  it.each(["codex", "pi", "acp-grok"])(
     "registers the tool for %s with the schema generated from its input parser",
     async (providerId) => {
-      const host = createHost();
+      const host = await createHost();
       const resolved = await host.harness.resolveAgentConfiguration(
         configurationContext(providerId),
       );
@@ -85,10 +86,10 @@ describe("provider gating", () => {
     },
   );
 
-  it.each(["codex", "pi", "acp-cursor"])(
+  it.each(["codex", "pi", "acp-grok"])(
     "does not prescribe provider-specific plan tools to %s",
     async (providerId) => {
-      const host = createHost();
+      const host = await createHost();
       const resolved = await host.harness.resolveAgentConfiguration(
         configurationContext(providerId),
       );
@@ -100,7 +101,7 @@ describe("provider gating", () => {
   );
 
   it("advertises multiSelect as optional and defaults it during execution", async () => {
-    const host = createHost();
+    const host = await createHost();
     const resolved = await host.harness.resolveAgentConfiguration(
       configurationContext("codex"),
     );
@@ -110,7 +111,7 @@ describe("provider gating", () => {
       properties: {
         questions: {
           minItems: 1,
-          maxItems: 4,
+          maxItems: 10,
           items: {
             additionalProperties: false,
             required: ["question", "header", "options"],
@@ -180,7 +181,7 @@ describe("asking a question", () => {
       },
     ],
   ])("rejects unknown fields on the %s object", async (_level, input) => {
-    const host = createHost();
+    const host = await createHost();
     await expect(host.harness.callAgentTool(TOOL_NAME, input)).rejects.toThrow(
       'Unrecognized key: "extra"',
     );
@@ -190,7 +191,7 @@ describe("asking a question", () => {
   it.each([0, 1])(
     "rejects %i options with guidance to proceed before opening an interaction",
     async (optionCount) => {
-      const host = createHost();
+      const host = await createHost();
       await expect(
         host.harness.callAgentTool(TOOL_NAME, {
           questions: [
@@ -206,7 +207,7 @@ describe("asking a question", () => {
   );
 
   it("opens an interaction and returns the answer in Claude's result shape", async () => {
-    const host = createHost();
+    const host = await createHost();
     const call = host.harness.callAgentTool(TOOL_NAME, { questions });
 
     await vi.waitFor(() =>
@@ -258,8 +259,29 @@ describe("asking a question", () => {
     });
   });
 
+  it("asks seven questions in one card (#3264)", async () => {
+    const host = await createHost();
+    const seven = Array.from({ length: 7 }, (_, index) => ({
+      ...questions[0]!,
+      question: `Decision ${index + 1}?`,
+      header: `D${index + 1}`,
+    }));
+    void host.harness.callAgentTool(TOOL_NAME, { questions: seven });
+
+    await vi.waitFor(() =>
+      expect(host.harness.pendingInteractions).toHaveLength(1),
+    );
+    const pending = host.harness.pendingInteractions[0]!;
+    expect(pending.title).toBe("7 questions");
+    expect(
+      (pending.payload as InteractionPayload).questions.map(
+        (question) => question.shortLabel,
+      ),
+    ).toEqual(["D1", "D2", "D3", "D4", "D5", "D6", "D7"]);
+  });
+
   it("keeps a question open for the configured timeout", async () => {
-    const host = createHost();
+    const host = await createHost();
     const first = host.harness.callAgentTool(TOOL_NAME, { questions });
     await vi.waitFor(() =>
       expect(host.harness.pendingInteractions).toHaveLength(1),
@@ -281,7 +303,7 @@ describe("asking a question", () => {
   });
 
   it("tells the model to carry on when the user dismisses the question", async () => {
-    const host = createHost();
+    const host = await createHost();
     const call = host.harness.callAgentTool(TOOL_NAME, { questions });
     await vi.waitFor(() =>
       expect(host.harness.pendingInteractions).toHaveLength(1),
@@ -293,8 +315,24 @@ describe("asking a question", () => {
     expect(await resultText(result)).toContain("dismissed the question");
   });
 
+  it("does not tell the model the user dismissed a question the host closed (#7347)", async () => {
+    const host = await createHost();
+    const call = host.harness.callAgentTool(TOOL_NAME, { questions });
+    await vi.waitFor(() =>
+      expect(host.harness.pendingInteractions).toHaveLength(1),
+    );
+    await host.harness.dispose();
+
+    const result = await call;
+    expect(result).toMatchObject({ isError: true });
+    const text = await resultText(result);
+    expect(text).not.toContain("dismissed");
+    expect(text).toContain("plugin-disposed");
+    expect(text).toContain("the user has not responded");
+  });
+
   it("reports an empty submission as an error instead of a blank answer", async () => {
-    const host = createHost();
+    const host = await createHost();
     const call = host.harness.callAgentTool(TOOL_NAME, { questions });
     await vi.waitFor(() =>
       expect(host.harness.pendingInteractions).toHaveLength(1),
@@ -308,24 +346,22 @@ describe("asking a question", () => {
     expect(await resultText(result)).toContain("no answers");
   });
 
-  it("explains the collision when a second question races the first", async () => {
+  it("returns the reason when the question cannot be shown", async () => {
     const host = createFakePluginHost({ pluginId: "ask-user-question" });
     host.bb.ui.requestInput = () =>
-      Promise.reject(
-        new Error("Thread thr-test is already awaiting user interaction"),
-      );
-    plugin(host.bb as unknown as Parameters<typeof plugin>[0]);
+      Promise.reject(new Error("Thread does not exist"));
+    await startPlugin(plugin, { bb: host.bb });
 
     const result = await host.harness.callAgentTool(TOOL_NAME, { questions });
 
     expect(result).toMatchObject({ isError: true });
     const text = await resultText(result);
-    expect(text).toContain("already awaiting user interaction");
-    expect(text).toContain("Only one prompt can await the user at a time");
+    expect(text).toContain("Thread does not exist");
+    expect(text).toContain("Continue with your best judgement");
   });
 
   it("rejects oversized previews before opening an interaction", async () => {
-    const host = createHost();
+    const host = await createHost();
     const preview = "x".repeat(4096);
     const result = await host.harness.callAgentTool(TOOL_NAME, {
       questions: Array.from({ length: 4 }, (_unused, index) => ({

@@ -16,7 +16,11 @@ import {
   getOverlayTriggerClassName,
   preventOverlayTriggerSelection,
 } from "./overlay-trigger.js";
+import { useCloseWhenAnchorDetaches } from "./overlay-anchor.js";
 import { usePointerCoarse } from "./hooks/use-pointer-coarse.js";
+
+const DESKTOP_POPOVER_SCROLL_CLASS =
+  "max-h-[min(var(--radix-popover-content-available-height),calc(100dvh-0.5rem))] overflow-y-auto overflow-x-hidden overscroll-contain";
 
 const ResponsivePopoverContext =
   React.createContext<ResponsiveOverlayContextValue>({
@@ -68,6 +72,11 @@ const PopoverTrigger = React.forwardRef<
   React.ComponentPropsWithoutRef<typeof PopoverPrimitive.Trigger>
 >(({ asChild, children, className, ...props }, ref) => {
   const { isCompactViewport, open, onOpenChange } = useResponsivePopover();
+  const anchorRef = useCloseWhenAnchorDetaches(
+    ref,
+    open && !isCompactViewport,
+    onOpenChange,
+  );
 
   if (isCompactViewport) {
     return (
@@ -87,7 +96,7 @@ const PopoverTrigger = React.forwardRef<
 
   return (
     <PopoverPrimitive.Trigger
-      ref={ref}
+      ref={anchorRef}
       asChild={asChild}
       className={getOverlayTriggerClassName(className)}
       onMouseDown={(event) => {
@@ -163,10 +172,7 @@ const PopoverContent = React.forwardRef<
         >
           <div
             ref={ref}
-            className={cn(
-              "overflow-y-auto px-4 pt-2 pb-4",
-              className,
-            )}
+            className={cn("overflow-y-auto px-4 pt-2 pb-4", className)}
             {...domProps}
             style={{ ...style, ...COMPACT_SHEET_CONTENT_STYLE }}
           >
@@ -189,6 +195,7 @@ const PopoverContent = React.forwardRef<
           }}
           className={cn(
             "z-50 w-96 rounded-md border bg-popover p-4 text-popover-foreground shadow-md outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95",
+            DESKTOP_POPOVER_SCROLL_CLASS,
             className,
           )}
           {...props}
@@ -209,14 +216,19 @@ const PopoverAnchor = React.forwardRef<
   React.ComponentRef<typeof PopoverPrimitive.Anchor>,
   React.ComponentPropsWithoutRef<typeof PopoverPrimitive.Anchor>
 >(({ children, ...props }, ref) => {
-  const { isCompactViewport } = useResponsivePopover();
+  const { isCompactViewport, open, onOpenChange } = useResponsivePopover();
+  const anchorRef = useCloseWhenAnchorDetaches(
+    ref,
+    open && !isCompactViewport,
+    onOpenChange,
+  );
 
   if (isCompactViewport) {
     return <>{children}</>;
   }
 
   return (
-    <PopoverPrimitive.Anchor ref={ref} {...props}>
+    <PopoverPrimitive.Anchor ref={anchorRef} {...props}>
       {children}
     </PopoverPrimitive.Anchor>
   );

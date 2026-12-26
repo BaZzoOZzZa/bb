@@ -1,0 +1,495 @@
+import { z } from "zod";
+import { isOn, overrideSchema } from "./access.js";
+import type { AccessStore, Override, Scope } from "./access.js";
+import {
+  ConnectionError,
+  connectionSchema as storedConnectionSchema,
+  connectionUpdateSchema,
+  envValuesSchema,
+  newCommandConnectionSchema,
+  newConnectionSchema,
+} from "./connections.js";
+import type {
+  Connection as StoredConnection,
+  ConnectionOrigin,
+  ConnectionStore,
+  ResolvedConnection,
+} from "./connections.js";
+import type { Gateway, ProbeResult } from "./engine/gateway.js";
+import type { UpstreamTarget } from "./engine/upstream.js";
+import { secretValueSchema } from "./cards.js";
+import type { OAuthManager } from "./oauth/manager.js";
+import { launchDigest } from "./stdio/contract.js";
+import type {
+  LaunchReview,
+  LaunchService,
+  ReviewInput,
+} from "./stdio/launch.js";
+import {
+  commandLine,
+  absolutePathSchema,
+  argumentSchema,
+  commandNameSchema,
+  envNameSchema,
+  MAX_ARGS,
+  MAX_ENV,
+  normalizeSpec,
+} from "./stdio/spec.js";
+import {
+  connectionSchema,
+  reviewCommandInputSchema,
+} from "./service-schemas.js";
+import type {
+  Connection,
+  ConnectionProbe,
+  toolListSchema,
+  AccessEntry,
+} from "./service-schemas.js";
+
+const connectionNameCollator = new Intl.Collator(undefined, {
+  sensitivity: "base",
+});
+
+export * from "./service-schemas.js";
+
+export function keyHeaderValue(name: string, value: string): string {
+  return name.toLowerCase() === "authorization" && !/\s/u.test(value)
+    ? `Bearer ${value}`
+    : value;
+}
+
+export function toTarget(connection: ResolvedConnection): UpstreamTarget {
+  if (connection.command !== null) {
+    throw new ConnectionError(
+      "invalid",
+      `${connection.name} runs a command; bb reaches it through its machine`,
+    );
+  }
+  return {
+    id: connection.id,
+    slug: connection.slug,
+    name: connection.name,
+    url: connection.url,
+    headers: connection.headers,
+    era: connection.era,
+  };
+}
+
+function toProbe(result: ProbeResult): ConnectionProbe {
+  return result.ok
+    ? {
+        ok: true,
+        era: result.era,
+        protocolVersion: result.protocolVersion,
+        serverName: result.server.title ?? result.server.name,
+        serverVersion: result.server.version,
+        toolCount: result.toolCount,
+      }
+    : {
+        ok: false,
+        reason: result.needsSignIn
+          ? "needs_sign_in"
+          : result.needsApproval
+            ? "needs_approval"
+            : "unreachable",
+        error: result.error,
+      };
+}
+
+export interface ConnectionAccess {
+  target(connection: ResolvedConnection): UpstreamTarget;
+  oauth: Pick<
+    OAuthManager,
+    | "forget"
+    | "summaries"
+    | "needsSignIn"
+    | "machines"
+    | "choices"
+    | "organizationUse"
+  >;
+  organization?: { label(): string | null };
+  switches: AccessStore;
+  launch?: LaunchService;
+
+  changed(): void;
+}
+
+export interface ApprovalSource {
+  approvedBy: string;
+}
+
+export interface ConnectionService {
+  list(): Connection[];
+
+  visible(scope: Scope): Connection[];
+  access(scope: Scope): AccessEntry[];
+  setAccess(
+    reference: string,
+    target: { kind: "project" | "thread"; id: string },
+    override: Override,
+  ): Connection;
+  setTool(reference: string, tool: string, enabled: boolean): Connection;
+
+  get(reference: string): Connection;
+  add(
+    input: z.input<typeof newConnectionSchema>,
+    origin?: ConnectionOrigin,
+  ): Promise<{ connection: Connection; probe: ConnectionProbe }>;
+  update(
+    reference: string,
+    update: z.infer<typeof connectionUpdateSchema>,
+  ): Promise<Connection>;
+  setHeaderValues(
+    reference: string,
+    values: Record<string, string>,
+  ): Promise<Connection>;
+  remove(reference: string): Promise<Connection>;
+  reviewCommand(
+    input: z.input<typeof reviewCommandInputSchema>,
+  ): Promise<LaunchReview>;
+  addCommand(
+    input: z.input<typeof newCommandConnectionSchema>,
+    approval: { digest: string; approvedBy: string } | null,
+    origin?: ConnectionOrigin,
+  ): Promise<{ connection: Connection; probe: ConnectionProbe | null }>;
+  approveLaunch(
+    reference: string,
+    digest: string,
+    approvedBy: string,
+  ): Promise<{ connection: Connection; probe: ConnectionProbe }>;
+  revokeLaunch(reference: string): Promise<Connection>;
+  setEnvValues(
+    reference: string,
+    values: Record<string, string>,
+  ): Promise<Connection>;
+  logs(reference: string): string[];
+  test(reference: string): Promise<ConnectionProbe>;
+  tools(
+    reference?: string,
+    scope?: Scope | null,
+  ): Promise<z.infer<typeof toolListSchema>>;
+}
+
+function signInNeeds(
+  needs: ReadonlyMap<string, number | null>,
+  connectionId: string,
+): { needsSignIn: boolean; signInEndedAt: number | null } {
+  return {
+    needsSignIn: needs.has(connectionId),
+    signInEndedAt: needs.get(connectionId) ?? null,
+  };
+}
+
+export function createConnectionService(
+  store: ConnectionStore,
+  gateway: Gateway,
+  access: ConnectionAccess,
+): ConnectionService {
+  const { switches } = access;
+  const launchOf = (connection: StoredConnection): Connection["launch"] => {
+    if (connection.command === null) return null;
+    const missingValues = (() => {
+      const resolved = store.resolve(connection.id);
+      const env = resolved?.env ?? {};
+      return connection.command.env.filter((name) => !Object.hasOwn(env, name));
+    })();
+    const state = access.launch?.state(connection.id, connection.command);
+    return {
+      digest: state?.digest ?? launchDigest(connection.command),
+      approved: state?.approved ?? false,
+      approvedBy: state?.approvedBy ?? null,
+      approvedAt: state?.approvedAt ?? null,
+      missingValues,
+      running: state?.running ?? 0,
+      startedAt: state?.startedAt ?? null,
+      lastExit: state?.lastExit ?? null,
+      retryAt: state?.retryAt ?? null,
+    };
+  };
+  const organizationOf = (
+    connection: StoredConnection,
+  ): Connection["organization"] => {
+    const label = access.organization?.label() ?? null;
+    return connection.command !== null || label === null
+      ? null
+      : { use: access.oauth.organizationUse(connection.id), label };
+  };
+  const view = (connection: StoredConnection): Connection => ({
+    ...connection,
+    organization: organizationOf(connection),
+    launch: launchOf(connection),
+    signIn: access.oauth.summaries().get(connection.id) ?? null,
+    ...signInNeeds(access.oauth.needsSignIn(), connection.id),
+    machine: access.oauth.machines().get(connection.id) ?? null,
+    authorizationServer: access.oauth.choices().get(connection.id) ?? null,
+    projects: switches.overrides(connection.id).projects,
+  });
+  const launchService = (): LaunchService => {
+    if (access.launch === undefined) {
+      throw new ConnectionError("invalid", "bb cannot run commands here");
+    }
+    return access.launch;
+  };
+  const commandOf = (connection: Connection) => {
+    if (connection.command === null) {
+      throw new ConnectionError(
+        "invalid",
+        `${connection.name} connects to an address; it runs no command`,
+      );
+    }
+    return connection.command;
+  };
+  const get = (reference: string): Connection => {
+    const connection = store.find(reference);
+    if (connection === null) {
+      throw new ConnectionError("not_found", `no connection "${reference}"`);
+    }
+    return view(connection);
+  };
+  const probe = async (id: string): Promise<ConnectionProbe> => {
+    const resolved = store.resolve(id);
+    if (resolved === null)
+      throw new ConnectionError("not_found", `no connection "${id}"`);
+    return toProbe(await gateway.probe(access.target(resolved)));
+  };
+  const list = (): Connection[] => {
+    const signIns = access.oauth.summaries();
+    const needs = access.oauth.needsSignIn();
+    const machines = access.oauth.machines();
+    const chosen = access.oauth.choices();
+    return store.list().map((connection) => ({
+      ...connection,
+      organization: organizationOf(connection),
+      launch: launchOf(connection),
+      signIn: signIns.get(connection.id) ?? null,
+      ...signInNeeds(needs, connection.id),
+      machine: machines.get(connection.id) ?? null,
+      authorizationServer: chosen.get(connection.id) ?? null,
+      projects: switches.overrides(connection.id).projects,
+    }));
+  };
+  return {
+    list,
+    visible(scope) {
+      const on = switches.visible(scope);
+      return list().filter((connection) => on.has(connection.id));
+    },
+    access(scope) {
+      const rows = new Map(
+        switches.rows(scope).map((row) => [row.connectionId, row]),
+      );
+      const signIns = access.oauth.summaries();
+      const needs = access.oauth.needsSignIn();
+      const machines = access.oauth.machines();
+      const ordered = store
+        .list()
+        .sort(
+          (a, b) =>
+            connectionNameCollator.compare(a.name, b.name) ||
+            a.slug.localeCompare(b.slug),
+        );
+      return ordered.flatMap((connection) => {
+        const row = rows.get(connection.id);
+        if (row === undefined) return [];
+        const override = scope.threadId === null ? row.project : row.thread;
+        return [
+          {
+            connection: connection.slug,
+            id: connection.id,
+            name: connection.name,
+            url: connection.url,
+            command:
+              connection.command === null
+                ? null
+                : commandLine(connection.command),
+            homeProjectId: connection.homeProjectId,
+            enabled: connection.enabled,
+            override,
+            on: isOn(row, scope),
+            signedIn: signIns.has(connection.id),
+            needsSignIn: needs.has(connection.id),
+            credentialsRefused:
+              (machines.get(connection.id)?.refusedAt ?? null) !== null,
+            machineNoToken:
+              machines.get(connection.id) !== undefined &&
+              (machines.get(connection.id)?.refusedAt ?? null) === null &&
+              machines.get(connection.id)?.hasToken !== true,
+          },
+        ];
+      });
+    },
+    setAccess(reference, target, override) {
+      const connection = get(reference);
+      if (switches.set(connection.id, target, override)) access.changed();
+      return get(connection.id);
+    },
+    setTool(reference, tool, enabled) {
+      const connection = get(reference);
+      if (switches.setTool(connection.id, tool, enabled)) access.changed();
+      return get(connection.id);
+    },
+    get,
+    async add(input, origin) {
+      const connection = view(store.add(input, origin));
+      access.changed();
+      return { connection, probe: await probe(connection.id) };
+    },
+    async update(reference, update) {
+      const before = get(reference);
+      const connection = store.update(before.id, update);
+      if (connection.url !== before.url) access.oauth.forget(connection.id);
+      await gateway.forget(connection.id);
+      if (connection.command !== null) await access.launch?.stop(connection.id);
+      access.changed();
+      return view(connection);
+    },
+    async setHeaderValues(reference, values) {
+      const before = get(reference);
+      const resolved = store.resolve(before.id);
+      if (resolved === null)
+        throw new ConnectionError("not_found", `no connection "${reference}"`);
+      const replaced = new Set(
+        Object.keys(values).map((name) => name.toLowerCase()),
+      );
+      const headers = Object.fromEntries([
+        ...Object.entries(resolved.headers).filter(
+          ([name]) => !replaced.has(name.toLowerCase()),
+        ),
+        ...Object.entries(values).map(([name, value]) => [
+          name,
+          keyHeaderValue(name, value.trim()),
+        ]),
+      ]);
+      const connection = store.update(before.id, { headers });
+      await gateway.forget(connection.id);
+      access.changed();
+      return view(connection);
+    },
+    async remove(reference) {
+      const connection = get(reference);
+      store.remove(connection.id);
+      switches.forget(connection.id);
+      access.oauth.forget(connection.id);
+      await gateway.forget(connection.id);
+      if (connection.command !== null)
+        await access.launch?.revoke(connection.id);
+      access.changed();
+      return connection;
+    },
+    reviewCommand: (input) =>
+      launchService().review(
+        reviewCommandInputSchema.parse(input) satisfies ReviewInput,
+      ),
+    async addCommand(input, approval, origin) {
+      const launch = launchService();
+      if (approval !== null) {
+        const proposed = normalizeSpec(
+          newCommandConnectionSchema.parse(input).command,
+        );
+        if (launchDigest(proposed) !== approval.digest) {
+          throw new ConnectionError(
+            "conflict",
+            "The command changed since it was shown for approval; look at it again and approve what it runs now",
+          );
+        }
+      }
+      const stored = store.addCommand(input, origin);
+      const spec = commandOf(view(stored));
+      if (approval !== null && approval.digest === launchDigest(spec)) {
+        launch.approve(stored.id, {
+          hostId: spec.hostId,
+          digest: approval.digest,
+          approvedBy: approval.approvedBy,
+          approvedAt: Date.now(),
+        });
+      }
+      access.changed();
+      const connection = view(stored);
+      return {
+        connection,
+        probe:
+          connection.launch?.approved === true ? await probe(stored.id) : null,
+      };
+    },
+    async approveLaunch(reference, digest, approvedBy) {
+      const launch = launchService();
+      const connection = get(reference);
+      const spec = commandOf(connection);
+      if (launchDigest(spec) !== digest) {
+        throw new ConnectionError(
+          "conflict",
+          `${connection.name} changed since it was shown for approval; look at it again and approve what it runs now`,
+        );
+      }
+      launch.approve(connection.id, {
+        hostId: spec.hostId,
+        digest,
+        approvedBy,
+        approvedAt: Date.now(),
+      });
+      await gateway.forget(connection.id);
+      access.changed();
+      const result = await probe(connection.id);
+      return { connection: get(connection.id), probe: result };
+    },
+    async revokeLaunch(reference) {
+      const connection = get(reference);
+      commandOf(connection);
+      await gateway.forget(connection.id);
+      await launchService().revoke(connection.id);
+      access.changed();
+      return get(connection.id);
+    },
+    async setEnvValues(reference, values) {
+      const before = get(reference);
+      const spec = commandOf(before);
+      const unknown = Object.keys(values).filter(
+        (name) => !spec.env.includes(name),
+      );
+      if (unknown.length > 0) {
+        throw new ConnectionError(
+          "invalid",
+          `${unknown.join(", ")} is not one of the environment variables ${before.name} was approved with`,
+        );
+      }
+      const resolved = store.resolve(before.id);
+      if (resolved === null)
+        throw new ConnectionError("not_found", `no connection "${reference}"`);
+      store.update(before.id, { env: { ...resolved.env, ...values } });
+      await gateway.forget(before.id);
+      await launchService().stop(before.id);
+      access.changed();
+      return get(before.id);
+    },
+    logs(reference) {
+      const connection = get(reference);
+      commandOf(connection);
+      return launchService().logs(connection.id);
+    },
+    test: (reference) => probe(get(reference).id),
+    async tools(reference, scope = null) {
+      const only = reference === undefined ? null : get(reference);
+      const { tools, failed } = await gateway.listTools(scope, {
+        includeDisabled: scope === null,
+        includeAppOnly: scope === null,
+        ...(only === null ? {} : { only: only.id }),
+      });
+      return {
+        tools: tools
+          .filter((entry) => only === null || entry.connection.id === only.id)
+          .map((entry) => ({
+            name: entry.name,
+            tool: entry.tool.name,
+            connection: entry.connection.slug,
+            title: entry.tool.title ?? null,
+            description: entry.tool.description ?? null,
+            inputSchema: entry.tool.inputSchema,
+            enabled: entry.enabled,
+          })),
+        failed: failed
+          .filter((entry) => only === null || entry.slug === only.slug)
+          .map((entry) => ({ connection: entry.slug, error: entry.error })),
+      };
+    },
+  };
+}

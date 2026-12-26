@@ -4,8 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { AgentRuntime, AgentRuntimeOptions } from "@bb/agent-runtime";
-import type { ThreadEvent } from "@bb/domain";
-import { threadScope, turnScope } from "@bb/domain";
+import { type ThreadEvent, threadScope, turnScope } from "@bb/domain";
 import type { HostDaemonInjectedSkillSource } from "@bb/host-daemon-contract";
 import type { HostWatcher } from "@bb/host-watcher";
 import {
@@ -13,11 +12,7 @@ import {
   type HostWorkspace,
   type ProvisionWorkspaceArgs,
 } from "@bb/host-workspace";
-import {
-  createDeferredPromise,
-  makeWorkspaceMergeBase,
-  makeWorkspaceStatus,
-} from "@bb/test-helpers";
+import { createDeferredPromise, initRepo, makeTempDir } from "@bb/test-helpers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   RuntimeManager,
@@ -26,14 +21,10 @@ import {
 import { createRuntimeShellEnvCache } from "./runtime-shell-env-cache.js";
 
 type GetCurrentBranchArgs = Parameters<HostWorkspace["getCurrentBranch"]>;
-type GetStatusResult = Awaited<ReturnType<HostWorkspace["getStatus"]>>;
-type GetDiffResult = Awaited<ReturnType<HostWorkspace["getDiff"]>>;
 type GetLocalStateFingerprintResult = Awaited<
-  ReturnType<HostWorkspace["getLocalStateFingerprint"]>
->;
-type GetSharedGitRefsFingerprintResult = Awaited<
-  ReturnType<HostWorkspace["getSharedGitRefsFingerprint"]>
->;
+  ReturnType<HostWorkspace["getLocalStateSnapshot"]>
+>["fingerprint"];
+type GetSharedGitRefsFingerprintResult = string;
 type CommitArgs = Parameters<HostWorkspace["commit"]>;
 type ProvisionWorkspaceMockArgs = Parameters<
   (options: ProvisionWorkspaceArgs) => Promise<HostWorkspace>
@@ -61,21 +52,10 @@ interface RuntimeOptionsRef {
 }
 
 interface RuntimeManagerProviderMaintenanceInternals {
-  createProviderMaintenanceRuntime: (args: {
-    dataDir: string;
-  }) => Promise<AgentRuntime>;
-  providerMaintenanceRuntime: AgentRuntime | null;
+  createProviderMaintenanceRuntime: () => Promise<AgentRuntime>;
 }
 
 const execFileAsync = promisify(execFile);
-const tempDirs: string[] = [];
-
-async function makeTempDir(prefix: string): Promise<string> {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
-}
-
 async function runGit(
   args: readonly string[],
   options: RunGitOptions,
@@ -86,20 +66,9 @@ async function runGit(
   return result.stdout;
 }
 
-async function initRepo(): Promise<string> {
-  const repoPath = await makeTempDir("bb-runtime-manager-repo-");
-  await runGit(["init", "-b", "main"], { cwd: repoPath });
-  await runGit(["config", "user.name", "BB Tests"], { cwd: repoPath });
-  await runGit(["config", "user.email", "bb@example.com"], { cwd: repoPath });
-  await fs.writeFile(path.join(repoPath, "README.md"), "hello\n", "utf8");
-  await runGit(["add", "."], { cwd: repoPath });
-  await runGit(["commit", "-m", "Initial commit"], { cwd: repoPath });
-  return repoPath;
-}
-
 async function writeInjectedSkillSource(
   args: WriteInjectedSkillSourceArgs,
-): Promise<Extract<HostDaemonInjectedSkillSource, { kind: "workspace-path" }>> {
+): Promise<Extract<HostDaemonInjectedSkillSource, { kind: "host-path" }>> {
   const sourceRootPath = path.join(args.dataDir, "skills", args.name);
   await fs.mkdir(sourceRootPath, { recursive: true });
   await fs.writeFile(
@@ -116,8 +85,8 @@ async function writeInjectedSkillSource(
     "utf8",
   );
   return {
-    kind: "workspace-path",
-    sourceType: "project",
+    kind: "host-path",
+    sourceType: "shared-user",
     name: args.name,
     description: `Use ${args.name} when runtime manager tests run.`,
     sourceRootPath,
@@ -125,13 +94,8 @@ async function writeInjectedSkillSource(
   };
 }
 
-afterEach(async () => {
+afterEach(() => {
   vi.unstubAllEnvs();
-  await Promise.all(
-    tempDirs
-      .splice(0)
-      .map((dir) => fs.rm(dir, { recursive: true, force: true })),
-  );
 });
 
 function getProvisionWorkspacePath(args: ProvisionWorkspaceArgs): string {
@@ -139,16 +103,6 @@ function getProvisionWorkspacePath(args: ProvisionWorkspaceArgs): string {
 }
 
 function createFakeWorkspace(path: string, isGitRepo = true) {
-  const status: GetStatusResult = makeWorkspaceStatus({
-    mergeBase: makeWorkspaceMergeBase(),
-  });
-  const diff: GetDiffResult = {
-    diff: "",
-    truncated: false,
-    shortstat: "",
-    files: "",
-    mergeBaseRef: null,
-  };
   let localStateFingerprint: GetLocalStateFingerprintResult = `local:${path}:initial`;
   let localStateFingerprintError: Error | null = null;
   let sharedGitRefsFingerprint: GetSharedGitRefsFingerprintResult = `refs:${path}:initial`;
@@ -157,33 +111,27 @@ function createFakeWorkspace(path: string, isGitRepo = true) {
     path,
     isGitRepo,
     isWorktree: false,
+    gitCommonDir: isGitRepo ? `${path}/.git` : null,
     getDefaultBranch: vi.fn(async () => "main"),
     getCurrentBranch: vi.fn(async (..._args: GetCurrentBranchArgs) => "main"),
     getHeadSha: vi.fn(async () => "commit-1"),
-    getLocalStateFingerprint: vi.fn(async () => {
+    getLocalStateSnapshot: vi.fn(async () => {
       if (localStateFingerprintError) {
         throw localStateFingerprintError;
       }
-      return localStateFingerprint;
+      return { fingerprint: localStateFingerprint, branchName: "main" };
     }),
-    getSharedGitRefsFingerprint: vi.fn(async () => {
+    getSharedGitRefsSnapshot: vi.fn(async () => {
       if (sharedGitRefsFingerprintError) {
         throw sharedGitRefsFingerprintError;
       }
-      return sharedGitRefsFingerprint;
+      return {
+        defaultBranch: "main",
+        branchNamesFingerprint: "names-1",
+        fingerprintFor: () => sharedGitRefsFingerprint,
+      };
     }),
     getAdditionalWorkspaceWriteRoots: vi.fn(async () => []),
-    getStatus: vi.fn(async () => status),
-    getDiff: vi.fn(async () => diff),
-    diffFiles: vi.fn(async () => ({
-      files: [],
-      shortstat: "",
-      mergeBaseRef: null,
-      truncated: false,
-    })),
-    diffPatch: vi.fn(async () => []),
-    getPullRequest: vi.fn(async () => ({ outcome: "none" as const })),
-    runPullRequestAction: vi.fn(async () => undefined),
     commit: vi.fn(async (..._args: CommitArgs) => ({
       commitSha: "commit-1",
       commitSubject: "commit",
@@ -235,7 +183,9 @@ function createFakeRuntime() {
     resumeThread: vi.fn(async (_args: ResumeThreadArgs) => ({
       providerThreadId: "provider-1",
     })),
-    runTurn: vi.fn(async (_args: RunTurnArgs) => undefined),
+    runTurn: vi.fn(async (_args: RunTurnArgs) => ({
+      status: "started" as const,
+    })),
     steerTurn: vi.fn(async (_args: SteerTurnArgs) => ({
       status: "steered" as const,
     })),
@@ -243,6 +193,7 @@ function createFakeRuntime() {
       providerCheckpointId: null,
     })),
     clearThreadGoal: vi.fn(async () => ({ cleared: true })),
+    stopBackgroundTask: vi.fn(async () => ({ stopped: true })),
     renameThread: vi.fn(async (_args: RenameThreadArgs) => undefined),
     archiveThread: vi.fn(async () => undefined),
     unarchiveThread: vi.fn(async () => undefined),
@@ -250,6 +201,7 @@ function createFakeRuntime() {
       models: [],
       selectedOnlyModels: [],
     })),
+    listCommands: vi.fn(async () => ({ commands: [] })),
     providerHealth: vi.fn(async () => ({ supported: false as const })),
     providerUsage: vi.fn(async () => ({ supported: false as const })),
     providerInstallationStatus: vi.fn(async () => {
@@ -260,6 +212,7 @@ function createFakeRuntime() {
     }),
     listRunningProviders: vi.fn((): string[] => []),
     getActiveTurnId: (threadId) => activeTurnsByThreadId.get(threadId) ?? null,
+    getActiveTurnRequestIds: () => [],
     waitForActiveTurn: async (threadId) =>
       activeTurnsByThreadId.get(threadId) ?? null,
     getProviderSession: () => null,
@@ -274,6 +227,10 @@ function createFakeRuntime() {
       ]),
     ],
     hasOpenBackgroundWork: () => openBackgroundWork,
+    listOpenBackgroundWork: () => [],
+    reconfigureSkillRoots: vi.fn<AgentRuntime["reconfigureSkillRoots"]>(
+      async () => ({ appliedToEveryProvider: false }),
+    ),
     shutdown: vi.fn(async () => undefined),
     endActiveTurn: (threadId) => {
       activeTurnsByThreadId.delete(threadId);
@@ -292,18 +249,6 @@ function createFakeRuntime() {
       }
     },
   } satisfies FakeAgentRuntime;
-}
-
-function isPidAlive(pid: number): boolean {
-  if (pid === 0) {
-    return false;
-  }
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function createProvisionWorkspaceMock(path: string) {
@@ -506,6 +451,40 @@ describe("RuntimeManager", () => {
     ]);
   });
 
+  it("hands a workspace runtime the local access token only when it was given one", async () => {
+    const dataDir = await makeTempDir("bb-runtime-manager-local-access-");
+    const localAccessToken = () => "bbl_local";
+    const runtimeOptions: RuntimeOptionsRef = { current: null };
+    const shared = new RuntimeManager({
+      dataDir,
+      provisionWorkspace: createProvisionWorkspaceMock("/tmp/env-local"),
+      localAccessToken,
+      createRuntime: (options) => {
+        runtimeOptions.current = options;
+        return createFakeRuntime();
+      },
+    });
+    await shared.ensureEnvironment({
+      environmentId: "env-local",
+      workspacePath: "/tmp/env-local",
+    });
+    expect(runtimeOptions.current?.localAccessToken).toBe(localAccessToken);
+
+    const remote = new RuntimeManager({
+      dataDir,
+      provisionWorkspace: createProvisionWorkspaceMock("/tmp/env-remote"),
+      createRuntime: (options) => {
+        runtimeOptions.current = options;
+        return createFakeRuntime();
+      },
+    });
+    await remote.ensureEnvironment({
+      environmentId: "env-remote",
+      workspacePath: "/tmp/env-remote",
+    });
+    expect(runtimeOptions.current).not.toHaveProperty("localAccessToken");
+  });
+
   it("loads a thread command's skill catalog while that command retains an idle runtime", async () => {
     const dataDir = await makeTempDir("bb-runtime-manager-command-skills-");
     const source = await writeInjectedSkillSource({
@@ -602,6 +581,74 @@ describe("RuntimeManager", () => {
     expect(createRuntime).toHaveBeenCalledTimes(2);
     expect(firstEntry.runtime.shutdown).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["catalog", "shell"] as const)(
+    "retains one runtime when concurrent ensures overlap a %s replacement",
+    async (invalidation) => {
+      const dataDir = await makeTempDir("bb-runtime-replacement-");
+      const source = await writeInjectedSkillSource({
+        dataDir,
+        name: "race-check",
+        token: "catalog-before",
+      });
+      const createdRuntimes: ReturnType<typeof createFakeRuntime>[] = [];
+      const createRuntime = vi.fn(() => {
+        const runtime = createFakeRuntime();
+        createdRuntimes.push(runtime);
+        return runtime;
+      });
+      const manager = new RuntimeManager({
+        dataDir,
+        createRuntime,
+        provisionWorkspace: createProvisionWorkspaceMock("/tmp/race-workspace"),
+      });
+      const initial = await manager.ensureEnvironment({
+        environmentId: "replacement-env",
+        workspacePath: "/tmp/race-workspace",
+        injectedSkillSources: [source],
+      });
+      const initialRuntime = createdRuntimes[0]!;
+      if (invalidation === "shell") {
+        initialRuntime.setOpenBackgroundWork(true);
+        await manager.replaceBaseShellEnv({ PATH: "/refreshed/bin" });
+        initialRuntime.setOpenBackgroundWork(false);
+      }
+      const shutdownEntered = createDeferredPromise<void>();
+      const shutdownReleased = createDeferredPromise<void>();
+      initialRuntime.shutdown.mockImplementationOnce(async () => {
+        shutdownEntered.resolve();
+        await shutdownReleased.promise;
+      });
+      const args = {
+        environmentId: "replacement-env",
+        workspacePath: "/tmp/race-workspace",
+        injectedSkillSources: [],
+      };
+      const replacing = manager.ensureEnvironment(args);
+      await shutdownEntered.promise;
+      const concurrent = manager.ensureEnvironment(args);
+      await Promise.resolve();
+      shutdownReleased.resolve();
+      try {
+        const [replacement, overlapping] = await Promise.all([
+          replacing,
+          concurrent,
+        ]);
+        expect(replacement.runtime).not.toBe(initial.runtime);
+        expect.soft(overlapping.runtime).toBe(replacement.runtime);
+        expect(manager.get(args.environmentId)?.runtime).toBe(
+          replacement.runtime,
+        );
+        expect.soft(createRuntime).toHaveBeenCalledTimes(2);
+      } finally {
+        shutdownReleased.resolve();
+        await manager.shutdownAll();
+      }
+      for (const runtime of createdRuntimes) {
+        expect.soft(runtime.shutdown).toHaveBeenCalledTimes(1);
+      }
+    },
+  );
 
   it("passes current roots through a busy runtime and replaces it once idle", async () => {
     const dataDir = await makeTempDir("bb-runtime-manager-skills-defer-");
@@ -712,6 +759,76 @@ describe("RuntimeManager", () => {
     await expect(
       fs.stat(path.join(stagingRoot, firstEntry.skillCatalogHash ?? "")),
     ).rejects.toThrow();
+  });
+
+  it("applies a changed skill catalog to an idle runtime in place when every provider applies it live", async () => {
+    const dataDir = await makeTempDir("bb-runtime-manager-skills-live-");
+    const source = await writeInjectedSkillSource({
+      dataDir,
+      name: "release-notes",
+      token: "first-token",
+    });
+    const provisionWorkspace = createProvisionWorkspaceMock("/tmp/env-1");
+    const runtime = createFakeRuntime();
+    runtime.reconfigureSkillRoots.mockResolvedValue({
+      appliedToEveryProvider: true,
+    });
+    const createRuntime = vi.fn(() => runtime);
+    const manager = new RuntimeManager({
+      dataDir,
+      provisionWorkspace,
+      createRuntime,
+    });
+
+    const firstEntry = await manager.ensureEnvironment({
+      environmentId: "env-skills",
+      injectedSkillSources: [source],
+      workspacePath: "/tmp/env-1",
+    });
+    const firstCatalogHash = firstEntry.skillCatalogHash;
+    await writeInjectedSkillSource({
+      dataDir,
+      name: "release-notes",
+      token: "second-token",
+    });
+
+    const secondEntry = await manager.ensureEnvironment({
+      environmentId: "env-skills",
+      injectedSkillSources: [source],
+      targetThreadId: "thread-1",
+      workspacePath: "/tmp/env-1",
+    });
+
+    expect(secondEntry).toBe(firstEntry);
+    expect(createRuntime).toHaveBeenCalledTimes(1);
+    expect(runtime.shutdown).not.toHaveBeenCalled();
+    expect(secondEntry.skillCatalogHash).not.toBe(firstCatalogHash);
+    expect(runtime.reconfigureSkillRoots).toHaveBeenCalledWith({
+      skillRoots: secondEntry.skillRoots,
+    });
+    expect(secondEntry.skillRoots[0]?.path).toContain(
+      secondEntry.skillCatalogHash ?? "",
+    );
+    expect(manager.get("env-skills")).toBe(secondEntry);
+
+    const secondCatalogHash = secondEntry.skillCatalogHash;
+    await writeInjectedSkillSource({
+      dataDir,
+      name: "release-notes",
+      token: "third-token",
+    });
+    const thirdEntry = await manager.ensureEnvironment({
+      environmentId: "env-skills",
+      injectedSkillSources: [source],
+      targetThreadId: "thread-1",
+      workspacePath: "/tmp/env-1",
+    });
+    const stagingRoot = path.join(dataDir, "runtime", "global-skills");
+    const stagedCatalogs = await fs.readdir(stagingRoot);
+    expect(stagedCatalogs.sort()).toEqual(
+      [secondCatalogHash, thirdEntry.skillCatalogHash].sort(),
+    );
+    expect(stagedCatalogs).not.toContain(firstCatalogHash);
   });
 
   it("keeps the staged catalog of an environment still being created while another environment swaps catalogs", async () => {
@@ -922,66 +1039,105 @@ describe("RuntimeManager", () => {
     expect(firstEntry.runtime.shutdown).not.toHaveBeenCalled();
   });
 
-  it("passes unmanaged linked worktree git metadata roots to created runtimes", async () => {
-    const repoPath = await initRepo();
+  it("gives each thread its own storage folder plus the git metadata of every linked worktree folder", async () => {
+    const repoPath = await initRepo(
+      await makeTempDir("bb-runtime-manager-repo-"),
+    );
+    const otherRepoPath = await initRepo(
+      await makeTempDir("bb-runtime-manager-other-repo-"),
+    );
     const parentDir = await makeTempDir("bb-runtime-manager-unmanaged-wt-");
     const worktreePath = path.join(parentDir, "env");
+    const extraWorktreePath = path.join(parentDir, "extra");
+    const plainFolderPath = await makeTempDir("bb-runtime-manager-plain-");
     await runGit(["worktree", "add", "-B", "bb/unmanaged", worktreePath], {
       cwd: repoPath,
     });
-    const runtimeOptions: RuntimeOptionsRef = { current: null };
+    await runGit(["worktree", "add", "-B", "bb/extra", extraWorktreePath], {
+      cwd: otherRepoPath,
+    });
+    const threadStorageRootPath = await makeTempDir(
+      "bb-runtime-manager-thread-storage-",
+    );
     const manager = new RuntimeManager({
       provisionWorkspace,
-      createRuntime: (options) => {
-        runtimeOptions.current = options;
-        return createFakeRuntime();
-      },
+      threadStorageRootPath,
+      createRuntime: () => createFakeRuntime(),
     });
-
-    await manager.ensureEnvironment({
+    const entry = await manager.ensureEnvironment({
       environmentId: "env-unmanaged-roots",
       provision: {
         path: worktreePath,
       },
     });
-    const gitDir = (
-      await runGit(["rev-parse", "--absolute-git-dir"], { cwd: worktreePath })
-    ).trim();
-    const commonGitDir = path.resolve(
-      worktreePath,
-      (
-        await runGit(["rev-parse", "--git-common-dir"], { cwd: worktreePath })
-      ).trim(),
-    );
+    const gitRoots = async (folderPath: string): Promise<string[]> => {
+      const gitDir = (
+        await runGit(["rev-parse", "--absolute-git-dir"], { cwd: folderPath })
+      ).trim();
+      const commonGitDir = path.resolve(
+        folderPath,
+        (
+          await runGit(["rev-parse", "--git-common-dir"], { cwd: folderPath })
+        ).trim(),
+      );
+      return [
+        path.resolve(gitDir),
+        ...[
+          "objects",
+          "refs",
+          "logs",
+          "packed-refs",
+          "packed-refs.lock",
+          "packed-refs.new",
+        ].map((name) => path.join(commonGitDir, name)),
+      ];
+    };
 
-    expect(runtimeOptions.current?.additionalWorkspaceWriteRoots).toEqual([
-      path.resolve(gitDir),
-      path.join(commonGitDir, "objects"),
-      path.join(commonGitDir, "refs"),
-      path.join(commonGitDir, "logs"),
-    ]);
-  });
-
-  it("passes thread storage root to created runtimes as a workspace-write root", async () => {
-    const provisionWorkspace = createProvisionWorkspaceMock("/tmp/env-1");
-    const runtimeOptions: RuntimeOptionsRef = { current: null };
-    const manager = new RuntimeManager({
-      provisionWorkspace,
-      threadStorageRootPath: "/tmp/bb-thread-storage",
-      createRuntime: (options) => {
-        runtimeOptions.current = options;
-        return createFakeRuntime();
-      },
+    await expect(
+      manager.resolveThreadWorkspaceRoots({
+        additionalWorkspaceFolders: [
+          extraWorktreePath,
+          plainFolderPath,
+          extraWorktreePath,
+        ],
+        entry,
+        threadId: "thr_one",
+      }),
+    ).resolves.toEqual({
+      additionalWorkspaceWriteRoots: [
+        ...(await gitRoots(worktreePath)),
+        extraWorktreePath,
+        plainFolderPath,
+        path.join(threadStorageRootPath, "thr_one"),
+        ...(await gitRoots(extraWorktreePath)),
+      ],
+      additionalDirectories: [
+        extraWorktreePath,
+        plainFolderPath,
+        path.join(threadStorageRootPath, "thr_one"),
+      ],
     });
-
-    await manager.ensureEnvironment({
-      environmentId: "env-thread-storage-root",
-      workspacePath: "/tmp/env-1",
+    await expect(
+      manager.resolveThreadWorkspaceRoots({
+        additionalWorkspaceFolders: [],
+        entry,
+        threadId: "thr_two",
+      }),
+    ).resolves.toEqual({
+      additionalWorkspaceWriteRoots: [
+        ...(await gitRoots(worktreePath)),
+        path.join(threadStorageRootPath, "thr_two"),
+      ],
+      additionalDirectories: [path.join(threadStorageRootPath, "thr_two")],
     });
-
-    expect(runtimeOptions.current?.additionalWorkspaceWriteRoots).toEqual([
-      "/tmp/bb-thread-storage",
-    ]);
+    const threadOneStoragePath = path.join(threadStorageRootPath, "thr_one");
+    await fs.rm(threadOneStoragePath, { recursive: true });
+    await manager.resolveThreadWorkspaceRoots({
+      additionalWorkspaceFolders: [],
+      entry,
+      threadId: "thr_one",
+    });
+    expect((await fs.stat(threadOneStoragePath)).isDirectory()).toBe(true);
   });
 
   it("forwards the bridge record-mode directory to provider processes but not the shell env", async () => {
@@ -1008,29 +1164,6 @@ describe("RuntimeManager", () => {
           BB_PROVIDER_BRIDGE_RECORD_DIR: "/tmp/provider-recordings/raw",
         },
         shellEnv: { PATH: "/tmp/bb-bin:/usr/bin" },
-      }),
-    );
-  });
-
-  it("passes the resolved shell PATH to unmanaged workspace Git", async () => {
-    const provisionWorkspace = createProvisionWorkspaceMock("/tmp/env-1");
-    const manager = new RuntimeManager({
-      provisionWorkspace,
-      shellEnv: {
-        PATH: "/resolved/user/bin:/usr/bin:/bin",
-      },
-    });
-
-    await manager.ensureEnvironment({
-      environmentId: "env-1",
-      provision: {
-        path: "/tmp/env-1",
-      },
-    });
-
-    expect(provisionWorkspace).toHaveBeenCalledWith(
-      expect.objectContaining({
-        shellPath: "/resolved/user/bin:/usr/bin:/bin",
       }),
     );
   });
@@ -1113,6 +1246,8 @@ describe("RuntimeManager", () => {
     try {
       const dataDir = await makeTempDir("bb-provider-maintenance-idle-");
       const runtime = createFakeRuntime();
+      const releaseShutdown = createDeferredPromise<undefined>();
+      runtime.shutdown.mockImplementationOnce(() => releaseShutdown.promise);
       const request = createDeferredPromise<void>();
       const requestStarted = createDeferredPromise<void>();
       const manager = new RuntimeManager({
@@ -1137,9 +1272,115 @@ describe("RuntimeManager", () => {
       expect(runtime.shutdown).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1);
       expect(runtime.shutdown).toHaveBeenCalledOnce();
+
+      const finished = vi.fn();
+      const stopped = manager.shutdownAll().then(finished);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(finished).not.toHaveBeenCalled();
+      releaseShutdown.resolve(undefined);
+      await stopped;
+      expect(runtime.shutdown).toHaveBeenCalledOnce();
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("retires a busy provider maintenance runtime after its requests finish when the shell env changes", async () => {
+    const dataDir = await makeTempDir("bb-provider-maintenance-retire-");
+    const firstRuntime = createFakeRuntime();
+    const secondRuntime = createFakeRuntime();
+    const createRuntime = vi
+      .fn()
+      .mockReturnValueOnce(firstRuntime)
+      .mockReturnValueOnce(secondRuntime);
+    const manager = new RuntimeManager({
+      createRuntime,
+      shellEnv: { PATH: "/old/bin:/usr/bin" },
+    });
+    const usage = createDeferredPromise<string>();
+    const usageStarted = createDeferredPromise<AgentRuntime>();
+
+    const usageRequest = manager.withProviderMaintenanceRuntime(
+      { dataDir },
+      async (runtime) => {
+        usageStarted.resolve(runtime);
+        return usage.promise;
+      },
+    );
+    await expect(usageStarted.promise).resolves.toBe(firstRuntime);
+
+    await manager.replaceBaseShellEnv({ PATH: "/new/bin:/usr/bin" });
+    expect(firstRuntime.shutdown).not.toHaveBeenCalled();
+    await expect(
+      manager.withProviderMaintenanceRuntime({ dataDir }, async (runtime) =>
+        runtime === secondRuntime ? "fresh" : "stale",
+      ),
+    ).resolves.toBe("fresh");
+
+    usage.resolve("usage");
+    await expect(usageRequest).resolves.toBe("usage");
+    await vi.waitFor(() => {
+      expect(firstRuntime.shutdown).toHaveBeenCalledOnce();
+    });
+    expect(secondRuntime.shutdown).not.toHaveBeenCalled();
+
+    await manager.shutdownAll();
+    expect(secondRuntime.shutdown).toHaveBeenCalledOnce();
+  });
+
+  it("shuts down a busy retired provider maintenance runtime when the manager shuts down", async () => {
+    const dataDir = await makeTempDir("bb-provider-maintenance-shutdown-");
+    const runtime = createFakeRuntime();
+    const manager = new RuntimeManager({
+      createRuntime: () => runtime,
+      shellEnv: { PATH: "/old/bin:/usr/bin" },
+    });
+    const requestStarted = createDeferredPromise<void>();
+    const request = createDeferredPromise<void>();
+
+    const activeRequest = manager.withProviderMaintenanceRuntime(
+      { dataDir },
+      async () => {
+        requestStarted.resolve();
+        return request.promise;
+      },
+    );
+    await requestStarted.promise;
+    await manager.replaceBaseShellEnv({ PATH: "/new/bin:/usr/bin" });
+    await manager.shutdownAll();
+
+    expect(runtime.shutdown).toHaveBeenCalledOnce();
+    request.resolve();
+    await activeRequest;
+    expect(runtime.shutdown).toHaveBeenCalledOnce();
+  });
+
+  it("keeps runtimes when only fnm multishell PATH entries change", async () => {
+    const dataDir = await makeTempDir("bb-provider-maintenance-fnm-");
+    const runtime = createFakeRuntime();
+    const createRuntime = vi.fn(() => runtime);
+    const manager = new RuntimeManager({
+      createRuntime,
+      shellEnv: {
+        PATH: "/Users/me/Library/Caches/fnm_multishells/123_1/bin:/usr/bin",
+      },
+    });
+
+    await manager.ensureProviderMaintenanceRuntime({ dataDir });
+    await manager.replaceBaseShellEnv({
+      PATH: "/Users/me/Library/Caches/fnm_multishells/456_2/bin:/usr/bin",
+    });
+
+    expect(runtime.shutdown).not.toHaveBeenCalled();
+    await expect(
+      manager.ensureProviderMaintenanceRuntime({ dataDir }),
+    ).resolves.toBe(runtime);
+    expect(createRuntime).toHaveBeenCalledOnce();
+
+    await manager.replaceBaseShellEnv({
+      PATH: "/Users/me/Library/Caches/fnm_multishells/789_3/bin:/opt/bin",
+    });
+    expect(runtime.shutdown).toHaveBeenCalledOnce();
   });
 
   it("does not let stale provider maintenance creation replace a newer runtime", async () => {
@@ -1169,13 +1410,14 @@ describe("RuntimeManager", () => {
     });
 
     await expect(currentRuntimePromise).resolves.toBe(currentRuntime);
-    expect(managerInternals.providerMaintenanceRuntime).toBe(currentRuntime);
 
     staleCreation.resolve(staleRuntime);
     await expect(staleRuntimePromise).resolves.toBe(staleRuntime);
     await replaceShellEnvPromise;
 
-    expect(managerInternals.providerMaintenanceRuntime).toBe(currentRuntime);
+    await expect(
+      manager.ensureProviderMaintenanceRuntime({ dataDir }),
+    ).resolves.toBe(currentRuntime);
     expect(staleRuntime.shutdown).toHaveBeenCalledTimes(1);
     expect(currentRuntime.shutdown).not.toHaveBeenCalled();
   });
@@ -1473,7 +1715,7 @@ describe("RuntimeManager", () => {
       provisionWorkspace,
       createRuntime: () => runtime,
       shellEnv: {
-        PATH: "/tmp/fnm_multishells/first/bin:/usr/bin",
+        PATH: "/tmp/first/bin:/usr/bin",
       },
     });
 
@@ -1484,7 +1726,7 @@ describe("RuntimeManager", () => {
     runtime.setPendingTurnStart("thread-1", true);
 
     await manager.replaceBaseShellEnv({
-      PATH: "/tmp/fnm_multishells/second/bin:/usr/bin",
+      PATH: "/tmp/second/bin:/usr/bin",
     });
 
     expect(manager.get("env-1")?.runtime).toBe(runtime);
@@ -1492,7 +1734,7 @@ describe("RuntimeManager", () => {
 
     runtime.setPendingTurnStart("thread-1", false);
     await manager.replaceBaseShellEnv({
-      PATH: "/tmp/fnm_multishells/third/bin:/usr/bin",
+      PATH: "/tmp/third/bin:/usr/bin",
     });
 
     expect(manager.get("env-1")).toBeUndefined();
@@ -1597,24 +1839,31 @@ describe("RuntimeManager", () => {
     });
     const child = spawn(
       process.execPath,
-      ["-e", "setTimeout(() => {}, 300_000)"],
+      [
+        "-e",
+        "process.stdin.on('data', (chunk) => process.stdout.write(chunk))",
+      ],
       {
         cwd: directory,
         detached: true,
-        stdio: "ignore",
+        stdio: ["pipe", "pipe", "ignore"],
       },
     );
-    child.unref();
 
     try {
       await manager.forgetEnvironment("env-forgotten");
-      expect(isPidAlive(child.pid ?? 0)).toBe(true);
+      const echoed = new Promise<string>((resolveEcho, rejectEcho) => {
+        child.stdout.once("data", (chunk) => resolveEcho(String(chunk)));
+        child.once("exit", () =>
+          rejectEcho(
+            new Error("forgetting the environment killed its process"),
+          ),
+        );
+      });
+      child.stdin.write("ping\n");
+      await expect(echoed).resolves.toBe("ping\n");
     } finally {
-      if (child.pid) {
-        try {
-          process.kill(child.pid, "SIGKILL");
-        } catch {}
-      }
+      child.kill("SIGKILL");
       await fs.rm(directory, {
         recursive: true,
         force: true,
@@ -1627,7 +1876,7 @@ describe("RuntimeManager", () => {
   it("does not start a workspace watcher when loading an environment", async () => {
     const hostWatcher = {
       watchWorkspace: vi.fn(() => () => undefined),
-      watchThreadStorageRoot: vi.fn(() => () => undefined),
+      watchThreadStorage: vi.fn(() => () => undefined),
     } satisfies HostWatcher;
     const manager = new RuntimeManager({
       hostWatcher,
@@ -1641,7 +1890,7 @@ describe("RuntimeManager", () => {
     });
 
     expect(hostWatcher.watchWorkspace).not.toHaveBeenCalled();
-    expect(hostWatcher.watchThreadStorageRoot).not.toHaveBeenCalled();
+    expect(hostWatcher.watchThreadStorage).not.toHaveBeenCalled();
   });
 
   it("lists live threads for session reconciliation before the first turn event", async () => {

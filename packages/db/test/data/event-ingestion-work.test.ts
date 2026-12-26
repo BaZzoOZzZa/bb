@@ -1,34 +1,35 @@
+import { createMigratedConnection } from "../../src/testing.js";
 import {
   appendDaemonEventsInTransaction,
   appendStoredThreadEventsInTransaction,
   copyStoredThreadEventsInTransaction,
-  createConnection,
   createProject,
   createThread,
   insertEvents,
   listStoredEventRows,
-  migrate,
   noopNotifier,
   upsertHost,
 } from "@bb/db";
 import { threadScope } from "@bb/domain";
 import { expect, it } from "vitest";
 
+import { getOwnerUserId } from "../../src/data/users.js";
 it.each(["daemon", "stored", "import", "copy"] as const)(
   "bounds pruning writes for %s event batches and rolls them back with events",
   (mode) => {
-    const db = createConnection(":memory:");
-    migrate(db);
+    const db = createMigratedConnection();
     const host = upsertHost(db, noopNotifier, { name: "ingestion" });
     const { project } = createProject(db, noopNotifier, {
       name: "ingestion",
       source: { type: "local_path", hostId: host.id, path: "/tmp/ingestion" },
     });
     const thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       providerId: "benchmark",
     });
     const source = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       providerId: "benchmark",
     });

@@ -1,28 +1,26 @@
-import { createHash } from "node:crypto";
 import {
   chmod,
   mkdir,
-  mkdtemp,
   readFile,
   rename,
-  rm,
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { mapFilesConcurrently } from "@bb/file-transfer";
+import { MAX_SKILL_TREE_FILES } from "@bb/host-daemon-contract/skill-tree";
+import { makeTempDir } from "@bb/test-helpers";
+import { describe, expect, it } from "vitest";
 import { resolveBuiltinSkillsRootPath } from "../../src/services/skills/builtin-skills-copy.js";
 import {
-  hashSkillTreeEntries,
-  readSkillTreeManifest,
+  discoverPluginSkillIds,
   resolveProjectSkillSourceFromContent,
   resolveServerOwnedSkillCatalogEntries,
-  resolveSkillCatalogEntries,
   SkillTreeRegistry,
   type ResolveInjectedSkillSourcesArgs,
 } from "../../src/services/skills/injected-skills.js";
 import type { ServerLogger } from "../../src/types.js";
+import { resolveSkillCatalogEntries } from "../helpers/agent-skills.js";
 
 interface CapturedLog {
   context: object;
@@ -30,7 +28,6 @@ interface CapturedLog {
 }
 
 interface CapturingLogger {
-  debugs: CapturedLog[];
   infos: CapturedLog[];
   logger: ServerLogger;
   warnings: CapturedLog[];
@@ -42,32 +39,19 @@ interface WriteSkillArgs {
   rootPath: string;
 }
 
-function resolveInjectedSkillSources(
+async function resolveInjectedSkillSources(
   logger: ServerLogger,
   args: Omit<ResolveInjectedSkillSourcesArgs, "skillTreeRegistry">,
 ) {
-  return resolveSkillCatalogEntries(logger, {
-    ...args,
-    skillTreeRegistry: new SkillTreeRegistry(),
-  }).map((entry) => entry.runtimeSource);
+  return (
+    await resolveSkillCatalogEntries(logger, {
+      ...args,
+      skillTreeRegistry: new SkillTreeRegistry(),
+    })
+  ).map((entry) => entry.runtimeSource);
 }
-
-const tempDirs: string[] = [];
-
-async function makeTempDir(): Promise<string> {
-  const root = await mkdtemp(path.join(tmpdir(), "bb-injected-skills-"));
-  tempDirs.push(root);
-  return root;
-}
-
-afterEach(async () => {
-  await Promise.all(
-    tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })),
-  );
-});
 
 function createCapturingLogger(): CapturingLogger {
-  const debugs: CapturedLog[] = [];
   const infos: CapturedLog[] = [];
   const warnings: CapturedLog[] = [];
   function captureTo(target: CapturedLog[]) {
@@ -87,11 +71,10 @@ function createCapturingLogger(): CapturingLogger {
     };
   }
   return {
-    debugs,
     infos,
     warnings,
     logger: {
-      debug: captureTo(debugs),
+      debug: () => undefined,
       error: () => undefined,
       info: captureTo(infos),
       warn: captureTo(warnings),
@@ -118,7 +101,11 @@ async function writeSkill(args: WriteSkillArgs): Promise<string> {
   return skillRootPath;
 }
 
-function expectedTreeSource(args: {
+async function treeHashOf(rootPath: string): Promise<string> {
+  return (await new SkillTreeRegistry().readTree(rootPath)).treeHash;
+}
+
+async function expectedTreeSource(args: {
   description: string;
   name: string;
   rootPath: string;
@@ -129,7 +116,7 @@ function expectedTreeSource(args: {
     sourceType: args.sourceType,
     name: args.name,
     description: args.description,
-    treeHash: readSkillTreeManifest(args.rootPath).treeHash,
+    treeHash: await treeHashOf(args.rootPath),
     entryPath: "SKILL.md",
   };
 }
@@ -152,47 +139,22 @@ describe("injected skill source discovery", () => {
     await writeFile(firstReference, "same bytes\n");
     await writeFile(secondReference, "same bytes\n");
 
-    const baseline = readSkillTreeManifest(firstRoot).treeHash;
-    expect(readSkillTreeManifest(secondRoot).treeHash).toBe(baseline);
+    const baseline = await treeHashOf(firstRoot);
+    expect(await treeHashOf(secondRoot)).toBe(baseline);
 
     await writeFile(secondReference, "changed bytes\n");
-    expect(readSkillTreeManifest(secondRoot).treeHash).not.toBe(baseline);
+    expect(await treeHashOf(secondRoot)).not.toBe(baseline);
     await writeFile(secondReference, "same bytes\n");
 
     const renamedReference = path.join(secondRoot, "references", "renamed.md");
     await rename(secondReference, renamedReference);
-    expect(readSkillTreeManifest(secondRoot).treeHash).not.toBe(baseline);
+    expect(await treeHashOf(secondRoot)).not.toBe(baseline);
     await rename(renamedReference, secondReference);
 
     if (process.platform !== "win32") {
       await chmod(secondReference, 0o755);
-      expect(readSkillTreeManifest(secondRoot).treeHash).not.toBe(baseline);
+      expect(await treeHashOf(secondRoot)).not.toBe(baseline);
     }
-  });
-
-  it("hashes Unicode paths in locale-independent code-point order", () => {
-    const entries = ["ä", "z", "A", "a"].map((entryPath) => ({
-      path: entryPath,
-      mode: 0o644,
-      bytes: Buffer.from(entryPath),
-    }));
-
-    const expected = createHash("sha256");
-    expected.update("bb-skill-tree-v1");
-    for (const entry of [...entries].sort((left, right) =>
-      left.path < right.path ? -1 : left.path > right.path ? 1 : 0,
-    )) {
-      expected.update("\0file\0");
-      expected.update(entry.path);
-      expected.update("\0");
-      expected.update(entry.mode.toString(8));
-      expected.update("\0");
-      expected.update(String(entry.bytes.length));
-      expected.update("\0");
-      expected.update(entry.bytes);
-    }
-
-    expect(hashSkillTreeEntries(entries)).toBe(expected.digest("hex"));
   });
 
   it("skips invalid skills and logs the reason", async () => {
@@ -213,7 +175,7 @@ describe("injected skill source discovery", () => {
     const { logger, warnings } = createCapturingLogger();
 
     expect(
-      resolveInjectedSkillSources(logger, {
+      await resolveInjectedSkillSources(logger, {
         dataDir,
       }),
     ).toEqual([]);
@@ -229,7 +191,120 @@ describe("injected skill source discovery", () => {
     });
   });
 
-  it("rejects symlinked skill directories", async () => {
+  it("skips skill trees the daemon would reject and keeps the rest", async () => {
+    const dataDir = await makeTempDir();
+    const skillsRootPath = path.join(dataDir, "skills");
+    await writeSkill({ rootPath: skillsRootPath, name: "ordinary" });
+    const tooManyFiles = await writeSkill({
+      rootPath: skillsRootPath,
+      name: "too-many-files",
+    });
+    await mkdir(path.join(tooManyFiles, "assets"));
+    await mapFilesConcurrently(
+      Array.from({ length: MAX_SKILL_TREE_FILES }, (_, index) => index),
+      (index) =>
+        writeFile(path.join(tooManyFiles, "assets", `${index}.svg`), "<svg/>"),
+    );
+    const tooDeep = await writeSkill({
+      rootPath: skillsRootPath,
+      name: "too-deep",
+    });
+    const deepDirectory = path.join(
+      tooDeep,
+      ...Array.from({ length: 25 }, (_, index) => `d${index}`),
+    );
+    await mkdir(deepDirectory, { recursive: true });
+    await writeFile(path.join(deepDirectory, "notes.md"), "deep\n");
+    const unsafeFilePaths =
+      process.platform === "win32"
+        ? []
+        : await Promise.all(
+            [
+              { name: "backslash-name", entry: ["assets", "a\\b.svg"] },
+              { name: "drive-root-directory", entry: ["d:", "notes.md"] },
+              { name: "drive-root-file", entry: ["c:"] },
+            ].map(async ({ name, entry }) => {
+              const filePath = path.join(
+                await writeSkill({ rootPath: skillsRootPath, name }),
+                ...entry,
+              );
+              await mkdir(path.dirname(filePath), { recursive: true });
+              await writeFile(filePath, "");
+              return filePath;
+            }),
+          );
+    const { logger, warnings } = createCapturingLogger();
+
+    expect(
+      (await resolveInjectedSkillSources(logger, { dataDir })).map(
+        (source) => source.name,
+      ),
+    ).toEqual(["ordinary"]);
+    expect(warnings.map((warning) => warning.context)).toEqual([
+      ...unsafeFilePaths.map((filePath) =>
+        expect.objectContaining({
+          reason: `Skill tree entry has unsafe path: ${filePath}`,
+        }),
+      ),
+      expect.objectContaining({
+        candidatePath: tooDeep,
+        reason: "Skill tree exceeds max depth 24",
+      }),
+      expect.objectContaining({
+        candidatePath: tooManyFiles,
+        reason: `Skill tree exceeds max file count ${MAX_SKILL_TREE_FILES}`,
+      }),
+    ]);
+  });
+
+  it("collects each plugin's skill names across many plugin roots", async () => {
+    const pluginsRoot = await makeTempDir();
+    const pluginSkillRoots = await Promise.all(
+      Array.from({ length: 20 }, async (_, index) => {
+        const pluginId = index === 19 ? "plugin-0" : `plugin-${index}`;
+        const rootPath = path.join(pluginsRoot, `root-${index}`);
+        await writeSkill({ rootPath, name: `skill-${index}-b` });
+        await writeSkill({ rootPath, name: `skill-${index}-a` });
+        return { pluginId, rootPath };
+      }),
+    );
+    await mkdir(
+      path.join(
+        pluginsRoot,
+        "root-7",
+        "skill-7-a",
+        ...Array.from({ length: 25 }, (_, index) => `d${index}`),
+      ),
+      { recursive: true },
+    );
+    const { logger, warnings } = createCapturingLogger();
+
+    const ids = await discoverPluginSkillIds(logger, {
+      pluginSkillRoots,
+      skillTreeRegistry: new SkillTreeRegistry(),
+    });
+
+    expect([...ids]).toEqual([
+      ["plugin-0", ["skill-0-a", "skill-0-b", "skill-19-a", "skill-19-b"]],
+      ...Array.from({ length: 18 }, (_, offset) => {
+        const index = offset + 1;
+        return [
+          `plugin-${index}`,
+          index === 7
+            ? ["skill-7-b"]
+            : [`skill-${index}-a`, `skill-${index}-b`],
+        ];
+      }),
+    ]);
+    expect(warnings.map((warning) => warning.context)).toEqual([
+      expect.objectContaining({
+        candidatePath: path.join(pluginsRoot, "root-7", "skill-7-a"),
+        reason: "Skill tree exceeds max depth 24",
+      }),
+    ]);
+  });
+
+  it("indexes symlinked skill directories", async () => {
     const dataDir = await makeTempDir();
     const outsideRoot = await makeTempDir();
     const skillsRootPath = path.join(dataDir, "skills");
@@ -244,15 +319,10 @@ describe("injected skill source discovery", () => {
     );
     const { logger, warnings } = createCapturingLogger();
 
-    expect(
-      resolveInjectedSkillSources(logger, {
-        dataDir,
-      }),
-    ).toEqual([]);
-    expect(warnings[0]?.context).toMatchObject({
-      reason: "Skill directory is a symlink",
-      sourceType: "data-dir",
-    });
+    expect(await resolveInjectedSkillSources(logger, { dataDir })).toEqual([
+      expect.objectContaining({ name: "outside-skill", kind: "tree" }),
+    ]);
+    expect(warnings).toEqual([]);
   });
 
   it("adds inherited skills as lower-priority user skills", async () => {
@@ -276,13 +346,13 @@ describe("injected skill source discovery", () => {
     });
 
     expect(sources).toEqual([
-      expectedTreeSource({
+      await expectedTreeSource({
         sourceType: "data-dir",
         name: "review-loop",
         description: "Data-dir review skill.",
         rootPath: dataDirSkillRoot,
       }),
-      expectedTreeSource({
+      await expectedTreeSource({
         sourceType: "data-dir",
         name: "stories",
         description: "Inherited stories skill.",
@@ -308,7 +378,7 @@ describe("injected skill source discovery", () => {
     const sharedProjectRoot = path.join(dataDir, "workspace", "deploy");
     const { logger } = createCapturingLogger();
 
-    const sources = resolveInjectedSkillSources(logger, {
+    const sources = await resolveInjectedSkillSources(logger, {
       dataDir,
       sharedSkillSources: [
         {
@@ -339,7 +409,7 @@ describe("injected skill source discovery", () => {
         sourceRootPath: sharedProjectRoot,
         skillFilePath: path.join(sharedProjectRoot, "SKILL.md"),
       },
-      expectedTreeSource({
+      await expectedTreeSource({
         sourceType: "data-dir",
         name: "review",
         description: "bb user review skill.",
@@ -361,7 +431,7 @@ describe("injected skill source discovery", () => {
       name: "stories",
       description: "Local stories skill.",
     });
-    const { logger, debugs, warnings } = createCapturingLogger();
+    const { logger, warnings } = createCapturingLogger();
 
     const sources = await resolveInjectedSkillSources(logger, {
       additionalSkillsRootPaths: [inheritedSkillsRootPath],
@@ -369,7 +439,7 @@ describe("injected skill source discovery", () => {
     });
 
     expect(sources).toEqual([
-      expectedTreeSource({
+      await expectedTreeSource({
         sourceType: "data-dir",
         name: "stories",
         description: "Local stories skill.",
@@ -377,12 +447,6 @@ describe("injected skill source discovery", () => {
       }),
     ]);
     expect(warnings).toEqual([]);
-    expect(debugs).toEqual([
-      expect.objectContaining({
-        message:
-          "Lower-priority injected skill overridden by higher-priority skill",
-      }),
-    ]);
   });
 
   it("lets earlier inherited skill roots override later inherited roots", async () => {
@@ -399,7 +463,7 @@ describe("injected skill source discovery", () => {
       name: "stories",
       description: "Prod stories skill.",
     });
-    const { logger, debugs, warnings } = createCapturingLogger();
+    const { logger, warnings } = createCapturingLogger();
 
     const sources = await resolveInjectedSkillSources(logger, {
       additionalSkillsRootPaths: [parentSkillsRootPath, prodSkillsRootPath],
@@ -407,7 +471,7 @@ describe("injected skill source discovery", () => {
     });
 
     expect(sources).toEqual([
-      expectedTreeSource({
+      await expectedTreeSource({
         sourceType: "data-dir",
         name: "stories",
         description: "Parent stories skill.",
@@ -415,12 +479,6 @@ describe("injected skill source discovery", () => {
       }),
     ]);
     expect(warnings).toEqual([]);
-    expect(debugs).toEqual([
-      expect.objectContaining({
-        message:
-          "Lower-priority injected skill overridden by higher-priority skill",
-      }),
-    ]);
   });
 
   it("lets a project skill override global skills with the same name", async () => {
@@ -444,7 +502,7 @@ describe("injected skill source discovery", () => {
     });
     expect(projectSkillSource).not.toBeNull();
 
-    const sources = resolveInjectedSkillSources(logger, {
+    const sources = await resolveInjectedSkillSources(logger, {
       dataDir,
       projectSkillSources:
         projectSkillSource === null ? [] : [projectSkillSource],
@@ -467,18 +525,20 @@ describe("injected skill source discovery", () => {
     const dataDir = await makeTempDir();
     const { logger, warnings } = createCapturingLogger();
 
-    const sources = resolveServerOwnedSkillCatalogEntries({
-      builtinSkillsRootPath: resolveBuiltinSkillsRootPath(),
-      dataDir,
-      logger,
-      skillTreeRegistry: new SkillTreeRegistry(),
-    })
+    const sources = (
+      await resolveServerOwnedSkillCatalogEntries({
+        builtinSkillsRootPath: resolveBuiltinSkillsRootPath(),
+        dataDir,
+        logger,
+        skillTreeRegistry: new SkillTreeRegistry(),
+      })
+    )
       .filter((entry) => entry.provenance.kind === "builtin")
       .map((entry) => entry.runtimeSource);
 
     const builtinNames = sources.map((source) => source.name);
     expect(builtinNames).toContain("bb-cli");
-    expect(builtinNames).toContain("submit-a-plugin");
+    expect(builtinNames).toContain("publish-a-plugin");
     for (const source of sources) {
       expect(source.sourceType).toBe("builtin");
       expect(source.description.trim().length).toBeGreaterThan(0);
@@ -501,7 +561,7 @@ describe("injected skill source discovery", () => {
       description: "User review.",
     });
     const { logger } = createCapturingLogger();
-    const entries = resolveServerOwnedSkillCatalogEntries({
+    const entries = await resolveServerOwnedSkillCatalogEntries({
       builtinSkillsRootPath,
       dataDir,
       logger,

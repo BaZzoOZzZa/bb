@@ -1,12 +1,14 @@
 import { withHostCleanup } from "../hosts/cleanup-context.js";
 import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
 import { requestQueuedMachineReadiness } from "../threads/queued-message-dispatch.js";
-import { and, desc, eq } from "drizzle-orm";
 import {
   createHostId,
-  hostDaemonSessions,
-  hosts,
-  environments as environmentRows,
+  getFailedTeardownEnvironmentOnHost,
+  getLatestHostAttemptForLaunchKey,
+  insertHost,
+  listActiveSessionIdsForHost,
+  persistedRetryExhausted,
+  retryFailedEnvironmentTeardownsOnHost,
 } from "@bb/db";
 import { handleHostRemoved } from "../../internal/session-owner-side-effects.js";
 import type { WorkSessionDeps } from "../../types.js";
@@ -18,6 +20,7 @@ import {
   deleteProjectSource,
   getHost,
   getNonDestroyedHostByLaunchKey,
+  getThread,
   listEnvironments,
   listProjectSourcesByHost,
   listProviderMachines,
@@ -31,6 +34,7 @@ import {
   updateHost,
 } from "@bb/db";
 import { jsonValueSchema, type Host, type JsonValue } from "@bb/domain";
+import type { HostRemovalResponse } from "@bb/server-contract";
 import type {
   PluginMachineProviderCreateResult,
   PluginMachineProviderResource,
@@ -38,6 +42,10 @@ import type {
 } from "@get-bb/plugin-sdk/machine-provider";
 import { summarizeStandardIssues } from "@get-bb/plugin-sdk/internal/host-policy";
 import { ApiError } from "../../errors.js";
+import {
+  operationComplete,
+  operationInProgress,
+} from "../lib/operation-response.js";
 import type { ThreadProvisioningDeps } from "../threads/thread-provisioning-environment.js";
 import { decideWithinBox } from "../threads/dispatch-hooks.js";
 import {
@@ -48,31 +56,32 @@ import {
   type PluginMachineProviderRecord,
 } from "../plugins/plugin-machine-provider-registry.js";
 import {
+  forgetHostEnvironments,
   requestEnvironmentRemoval,
   sweepProviderEnvironment,
 } from "../environments/environment-engine.js";
 import { hasPendingProjectSourceSetupOnHost } from "../projects/project-source-setup.js";
 import { machineProviderUnavailableReason } from "./provider-availability.js";
 import { errorMessage } from "../lib/error-log-fields.js";
+import {
+  NEEDS_RECOVERY_RETRY_INTERVAL_MS,
+  TEARDOWN_RETRY_DELAYS_MS,
+  needsRecoveryMessage,
+  nextSlowPersistedRetryAt,
+  teardownNeedsRecovery,
+} from "../lib/persisted-retry.js";
 import { toHostWithStatus } from "../lib/entity-lookup.js";
 import { perDbRegistry } from "../lib/per-db-registry.js";
+import { defineItemSweep, type ItemSweep } from "../system/item-sweep.js";
 import { emitPluginHostDeleted } from "../plugins/plugin-thread-events.js";
+import { sliceUtf16Head, sliceUtf16Tail } from "@bb/text-utils";
 
 type Deps = ThreadProvisioningDeps;
 type MachineLifecycleDeps = Pick<Deps, "db" | "hub" | "logger">;
 
 function expireMachineSessions(deps: Deps, hostId: string): void {
-  for (const session of deps.db
-    .select({ id: hostDaemonSessions.id })
-    .from(hostDaemonSessions)
-    .where(
-      and(
-        eq(hostDaemonSessions.hostId, hostId),
-        eq(hostDaemonSessions.status, "active"),
-      ),
-    )
-    .all()) {
-    handleHostRemoved(deps, { hostId, sessionId: session.id });
+  for (const sessionId of listActiveSessionIdsForHost(deps.db, hostId)) {
+    handleHostRemoved(deps, { hostId, sessionId });
   }
 }
 
@@ -184,7 +193,7 @@ function createReporter(
       const current = getHost(deps.db, owner.id);
       if (!createOwns(current, owner) || current.phase !== "creating") return;
       updateHost(deps.db, deps.hub, owner.id, {
-        statusMessage: text.slice(0, 500),
+        statusMessage: sliceUtf16Head(text, 500),
       });
       deps.hub.notifyHost(owner.id, ["host-connected"]);
     },
@@ -192,9 +201,10 @@ function createReporter(
       const current = getHost(deps.db, owner.id);
       if (!createOwns(current, owner) || current.phase !== "creating") return;
       updateHost(deps.db, deps.hub, owner.id, {
-        pendingLog: (
-          current.pendingLog + (text.endsWith("\n") ? text : `${text}\n`)
-        ).slice(-16_384),
+        pendingLog: sliceUtf16Tail(
+          current.pendingLog + (text.endsWith("\n") ? text : `${text}\n`),
+          16_384,
+        ),
       });
       deps.hub.notifyHost(owner.id, ["host-connected"]);
     },
@@ -219,7 +229,7 @@ function lifecycleReporter(
       )
         return;
       updateHost(deps.db, deps.hub, hostId, {
-        statusMessage: text.slice(0, 500),
+        statusMessage: sliceUtf16Head(text, 500),
       });
       deps.hub.notifyHost(hostId, ["host-connected"]);
     },
@@ -481,6 +491,7 @@ export function askMachineLaunch(
   args: {
     key: string;
     lifetime: "thread" | "standalone";
+    ownerThreadId?: string;
     record: PluginMachineProviderRecord;
     inputs: JsonValue | null;
   },
@@ -490,6 +501,7 @@ export function askMachineLaunch(
   if (
     row !== null &&
     (row.machineProviderId !== args.record.provider.id ||
+      row.ownerThreadId !== (args.ownerThreadId ?? null) ||
       (row.phase === "creating" &&
         JSON.stringify(row.inputs) !== JSON.stringify(args.inputs)))
   ) {
@@ -525,37 +537,29 @@ export function askMachineLaunch(
   if (row === null) {
     const id = createHostId();
     const attempt =
-      (deps.db
-        .select({ attempt: hosts.attempt })
-        .from(hosts)
-        .where(eq(hosts.launchKey, args.key))
-        .orderBy(desc(hosts.attempt))
-        .limit(1)
-        .get()?.attempt ?? 0) + 1;
+      (getLatestHostAttemptForLaunchKey(deps.db, args.key) ?? 0) + 1;
     const suffix = id.replace(/[^a-z0-9]/giu, "").slice(-6);
     const operationId = `${args.record.pluginId}:${randomUUID()}`;
-    deps.db
-      .insert(hosts)
-      .values({
-        id,
-        name: `${args.record.provider.displayName} ${suffix}`,
-        type:
-          args.lifetime === "thread" && args.record.provider.ephemeral
-            ? "ephemeral"
-            : "persistent",
-        machineProviderId: args.record.provider.id,
-        machineOperationId: operationId,
-        launchKey: args.key,
-        inputs: args.inputs,
-        attempt,
-        phase: "creating",
-        resource: null,
-        statusMessage: `Creating ${args.record.provider.displayName}…`,
-        pendingLog: "",
-        createdAt: now,
-        updatedAt: now,
-      })
-      .run();
+    insertHost(deps.db, {
+      id,
+      name: `${args.record.provider.displayName} ${suffix}`,
+      type:
+        args.lifetime === "thread" && args.record.provider.ephemeral
+          ? "ephemeral"
+          : "persistent",
+      machineProviderId: args.record.provider.id,
+      machineOperationId: operationId,
+      launchKey: args.key,
+      ownerThreadId: args.ownerThreadId ?? null,
+      inputs: args.inputs,
+      attempt,
+      phase: "creating",
+      resource: null,
+      statusMessage: `Creating ${args.record.provider.displayName}…`,
+      pendingLog: "",
+      createdAt: now,
+      updatedAt: now,
+    });
     deps.hub.notifyHost(id, ["host-connected"]);
     row = getHost(deps.db, id)!;
     startCreate(deps, args.record, row);
@@ -590,13 +594,26 @@ export async function submitMachine(
     key?: string;
     machineProviderId: string;
     inputs: JsonValue | null;
+    ownerThreadId?: string;
   },
 ): Promise<Host> {
   const key = args.key ?? `machine-${randomUUID()}`;
+  if (args.ownerThreadId !== undefined) {
+    const owner = getThread(deps.db, args.ownerThreadId);
+    if (owner === null || owner.archivedAt !== null || owner.deletedAt !== null)
+      throw new ApiError(
+        409,
+        "machine_provider_rejected",
+        `Thread ${args.ownerThreadId} cannot own a machine: it does not exist, or it is archived or deleted`,
+      );
+  }
   const prepared = await prepareMachineProviderSelection(args);
   const decision = askMachineLaunch(deps, {
     key,
-    lifetime: "standalone",
+    lifetime: args.ownerThreadId === undefined ? "standalone" : "thread",
+    ...(args.ownerThreadId === undefined
+      ? {}
+      : { ownerThreadId: args.ownerThreadId }),
     record: prepared.record,
     inputs: prepared.inputs,
   });
@@ -613,7 +630,17 @@ export async function removeCreatingMachine(
   launchKey: string,
 ): Promise<void> {
   const host = getNonDestroyedHostByLaunchKey(deps.db, launchKey);
-  if (host?.phase !== "creating") return;
+  if (host === null) return;
+  await removeMachineStillCreating(deps, host.id);
+}
+
+export async function removeMachineStillCreating(
+  deps: Deps,
+  hostId: string,
+): Promise<void> {
+  const host = getHost(deps.db, hostId);
+  if (host === null || host.destroyedAt !== null || host.phase !== "creating")
+    return;
   requestMachineRemoval(deps, host.id);
   await sweepProviderMachine(deps, host.id);
 }
@@ -660,7 +687,7 @@ async function suspendMachine(
       throw new ApiError(
         409,
         "machine_maintenance",
-        "Machine already has a lifecycle operation or is waiting for retry.",
+        "Machine already has a lifecycle operation in progress.",
       );
     await suspending.done;
     return;
@@ -1025,10 +1052,7 @@ async function resumeMachineWithIntent(
   });
   try {
     await operation.done;
-    updateHost(deps.db, deps.hub, hostId, {
-      statusMessage: null,
-      suspendRetryAt: null,
-    });
+    updateHost(deps.db, deps.hub, hostId, { statusMessage: null });
   } catch (error) {
     const current = getHost(deps.db, hostId);
     const ownsResume = lifecycleOwns(
@@ -1044,7 +1068,6 @@ async function resumeMachineWithIntent(
           }
         : {}),
       statusMessage: `Machine resume failed: ${errorMessage(error)}`,
-      suspendRetryAt: Date.now() + 10_000,
     });
     deps.hub.notifyHost(hostId, ["host-disconnected"]);
     throw error;
@@ -1101,10 +1124,28 @@ export function requestAutomaticMachineRemoval(
   return requestMachineRemoval(deps, hostId);
 }
 
+export function readMachineRemovalOutcome(
+  deps: Deps,
+  hostId: string,
+): HostRemovalResponse {
+  const row = getHost(deps.db, hostId);
+  if (row === null || row.destroyedAt !== null) {
+    return { ...operationComplete(), warnings: [] };
+  }
+  if (row.teardownStatus === "failed") {
+    throw new ApiError(
+      502,
+      "machine_teardown_failed",
+      row.statusMessage ?? "Machine teardown failed",
+    );
+  }
+  return { ...operationInProgress(), warnings: [] };
+}
+
 export async function retryMachineCleanup(
   deps: Deps,
   hostId: string,
-): Promise<void> {
+): Promise<HostRemovalResponse> {
   const row = getHost(deps.db, hostId);
   if (row === null || row.destroyedAt !== null) {
     throw new ApiError(404, "host_not_found", "Host not found");
@@ -1120,19 +1161,116 @@ export async function retryMachineCleanup(
       "Cleanup can only be retried after machine teardown fails",
     );
   }
-  for (const environment of deps.db
-    .update(environmentRows)
-    .set({ retireAt: Date.now() })
-    .where(
-      and(
-        eq(environmentRows.hostId, hostId),
-        eq(environmentRows.teardownStatus, "failed"),
-      ),
-    )
-    .returning({ id: environmentRows.id })
-    .all()) {
-    deps.hub.notifyEnvironment(environment.id, ["metadata-changed"]);
+  for (const environmentId of retryFailedEnvironmentTeardownsOnHost(
+    deps.db,
+    hostId,
+    Date.now(),
+  )) {
+    deps.hub.notifyEnvironment(environmentId, ["metadata-changed"]);
   }
+  updateHost(deps.db, deps.hub, hostId, {
+    removeRetryAt: Date.now(),
+    teardownAttempt: 0,
+    teardownBlockedByEnvironmentId: null,
+    teardownStatus: "running",
+    statusMessage: null,
+  });
+  deps.hub.notifyHost(hostId, ["host-disconnected"]);
+  await sweepProviderMachine(deps, hostId);
+  return readMachineRemovalOutcome(deps, hostId);
+}
+
+function recordMachineTeardownFailure(
+  deps: Pick<Deps, "db" | "hub" | "logger">,
+  hostId: string,
+  failure: { attempt: number; message: string },
+): void {
+  const now = Date.now();
+  const needsRecovery = persistedRetryExhausted(
+    TEARDOWN_RETRY_DELAYS_MS,
+    failure.attempt,
+  );
+  const removeRetryAt = nextSlowPersistedRetryAt(
+    TEARDOWN_RETRY_DELAYS_MS,
+    failure.attempt,
+    now,
+  );
+  updateHost(deps.db, deps.hub, hostId, {
+    teardownAttempt: failure.attempt,
+    teardownBlockedByEnvironmentId: null,
+    teardownStatus: "failed",
+    statusMessage: needsRecovery
+      ? needsRecoveryMessage(failure.message, null)
+      : failure.message,
+    removeRetryAt,
+  });
+  deps.hub.notifyHost(hostId, ["host-disconnected"]);
+  deps.logger.warn(
+    { hostId, attempt: failure.attempt, removeRetryAt, error: failure.message },
+    needsRecovery
+      ? "Machine teardown needs recovery; retrying hourly"
+      : "Machine teardown failed; retrying later",
+  );
+}
+
+function assertForcedRemovalAllowed(deps: Deps, row: MachineHostRow): void {
+  if (
+    row.machineProviderId === null ||
+    row.phase !== "removing" ||
+    row.teardownStatus !== "failed"
+  ) {
+    throw new ApiError(
+      409,
+      "machine_cleanup_not_failed",
+      "Cleanup can only be skipped after machine teardown fails",
+    );
+  }
+  if (deps.hub.hasDaemonForHost(row.id)) {
+    throw new ApiError(
+      409,
+      "machine_connected",
+      "The machine is connected; retry cleanup instead of skipping it",
+    );
+  }
+  const blocking =
+    row.type === "persistent" &&
+    listEnvironments(deps.db, { hostId: row.id }).some(
+      (environment) =>
+        environment.status !== "destroyed" ||
+        environment.teardownStatus !== "removed",
+    );
+  if (!blocking) {
+    throw new ApiError(
+      409,
+      "machine_cleanup_not_blocked",
+      "Environment cleanup is not what failed; retry cleanup to rerun the provider removal",
+    );
+  }
+}
+
+export async function forceMachineRemoval(
+  deps: Deps,
+  hostId: string,
+): Promise<HostRemovalResponse> {
+  const row = getHost(deps.db, hostId);
+  if (row === null || row.destroyedAt !== null) {
+    throw new ApiError(404, "host_not_found", "Host not found");
+  }
+  assertForcedRemovalAllowed(deps, row);
+  await Promise.all([
+    perDbRegistry(machineSweepOperations, deps.db)
+      .get(hostId)
+      ?.done.catch(() => {}),
+    perDbRegistry(removeOperations, deps.db)
+      .get(hostId)
+      ?.done.catch(() => {}),
+  ]);
+  const current = getHost(deps.db, hostId);
+  if (current === null || current.destroyedAt !== null) {
+    throw new ApiError(404, "host_not_found", "Host not found");
+  }
+  assertForcedRemovalAllowed(deps, current);
+  await forgetHostEnvironments(deps, hostId);
   updateHost(deps.db, deps.hub, hostId, {
     removeRetryAt: Date.now(),
     teardownStatus: "running",
@@ -1140,6 +1278,7 @@ export async function retryMachineCleanup(
   });
   deps.hub.notifyHost(hostId, ["host-disconnected"]);
   await sweepProviderMachine(deps, hostId);
+  return readMachineRemovalOutcome(deps, hostId);
 }
 
 async function removeMachine(deps: Deps, hostId: string): Promise<void> {
@@ -1185,6 +1324,7 @@ async function removeMachine(deps: Deps, hostId: string): Promise<void> {
   updateHost(deps.db, deps.hub, hostId, {
     machineOperationId: operationId,
     teardownAttempt: attempt,
+    teardownBlockedByEnvironmentId: null,
     teardownStatus: "running",
     statusMessage: creationFailureMessage,
   });
@@ -1244,12 +1384,10 @@ async function removeMachine(deps: Deps, hostId: string): Promise<void> {
           !lifecycleOwns(current, record.provider.id, operationId, "removing")
         )
           return;
-        updateHost(deps.db, deps.hub, hostId, {
-          teardownStatus: "failed",
-          statusMessage: errorMessage(error),
-          removeRetryAt: Date.now() + 60_000,
+        recordMachineTeardownFailure(deps, hostId, {
+          attempt,
+          message: errorMessage(error),
         });
-        deps.hub.notifyHost(hostId, ["host-disconnected"]);
       }
     },
   });
@@ -1298,7 +1436,6 @@ export async function sweepProviderMachine(
         row.suspendedAt !== null
           ? null
           : "Machine suspension was interrupted; recovery will use the last persisted provider resource.",
-      suspendRetryAt: row.suspendedAt !== null ? null : Date.now(),
     });
     await resumeMachine(deps, hostId);
     return;
@@ -1361,24 +1498,22 @@ export async function sweepProviderMachine(
       if (current.length > 0) pendingEnvironment = true;
     }
     if (pendingEnvironment) {
-      const failed = deps.db
-        .select()
-        .from(environmentRows)
-        .where(
-          and(
-            eq(environmentRows.hostId, hostId),
-            eq(environmentRows.teardownStatus, "failed"),
-          ),
-        )
-        .limit(1)
-        .get();
+      const failed = getFailedTeardownEnvironmentOnHost(deps.db, hostId);
       if (failed) {
         updateHost(deps.db, deps.hub, hostId, {
           teardownStatus: "failed",
+          teardownBlockedByEnvironmentId: teardownNeedsRecovery(failed)
+            ? failed.id
+            : null,
           statusMessage: failed.teardownMessage ?? "Environment cleanup failed",
-          removeRetryAt: failed.retireAt ?? Date.now() + 60_000,
+          removeRetryAt:
+            failed.retireAt ?? Date.now() + NEEDS_RECOVERY_RETRY_INTERVAL_MS,
         });
         deps.hub.notifyHost(hostId, ["host-disconnected"]);
+      } else if (row.teardownBlockedByEnvironmentId !== null) {
+        updateHost(deps.db, deps.hub, hostId, {
+          teardownBlockedByEnvironmentId: null,
+        });
       }
       return;
     }
@@ -1393,46 +1528,53 @@ export async function sweepProviderMachine(
   await removeMachine(deps, hostId);
 }
 
-export async function sweepMachineLifecycles(
-  deps: Deps,
-  options?: { background: true },
-): Promise<void> {
-  const pending: Promise<void>[] = [];
+function listSweptMachines(deps: Deps) {
   const primaryHostId = readPrimaryHostIdFromDataDir({
     dataDir: deps.config.dataDir,
   });
+  return listMachineProviders()
+    .flatMap((record) => listProviderMachines(deps.db, record.provider.id))
+    .filter((machine) => machine.id !== primaryHostId);
+}
+
+export function machineRemovalRequestSweep(deps: Deps): ItemSweep {
+  return defineItemSweep({
+    name: "machine-removal-request",
+    concurrency: 1,
+    list: () => listSweptMachines(deps),
+    key: (machine) => machine.id,
+    process: (machine) => {
+      requestAutomaticMachineRemoval(deps, machine.id);
+    },
+  });
+}
+
+export function machineLifecycleSweep(deps: Deps): ItemSweep {
   const operations = perDbRegistry(machineSweepOperations, deps.db);
-  for (const record of listMachineProviders()) {
-    for (const machine of listProviderMachines(deps.db, record.provider.id)) {
-      if (machine.id === primaryHostId) continue;
-      if (operations.has(machine.id))
-        requestAutomaticMachineRemoval(deps, machine.id);
-      const sweeping = runTrackedOperation({
+  return defineItemSweep({
+    name: "machine-provider-lifecycle",
+    concurrency: Number.POSITIVE_INFINITY,
+    list: () => listSweptMachines(deps),
+    key: (machine) => machine.id,
+    process: (machine) =>
+      runTrackedOperation({
         map: operations,
         key: machine.id,
         run: async () => sweepProviderMachine(deps, machine.id),
-      }).done;
-      const settled = sweeping.catch((error: unknown) => {
+      }).done.catch((error: unknown) => {
         const current = getHost(deps.db, machine.id);
-        if (current !== null && current.destroyedAt === null) {
-          updateHost(deps.db, deps.hub, machine.id, {
-            teardownAttempt: current.teardownAttempt + 1,
-            teardownStatus: "failed",
-            statusMessage: errorMessage(error),
-            ...(current.phase === "removing"
-              ? {
-                  removeRetryAt: Date.now() + 60_000,
-                }
-              : {}),
-          });
-        }
-        deps.logger.warn(
-          { hostId: machine.id, error: errorMessage(error) },
-          "Machine lifecycle sweep will retry",
-        );
-      });
-      if (options?.background !== true) pending.push(settled);
-    }
-  }
-  await Promise.all(pending);
+        if (current === null || current.destroyedAt !== null) return;
+        if (current.phase !== "removing") throw error;
+        recordMachineTeardownFailure(deps, machine.id, {
+          attempt: current.teardownAttempt + 1,
+          message: errorMessage(error),
+        });
+      }),
+  });
+}
+
+export async function sweepMachineLifecycles(deps: Deps): Promise<void> {
+  const now = Date.now();
+  await machineRemovalRequestSweep(deps).run(deps, now);
+  await machineLifecycleSweep(deps).run(deps, now);
 }

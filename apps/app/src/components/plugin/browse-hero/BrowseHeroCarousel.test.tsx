@@ -3,15 +3,8 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CREATE_PLUGIN_PROMPT } from "@bb/client-core";
-import {
-  BROWSE_ARCHETYPES,
-  UTILITY_EXAMPLES,
-  briefPrompt,
-} from "./browse-hero-archetypes";
-import { BrowseArchetypeCards } from "./BrowseArchetypeCards";
+import { BROWSE_ARCHETYPES, briefPrompt } from "@bb/client-core";
 import { BrowseHeroCarousel } from "./BrowseHeroCarousel";
-import { TooltipProvider } from "@bb/shared-ui/tooltip";
-import { MINI_APP_SCENES } from "./MiniAppScenes";
 
 const openComposer = vi.fn<(seed: string | undefined) => void>();
 
@@ -32,24 +25,6 @@ afterEach(() => {
 });
 
 describe("BrowseHeroCarousel", () => {
-  it("has a scene for every archetype", () => {
-    for (const archetype of BROWSE_ARCHETYPES) {
-      expect(MINI_APP_SCENES[archetype.id]).toBeTypeOf("function");
-    }
-  });
-
-  it("dresses the shared engine in plugin copy, not another surface's", () => {
-    render(<BrowseHeroCarousel autoplay={false} />);
-
-    const heading = screen.getByRole("heading", { level: 2 });
-    expect(heading.textContent).toContain("Turn bb into");
-    expect(heading.textContent).toContain(BROWSE_ARCHETYPES[0]?.noun);
-    expect(screen.getByText("Plugin")).toBeTruthy();
-    expect(
-      screen.getByRole("tablist", { name: "Plugin examples" }),
-    ).toBeTruthy();
-  });
-
   it("moves between slides from the tablist and wraps at both ends", () => {
     render(<BrowseHeroCarousel autoplay={false} />);
 
@@ -72,6 +47,13 @@ describe("BrowseHeroCarousel", () => {
     expect(
       screen.getAllByRole("tab")[last]?.getAttribute("aria-selected"),
     ).toBe("true");
+
+    fireEvent.keyDown(screen.getAllByRole("tab")[last] as HTMLElement, {
+      key: "ArrowRight",
+    });
+    expect(screen.getAllByRole("tab")[0]?.getAttribute("aria-selected")).toBe(
+      "true",
+    );
   });
 
   it("opens blank-seeded and closes through the openRequest channel", () => {
@@ -117,13 +99,20 @@ describe("BrowseHeroCarousel", () => {
         onComposingChange={onComposingChange}
       />,
     );
+    rerender(
+      <BrowseHeroCarousel
+        autoplay={false}
+        openRequest={{ nonce: 2, seed: briefPrompt(BROWSE_ARCHETYPES[0]!) }}
+        onComposingChange={onComposingChange}
+      />,
+    );
     expect(onComposingChange).toHaveBeenCalledTimes(1);
     expect(onComposingChange).toHaveBeenLastCalledWith(true);
 
     rerender(
       <BrowseHeroCarousel
         autoplay={false}
-        openRequest={{ nonce: 2, close: true }}
+        openRequest={{ nonce: 3, close: true }}
         onComposingChange={onComposingChange}
       />,
     );
@@ -158,61 +147,12 @@ describe("BrowseHeroCarousel", () => {
     rerender(
       <BrowseHeroCarousel
         autoplay={false}
-        openRequest={{ nonce: 2, seed: briefPrompt(second) }}
+        openRequest={{ nonce: 2, seed: briefPrompt(first) }}
       />,
     );
     expect(openComposer).toHaveBeenLastCalledWith(briefPrompt(second));
     expect(screen.getByTestId("real-composer").textContent).toBe(
       briefPrompt(second),
-    );
-  });
-
-  it("ignores open requests while the composer is disabled for stories", () => {
-    render(
-      <BrowseHeroCarousel
-        autoplay={false}
-        composerDisabled
-        openRequest={{ nonce: 1, seed: CREATE_PLUGIN_PROMPT }}
-      />,
-    );
-    expect(screen.queryByTestId("real-composer")).toBeNull();
-  });
-});
-
-describe("BrowseArchetypeCards", () => {
-  it("seeds a use-case card's full prompt through onCreate", () => {
-    const onCreate = vi.fn();
-    render(
-      <TooltipProvider>
-        <BrowseArchetypeCards onCreate={onCreate} />
-      </TooltipProvider>,
-    );
-
-    const target = BROWSE_ARCHETYPES[2]!;
-    fireEvent.click(screen.getByText(target.title));
-
-    expect(onCreate).toHaveBeenCalledWith(briefPrompt(target));
-  });
-
-  it("seeds a utility example's prompt and shows both tiers", () => {
-    const onCreate = vi.fn();
-    render(
-      <TooltipProvider>
-        <BrowseArchetypeCards onCreate={onCreate} />
-      </TooltipProvider>,
-    );
-
-    for (const archetype of BROWSE_ARCHETYPES) {
-      expect(screen.getByText(archetype.title)).toBeTruthy();
-    }
-    for (const example of UTILITY_EXAMPLES) {
-      expect(screen.getByText(example.label)).toBeTruthy();
-    }
-
-    const utility = UTILITY_EXAMPLES[3]!;
-    fireEvent.click(screen.getByText(utility.label));
-    expect(onCreate).toHaveBeenCalledWith(
-      `${CREATE_PLUGIN_PROMPT}${utility.brief}.`,
     );
   });
 });

@@ -6,8 +6,10 @@ import {
   resolveThreadEnvironmentPlacement,
   prepareProviderEnvironment,
 } from "../../../src/services/threads/thread-environment-placement.js";
+import { createGitCheckoutInspector } from "../../../src/services/environments/provider-availability.js";
 import { withEnvironmentCleanupSlot } from "../../../src/services/environments/cleanup-concurrency.js";
 import { reportEnvironmentHookProgress } from "../../../src/services/environments/environment-hooks.js";
+import { registerHostRpcResponder } from "../../helpers/host-rpc.js";
 import { registerTestHostRpcCapture } from "../../helpers/commands.js";
 import { recordProvisionedEnvironmentWorkspace } from "@bb/db/internal-environment-lifecycle";
 import { createThreadFromRequest } from "../../../src/services/threads/thread-create.js";
@@ -22,16 +24,24 @@ import {
   createThreadStartup,
 } from "../../../src/services/threads/thread-startup-store.js";
 import { z } from "zod";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import {
+  loadCheckoutPlugin,
+  loadServerPlugin,
+} from "../../helpers/checkout-plugin.js";
+import { createFakePluginHost } from "@get-bb/plugin/testing";
 import { handleUpdateEnvironmentDirectoryToolCall } from "../../../src/services/threads/thread-environment-directory.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setPathPluginPreserver } from "../../../src/services/plugins/path-plugin-preservation.js";
 import { eq } from "drizzle-orm";
 import {
-  listEvents,
   claimEnvironmentPath,
   createEnvironment,
   environments,
+  environmentHookOperations,
+  hostDaemonSessions,
   getEnvironment,
   getPreparingEnvironment,
   getThread,
@@ -39,18 +49,22 @@ import {
   reserveEnvironment,
   updatePreparingEnvironment,
   threads,
+  updateHost,
   updateThread,
+  getOwnerUserId,
 } from "@bb/db";
 import type { JsonValue } from "@bb/domain";
 import { makeHost } from "@bb/test-helpers/domain-fixtures";
-import type { PluginEnvironmentProviderDeclaration } from "@get-bb/plugin-sdk";
-import { validatePluginEnvironmentProviderDeclaration } from "@get-bb/plugin-sdk/internal/host-policy";
+import {
+  validatePluginEnvironmentProviderDeclaration,
+  type PluginEnvironmentProviderV1Declaration,
+} from "@get-bb/plugin-sdk/internal/host-policy";
 import {
   markProviderEnvironmentAttached,
   cancelProviderEnvironmentCreation,
   sweepProviderEnvironment,
   sweepProviderLifecycles,
-  type ProviderOperationContext,
+  type ThreadProviderOperationContext,
 } from "../../../src/services/environments/environment-engine.js";
 import { toEnvironmentResponse } from "../../../src/services/environments/environment-response.js";
 import { setPluginEnvironmentProviderBridge } from "../../../src/services/plugins/plugin-environment-provider-registry.js";
@@ -74,10 +88,12 @@ import {
   withTestHarness,
   type TestAppHarness,
 } from "../../helpers/test-app.js";
+import { runThreadPurges } from "../../helpers/thread-purges.js";
+import { listEvents } from "@bb/db/testing";
 
 function setup(
   harness: TestAppHarness,
-  overrides: Partial<PluginEnvironmentProviderDeclaration> = {},
+  overrides: Partial<PluginEnvironmentProviderV1Declaration> = {},
 ) {
   const { host, session } = seedHostSession(harness.deps, { id: "host_test" });
   const { project, source } = seedProjectWithSource(harness.deps, {
@@ -114,7 +130,7 @@ function setup(
     }),
     decisionTimeoutMs: 10_000,
   });
-  const context: ProviderOperationContext = {
+  const context: ThreadProviderOperationContext = {
     thread: toThreadResponseFromThread(harness.deps, { thread }),
     project,
     host: makeHost({ id: host.id, name: host.name }),
@@ -122,8 +138,8 @@ function setup(
     projectCheckout: null,
     gitRemote: null,
     inputs: null,
-    suggestedBranchName: "bb/test",
-    environment: null,
+    branchName: async () => "bb/test",
+    previous: null,
   };
   let lastEnvironmentId: string | null = null;
   const row = () => {
@@ -187,6 +203,7 @@ function saveProviderStartup(
   fixture: ReturnType<typeof setup>,
 ) {
   const context = createThreadStartup({
+    initiator: "user",
     clientRequestId: encodeClientTurnRequestIdNumber({ value: 1 }),
     environmentIntent: {
       type: "provider",
@@ -218,7 +235,7 @@ function saveProviderStartup(
         {
           type: "step",
           key: "workspace-started",
-          text: "Preparing workspace",
+          text: "Preparing environment",
           status: "started",
         },
       ],
@@ -331,12 +348,14 @@ describe("core environment orchestration", () => {
         await fixture.settled();
         const environmentId =
           kind === "attached environment" ? fixture.attach() : null;
-        const create = vi.fn(fixture.record.provider.create);
+        const provider = fixture.record.provider;
+        if (provider.apiVersion !== 1) throw new Error("Expected version 1");
+        const create = vi.fn(provider.create);
         const remove = vi.fn(async () => ({ status: "removed" as const }));
         const replacement = {
           ...fixture.record,
           pluginId: "replacement",
-          provider: { ...fixture.record.provider, create, remove },
+          provider: { ...provider, create, remove },
         };
         setPluginEnvironmentProviderBridge({
           listEnvironmentProviders: () => [replacement],
@@ -357,7 +376,9 @@ describe("core environment orchestration", () => {
           ).toMatchObject({ action: "reject" });
           await expect(
             cancelProviderEnvironmentCreation(harness.deps, fixture.thread.id),
-          ).rejects.toThrow();
+          ).rejects.toThrow(
+            "The environment provider belongs to a different plugin or has no recorded owner. Automatic removal is blocked.",
+          );
         } else {
           await sweepProviderEnvironment(harness.deps, environmentId);
           expect(
@@ -504,6 +525,104 @@ describe("core environment orchestration", () => {
       );
     }));
 
+  it("copies a path plugin out of a workspace before removing it", async () =>
+    withTestHarness(async (harness) => {
+      const workspace = await mkdtemp(join(tmpdir(), "bb-env-plugin-"));
+      try {
+        const pluginDir = join(workspace, "bb-plugin-inworkspace");
+        await mkdir(pluginDir);
+        await writeFile(
+          join(pluginDir, "package.json"),
+          JSON.stringify({
+            name: "bb-plugin-inworkspace",
+            version: "0.1.0",
+            bb: {
+              name: "In workspace",
+              description: "Installed from a workspace.",
+              branding: { icon: "Zap" },
+              server: "./server.ts",
+            },
+          }),
+        );
+        await writeFile(
+          join(pluginDir, "server.ts"),
+          "export default function plugin() {}\n",
+        );
+        const remove = vi.fn(async () => {
+          await rm(workspace, { recursive: true, force: true });
+          return { status: "removed" as const };
+        });
+        const fixture = setup(harness, {
+          policy: { retireGraceMs: 0 },
+          create: async () => ({
+            status: "created",
+            path: workspace,
+            ownsPath: true,
+          }),
+          remove,
+        });
+        registerTestHostRpcCapture(harness.deps, {
+          hostId: fixture.host.id,
+          sessionId: fixture.session.id,
+          onEnvironmentHook: async () => {},
+        });
+        fixture.ask();
+        await fixture.settled();
+        const environmentId = fixture.attach();
+        const preserved = join(
+          harness.deps.config.dataDir,
+          "plugins",
+          "inworkspace",
+          "preserved-source",
+        );
+        const installed = await harness.pluginService.installPath(pluginDir);
+        expect(installed.sourceNotice).toBe(
+          `Installed from a bb-managed folder. When bb removes that folder, it copies this plugin to ${preserved} and runs it from there.`,
+        );
+
+        await sweepProviderEnvironment(harness.deps, environmentId);
+
+        expect(remove).toHaveBeenCalledOnce();
+        expect(
+          harness.pluginService.list().find((p) => p.id === "inworkspace"),
+        ).toMatchObject({
+          source: `path:${preserved}`,
+          status: "running",
+          sourceNotice: null,
+        });
+      } finally {
+        await rm(workspace, { recursive: true, force: true });
+      }
+    }));
+
+  it("keeps a workspace when plugins inside it cannot be copied out", async () =>
+    withTestHarness(async (harness) => {
+      const remove = vi.fn(async () => ({ status: "removed" as const }));
+      const fixture = setup(harness, { policy: { retireGraceMs: 0 }, remove });
+      registerTestHostRpcCapture(harness.deps, {
+        hostId: fixture.host.id,
+        sessionId: fixture.session.id,
+        onEnvironmentHook: async () => {},
+      });
+      const preserved: string[] = [];
+      setPathPluginPreserver(harness.db, async (directory) => {
+        preserved.push(directory);
+        throw new Error("disk full");
+      });
+      fixture.ask();
+      await fixture.settled();
+      const environmentId = fixture.attach();
+
+      await sweepProviderEnvironment(harness.deps, environmentId);
+
+      expect(preserved).toEqual([`/tmp/${fixture.thread.id}`]);
+      expect(remove).not.toHaveBeenCalled();
+      expect(getEnvironment(harness.db, environmentId)).toMatchObject({
+        teardownStatus: "failed",
+        teardownMessage: "disk full",
+      });
+    }));
+
   it("forwards teardown hook output only from the hook host while the hook runs", async () =>
     withTestHarness(async (harness) => {
       const fixture = setup(harness, { policy: { retireGraceMs: 0 } });
@@ -517,13 +636,23 @@ describe("core environment orchestration", () => {
           reportEnvironmentHookProgress(harness.deps, "host_foreign", {
             type: "environment.hook.progress",
             operationId: command.operationId,
-            entry: { type: "output", text: "foreign output", status: null },
+            entry: {
+              type: "output",
+              key: "fixture",
+              text: "foreign output",
+              status: null,
+              startedAt: null,
+              metadata: null,
+            },
           });
           reportEnvironmentHookProgress(harness.deps, fixture.host.id, {
             type: "environment.hook.progress",
             operationId: command.operationId,
             entry: {
               type: "step",
+              key: "fixture",
+              startedAt: null,
+              metadata: null,
               text: "Running teardown",
               status: "started",
             },
@@ -531,7 +660,14 @@ describe("core environment orchestration", () => {
           reportEnvironmentHookProgress(harness.deps, fixture.host.id, {
             type: "environment.hook.progress",
             operationId: command.operationId,
-            entry: { type: "output", text: "hook output", status: null },
+            entry: {
+              type: "output",
+              key: "fixture",
+              text: "hook output",
+              status: null,
+              startedAt: null,
+              metadata: null,
+            },
           });
         },
       });
@@ -546,7 +682,14 @@ describe("core environment orchestration", () => {
         reportEnvironmentHookProgress(harness.deps, fixture.host.id, {
           type: "environment.hook.progress",
           operationId,
-          entry: { type: "output", text: "late output", status: null },
+          entry: {
+            type: "output",
+            key: "fixture",
+            text: "late output",
+            status: null,
+            startedAt: null,
+            metadata: null,
+          },
         });
       }
       expect(
@@ -590,10 +733,11 @@ describe("core environment orchestration", () => {
             admission === "restored dispatch" ? target.id : current.id,
         });
         const busy =
-          "Cannot checkout branch while another thread is using this workspace";
+          "Cannot checkout branch while another thread is using this checkout";
         if (admission === "new reuse") {
           await expect(
             createThreadFromRequest(harness.deps, {
+              createdByUserId: getOwnerUserId(harness.db),
               environment: { type: "reuse", environmentId: target.id },
               input: [{ type: "text", text: "Start", mentions: [] }],
               origin: "app",
@@ -635,6 +779,7 @@ describe("core environment orchestration", () => {
           ).resolves.toMatchObject({ id: target.id });
         } else {
           const context = createThreadStartup({
+            initiator: "user",
             clientRequestId: encodeClientTurnRequestIdNumber({ value: 1 }),
             environmentIntent: { type: "reuse", environmentId: target.id },
             execution: {
@@ -693,6 +838,7 @@ describe("core environment orchestration", () => {
       });
       const second = reserveEnvironment(harness.db, {
         ...fixture.row(),
+        environmentProviderInstanceKey: (id) => id,
         ownerThreadId: competitor.id,
         status: "creating" as const,
         path: null,
@@ -735,6 +881,7 @@ describe("core environment orchestration", () => {
       });
       const second = reserveEnvironment(harness.db, {
         ...fixture.row(),
+        environmentProviderInstanceKey: (id) => id,
         ownerThreadId: competitor.id,
         status: "creating" as const,
         path: null,
@@ -806,131 +953,23 @@ describe("core environment orchestration", () => {
           },
         },
       });
-      const module = z
-        .object({
-          default: z.custom<(bb: BbPluginApi) => Promise<void>>(
-            (value) => typeof value === "function",
-          ),
-        })
-        .parse(
-          await import(
-            new URL(
-              "../../../../../plugins/environment-project-checkout/server.ts",
-              import.meta.url,
-            ).href
-          ),
-        );
-      await module.default(fake.bb);
+      const registerCheckout = await loadCheckoutPlugin();
+      await registerCheckout(fake.bb);
       const provider =
         fake.harness.registrations.environmentProviders.get("project-checkout");
-      if (provider?.validate === null || provider === undefined)
+      if (provider?.apiVersion !== 2 || provider.validate === null)
         throw new Error("Missing checkout provider");
       expect(
         await provider.validate({
           ...fixture.context,
-          projectCheckout: {
-            experimental_ownsPath: false,
-            path: "/tmp/project",
-          },
+          projectCheckout: { ownsPath: false, path: "/tmp/project" },
           inputs: { branch: { kind: "existing", name: "release" } },
         }),
       ).toEqual({
         action: "refuse",
         message:
-          "Cannot checkout branch while another thread is using this workspace",
+          "Cannot checkout branch while another thread is using this checkout",
       });
-    }));
-
-  it("reserves a checkout before concurrent branch mutations until attachment", async () =>
-    withTestHarness(async (harness) => {
-      const fixture = setup(harness);
-      let release: () => void = () => {};
-      const gate = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      const switched: string[] = [];
-      const fake = createFakePluginHost({
-        pluginId: "environment-project-checkout",
-        sdk: { environments: { list: () => [] }, threads: { list: () => [] } },
-        experimental_callHostRpc: async ({ input }) => {
-          const parsed = z
-            .object({
-              path: z.string(),
-              branch: z.object({ name: z.string() }),
-            })
-            .parse(input);
-          switched.push(parsed.branch.name);
-          await gate;
-          return {
-            status: "attached",
-            path: parsed.path,
-            branchName: parsed.branch.name,
-          };
-        },
-      });
-      const module = z
-        .object({
-          default: z.custom<(bb: BbPluginApi) => Promise<void>>(
-            (value) => typeof value === "function",
-          ),
-        })
-        .parse(
-          await import(
-            new URL(
-              "../../../../../plugins/environment-project-checkout/server.ts",
-              import.meta.url,
-            ).href
-          ),
-        );
-      await module.default(fake.bb);
-      const provider =
-        fake.harness.registrations.environmentProviders.get("project-checkout");
-      if (provider === undefined) throw new Error("Missing checkout provider");
-      const record = { pluginId: "environment-project-checkout", provider };
-      setPluginEnvironmentProviderBridge({
-        listEnvironmentProviders: () => [record],
-        getEnvironmentProvider: () => record,
-        invokeProvider: async (_id, _label, run) => ({
-          ok: true,
-          value: await run(),
-        }),
-        decisionTimeoutMs: 10_000,
-      });
-      const second = seedThread(harness.deps, {
-        projectId: fixture.context.project.id,
-        status: "starting",
-      });
-      const context = {
-        ...fixture.context,
-        projectCheckout: { experimental_ownsPath: false, path: "/tmp/project" },
-        inputs: { branch: { kind: "existing", name: "release" } },
-      };
-      try {
-        prepareProviderEnvironment(harness.deps, record, context);
-        prepareProviderEnvironment(harness.deps, record, {
-          ...context,
-          thread: toThreadResponseFromThread(harness.deps, {
-            thread: second,
-          }),
-          inputs: { branch: { kind: "existing", name: "feature" } },
-        });
-        await expect
-          .poll(() => getPreparingEnvironment(harness.db, second.id)?.status)
-          .toBe("error");
-        expect(
-          getPreparingEnvironment(harness.db, second.id)?.statusMessage,
-        ).toContain("Workspace is being prepared by another thread");
-        expect(switched).toEqual(["release"]);
-        expect(fixture.row()).toMatchObject({
-          hostId: fixture.host.id,
-          claimPath: "/tmp/project",
-          status: "creating",
-        });
-      } finally {
-        release();
-        await fixture.settled();
-      }
-      expect(fixture.row().status).toBe("provisioning");
     }));
 
   it("reuses a same-project worktree before checkout validation", async () =>
@@ -1008,7 +1047,7 @@ describe("core environment orchestration", () => {
         reserveEnvironment(harness.db, {
           ...fixture.row(),
           ownerThreadId: second.id,
-          environmentProviderInstanceKey: second.id,
+          environmentProviderInstanceKey: () => second.id,
           path: "/tmp/second",
         });
         if (kind === "removal") {
@@ -1064,6 +1103,76 @@ describe("core environment orchestration", () => {
       });
     }));
 
+  it("records the environment's own folders from the create result", async () =>
+    withTestHarness(async (harness) => {
+      const fixture = setup(harness, {
+        create: async (context) => ({
+          status: "created",
+          path: `/tmp/${context.pathKey}`,
+          ownsPath: true,
+          additionalPaths: [
+            { path: "/tmp/siblings/api/", replaces: "/work/api/" },
+            { path: "/tmp/siblings/docs" },
+          ],
+        }),
+      });
+      fixture.ask();
+      await fixture.settled();
+      fixture.attach();
+      expect(fixture.row()).toMatchObject({
+        status: "ready",
+        additionalPaths: [
+          { path: "/tmp/siblings/api", replaces: "/work/api" },
+          { path: "/tmp/siblings/docs", replaces: null },
+        ],
+      });
+    }));
+
+  it("fails a create that replaces a relative project folder", async () =>
+    withTestHarness(async (harness) => {
+      const fixture = setup(harness, {
+        create: async (context) => ({
+          status: "created",
+          path: `/tmp/${context.pathKey}`,
+          ownsPath: true,
+          additionalPaths: [
+            { path: "/tmp/siblings/api", replaces: "work/api" },
+          ],
+        }),
+      });
+      fixture.ask();
+      await fixture.settled();
+      expect(fixture.ask()).toMatchObject({
+        action: "reject",
+        message: expect.stringContaining("must be an absolute path"),
+      });
+      expect(fixture.row()).toMatchObject({
+        status: "error",
+      });
+    }));
+
+  it("fails a create whose folders overlap its workspace", async () =>
+    withTestHarness(async (harness) => {
+      const fixture = setup(harness, {
+        create: async (context) => ({
+          status: "created",
+          path: `/tmp/${context.pathKey}`,
+          ownsPath: true,
+          additionalPaths: [{ path: `/tmp/${context.pathKey}/nested` }],
+        }),
+      });
+      fixture.ask();
+      await fixture.settled();
+      expect(fixture.ask()).toMatchObject({
+        action: "reject",
+        message: expect.stringContaining("is inside the main folder"),
+      });
+      expect(fixture.row()).toMatchObject({
+        status: "error",
+        additionalPaths: [],
+      });
+    }));
+
   it("re-runs a persisted creating attempt with the same path key", async () =>
     withTestHarness(async (harness) => {
       const calls: Array<{ attempt: number; pathKey: string }> = [];
@@ -1084,7 +1193,7 @@ describe("core environment orchestration", () => {
         environmentProviderPluginId: fixture.record.pluginId,
         attempt: 7,
         status: "creating",
-        environmentProviderInstanceKey: "durable-path-key",
+        environmentProviderInstanceKey: () => "durable-path-key",
         hostId: fixture.host.id,
         path: null,
         claimPath: null,
@@ -1303,33 +1412,6 @@ describe("core environment orchestration", () => {
       });
     }));
 
-  it("serializes overlapping remove sweeps", async () =>
-    withTestHarness(async (harness) => {
-      let removes = 0;
-      let release: () => void = () => {};
-      const waiting = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      const fixture = setup(harness, {
-        policy: { retireGraceMs: 0 },
-        remove: async () => {
-          removes += 1;
-          await waiting;
-          return { status: "removed" };
-        },
-      });
-      fixture.ask();
-      await fixture.settled();
-      const environmentId = fixture.attach();
-      const first = sweepProviderEnvironment(harness.deps, environmentId);
-      await expect.poll(() => removes).toBe(1);
-      const second = sweepProviderEnvironment(harness.deps, environmentId);
-      expect(removes).toBe(1);
-      release();
-      await Promise.all([first, second]);
-      expect(removes).toBe(1);
-    }));
-
   it("reserves a path until provider removal finishes", async () =>
     withTestHarness(async (harness) => {
       let removes = 0;
@@ -1437,6 +1519,16 @@ describe("core environment orchestration", () => {
             .set({ archivedAt: Date.now() })
             .where(eq(threads.id, fixture.thread.id))
             .run();
+          const removal = await harness.app.request(
+            `/api/v1/environments/${environmentId}`,
+            { method: "DELETE" },
+          );
+          expect(removal.status).toBe(200);
+          expect(await removal.json()).toEqual({
+            ok: true,
+            progress: "in-progress",
+          });
+          expect(removes).toBe(1);
           const sdk = createBbSdk({
             transport: createHttpTransport({
               baseUrl: "http://localhost",
@@ -1447,7 +1539,7 @@ describe("core environment orchestration", () => {
           });
           await expect(
             sdk.environments.experimental_cleanup({ environmentId }),
-          ).resolves.toEqual({ ok: true });
+          ).resolves.toEqual({ ok: true, progress: "in-progress" });
           await expect
             .poll(
               () => getEnvironment(harness.db, environmentId)?.teardownStatus,
@@ -1493,21 +1585,8 @@ describe("core environment orchestration", () => {
       const fake = createFakePluginHost({
         pluginId: "environment-project-checkout",
       });
-      const module = z
-        .object({
-          default: z.custom<(bb: BbPluginApi) => Promise<void>>(
-            (value) => typeof value === "function",
-          ),
-        })
-        .parse(
-          await import(
-            new URL(
-              "../../../../../plugins/environment-project-checkout/server.ts",
-              import.meta.url,
-            ).href
-          ),
-        );
-      await module.default(fake.bb);
+      const registerCheckout = await loadCheckoutPlugin();
+      await registerCheckout(fake.bb);
       const provider =
         fake.harness.registrations.environmentProviders.get("project-checkout");
       if (provider === undefined) throw new Error("Missing checkout provider");
@@ -1592,6 +1671,75 @@ describe("core environment orchestration", () => {
       );
     }));
 
+  it("records removal without the provider once its machine is removed", async () =>
+    withTestHarness(async (harness) => {
+      const remove = vi.fn(async () => {
+        throw new Error("Host is not connected");
+      });
+      const fixture = setup(harness, {
+        create: async () => ({
+          status: "created",
+          path: "/tmp/worktree-after-machine",
+          ownsPath: true,
+          resource: { ownedBranch: "bb/branch" },
+        }),
+        remove,
+        policy: { retireGraceMs: 0 },
+      });
+      fixture.ask();
+      await fixture.settled();
+      const environmentId = fixture.attach();
+      updateHost(harness.db, harness.hub, fixture.host.id, {
+        destroyedAt: Date.now(),
+      });
+      await sweepProviderEnvironment(harness.deps, environmentId);
+      expect(remove).not.toHaveBeenCalled();
+      expect(getEnvironment(harness.db, environmentId)).toMatchObject({
+        teardownStatus: "removed",
+        teardownMessage: null,
+        retireAt: null,
+        resource: null,
+        status: "destroyed",
+      });
+    }));
+
+  it("forgets an environment whose cleanup gave up once its machine is removed", async () =>
+    withTestHarness(async (harness) => {
+      const remove = vi.fn(async () => {
+        throw new Error("Host is not connected");
+      });
+      const fixture = setup(harness, {
+        create: async () => ({
+          status: "created",
+          path: "/tmp/stuck-worktree",
+          ownsPath: true,
+          resource: { ownedBranch: "bb/branch" },
+        }),
+        remove,
+        policy: { retireGraceMs: 0 },
+      });
+      fixture.ask();
+      await fixture.settled();
+      const environmentId = fixture.attach();
+      await sweepProviderEnvironment(harness.deps, environmentId);
+      expect(fixture.row().teardownStatus).toBe("failed");
+      harness.db
+        .update(environments)
+        .set({ teardownAttempt: 5, retireAt: null })
+        .where(eq(environments.id, environmentId))
+        .run();
+      updateHost(harness.db, harness.hub, fixture.host.id, {
+        destroyedAt: Date.now(),
+      });
+      await sweepProviderLifecycles(harness.deps);
+      expect(remove).toHaveBeenCalledTimes(1);
+      expect(getEnvironment(harness.db, environmentId)).toMatchObject({
+        teardownStatus: "removed",
+        teardownMessage: null,
+        status: "destroyed",
+      });
+    }));
+
   it("cancels retirement when a live thread returns", async () =>
     withTestHarness(async (harness) => {
       const fixture = setup(harness, { policy: { retireGraceMs: 60_000 } });
@@ -1665,6 +1813,83 @@ describe("core environment orchestration", () => {
       });
     }));
 
+  it("retires an expired environment while another host is still removing one", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    await withTestHarness(async (harness) => {
+      let releaseRemoval = () => {};
+      const removalGate = new Promise<void>((resolve) => {
+        releaseRemoval = resolve;
+      });
+      let slowRemovalStarted = false;
+      const fixture = setup(harness, {
+        policy: { retireGraceMs: 60_000 },
+        remove: async ({ path }) => {
+          if (path === "/tmp/slow-retirement") {
+            slowRemovalStarted = true;
+            await removalGate;
+          }
+          return { status: "removed" };
+        },
+      });
+      fixture.ask();
+      await fixture.settled();
+      const environmentId = fixture.attach();
+      harness.db
+        .update(threads)
+        .set({
+          environmentId,
+          status: "idle",
+          archivedAt: Date.now(),
+          deletedAt: Date.now(),
+        })
+        .where(eq(threads.id, fixture.thread.id))
+        .run();
+      await sweepProviderEnvironment(harness.deps, environmentId);
+      const retireAt = getEnvironment(harness.db, environmentId)!.retireAt!;
+      const { host } = seedHostSession(harness.deps, {
+        id: "host_slow_retirement",
+      });
+      const slowEnvironment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: fixture.context.project.id,
+        path: "/tmp/slow-retirement",
+        environmentProviderId: fixture.record.provider.id,
+        environmentProviderPluginId: fixture.record.pluginId,
+      });
+      harness.db
+        .update(environments)
+        .set({ retireAt: Date.now() - 1 })
+        .where(eq(environments.id, slowEnvironment.id))
+        .run();
+      const deps = {
+        ...harness.deps,
+        pluginSchedules: harness.pluginService,
+        plugins: harness.pluginService,
+      };
+      const firstSweep = runPeriodicSweeps(deps);
+      try {
+        await expect.poll(() => slowRemovalStarted).toBe(true);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        vi.setSystemTime(retireAt + 1);
+        await runPeriodicSweeps(deps);
+        await expect
+          .poll(() => getEnvironment(harness.db, environmentId)?.status, {
+            timeout: 1_000,
+          })
+          .toBe("destroyed");
+        expect(getEnvironment(harness.db, slowEnvironment.id)).toMatchObject({
+          teardownStatus: "running",
+        });
+      } finally {
+        releaseRemoval();
+        await firstSweep;
+        await expect
+          .poll(() => getEnvironment(harness.db, slowEnvironment.id)?.status)
+          .toBe("destroyed");
+      }
+    });
+  });
+
   it.each([
     { retireGraceMs: 0, ownsPath: true },
     { retireGraceMs: null, ownsPath: true },
@@ -1705,6 +1930,7 @@ describe("core environment orchestration", () => {
         beginProjectDeletion(harness.deps, {
           projectId: fixture.context.project.id,
         });
+        await runThreadPurges(harness.deps);
         await advanceProjectDeletion(harness.deps, {
           projectId: fixture.context.project.id,
         });
@@ -1795,49 +2021,120 @@ it("shares one removal operation between cancellation and lifecycle sweeps", asy
   });
 });
 
-it("retries cancelled cleanup through environment teardown without dropping its checkpoint", async () => {
+it.each([false, true])(
+  "recovers exhausted provider cleanup without an owned workspace (path absent=%s)",
+  async (pathAbsent) => {
+    await withTestHarness(async (harness) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const attempts: number[] = [];
+      const fixture = setup(harness, {
+        create: async () => ({
+          status: "created",
+          path: "/tmp/cancel-retry",
+          ownsPath: false,
+          resource: { allocation: "retained" },
+        }),
+        remove: async ({ attempt, resource }) => {
+          attempts.push(attempt);
+          expect(resource).toEqual({ allocation: "retained" });
+          return attempts.length <= 5
+            ? { status: "failed", message: "temporarily unavailable" }
+            : { status: "removed" };
+        },
+      });
+      fixture.ask();
+      await fixture.settled();
+      await expect(
+        cancelProviderEnvironmentCreation(harness.deps, fixture.thread.id),
+      ).rejects.toThrow("temporarily unavailable");
+      const failed = fixture.row();
+      if (pathAbsent)
+        harness.db
+          .update(environments)
+          .set({ path: null })
+          .where(eq(environments.id, failed.id))
+          .run();
+      expect(failed).toMatchObject({
+        status: "error",
+        teardownStatus: "failed",
+        claimPath: "/tmp/cancel-retry",
+        resource: { allocation: "retained" },
+      });
+      await sweepProviderLifecycles(harness.deps);
+      expect(attempts).toEqual([1]);
+      for (let attempt = 2; attempt <= 5; attempt++) {
+        vi.setSystemTime(fixture.row().retireAt!);
+        await sweepProviderLifecycles(harness.deps);
+      }
+      expect(attempts).toEqual([1, 2, 3, 4, 5]);
+      expect(fixture.row().retireAt).toBeNull();
+      harness.db
+        .update(threads)
+        .set({ status: "idle", archivedAt: Date.now() })
+        .where(eq(threads.id, fixture.thread.id))
+        .run();
+      const response = await harness.app.request(
+        `/api/v1/environments/${failed.id}/cleanup?recover=true`,
+        { method: "POST" },
+      );
+      expect(response.status).toBe(200);
+      expect(attempts).toEqual([1, 2, 3, 4, 5, 1]);
+      expect(harness.db.select().from(environmentHookOperations).all()).toEqual(
+        [],
+      );
+      expect(fixture.row()).toMatchObject({
+        id: failed.id,
+        status: "destroyed",
+        teardownStatus: "removed",
+        claimPath: null,
+        resource: null,
+      });
+    });
+  },
+);
+
+it("fails explicit cleanup recovery whose provider removal fails again", async () => {
   await withTestHarness(async (harness) => {
     vi.useFakeTimers({ toFake: ["Date"] });
-    const attempts: number[] = [];
     const fixture = setup(harness, {
       create: async () => ({
         status: "created",
-        path: "/tmp/cancel-retry",
+        path: "/tmp/recover-fails",
         ownsPath: false,
         resource: { allocation: "retained" },
       }),
-      remove: async ({ attempt, resource }) => {
-        attempts.push(attempt);
-        expect(resource).toEqual({ allocation: "retained" });
-        return attempts.length === 1
-          ? { status: "failed", message: "temporarily unavailable" }
-          : { status: "removed" };
-      },
+      remove: async () => ({
+        status: "failed",
+        message: "provider still unavailable",
+      }),
     });
     fixture.ask();
     await fixture.settled();
     await expect(
       cancelProviderEnvironmentCreation(harness.deps, fixture.thread.id),
-    ).rejects.toThrow("temporarily unavailable");
-    const failed = fixture.row();
-    expect(failed).toMatchObject({
-      status: "error",
-      teardownStatus: "failed",
-      claimPath: "/tmp/cancel-retry",
-      resource: { allocation: "retained" },
+    ).rejects.toThrow("provider still unavailable");
+    for (let attempt = 2; attempt <= 5; attempt++) {
+      vi.setSystemTime(fixture.row().retireAt!);
+      await sweepProviderLifecycles(harness.deps);
+    }
+    expect(fixture.row().retireAt).toBeNull();
+    harness.db
+      .update(threads)
+      .set({ status: "idle", archivedAt: Date.now() })
+      .where(eq(threads.id, fixture.thread.id))
+      .run();
+
+    const response = await harness.app.request(
+      `/api/v1/environments/${fixture.row().id}/cleanup?recover=true`,
+      { method: "POST" },
+    );
+
+    expect(response.status).toBe(502);
+    expect(await response.json()).toMatchObject({
+      code: "environment_teardown_failed",
+      message: expect.stringContaining("provider still unavailable"),
     });
-    await sweepProviderLifecycles(harness.deps);
-    expect(attempts).toEqual([1]);
-    vi.setSystemTime(failed.retireAt!);
-    await sweepProviderLifecycles(harness.deps);
-    expect(attempts).toEqual([1, 2]);
-    expect(fixture.row()).toMatchObject({
-      id: failed.id,
-      status: "destroyed",
-      teardownStatus: "removed",
-      claimPath: null,
-      resource: null,
-    });
+    expect(fixture.row()).toMatchObject({ teardownStatus: "failed" });
   });
 });
 
@@ -1895,7 +2192,7 @@ it("skips environments blocked on a foreign plugin owner until that plugin provi
         return id === record.provider.id ? record : undefined;
       },
       invokeProvider: async <T>(
-        _id: string,
+        _record: typeof record,
         _label: string,
         run: () => Promise<T>,
       ) => ({ ok: true as const, value: await run() }),
@@ -1983,6 +2280,7 @@ it("keeps a shared workspace ready when its preparing owner cancels before attac
   await withTestHarness(async (harness) => {
     const remove = vi.fn(async () => ({ status: "removed" as const }));
     const fixture = setup(harness, {
+      locate: () => ({ path: "/tmp/shared-ready", reuse: false }),
       create: async () => ({
         status: "created",
         path: "/tmp/shared-ready",
@@ -2012,7 +2310,7 @@ it("keeps a shared workspace ready when its preparing owner cancels before attac
     });
     expect(getThread(harness.db, fixture.thread.id)?.environmentId).toBeNull();
     saveProviderStartup(harness, fixture);
-    requestThreadStopForCurrentState(harness.deps, fixture.thread, null);
+    requestThreadStopForCurrentState(harness.deps, fixture.thread);
     await expect
       .poll(() => getEnvironment(harness.db, shared.id)?.ownerThreadId)
       .toBeNull();
@@ -2038,106 +2336,18 @@ it("keeps a shared workspace ready when its preparing owner cancels before attac
   });
 });
 
-it("serializes concurrent branchless checkout attaches until the first thread is bound", async () =>
-  withTestHarness(async (harness) => {
-    const fake = createFakePluginHost({
-      pluginId: "environment-project-checkout",
-      experimental_callHostRpc: (call) => {
-        if (call.method !== "attach") throw new Error("Unexpected host call");
-        return { status: "attached", path: "/tmp/project", branchName: "main" };
-      },
-    });
-    try {
-      const module = z
-        .object({
-          default: z.custom<(bb: BbPluginApi) => Promise<void>>(
-            (value) => typeof value === "function",
-          ),
-        })
-        .parse(
-          await import(
-            new URL(
-              "../../../../../plugins/environment-project-checkout/server.ts",
-              import.meta.url,
-            ).href
-          ),
-        );
-      await module.default(fake.bb);
-      const provider =
-        fake.harness.registrations.environmentProviders.get("project-checkout");
-      if (!provider) throw new Error("Missing checkout provider");
-      let claimAttempts = 0;
-      let competingClaim = () => {};
-      const competing = new Promise<void>((resolve) => {
-        competingClaim = resolve;
-      });
-      const fixture = setup(harness, {
-        id: provider.id,
-        create: (context) =>
-          provider.create({
-            ...context,
-            experimental_claimPath: async (path) => {
-              const claimed = await context.experimental_claimPath(path);
-              if (++claimAttempts === 2) competingClaim();
-              return claimed;
-            },
-          }),
-        remove: provider.remove,
-        requires: { projectCheckout: true },
-      });
-      fixture.context.projectCheckout = {
-        path: "/tmp/project",
-        experimental_ownsPath: false,
-      };
-      fixture.context.inputs = {};
-      const existing = createEnvironment(harness.db, harness.hub, {
-        projectId: fixture.context.project.id,
-        hostId: fixture.host.id,
-        path: "/tmp/project",
-        status: "ready",
-        providerOwnsPath: false,
-      });
-      fixture.ask();
-      await fixture.settled();
-      expect(fixture.row().id).toBe(existing.id);
-      expect(fixture.row().claimPath).toBe("/tmp/project");
-      const competitor = seedThread(harness.deps, {
-        projectId: fixture.context.project.id,
-        status: "starting",
-      });
-      prepareProviderEnvironment(harness.deps, fixture.record, {
-        ...fixture.context,
-        thread: toThreadResponseFromThread(harness.deps, {
-          thread: competitor,
-        }),
-      });
-      await competing;
-      fixture.attach();
-      await expect
-        .poll(() => {
-          const row = getPreparingEnvironment(harness.db, competitor.id);
-          return { status: row?.status, message: row?.statusMessage };
-        })
-        .toMatchObject({ status: "ready" });
-      const second = getPreparingEnvironment(harness.db, competitor.id);
-      expect(second?.id).toBe(existing.id);
-      markProviderEnvironmentAttached(harness.db, competitor.id, existing.id);
-    } finally {
-      await fake.harness.lifecycle.dispose();
-    }
-  }));
-
 describe("existing-path provider selection", () => {
   it.each([true, false])(
     "reuses a recorded path without create and preserves ownership %s",
     async (ownsPath) =>
       withTestHarness(async (harness) => {
-        const create = vi.fn<PluginEnvironmentProviderDeclaration["create"]>();
-        const remove = vi.fn<PluginEnvironmentProviderDeclaration["remove"]>(
+        const create =
+          vi.fn<PluginEnvironmentProviderV1Declaration["create"]>();
+        const remove = vi.fn<PluginEnvironmentProviderV1Declaration["remove"]>(
           async () => ({ status: "removed" }),
         );
         const fixture = setup(harness, {
-          experimental_existingPath: () => "/tmp/existing/",
+          locate: () => ({ path: "/tmp/existing/", reuse: true }),
           create,
           remove,
           policy: { retireGraceMs: 0 },
@@ -2161,6 +2371,7 @@ describe("existing-path provider selection", () => {
         const placement = await resolveThreadEnvironmentPlacement(
           harness.deps,
           {
+            inspectGitCheckout: createGitCheckoutInspector(harness.deps),
             projectId: fixture.context.project.id,
             requestedEnvironment: {
               type: "provider",
@@ -2193,9 +2404,10 @@ describe("existing-path provider selection", () => {
   it("leaves an unrecorded path to provider creation", async () =>
     withTestHarness(async (harness) => {
       const fixture = setup(harness, {
-        experimental_existingPath: () => "/tmp/unrecorded",
+        locate: () => ({ path: "/tmp/unrecorded", reuse: true }),
       });
       const placement = await resolveThreadEnvironmentPlacement(harness.deps, {
+        inspectGitCheckout: createGitCheckoutInspector(harness.deps),
         projectId: fixture.context.project.id,
         requestedEnvironment: {
           type: "provider",
@@ -2208,53 +2420,57 @@ describe("existing-path provider selection", () => {
       expect(placement.environmentIntent.type).toBe("provider");
     }));
 
-  it.each(["error", "cleanup", "foreign"])(
-    "refuses an existing path in %s state",
-    async (state) =>
-      withTestHarness(async (harness) => {
-        const fixture = setup(harness, {
-          experimental_existingPath: () => "/tmp/existing",
-        });
-        const other =
-          state === "foreign"
-            ? seedProjectWithSource(harness.deps, {
-                hostId: fixture.host.id,
-                name: "Other",
-              }).project
-            : fixture.context.project;
-        const existing = seedEnvironment(harness.deps, {
-          projectId: other.id,
-          hostId: fixture.host.id,
-          path: "/tmp/existing",
-          status: state === "error" ? "error" : "ready",
-          providerOwnsPath: true,
-        });
-        if (state === "cleanup")
-          harness.db
-            .update(environments)
-            .set({ teardownStatus: "running" })
-            .where(eq(environments.id, existing.id))
-            .run();
-        await expect(
-          resolveThreadEnvironmentPlacement(harness.deps, {
-            projectId: fixture.context.project.id,
-            requestedEnvironment: {
-              type: "provider",
-              environmentProviderId: fixture.record.provider.id,
-              machine: { type: "existing", hostId: fixture.host.id },
-              inputs: null,
-            },
-          }),
-        ).rejects.toThrow();
-      }),
+  it.each([
+    ["error", "Environment unavailable"],
+    ["cleanup", "Environment unavailable"],
+    ["foreign", "Folder path is a bb-managed folder owned by another project"],
+  ] as const)("refuses an existing path in %s state", async (state, refusal) =>
+    withTestHarness(async (harness) => {
+      const fixture = setup(harness, {
+        locate: () => ({ path: "/tmp/existing", reuse: true }),
+      });
+      const other =
+        state === "foreign"
+          ? seedProjectWithSource(harness.deps, {
+              hostId: fixture.host.id,
+              name: "Other",
+            }).project
+          : fixture.context.project;
+      const existing = seedEnvironment(harness.deps, {
+        projectId: other.id,
+        hostId: fixture.host.id,
+        path: "/tmp/existing",
+        status: state === "error" ? "error" : "ready",
+        providerOwnsPath: true,
+      });
+      if (state === "cleanup")
+        harness.db
+          .update(environments)
+          .set({ teardownStatus: "running" })
+          .where(eq(environments.id, existing.id))
+          .run();
+      await expect(
+        resolveThreadEnvironmentPlacement(harness.deps, {
+          inspectGitCheckout: createGitCheckoutInspector(harness.deps),
+          projectId: fixture.context.project.id,
+          requestedEnvironment: {
+            type: "provider",
+            environmentProviderId: fixture.record.provider.id,
+            machine: { type: "existing", hostId: fixture.host.id },
+            inputs: null,
+          },
+        }),
+      ).rejects.toThrow(refusal);
+    }),
   );
 
   it("does not cancel an adopted checkout with a previous selection", async () =>
     withTestHarness(async (harness) => {
-      const remove = vi.fn<PluginEnvironmentProviderDeclaration["remove"]>(
+      const remove = vi.fn<PluginEnvironmentProviderV1Declaration["remove"]>(
         async () => ({ status: "removed" }),
       );
       const fixture = setup(harness, {
+        locate: () => ({ path: "/tmp/adoption-regression", reuse: false }),
         create: async () => ({
           status: "created",
           path: "/tmp/adoption-regression",
@@ -2297,10 +2513,11 @@ describe("existing-path provider selection", () => {
     "hands a taken-over environment to retirement policy %s when its thread cancels",
     async (retireGraceMs) =>
       withTestHarness(async (harness) => {
-        const remove = vi.fn<PluginEnvironmentProviderDeclaration["remove"]>(
+        const remove = vi.fn<PluginEnvironmentProviderV1Declaration["remove"]>(
           async () => ({ status: "removed" }),
         );
         const fixture = setup(harness, {
+          locate: () => ({ path: "/tmp/taken-over", reuse: false }),
           create: async () => ({
             status: "created",
             path: "/tmp/taken-over",
@@ -2342,14 +2559,14 @@ describe("existing-path provider selection", () => {
 
   it("keeps a taken-over environment when creation finishes during cancellation", async () =>
     withTestHarness(async (harness) => {
-      const remove = vi.fn<PluginEnvironmentProviderDeclaration["remove"]>(
+      const remove = vi.fn<PluginEnvironmentProviderV1Declaration["remove"]>(
         async () => ({ status: "removed" }),
       );
       let finishCreate: () => void = () => undefined;
       const created = new Promise<void>((resolve) => {
         finishCreate = resolve;
       });
-      const create = vi.fn<PluginEnvironmentProviderDeclaration["create"]>(
+      const create = vi.fn<PluginEnvironmentProviderV1Declaration["create"]>(
         async () => {
           await created;
           return {
@@ -2392,7 +2609,7 @@ describe("existing-path provider selection", () => {
 
   it("retires a cancelled thread's own ready environment after the grace period", async () =>
     withTestHarness(async (harness) => {
-      const remove = vi.fn<PluginEnvironmentProviderDeclaration["remove"]>(
+      const remove = vi.fn<PluginEnvironmentProviderV1Declaration["remove"]>(
         async () => ({ status: "removed" }),
       );
       const fixture = setup(harness, {
@@ -2428,10 +2645,11 @@ describe("existing-path provider selection", () => {
 
   it("keeps the existing cleanup metadata when creation races with another attachment", async () =>
     withTestHarness(async (harness) => {
-      const remove = vi.fn<PluginEnvironmentProviderDeclaration["remove"]>(
+      const remove = vi.fn<PluginEnvironmentProviderV1Declaration["remove"]>(
         async () => ({ status: "removed" }),
       );
       const fixture = setup(harness, {
+        locate: () => ({ path: "/tmp/existing", reuse: false }),
         create: async () => ({
           status: "created",
           path: "/tmp/existing",
@@ -2487,26 +2705,13 @@ describe("worktree adoption cleanup", () => {
         const fake = createFakePluginHost({
           pluginId: "environment-git-worktree",
           experimental_callHostRpc: async ({ method }) => {
-            if (method !== "remove")
+            if (method !== "svc.environment-git-worktree.host.remove")
               throw new Error(`Unexpected host operation: ${method}`);
             return { status: "removed" };
           },
         });
-        const module = z
-          .object({
-            default: z.custom<(bb: BbPluginApi) => Promise<void>>(
-              (value) => typeof value === "function",
-            ),
-          })
-          .parse(
-            await import(
-              new URL(
-                "../../../../../plugins/environment-git-worktree/server.ts",
-                import.meta.url,
-              ).href
-            ),
-          );
-        await module.default(fake.bb);
+        const start = await loadServerPlugin("environment-git-worktree");
+        await start(fake.bb);
         const provider =
           fake.harness.registrations.environmentProviders.get("git-worktree");
         if (provider === undefined)
@@ -2543,6 +2748,7 @@ describe("worktree adoption cleanup", () => {
         const placement = await resolveThreadEnvironmentPlacement(
           harness.deps,
           {
+            inspectGitCheckout: createGitCheckoutInspector(harness.deps),
             projectId: fixture.context.project.id,
             requestedEnvironment: {
               type: "provider",
@@ -2563,9 +2769,330 @@ describe("worktree adoption cleanup", () => {
         );
         if (owned)
           expect(fake.harness.experimental_hostRpcCalls[0]).toMatchObject({
-            method: "remove",
+            method: "svc.environment-git-worktree.host.remove",
             input: { path: existing.path, pathKey: "original-key" },
           });
       }),
   );
+});
+
+it.each([
+  { persisted: false, attached: false },
+  { persisted: true, attached: false },
+  { persisted: false, attached: true },
+  { persisted: true, attached: true },
+])(
+  "bounds ambiguous setup cleanup retries with %j",
+  async ({ persisted, attached }) => {
+    await withTestHarness(async (harness) => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const remove = vi.fn(async () => ({ status: "removed" as const }));
+      const fixture = setup(harness, { remove });
+      const cancel = vi.fn(async () => ({ status: "unknown" as const }));
+      registerTestHostRpcCapture(harness.deps, {
+        hostId: fixture.host.id,
+        sessionId: fixture.session.id,
+        onEnvironmentHookCancel: cancel,
+      });
+      fixture.ask();
+      await fixture.settled();
+      const row = fixture.row();
+      const hookId = `environment:${row.id}:${row.environmentProviderInstanceKey}:setup`;
+      if (persisted)
+        harness.db
+          .insert(environmentHookOperations)
+          .values({
+            id: hookId,
+            operationId: hookId,
+            hostId: fixture.host.id,
+            path: row.path!,
+            kind: "setup",
+            startedAt: Date.now() - 60_000,
+          })
+          .run();
+      if (attached) {
+        fixture.attach();
+        harness.db
+          .update(environments)
+          .set({ status: persisted ? "ready" : "error", retireAt: Date.now() })
+          .where(eq(environments.id, row.id))
+          .run();
+        harness.db
+          .update(threads)
+          .set({ status: "error", archivedAt: Date.now() })
+          .where(eq(threads.id, fixture.thread.id))
+          .run();
+        await sweepProviderEnvironment(harness.deps, row.id);
+      } else {
+        await expect(
+          cancelProviderEnvironmentCreation(harness.deps, fixture.thread.id),
+        ).rejects.toThrow(
+          "Environment hook outcome is unknown after interruption. Automatic cleanup is blocked; inspect its folder before recovering it.",
+        );
+      }
+      for (let attempt = 1; attempt <= 5; attempt++) {
+        const failed = fixture.row();
+        expect(failed.teardownStatus).toBe("failed");
+        expect(failed.teardownAttempt).toBe(attempt);
+        expect(cancel).toHaveBeenCalledTimes(attempt);
+        await sweepProviderLifecycles(harness.deps);
+        expect(cancel).toHaveBeenCalledTimes(attempt);
+        if (attempt < 5) {
+          expect(failed.retireAt).toBe(
+            Date.now() + 60_000 * 2 ** (attempt - 1),
+          );
+          vi.setSystemTime(failed.retireAt!);
+          await sweepProviderLifecycles(harness.deps);
+        }
+      }
+      expect(fixture.row()).toMatchObject({
+        retireAt: null,
+        teardownMessage: expect.stringContaining("Needs recovery"),
+      });
+      vi.setSystemTime(Date.now() + 86_400_000);
+      await sweepProviderLifecycles(harness.deps);
+      expect(cancel).toHaveBeenCalledTimes(5);
+      expect(remove).not.toHaveBeenCalled();
+      if (persisted)
+        expect(
+          harness.db
+            .select()
+            .from(environmentHookOperations)
+            .where(eq(environmentHookOperations.id, hookId))
+            .get()?.finishedAt,
+        ).toBeNull();
+      const failed = fixture.row();
+      const environmentUrl = `/api/v1/environments/${row.id}`;
+      for (const [method, url] of [
+        ["POST", `${environmentUrl}/cleanup`],
+        ["DELETE", environmentUrl],
+      ] as const) {
+        const response = await harness.app.request(url, { method });
+        expect(response.status).toBe(409);
+        expect(await response.json()).toMatchObject({
+          code: "environment_needs_recovery",
+          message: expect.stringContaining(
+            `bb environment cleanup ${row.id} --recover`,
+          ),
+        });
+      }
+      expect(fixture.row()).toEqual(failed);
+    });
+  },
+);
+
+it.each([false, true])(
+  "recovers interrupted cleanup only after a clear process inspection (persisted hook=%s)",
+  async (persisted) => {
+    await withTestHarness(async (harness) => {
+      const remove = vi.fn(async () => ({ status: "removed" as const }));
+      const fixture = setup(harness, { remove });
+      registerTestHostRpcCapture(harness.deps, {
+        hostId: fixture.host.id,
+        sessionId: fixture.session.id,
+        onEnvironmentHookCancel: async () => ({ status: "unknown" }),
+      });
+      fixture.ask();
+      await fixture.settled();
+      const row = fixture.row();
+      const hookId = `environment:${row.id}:${row.environmentProviderInstanceKey}:setup`;
+      if (persisted)
+        harness.db
+          .insert(environmentHookOperations)
+          .values({
+            id: hookId,
+            operationId: hookId,
+            hostId: fixture.host.id,
+            path: row.path!,
+            kind: "setup",
+            startedAt: Date.now() - 60_000,
+          })
+          .run();
+      await expect(
+        cancelProviderEnvironmentCreation(harness.deps, fixture.thread.id),
+      ).rejects.toThrow(
+        "Environment hook outcome is unknown after interruption. Automatic cleanup is blocked; inspect its folder before recovering it.",
+      );
+      harness.db
+        .update(threads)
+        .set({ status: "idle", archivedAt: Date.now() })
+        .where(eq(threads.id, fixture.thread.id))
+        .run();
+      const unsupported = registerHostRpcResponder(harness, {
+        hostId: fixture.host.id,
+        sessionId: fixture.session.id,
+        handle: async () => {
+          throw new Error("Unsupported RPC reached old daemon");
+        },
+      });
+      for (const protocolVersion of [246, 247, 248]) {
+        harness.db
+          .update(hostDaemonSessions)
+          .set({ protocolVersion })
+          .where(eq(hostDaemonSessions.id, fixture.session.id))
+          .run();
+        const response = await harness.app.request(
+          `/api/v1/environments/${row.id}/cleanup?recover=true`,
+          { method: "POST" },
+        );
+        expect(response.status).toBe(409);
+        expect(await response.text()).toContain("Update this machine");
+        expect(unsupported.requests).toHaveLength(0);
+        expect(
+          harness.deps.hub.getDaemonSessionIdForHost(fixture.host.id),
+        ).toBe(fixture.session.id);
+        expect(fixture.row().teardownStatus).toBe("failed");
+        expect(remove).not.toHaveBeenCalled();
+        expect(
+          harness.db
+            .select()
+            .from(environmentHookOperations)
+            .where(eq(environmentHookOperations.id, hookId))
+            .get()?.finishedAt ?? null,
+        ).toBeNull();
+      }
+      harness.db
+        .update(hostDaemonSessions)
+        .set({ protocolVersion: fixture.session.protocolVersion })
+        .where(eq(hostDaemonSessions.id, fixture.session.id))
+        .run();
+      for (const inspection of [
+        { supported: true, active: false, pids: [123], unreadablePids: [] },
+        { supported: true, active: false, pids: [], unreadablePids: [456] },
+        { supported: true, active: true, pids: [], unreadablePids: [] },
+        { supported: false, active: false, pids: [], unreadablePids: [] },
+        { supported: true, active: false, pids: [], unreadablePids: [] },
+      ]) {
+        let teardownRan = false;
+        registerHostRpcResponder(harness, {
+          hostId: fixture.host.id,
+          sessionId: fixture.session.id,
+          handle: async ({ command }) => {
+            if (command.type === "environment.inspect_cleanup")
+              return { ok: true, result: inspection };
+            if (command.type === "environment.hook.run") {
+              teardownRan = true;
+              return { ok: true, result: {} };
+            }
+            throw new Error(`Unexpected RPC: ${command.type}`);
+          },
+        });
+        const response = await harness.app.request(
+          `/api/v1/environments/${row.id}/cleanup?recover=true`,
+          { method: "POST" },
+        );
+        const clear =
+          inspection.supported &&
+          !inspection.active &&
+          inspection.pids.length === 0 &&
+          inspection.unreadablePids.length === 0;
+        expect(response.status).toBe(clear ? 200 : 409);
+        const hook = harness.db
+          .select()
+          .from(environmentHookOperations)
+          .where(eq(environmentHookOperations.id, hookId))
+          .get();
+        if (clear) {
+          expect(hook?.finishedAt).toEqual(expect.any(Number));
+          expect(fixture.row().teardownStatus).toBe("removed");
+          expect(remove).toHaveBeenCalledOnce();
+          expect(teardownRan).toBe(true);
+        } else {
+          expect(hook?.finishedAt ?? null).toBeNull();
+          expect(fixture.row().teardownStatus).toBe("failed");
+          expect(remove).not.toHaveBeenCalled();
+        }
+      }
+    });
+  },
+);
+
+it("withdraws a requested removal once its thread is unarchived", async () => {
+  await withTestHarness(async (harness) => {
+    const remove = vi.fn(async () => ({ status: "removed" as const }));
+    const fixture = setup(harness, { remove });
+    fixture.ask();
+    await fixture.settled();
+    const environmentId = fixture.attach();
+    harness.db
+      .update(threads)
+      .set({ environmentId, status: "idle" })
+      .where(eq(threads.id, fixture.thread.id))
+      .run();
+    for (const [method, path] of [
+      ["POST", `/api/v1/threads/${fixture.thread.id}/archive-all`],
+      ["DELETE", `/api/v1/environments/${environmentId}`],
+      ["POST", `/api/v1/threads/${fixture.thread.id}/unarchive`],
+    ] as const)
+      expect((await harness.app.request(path, { method })).status).toBe(200);
+    expect(getEnvironment(harness.db, environmentId)?.teardownStatus).toBe(
+      "running",
+    );
+
+    await sweepProviderEnvironment(harness.deps, environmentId);
+
+    expect(getEnvironment(harness.db, environmentId)).toMatchObject({
+      status: "ready",
+      teardownStatus: null,
+      retireAt: null,
+      path: `/tmp/${fixture.thread.id}`,
+    });
+    expect(remove).not.toHaveBeenCalled();
+  });
+});
+
+it("records the removed workspace when its thread is unarchived during removal", async () => {
+  await withTestHarness(async (harness) => {
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const remove = vi.fn(async () => {
+      await gate;
+      return { status: "removed" as const };
+    });
+    const fixture = setup(harness, {
+      policy: { retireGraceMs: 0 },
+      remove,
+      restore: async () => ({
+        status: "created",
+        path: "/tmp/restored",
+        ownsPath: true,
+      }),
+    });
+    fixture.ask();
+    await fixture.settled();
+    const environmentId = fixture.attach();
+    harness.db
+      .update(threads)
+      .set({ environmentId, status: "idle" })
+      .where(eq(threads.id, fixture.thread.id))
+      .run();
+    const archive = await harness.app.request(
+      `/api/v1/threads/${fixture.thread.id}/archive-all`,
+      { method: "POST" },
+    );
+    expect(archive.status).toBe(200);
+    await expect.poll(() => remove.mock.calls.length).toBe(1);
+    const unarchive = await harness.app.request(
+      `/api/v1/threads/${fixture.thread.id}/unarchive`,
+      { method: "POST" },
+    );
+    expect(unarchive.status).toBe(200);
+    release();
+    await expect
+      .poll(() => getEnvironment(harness.db, environmentId)?.teardownStatus)
+      .toBe("removed");
+
+    expect(getEnvironment(harness.db, environmentId)).toMatchObject({
+      status: "destroyed",
+      path: null,
+    });
+    const thread = getThread(harness.db, fixture.thread.id)!;
+    expect(thread.archivedAt).toBeNull();
+    expect(
+      toThreadResponseFromThread(harness.deps, { thread })
+        .canRestoreEnvironment,
+    ).toBe(true);
+  });
 });

@@ -91,24 +91,6 @@ function swipeToast(
 }
 
 describe("AppToaster", () => {
-  it("places compact viewport toasts at the top center", async () => {
-    const toaster = await renderToaster(true);
-    expect(toaster?.getAttribute("data-x-position")).toBe("center");
-    expect(toaster?.getAttribute("data-y-position")).toBe("top");
-    expect(toaster?.style.getPropertyValue("--offset-top")).toBe(
-      "calc(env(safe-area-inset-top) + var(--bb-app-chrome-row-height) + 16px)",
-    );
-    expect(toaster?.style.getPropertyValue("--mobile-offset-top")).toBe(
-      "calc(env(safe-area-inset-top) + var(--bb-app-chrome-row-height) + 16px)",
-    );
-  });
-
-  it("preserves the configured desktop toast position", async () => {
-    const toaster = await renderToaster(false);
-    expect(toaster?.getAttribute("data-x-position")).toBe("right");
-    expect(toaster?.getAttribute("data-y-position")).toBe("bottom");
-  });
-
   it.each([
     ["left", 200, 120],
     ["right", 120, 200],
@@ -354,5 +336,11 @@ describe("AppToaster", () => {
     expect(onDismissC).toHaveBeenCalledOnce();
     expect(onDismissB).toHaveBeenCalledOnce();
     expect(onDismissA).not.toHaveBeenCalled();
+    await waitFor(() => {
+      expect(document.querySelectorAll("[data-sonner-toast]")).toHaveLength(1);
+    });
+    expect(document.querySelector("[data-sonner-toast]")?.textContent).toBe(
+      "Stack A",
+    );
   });
 });

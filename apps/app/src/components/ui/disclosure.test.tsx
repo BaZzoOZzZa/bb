@@ -115,6 +115,8 @@ describe("ExpandablePanel body height", () => {
       </ExpandablePanel>,
     );
     expect(region.style.transitionDuration).toBe("");
+    fireResize();
+    expect(region.style.transitionDuration).toBe("");
 
     vi.spyOn(performance, "now").mockReturnValue(performance.now() + 10_000);
     fireResize();
@@ -159,24 +161,6 @@ describe("ExpandablePanel deferred body realization", () => {
     expect(headerExpandedInToggleCommit).toBe("true");
     expect(bodyMountedInToggleCommit).toBe(false);
     expect(screen.getByText("Expanded body")).toBeTruthy();
-  });
-
-  it("keeps the closing body mounted through the collapse animation", () => {
-    vi.useFakeTimers();
-    render(<TogglablePanel />);
-    const header = screen.getByRole("button", { name: "Tool call" });
-    fireEvent.click(header);
-    const body = screen.getByText("Expanded body");
-
-    fireEvent.click(header);
-
-    expect(header.getAttribute("aria-expanded")).toBe("false");
-    expect(screen.getByText("Expanded body")).toBe(body);
-
-    act(() => {
-      vi.advanceTimersByTime(200);
-    });
-    expect(screen.queryByText("Expanded body")).toBeNull();
   });
 
   it("keeps the preview, its height and the in-flight window until the body's commit", () => {

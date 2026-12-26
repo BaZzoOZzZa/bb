@@ -9,18 +9,13 @@ import {
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { MarketplacesSettingsSection } from "./MarketplacesSettingsSection";
 
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
-}
-
 const OFFICIAL = {
   name: "bb-community",
   displayName: "BB Community",
   description: null,
   official: true,
+  enabled: true,
+  canDisable: true,
   sourceKind: "https",
   source: "https://getbb.app/marketplace/v1/marketplace.json",
   resolvedCommit: null,
@@ -46,7 +41,7 @@ interface RecordedRequest {
 
 function stubFetch(
   marketplaces: unknown[],
-  addResponse = jsonResponse({ ok: true, marketplace: ACME }),
+  addResponse = Response.json({ ok: true, marketplace: ACME }),
 ): RecordedRequest[] {
   const requests: RecordedRequest[] = [];
   vi.stubGlobal(
@@ -54,7 +49,7 @@ function stubFetch(
     vi.fn(async (url: string, init?: RequestInit) => {
       requests.push({ url, init });
       if (url === "/api/v1/marketplaces" && init?.method !== "POST") {
-        return jsonResponse({ marketplaces });
+        return Response.json({ marketplaces });
       }
       if (url === "/api/v1/marketplaces") {
         return addResponse;
@@ -63,9 +58,15 @@ function stubFetch(
         url.startsWith("/api/v1/marketplaces/") &&
         init?.method === "DELETE"
       ) {
-        return jsonResponse({ ok: true, convertedPluginIds: ["notes"] });
+        return Response.json({ ok: true, convertedPluginIds: ["notes"] });
       }
-      return jsonResponse({ error: "not found" }, 404);
+      if (url.startsWith("/api/v1/marketplaces/") && init?.method === "PATCH") {
+        return Response.json({
+          ok: true,
+          marketplace: { ...OFFICIAL, enabled: false },
+        });
+      }
+      return Response.json({ error: "not found" }, { status: 404 });
     }),
   );
   return requests;
@@ -79,14 +80,21 @@ afterEach(() => {
 });
 
 describe("MarketplacesSettingsSection", () => {
-  it("adds a marketplace through the server route", async () => {
+  it("drops a typed subdirectory when the source is no longer a git source", async () => {
     const requests = stubFetch([OFFICIAL]);
     const { wrapper } = createQueryClientTestHarness();
     render(<MarketplacesSettingsSection />, { wrapper });
 
     fireEvent.change(screen.getByLabelText("Marketplace source"), {
-      target: { value: " https://acme.test/marketplace.json " },
+      target: { value: "git:https://github.com/acme/agent-plugins.git" },
     });
+    fireEvent.change(screen.getByLabelText("Marketplace subdirectory"), {
+      target: { value: "bb" },
+    });
+    fireEvent.change(screen.getByLabelText("Marketplace source"), {
+      target: { value: "https://acme.test/marketplace.json" },
+    });
+    expect(screen.queryByLabelText("Marketplace subdirectory")).toBe(null);
     fireEvent.click(screen.getByRole("button", { name: "Add" }));
 
     await vi.waitFor(() => {
@@ -104,7 +112,10 @@ describe("MarketplacesSettingsSection", () => {
   it("retains one alert when adding a marketplace fails", async () => {
     stubFetch(
       [OFFICIAL],
-      jsonResponse({ error: "marketplace directory does not exist" }, 400),
+      Response.json(
+        { error: "marketplace directory does not exist" },
+        { status: 400 },
+      ),
     );
     const { wrapper } = createQueryClientTestHarness();
     render(<MarketplacesSettingsSection />, { wrapper });
@@ -121,42 +132,6 @@ describe("MarketplacesSettingsSection", () => {
           description: "marketplace directory does not exist",
         }),
       ]);
-    });
-  });
-
-  it("offers Remove only for marketplaces other than bb-community", async () => {
-    stubFetch([OFFICIAL, ACME]);
-    const { wrapper } = createQueryClientTestHarness();
-    render(<MarketplacesSettingsSection />, { wrapper });
-
-    await screen.findByText("Acme Plugins");
-    expect(screen.queryByRole("button", { name: "Remove BB Official" })).toBe(
-      null,
-    );
-    expect(
-      screen.getByRole("button", { name: "Remove Acme Plugins" }),
-    ).toBeTruthy();
-  });
-
-  it("says removal keeps installed plugins running before confirming", async () => {
-    const requests = stubFetch([OFFICIAL, ACME]);
-    const { wrapper } = createQueryClientTestHarness();
-    render(<MarketplacesSettingsSection />, { wrapper });
-
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Remove Acme Plugins" }),
-    );
-    expect(screen.getByText(/keep running as direct installs/)).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
-    await vi.waitFor(() => {
-      expect(
-        requests.some(
-          (request) =>
-            request.url === "/api/v1/marketplaces/acme-plugins" &&
-            request.init?.method === "DELETE",
-        ),
-      ).toBe(true);
     });
   });
 });

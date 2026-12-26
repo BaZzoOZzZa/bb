@@ -14,6 +14,7 @@ export const UNCATEGORIZED_CATEGORY_ID = "uncategorized";
 export type MarketplaceSort = "recently-added" | "most-installed";
 
 export interface MarketplaceIndexState {
+  collection?: string;
   category?: string;
   sort?: MarketplaceSort;
 }
@@ -145,10 +146,10 @@ export function filterMarketplaceCategory(
   });
 }
 
+const ENTRY_NAMES = new Intl.Collator("en", { sensitivity: "base" });
+
 function compareNames(a: MarketplaceV2Entry, b: MarketplaceV2Entry): number {
-  return a.displayName.localeCompare(b.displayName, "en", {
-    sensitivity: "base",
-  });
+  return ENTRY_NAMES.compare(a.displayName, b.displayName);
 }
 
 export function sortMarketplaceEntries(
@@ -173,6 +174,23 @@ export function sortMarketplaceEntries(
     const installOrder = (bInstalls ?? 0) - (aInstalls ?? 0);
     return installOrder === 0 ? compareNames(a, b) : installOrder;
   });
+}
+
+export function indexableMarketplaceCategories(
+  manifest: MarketplaceV2Manifest,
+): MarketplaceCategory[] {
+  const listed = new Set(
+    marketplaceCategoryOptions(manifest, manifest.plugins).map(
+      (option) => option.id,
+    ),
+  );
+  return manifest.categories.filter((category) => listed.has(category.id));
+}
+
+export function marketplaceIndexPath(categoryId: string | undefined): string {
+  return categoryId === undefined
+    ? "/marketplace"
+    : `/marketplace?category=${encodeURIComponent(categoryId)}`;
 }
 
 export function parseMarketplaceCategory(input: unknown): string | undefined {
@@ -219,6 +237,38 @@ export function marketplaceRepositoryUrl(entry: MarketplaceV2Entry): string {
   return entry.source.git.url.replace(/\.git$/u, "");
 }
 
+export const MARKETPLACE_PUBLISH_PATH = "/marketplace/publish";
+
+export const MARKETPLACE_LISTING_REPORT_URL =
+  "https://getbb.app/marketplace/index/v1/report.json";
+
+export function marketplaceIsCommunityEntry(
+  entry: MarketplaceV2Entry,
+): boolean {
+  return !("bundled" in entry.source);
+}
+
+export function marketplacePublishableCategories(
+  manifest: MarketplaceV2Manifest,
+): MarketplaceV2Manifest["categories"] {
+  return manifest.categories.filter((category) => {
+    const entries = manifest.plugins.filter(
+      (entry) => entry.category === category.id,
+    );
+    return (
+      entries.length === 0 ||
+      entries.some((entry) => marketplaceIsCommunityEntry(entry))
+    );
+  });
+}
+
+export function marketplaceReportUrl(pluginId: string): string {
+  const url = new URL("https://github.com/get-bb/marketplace/issues/new");
+  url.searchParams.set("template", "report-plugin.yml");
+  url.searchParams.set("plugin", pluginId);
+  return url.toString();
+}
+
 export function marketplaceAuthorEntries(
   manifest: MarketplaceV2Manifest,
   github: string,
@@ -259,6 +309,8 @@ export function moreInMarketplaceCategory(
   return sortMarketplaceEntries(categoryEntries, "most-installed", stats);
 }
 
+const INSTALL_COUNT = new Intl.NumberFormat("en-US", { notation: "compact" });
+
 export function formatInstalls(value: number): string {
-  return new Intl.NumberFormat("en-US", { notation: "compact" }).format(value);
+  return INSTALL_COUNT.format(value);
 }

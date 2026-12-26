@@ -15,16 +15,17 @@ import { join } from "node:path";
 import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
-  createConnection,
   getPluginSettingsValues,
-  migrate,
   setPluginSettingsValues,
+  startWalCheckpointer,
   type DbConnection,
+  type WalCheckpointer,
 } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import type { Logger } from "@bb/logger";
 import { registerPluginRoutes } from "../../../src/routes/plugins.js";
 import { createPluginInstallJobs } from "../../../src/services/plugins/plugin-install-jobs.js";
-import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
+import { createAiServices } from "../../../src/services/ai/ai-services.js";
 import {
   createPluginService,
   type PluginService,
@@ -81,28 +82,37 @@ describe("plugin settings + storage", () => {
   let systemBroadcasts: string[][];
 
   beforeEach(async () => {
-    db = createConnection(":memory:");
-    migrate(db);
+    db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-plugin-storage-test-"));
     dataDir = join(workDir, "data");
     systemBroadcasts = [];
-    service = createPluginService({
-      aiServices: createAiServiceRegistry(),
+    service = createService(dataDir);
+  });
+
+  function createService(
+    serviceDataDir: string,
+    walCheckpointer?: WalCheckpointer,
+  ): PluginService {
+    return createPluginService({
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: (kinds) => {
           systemBroadcasts.push([...kinds]);
         },
       },
       logger,
-      dataDir,
+      dataDir: serviceDataDir,
       appVersion: "0.9.0",
       loadTimeoutMs: 2000,
+      walCheckpointer,
     });
-  });
+  }
 
   afterEach(async () => {
     await service.stop();
@@ -146,18 +156,6 @@ describe("plugin settings + storage", () => {
       return (globalThis as Record<string, unknown>).__configurable as never;
     }
 
-    it("get() is load-safe and applies typed defaults", async () => {
-      await installConfigurable();
-      expect(state().initial).toEqual({
-        teamKey: "ENG",
-        mode: "fast",
-        autoSync: true,
-        retries: 3,
-        apiKey: undefined,
-        note: undefined,
-      });
-    });
-
     it("reads a legacy stored numeric string as a number", async () => {
       await installConfigurable();
       setPluginSettingsValues(db, "configurable", {
@@ -171,12 +169,14 @@ describe("plugin settings + storage", () => {
 
     it("round-trips secrets through 0600 files and fires onChange with next/prev", async () => {
       await installConfigurable();
-      const view = await service.updateSettings("configurable", {
-        apiKey: "sk-secret-123",
-        autoSync: false,
-        retries: 4.5,
-        note: "hello",
-      });
+      const view = (
+        await service.updateSettings("configurable", {
+          apiKey: "sk-secret-123",
+          autoSync: false,
+          retries: 4.5,
+          note: "hello",
+        })
+      )?.view;
 
       const secretPath = join(
         dataDir,
@@ -215,9 +215,11 @@ describe("plugin settings + storage", () => {
       await service.updateSettings("configurable", { note: "hello" });
       expect(state().changes).toHaveLength(1);
 
-      const cleared = await service.updateSettings("configurable", {
-        apiKey: null,
-      });
+      const cleared = (
+        await service.updateSettings("configurable", {
+          apiKey: null,
+        })
+      )?.view;
       await expect(stat(secretPath)).rejects.toThrow();
       expect(cleared?.values.apiKey).toEqual({ set: false });
       expect((await state().settings.get()).apiKey).toBeUndefined();
@@ -334,6 +336,41 @@ describe("plugin settings + storage", () => {
       expect(
         await service.updateSettings("missing-plugin", {}),
       ).toBeUndefined();
+    });
+
+    it("treats inherited object keys as unknown settings and stores nothing for them", async () => {
+      await installConfigurable();
+      for (const name of ["constructor", "toString", "hasOwnProperty"]) {
+        await expect(
+          service.updateSettings("configurable", { [name]: "x" }),
+        ).rejects.toThrow(`unknown setting "${name}"`);
+      }
+      await expect(
+        service.updateSettings(
+          "configurable",
+          JSON.parse('{"__proto__": "x"}') as Record<string, unknown>,
+        ),
+      ).rejects.toThrow('unknown setting "__proto__"');
+      expect(getPluginSettingsValues(db, "configurable")).toEqual({});
+
+      const app = new Hono();
+      registerPluginRoutes(
+        app,
+        { config: { serverPort: 3334 }, db },
+        service,
+        createPluginInstallJobs({ notifyChanged: () => {} }),
+        createPluginUpdateJobs({ notifyChanged: () => {} }),
+      );
+      const put = await app.request("/plugins/configurable/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ values: { constructor: "x", note: "kept?" } }),
+      });
+      expect(put.status).toBe(400);
+      expect(((await put.json()) as { error: string }).error).toContain(
+        'unknown setting "constructor"',
+      );
+      expect(getPluginSettingsValues(db, "configurable")).toEqual({});
     });
 
     it("remove clears settings rows and secret files", async () => {
@@ -473,11 +510,16 @@ describe("plugin settings + storage", () => {
           "INSERT INTO items (name) VALUES ('seed')",
         ]);
         const g = globalThis as any;
-        g.__sqler = { db, journalMode: db.pragma("journal_mode", { simple: true }) };
+        g.__sqler = {
+          autoVacuum: db.pragma("auto_vacuum", { simple: true }),
+          db,
+          journalMode: db.pragma("journal_mode", { simple: true }),
+        };
       }
     `;
 
     function sqler(): {
+      autoVacuum: number;
       db: {
         prepare(sql: string): { get(): { count: number } };
       };
@@ -486,7 +528,7 @@ describe("plugin settings + storage", () => {
       return (globalThis as Record<string, unknown>).__sqler as never;
     }
 
-    it("vends a WAL handle, applies migrations once, and closes handles on reload", async () => {
+    it("vends an incremental WAL handle, applies migrations once, and closes handles on reload", async () => {
       const rootDir = await writePlugin(workDir, {
         name: "bb-plugin-sqler",
         serverSource: sqlerSource,
@@ -494,6 +536,7 @@ describe("plugin settings + storage", () => {
       await service.installPath(rootDir);
 
       expect(sqler().journalMode).toBe("wal");
+      expect(sqler().autoVacuum).toBe(2);
       const countRow = sqler()
         .db.prepare("SELECT COUNT(*) AS count FROM items")
         .get();
@@ -513,6 +556,33 @@ describe("plugin settings + storage", () => {
         .db.prepare("SELECT COUNT(*) AS count FROM items")
         .get();
       expect(rerunRow.count).toBe(1);
+    });
+
+    it("checkpoints plugin databases off the main thread and releases them when the plugin stops", async () => {
+      const checkpointedDataDir = join(workDir, "checkpointed-data");
+      const walCheckpointer = startWalCheckpointer({ logger });
+      const checkpointed = createService(checkpointedDataDir, walCheckpointer);
+      try {
+        const rootDir = await writePlugin(workDir, {
+          name: "bb-plugin-sqler",
+          serverSource: sqlerSource,
+        });
+        await checkpointed.installPath(rootDir);
+        const database = checkpointed.getApi("sqler")?.storage.database();
+        if (database === undefined) throw new Error("sqler did not load");
+        await walCheckpointer.checkpoint(database);
+        expect(database.pragma("wal_autocheckpoint", { simple: true })).toBe(0);
+
+        await checkpointed.stop();
+
+        expect(
+          existsSync(
+            join(checkpointedDataDir, "plugins", "sqler", "data.db-wal"),
+          ),
+        ).toBe(false);
+      } finally {
+        await walCheckpointer.stop();
+      }
     });
 
     it("rejects a changed migration statement at an applied index", async () => {
@@ -587,7 +657,6 @@ describe("plugin settings + storage", () => {
               db.prepare("SELECT 1").get();
               g.__chatty.handles.push(db);
             }
-            // A plugin that closes the handle itself gets a fresh one next.
             for (let i = 0; i < 3; i++) {
               const db = bb.storage.database();
               db.close();
@@ -617,6 +686,51 @@ describe("plugin settings + storage", () => {
         const dbFile = join(dataDir, "plugins", "chatty", "data.db");
         expect(await countOpenFdsFor(dbFile)).toBeLessThanOrEqual(1);
       }
+    });
+  });
+
+  describe("files directory", () => {
+    it("creates the plugin's files directory, keeps it across reloads, and deletes only it on remove", async () => {
+      const rootDir = await writePlugin(workDir, {
+        name: "bb-plugin-filer",
+        serverSource: `
+          import { readFileSync, writeFileSync } from "node:fs";
+          import { join } from "node:path";
+          export default function plugin(bb: any) {
+            const directory = bb.storage.experimental_directory();
+            const file = join(directory, "state.txt");
+            const g = globalThis as any;
+            let previous = null;
+            try { previous = readFileSync(file, "utf8"); } catch {}
+            g.__filer = { directory, previous };
+            writeFileSync(file, "kept");
+            bb.storage.database();
+            bb.log.info("filer loaded");
+          }
+        `,
+      });
+      const filer = () =>
+        (globalThis as Record<string, unknown>).__filer as {
+          directory: string;
+          previous: string | null;
+        };
+      const pluginDir = join(dataDir, "plugins", "filer");
+      expect((await service.installPath(rootDir)).status).toBe("running");
+      expect(filer()).toEqual({
+        directory: join(pluginDir, "files"),
+        previous: null,
+      });
+      if (process.platform !== "win32") {
+        expect((await stat(join(pluginDir, "files"))).mode & 0o777).toBe(0o700);
+      }
+
+      await service.reload("filer");
+      expect(filer().previous).toBe("kept");
+
+      await service.remove("filer");
+      await expect(stat(join(pluginDir, "files"))).rejects.toThrow();
+      await expect(stat(join(pluginDir, "data.db"))).resolves.toBeDefined();
+      await expect(stat(join(pluginDir, "logs"))).resolves.toBeDefined();
     });
   });
 

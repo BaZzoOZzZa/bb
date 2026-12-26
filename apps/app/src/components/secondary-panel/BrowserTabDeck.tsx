@@ -27,6 +27,7 @@ interface BrowserTabDeckProps {
   onNativeFocus?: () => void;
   threadId: string;
   onUpdate: (args: UpdateBrowserTabArgs) => void;
+  onOpenInNewTab: ((url: string) => void) | null;
 }
 
 export function selectActiveBrowserTab(
@@ -56,6 +57,12 @@ type SavedWindowCheck = {
   status: "live" | "gone" | "unknown";
 };
 
+interface SavedWindowCheckRun {
+  current: boolean;
+  attempt: number;
+  retry: ReturnType<typeof setTimeout> | undefined;
+}
+
 type BrowserTabPlacement =
   | "open"
   | "attach"
@@ -67,8 +74,8 @@ function resolveBrowserTabPlacement(
   saved: BbDesktopBrowserTarget | undefined,
   windowTarget: WindowTargetCheck,
 ): BrowserTabPlacement {
-  if (windowTarget.status === "pending") return "pending";
   if (saved === undefined) return "open";
+  if (windowTarget.status === "pending") return "pending";
   const actual = windowTarget.target;
   if (actual === null || actual.hostId !== saved.hostId) return "unavailable";
   return actual.instanceId === saved.instanceId
@@ -87,6 +94,7 @@ export function BrowserTabDeck({
   onNativeFocus,
   threadId,
   onUpdate,
+  onOpenInNewTab,
 }: BrowserTabDeckProps) {
   const desktopBrowser = useMemo(() => getDesktopBrowserApi(), []);
   const visibilityCoordinator = useMemo(
@@ -164,15 +172,17 @@ export function BrowserTabDeck({
       savedInstanceId === undefined
     )
       return;
-    let current = true;
-    let attempt = 0;
-    let retry: ReturnType<typeof setTimeout> | undefined;
+    const run: SavedWindowCheckRun = {
+      current: true,
+      attempt: 0,
+      retry: undefined,
+    };
     const check = () => {
       void sdk.experimental_desktopBrowsers
         .listInstances({ hostId: targetHostId })
         .then(
           ({ instances }) => {
-            if (!current) return;
+            if (!run.current) return;
             const live = instances.some(
               (instance) => instance.instanceId === savedInstanceId,
             );
@@ -182,22 +192,22 @@ export function BrowserTabDeck({
             });
           },
           () => {
-            if (!current) return;
-            attempt += 1;
-            if (attempt >= WINDOW_TARGET_PENDING_ATTEMPTS)
+            if (!run.current) return;
+            run.attempt += 1;
+            if (run.attempt >= WINDOW_TARGET_PENDING_ATTEMPTS)
               setSavedWindowCheck({ key: savedWindowKey, status: "unknown" });
-            if (attempt >= WINDOW_CHECK_MAX_ATTEMPTS) {
+            if (run.attempt >= WINDOW_CHECK_MAX_ATTEMPTS) {
               setStoppedCheckKey(checkKey);
               return;
             }
-            retry = setTimeout(check, windowRetryDelay(attempt));
+            run.retry = setTimeout(check, windowRetryDelay(run.attempt));
           },
         );
     };
     check();
     return () => {
-      current = false;
-      clearTimeout(retry);
+      run.current = false;
+      clearTimeout(run.retry);
     };
   }, [savedWindowKey, targetHostId, savedInstanceId, checkKey]);
 
@@ -263,6 +273,7 @@ export function BrowserTabDeck({
         environmentId={environmentId}
         threadId={threadId}
         onUpdate={onUpdate}
+        onOpenInNewTab={onOpenInNewTab}
       />
     </div>
   );
@@ -283,11 +294,11 @@ const BROWSER_TAB_ELSEWHERE_COPY = {
   },
   reconnecting: {
     title: "Reconnecting to this tab",
-    body: "bb can't reach this computer's browser right now. The tab opens once it reconnects.",
+    body: "The tab opens again as soon as bb reconnects.",
   },
   unreachable: {
     title: "Can't reach this tab",
-    body: "bb couldn't reach this computer's browser. Try again once bb has reconnected.",
+    body: "bb couldn't reconnect. Try again in a moment.",
   },
 } as const;
 

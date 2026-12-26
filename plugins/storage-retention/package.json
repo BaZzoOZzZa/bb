@@ -1,16 +1,16 @@
 {
   "name": "bb-plugin-bb--storage-retention",
   "version": "0.1.0",
-  "description": "Inspect machine storage and automatically archive or delete old threads.",
+  "description": "Inspect machine storage and automatically archive, move to cold storage, or delete old threads.",
   "private": true,
   "type": "module",
   "engines": {
     "bb": ">=0.0",
-    "bbPluginSdk": ">=0.6.27"
+    "bbPluginSdk": ">=0.6.330"
   },
   "bb": {
     "name": "Storage & retention [Experimental]",
-    "description": "Inspect machine storage and automatically archive or delete old threads.",
+    "description": "Inspect machine storage and automatically archive, move to cold storage, or delete old threads.",
     "branding": {
       "icon": "./icons/database-restore.svg"
     },
@@ -25,7 +25,8 @@
     "bb-plugin"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsrs --noEmit",
+    "lint:type-aware": "oxlint -c ../../.oxlintrc.type-aware.json",
     "lint": "oxlint --ignore-pattern node_modules --ignore-pattern dist .",
     "test": "vitest run --config vitest.config.ts",
     "prepare:bundled": "bb-plugin-build prepare-bundled"
@@ -33,20 +34,25 @@
   "dependencies": {
     "@bb/domain": "workspace:^",
     "@bb/shared-ui": "workspace:*",
-    "zod": "^4.3.6"
+    "bb-environment-provider-host": "workspace:*",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@bb/plugin-build": "workspace:*",
+    "@get-bb/plugin": "workspace:*",
     "@get-bb/plugin-sdk": "workspace:*",
-    "@testing-library/react": "^16.3.2",
-    "@types/node": "^22.0.0",
-    "@types/react": "^19.0.0",
-    "@types/react-dom": "^19.0.0",
-    "jsdom": "^29.0.1",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0",
-    "sonner": "^1.7.4",
+    "@testing-library/react": "^16.3.3",
+    "@types/node": "^22.20.5",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "cron-parser": "^5.10.7",
+    "hono": "4.13.23",
+    "jsdom": "^29.1.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "sonner": "^2.0.8",
+    "tsrs": "0.18.0-ts7.1.0-dev.20260929",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "vitest": "^4.1.1"
+    "vitest": "^5.1.2"
   }
 }

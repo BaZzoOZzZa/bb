@@ -6,36 +6,42 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
-import { experimental_Icon as Icon } from "@get-bb/plugin-sdk/app";
-import { HOVER_REVEAL_NO_HOVER_VISIBLE_CLASS } from "@/components/ui/hover-reveal";
-import { cn } from "@/lib/utils";
+import type { z } from "zod";
+import { Composer } from "@get-bb/plugin";
+import { definePlugin, useService } from "@get-bb/plugin/app";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import {
-  definePluginApp,
-  experimental_usePluginId,
+  Icon,
+  matchesShortcutKey,
+  usePluginId,
+} from "@get-bb/plugin/experimental-ui";
+import {
   Markdown,
   useBbContext,
   useComposer,
-  useRpc,
   type ComposerDraft,
   type ComposerDraftReplacement,
   type ComposerInsertPart,
-  type PluginComposerScope,
-  type StandardSchemaV1InferOutput,
-} from "@get-bb/plugin-sdk/app";
+  type ComposerScope,
+} from "@get-bb/plugin/ui";
+import { HOVER_REVEAL_NO_HOVER_VISIBLE_CLASS } from "@/components/ui/hover-reveal";
+import { observeSharedResize } from "@/lib/shared-resize-observer";
+import { cn } from "@/lib/utils";
 import {
+  PromptLibrary,
   promptScopeSchema,
   type PromptScope,
   type PromptSnippet,
   type RecentPromptRow,
   type StarredPromptRow,
-  type promptLibraryRpcContract,
 } from "./contract.js";
+import { isNonImeKey } from "@/lib/ime-keyboard";
 
 const POPUP_ID = "prompt-library";
 
-type SearchResult = StandardSchemaV1InferOutput<
-  (typeof promptLibraryRpcContract)["search"]["output"]
-> & { query: string };
+type SearchResult = z.infer<typeof PromptLibrary.members.search.output> & {
+  query: string;
+};
 
 type ComposerKind = "new-thread" | "follow-up";
 
@@ -54,7 +60,7 @@ const SCOPE_LABELS: Record<PromptScope, string> = {
   global: "All",
 };
 
-function composerKind(scope: PluginComposerScope): ComposerKind {
+function composerKind(scope: ComposerScope): ComposerKind {
   return scope.kind === "new-thread" ? "new-thread" : "follow-up";
 }
 
@@ -78,7 +84,7 @@ function readStickyScope(pluginId: string, kind: ComposerKind): PromptScope {
 }
 
 function scopeTargets(
-  scope: PluginComposerScope,
+  scope: ComposerScope,
   contextProjectId: string | null,
 ): { projectId: string | null; threadId: string | null } {
   switch (scope.kind) {
@@ -86,6 +92,7 @@ function scopeTargets(
     case "queued-message":
       return { projectId: contextProjectId, threadId: scope.threadId };
     case "new-thread":
+    case "threads":
       return { projectId: scope.projectId, threadId: null };
   }
 }
@@ -103,7 +110,7 @@ function formatAge(timestamp: number, now: number): string {
 
 function isStarShortcut(event: ReactKeyboardEvent): boolean {
   return (
-    event.key.toLowerCase() === "s" &&
+    matchesShortcutKey(event, "s") &&
     (event.metaKey || event.ctrlKey) &&
     !event.altKey &&
     !event.shiftKey
@@ -150,10 +157,113 @@ function SectionHeader({ children }: { children: string }) {
   );
 }
 
+function PromptTitleEditor({
+  id,
+  title,
+  editing,
+  onEditingChange,
+  onSaved,
+}: {
+  id: string;
+  title: string | null;
+  editing: boolean;
+  onEditingChange: (editing: boolean) => void;
+  onSaved: () => void;
+}) {
+  const library = useService(PromptLibrary);
+  const [value, setValue] = useState(title ?? "");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const cancel = () => {
+    setValue(title ?? "");
+    setError(null);
+    onEditingChange(false);
+  };
+  const save = async () => {
+    if (saving) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await library.setTitle({ id, title: value });
+      onEditingChange(false);
+      onSaved();
+    } catch (cause: unknown) {
+      setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setSaving(false);
+    }
+  };
+  if (title === null && !editing) return null;
+  return (
+    <div className="border-b border-border px-3 py-2">
+      {editing ? (
+        <div>
+          <input
+            autoFocus
+            aria-label="Prompt title"
+            maxLength={120}
+            placeholder="Add title"
+            value={value}
+            disabled={saving}
+            onChange={(event) => setValue(event.target.value)}
+            onKeyDown={(event) => {
+              event.stopPropagation();
+              if (isNonImeKey(event, "Enter")) {
+                event.preventDefault();
+                void save();
+              } else if (isNonImeKey(event, "Escape")) {
+                event.preventDefault();
+                if (!saving) cancel();
+              }
+            }}
+            className="w-full rounded border border-border bg-transparent px-2 py-1 text-sm text-foreground outline-none focus:border-ring"
+          />
+          <div className="mt-1 flex gap-2">
+            <button
+              type="button"
+              onClick={() => void save()}
+              disabled={saving}
+              className="rounded px-2 py-1 text-xs hover:bg-state-hover"
+            >
+              {saving ? "Saving…" : "Save title"}
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={cancel}
+              className="rounded px-2 py-1 text-xs hover:bg-state-hover"
+            >
+              Cancel
+            </button>
+          </div>
+          {error === null ? null : (
+            <p role="alert" className="mt-1 text-xs text-destructive">
+              {error}
+            </p>
+          )}
+        </div>
+      ) : (
+        <button
+          type="button"
+          aria-label="Edit title"
+          onClick={() => onEditingChange(true)}
+          className="flex w-full items-center gap-2 rounded text-left text-sm font-medium text-foreground hover:bg-state-hover"
+        >
+          <span className="min-w-0 flex-1 truncate">{title}</span>
+          <Icon
+            name="Edit"
+            className="size-3.5 shrink-0 text-muted-foreground"
+          />
+        </button>
+      )}
+    </div>
+  );
+}
+
 function PromptLibraryPopup() {
   const composer = useComposer();
-  const rpc = useRpc<typeof promptLibraryRpcContract>();
-  const pluginId = experimental_usePluginId();
+  const library = useService(PromptLibrary);
+  const pluginId = usePluginId();
   const context = useBbContext();
   const kind = composerKind(composer.scope);
   const targets = scopeTargets(composer.scope, context.projectId);
@@ -171,10 +281,27 @@ function PromptLibraryPopup() {
     : "global";
   const [result, setResult] = useState<SearchResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const retryHistoryRef = useRef(false);
+  const pendingHistoryQueryRef = useRef<string | null>(null);
   const [reloadCount, setReloadCount] = useState(0);
+  const [isSearching, setIsSearching] = useState(true);
   const [isSlowSearch, setIsSlowSearch] = useState(false);
+  const isLoading = error === null && (isSearching || result?.loading === true);
+
+  useEffect(() => {
+    if (!isLoading) {
+      setIsSlowSearch(false);
+      return;
+    }
+    const timer = window.setTimeout(
+      () => setIsSlowSearch(true),
+      SLOW_SEARCH_MS,
+    );
+    return () => window.clearTimeout(timer);
+  }, [isLoading]);
   const [highlightedKey, setHighlightedKey] = useState<string | null>(null);
   const [now] = useState(() => Date.now());
+  const [editingTitleKey, setEditingTitleKey] = useState<string | null>(null);
   const [previewKey, setPreviewKey] = useState<string | null>(null);
   const [twoPane, setTwoPane] = useState(true);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -183,62 +310,74 @@ function PromptLibraryPopup() {
   useEffect(() => {
     const root = rootRef.current;
     if (root === null) return;
-    const measure = () =>
-      setTwoPane(root.getBoundingClientRect().width >= TWO_PANE_MIN_WIDTH);
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(root);
-    return () => observer.disconnect();
+    const readTwoPane = () =>
+      root.getBoundingClientRect().width >= TWO_PANE_MIN_WIDTH;
+    setTwoPane(readTwoPane());
+    return observeSharedResize(root, { read: readTwoPane, write: setTwoPane });
   }, []);
 
   useEffect(() => {
     let pending = true;
     let timeout: number | undefined;
-    let slow: number | undefined;
+    let poll: number | undefined;
     const finish = (apply: () => void) => {
       if (!pending) return;
       pending = false;
       window.clearTimeout(timeout);
-      window.clearTimeout(slow);
-      setIsSlowSearch(false);
+      setIsSearching(false);
       apply();
     };
-    const handle = window.setTimeout(
-      async () => {
-        setError(null);
-        slow = window.setTimeout(() => setIsSlowSearch(true), SLOW_SEARCH_MS);
-        timeout = window.setTimeout(
-          () => finish(() => setError("Loading prompts timed out. Try again.")),
-          SEARCH_TIMEOUT_MS,
+    const search = async () => {
+      setError(null);
+      setIsSearching(true);
+      timeout = window.setTimeout(
+        () => finish(() => setError("Loading prompts timed out. Try again.")),
+        SEARCH_TIMEOUT_MS,
+      );
+      try {
+        const next = await library.search({
+          query,
+          scope,
+          projectId: targets.projectId,
+          threadId: targets.threadId,
+          composer: kind,
+          waitForHistory: false,
+          refreshHistory:
+            retryHistoryRef.current || pendingHistoryQueryRef.current !== query,
+        });
+        finish(() => {
+          retryHistoryRef.current = false;
+          pendingHistoryQueryRef.current = next.loading ? query : null;
+          setResult({ ...next, query });
+          if (next.historyError !== null)
+            setError(`History unavailable: ${next.historyError}`);
+          if (next.loading)
+            poll = window.setTimeout(
+              () => setReloadCount((count) => count + 1),
+              250,
+            );
+        });
+      } catch (cause: unknown) {
+        finish(() =>
+          setError(cause instanceof Error ? cause.message : String(cause)),
         );
-        try {
-          const next = await rpc.call("search", {
-            query,
-            scope,
-            projectId: targets.projectId,
-            threadId: targets.threadId,
-            composer: kind,
-          });
-          finish(() => setResult({ ...next, query }));
-        } catch (cause: unknown) {
-          finish(() =>
-            setError(cause instanceof Error ? cause.message : String(cause)),
-          );
-        }
-      },
+      }
+    };
+    const handle = window.setTimeout(
+      () => void search(),
       query.length === 0 ? 0 : 60,
     );
     return () => {
       pending = false;
       window.clearTimeout(handle);
       window.clearTimeout(timeout);
-      window.clearTimeout(slow);
+      window.clearTimeout(poll);
     };
   }, [
     kind,
     query,
     reloadCount,
-    rpc,
+    library,
     scope,
     targets.projectId,
     targets.threadId,
@@ -269,7 +408,10 @@ function PromptLibraryPopup() {
   );
   const activeRow = rows[activeIndex];
   const activeKey = activeRow?.key ?? null;
-  if (highlightedKey !== activeKey) setHighlightedKey(activeKey);
+  if (highlightedKey !== activeKey) {
+    setHighlightedKey(activeKey);
+    setEditingTitleKey(null);
+  }
   const previewRow = twoPane
     ? activeRow
     : rows.find((row) => row.key === previewKey);
@@ -287,8 +429,8 @@ function PromptLibraryPopup() {
   };
 
   const starPrompt = ({ text, mentions }: ComposerDraft) => {
-    rpc
-      .call("star", { prompt: { text, mentions } })
+    library
+      .star({ prompt: { text, mentions } })
       .then(reload)
       .catch((cause: unknown) =>
         setError(cause instanceof Error ? cause.message : String(cause)),
@@ -296,8 +438,8 @@ function PromptLibraryPopup() {
   };
 
   const unstar = (id: string) => {
-    rpc
-      .call("unstar", { id })
+    library
+      .unstar({ id })
       .then(reload)
       .catch((cause: unknown) =>
         setError(cause instanceof Error ? cause.message : String(cause)),
@@ -327,6 +469,7 @@ function PromptLibraryPopup() {
       composer.insert(insertParts(prompt));
     }
     composer.experimental_closePopup();
+    void library.recordInsertion().catch(() => {});
   };
 
   const activate = (row: Row) => {
@@ -335,7 +478,7 @@ function PromptLibraryPopup() {
       return;
     }
     if (row.kind === "starred") {
-      void rpc.call("markUsed", { id: row.row.id }).catch(() => {});
+      void library.markUsed({ id: row.row.id }).catch(() => {});
     }
     insertPrompt(row.row.prompt);
   };
@@ -357,10 +500,10 @@ function PromptLibraryPopup() {
       const step = event.key === "ArrowDown" ? 1 : -1;
       const next = rows[(activeIndex + step + rows.length) % rows.length];
       if (next !== undefined) setHighlightedKey(next.key);
-    } else if (event.key === "Enter") {
+    } else if (isNonImeKey(event, "Enter")) {
       event.preventDefault();
       if (row !== undefined) activate(row);
-    } else if (event.key === "Escape") {
+    } else if (isNonImeKey(event, "Escape")) {
       event.preventDefault();
       if (previewKey !== null && !twoPane) {
         setPreviewKey(null);
@@ -412,13 +555,13 @@ function PromptLibraryPopup() {
         role="option"
         aria-selected={selected}
         className={cn(
-          "group flex items-center gap-1 rounded px-2 py-1.5 text-xs",
+          "group relative flex select-none items-center gap-1 rounded px-2 py-1.5 text-xs",
           selected ? "bg-state-active" : "hover:bg-state-hover",
         )}
       >
         <button
           type="button"
-          className="flex min-w-0 flex-1 flex-col items-start gap-0.5 text-left"
+          className="flex min-w-0 flex-1 flex-col items-start gap-0.5 text-left after:absolute after:inset-0 after:rounded after:content-['']"
           onMouseDown={(event) => event.preventDefault()}
           onClick={() => choose(row)}
         >
@@ -428,7 +571,14 @@ function PromptLibraryPopup() {
               Star current draft
             </span>
           ) : (
-            <Snippet snippet={row.row.snippet} />
+            <>
+              {row.kind === "starred" && row.row.titleSnippet !== null ? (
+                <span className="w-full truncate font-medium">
+                  <Snippet snippet={row.row.titleSnippet} />
+                </span>
+              ) : null}
+              <Snippet snippet={row.row.snippet} />
+            </>
           )}
           {meta === null ? null : (
             <span className="w-full truncate text-2xs text-subtle-foreground">
@@ -443,8 +593,8 @@ function PromptLibraryPopup() {
             aria-pressed={starred}
             title={starred ? "Unstar" : "Star prompt"}
             className={cn(
-              "flex size-6 shrink-0 items-center justify-center rounded text-subtle-foreground hover:text-foreground",
-              !selected && [
+              "relative flex size-6 shrink-0 items-center justify-center rounded text-subtle-foreground hover:text-foreground",
+              !(selected || starred) && [
                 "opacity-0 group-hover:opacity-100",
                 HOVER_REVEAL_NO_HOVER_VISIBLE_CLASS,
               ],
@@ -474,6 +624,9 @@ function PromptLibraryPopup() {
     const content =
       row.kind === "star-draft" ? composer.draft.text : row.row.prompt.text;
     const meta = metaFor(row);
+    const titleKey =
+      row.kind === "starred" ? `${row.row.id}:${row.row.title}` : null;
+    const editingTitle = titleKey !== null && editingTitleKey === titleKey;
     return (
       <div
         className="flex min-h-0 min-w-0 flex-1 flex-col"
@@ -493,6 +646,18 @@ function PromptLibraryPopup() {
             </button>
           </div>
         )}
+        {row.kind === "starred" ? (
+          <PromptTitleEditor
+            key={`${row.row.id}:${row.row.title}`}
+            id={row.row.id}
+            title={row.row.title}
+            editing={editingTitle}
+            onEditingChange={(editing) =>
+              setEditingTitleKey(editing ? titleKey : null)
+            }
+            onSaved={reload}
+          />
+        ) : null}
         <div key={row.key} className="min-h-0 flex-1 overflow-y-auto px-3 py-2">
           <Markdown content={content} className="text-sm" />
         </div>
@@ -500,6 +665,15 @@ function PromptLibraryPopup() {
           <span className="min-w-0 flex-1 truncate text-xs text-subtle-foreground">
             {meta ?? `${content.length.toLocaleString()} characters`}
           </span>
+          {row.kind === "starred" && row.row.title === null && !editingTitle ? (
+            <button
+              type="button"
+              className="shrink-0 rounded px-2 py-1 text-xs text-muted-foreground hover:bg-state-hover hover:text-foreground"
+              onClick={() => setEditingTitleKey(titleKey)}
+            >
+              Add title
+            </button>
+          ) : null}
           {row.kind === "star-draft" ? (
             <button
               type="button"
@@ -544,13 +718,13 @@ function PromptLibraryPopup() {
   return (
     <div ref={rootRef} className="flex flex-col">
       <div className="flex items-center gap-2 border-b border-border px-3 py-1.5">
-        <Icon
-          name={isSlowSearch ? "Spinner" : "Search"}
+        <ActivityMotion
+          motion="spin"
+          active={isSlowSearch}
+          icon={isSlowSearch ? "Spinner" : "Search"}
+          className="shrink-0 text-muted-foreground"
+          iconClassName="size-3.5"
           aria-label={isSlowSearch ? "Searching prompts" : undefined}
-          className={cn(
-            "size-3.5 shrink-0 text-muted-foreground",
-            isSlowSearch && "animate-spin",
-          )}
         />
         <input
           autoFocus
@@ -597,7 +771,10 @@ function PromptLibraryPopup() {
             type="button"
             className="rounded px-2 py-1 text-foreground hover:bg-state-hover"
             onMouseDown={(event) => event.preventDefault()}
-            onClick={reload}
+            onClick={() => {
+              retryHistoryRef.current = true;
+              reload();
+            }}
           >
             Retry
           </button>
@@ -609,24 +786,18 @@ function PromptLibraryPopup() {
             id="prompt-library-results"
             role="listbox"
             aria-label="Prompts"
+            aria-busy={isLoading}
             className={cn(
               "min-h-0 overflow-y-auto p-1",
               twoPane ? "w-2/5 shrink-0 border-r border-border" : "flex-1",
             )}
           >
-            {result === null ? (
-              error === null ? (
-                <div
-                  role="status"
-                  className="px-3 py-2 text-xs text-muted-foreground"
-                >
-                  Loading prompts…
+            {rows.length === 0 ? (
+              result !== null && !isLoading && error === null ? (
+                <div className="px-3 py-2 text-xs text-muted-foreground">
+                  No prompts found
                 </div>
               ) : null
-            ) : rows.length === 0 ? (
-              <div className="px-3 py-2 text-xs text-muted-foreground">
-                No prompts found
-              </div>
             ) : (
               rows.map((row, index) => (
                 <Fragment key={row.key}>
@@ -648,29 +819,32 @@ function PromptLibraryPopup() {
   );
 }
 
-export default definePluginApp((app) => {
-  app.composer.customize({
-    id: POPUP_ID,
-    experimental_popups: [
-      { id: POPUP_ID, label: "Prompts…", component: PromptLibraryPopup },
-    ],
-    plusMenu: [
-      {
-        id: "open",
-        label: "Prompts…",
-        icon: "Clock",
-        run: ({ composer }) => {
-          composer.experimental_openPopup(POPUP_ID);
+export default definePlugin({
+  inject: [Composer, PromptLibrary],
+  apply(ctx) {
+    ctx.composer.customization.add({
+      id: POPUP_ID,
+      popups: [
+        { id: POPUP_ID, label: "Prompts…", component: PromptLibraryPopup },
+      ],
+      plusMenu: [
+        {
+          id: "open",
+          label: "Prompts…",
+          icon: "Clock",
+          run: ({ composer }) => {
+            composer.openPopup(POPUP_ID);
+          },
         },
+      ],
+    });
+    ctx.composer.command.add({
+      id: "search-prompts",
+      title: "Search prompts",
+      defaultShortcut: { key: "r", control: true },
+      run: ({ composer }) => {
+        composer.openPopup(POPUP_ID);
       },
-    ],
-  });
-  app.composer.experimental_registerCommand({
-    id: "search-prompts",
-    title: "Search prompts",
-    defaultShortcut: { key: "r", control: true },
-    run: ({ composer }) => {
-      composer.experimental_openPopup(POPUP_ID);
-    },
-  });
+    });
+  },
 });

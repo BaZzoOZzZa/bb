@@ -36,6 +36,20 @@ const sharePayloadSchema = z
 export type BridgeSharePayload = z.infer<typeof sharePayloadSchema>;
 
 const bridgeRequestSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("voice-recording"),
+      payload: z
+        .object({ action: z.enum(["start", "stop", "discard"]) })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("open-application"),
+      payload: z.object({ url: z.string().max(8192) }).strict(),
+    })
+    .strict(),
   z.object({ kind: z.literal("share"), payload: sharePayloadSchema }).strict(),
   z
     .object({
@@ -43,6 +57,18 @@ const bridgeRequestSchema = z.discriminatedUnion("kind", [
       payload: z
         .object({ text: z.string().max(100000), html: z.string().max(1000000) })
         .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("renew-session"),
+      payload: z.object({}).strict(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("adopt-device"),
+      payload: z.object({ code: z.string().min(1).max(64) }).strict(),
     })
     .strict(),
   z
@@ -55,12 +81,30 @@ const bridgeRequestSchema = z.discriminatedUnion("kind", [
     .strict(),
 ]);
 
-export const NATIVE_SCREENS = ["device-settings"] as const;
+const PAGE_CAPABILITIES = ["navigate"] as const;
+export type PageCapability = (typeof PAGE_CAPABILITIES)[number];
+
+function isPageCapability(value: string): value is PageCapability {
+  return PAGE_CAPABILITIES.some((capability) => capability === value);
+}
+
+const pageCapabilitiesSchema = z
+  .array(z.string().max(64))
+  .max(32)
+  .transform((values) => values.filter(isPageCapability));
+
+export const NATIVE_SCREENS = ["device-settings", "add-server"] as const;
 export const nativeScreenSchema = z.enum(NATIVE_SCREENS);
 export type NativeScreen = z.infer<typeof nativeScreenSchema>;
 
 export const pageToShellMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("ready"), path: z.string() }).strict(),
+  z
+    .object({
+      type: z.literal("capabilities"),
+      capabilities: pageCapabilitiesSchema,
+    })
+    .strict(),
   z
     .object({
       type: z.literal("title"),
@@ -75,6 +119,12 @@ export const pageToShellMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("open-external"), url: httpUrlSchema }).strict(),
   z
     .object({ type: z.literal("open-native"), screen: nativeScreenSchema })
+    .strict(),
+  z
+    .object({
+      type: z.literal("switch-server"),
+      id: z.string().min(1).max(256),
+    })
     .strict(),
   z
     .object({

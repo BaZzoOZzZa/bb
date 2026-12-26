@@ -1,8 +1,9 @@
-import { useRef, useState } from "react";
-import { isBackgroundAgentTaskType } from "@bb/domain";
+import { useLayoutEffect, useRef, useState } from "react";
+import {
+  isBackgroundAgentTaskType,
+  isBackgroundScriptTaskType,
+} from "@bb/domain";
 import type { TimelineWorkflowWorkRow } from "@bb/server-contract";
-import { useResizeObserver } from "usehooks-ts";
-import { AnimatedDisclosureBody } from "@/components/promptbox/banner/AnimatedBody";
 import {
   PROMPT_STACK_CARD_HEADER_BUTTON_CLASS,
   PROMPT_STACK_CARD_ROW_HEIGHT,
@@ -11,18 +12,18 @@ import {
 import { LiveDurationText } from "@/components/thread/timeline/LiveDurationText";
 import { Icon } from "@bb/shared-ui/icon";
 import { useIsCompactViewport } from "@bb/shared-ui/hooks/use-compact-viewport";
+import { observeSharedResize } from "@bb/shared-ui/lib/shared-resize-observer";
+import { ActivityRowIcon, ActivityRowText } from "@bb/shared-ui/activity-row";
 import {
-  activityIconClass,
   activityMetaClass,
   activityRowClass,
-  activityTextClass,
 } from "@bb/shared-ui/activity-row-styles";
 import { cn } from "@bb/shared-ui/lib/utils";
 import {
   PROMPT_STACK_DISCLOSURE_TRIGGER_CLASS,
-  PromptStackCountSlot,
   PromptStackHoverChevron,
   useDisclosureFocusHandoff,
+  AnimatedDisclosureBody,
 } from "@bb/shared-ui/prompt-stack-disclosure";
 
 const BODY_ID = "thread-background-commands-card-body";
@@ -43,40 +44,128 @@ function isCompactPromptShellWidth(width: number): boolean {
   return width <= COMPACT_PROMPT_SHELL_MAX_WIDTH_REM * rootFontSize;
 }
 
+type BackgroundActivityKind = "agent" | "command" | "script";
+
 interface BackgroundActivityDisplay {
-  icon: "Terminal" | "UserRoundPlus";
+  icon: "Code" | "Terminal" | "UserRoundPlus";
   label: string;
   runningPrefix: string;
+}
+
+const BACKGROUND_ACTIVITY_DISPLAY: Record<
+  BackgroundActivityKind,
+  BackgroundActivityDisplay & { groupLabel: string; noun: string }
+> = {
+  agent: {
+    icon: "UserRoundPlus",
+    label: "Background agent",
+    runningPrefix: "Running background agent:",
+    groupLabel: "Background agents",
+    noun: "background agent",
+  },
+  command: {
+    icon: "Terminal",
+    label: "Background command",
+    runningPrefix: "Running background command:",
+    groupLabel: "Background commands",
+    noun: "background command",
+  },
+  script: {
+    icon: "Code",
+    label: "Background script",
+    runningPrefix: "Running background script:",
+    groupLabel: "Background scripts",
+    noun: "background script",
+  },
+};
+
+function backgroundActivityKind(
+  row: TimelineWorkflowWorkRow,
+): BackgroundActivityKind {
+  if (isBackgroundAgentTaskType(row.taskType)) {
+    return "agent";
+  }
+  return isBackgroundScriptTaskType(row.taskType) ? "script" : "command";
 }
 
 function backgroundActivityDisplay(
   row: TimelineWorkflowWorkRow,
 ): BackgroundActivityDisplay {
-  if (isBackgroundAgentTaskType(row.taskType)) {
-    return {
-      icon: "UserRoundPlus",
-      label: "Background agent",
-      runningPrefix: "Running background agent:",
-    };
-  }
-  return {
-    icon: "Terminal",
-    label: "Background command",
-    runningPrefix: "Running background command:",
-  };
+  return BACKGROUND_ACTIVITY_DISPLAY[backgroundActivityKind(row)];
+}
+
+function sharedBackgroundActivityKind(
+  rows: readonly TimelineWorkflowWorkRow[],
+): BackgroundActivityKind | null {
+  const kinds = new Set(rows.map(backgroundActivityKind));
+  const [only] = kinds;
+  return kinds.size === 1 && only !== undefined ? only : null;
 }
 
 function backgroundActivityGroupLabel(
   rows: readonly TimelineWorkflowWorkRow[],
 ): string {
-  const hasAgent = rows.some((row) => isBackgroundAgentTaskType(row.taskType));
-  const hasCommand = rows.some(
-    (row) => !isBackgroundAgentTaskType(row.taskType),
-  );
-  if (hasAgent && hasCommand) {
-    return "Background activity";
+  const kind = sharedBackgroundActivityKind(rows);
+  return kind === null
+    ? "Background activity"
+    : BACKGROUND_ACTIVITY_DISPLAY[kind].groupLabel;
+}
+
+function BackgroundScriptDetails({ row }: { row: TimelineWorkflowWorkRow }) {
+  const script = row.script;
+  const outputRef = useRef<HTMLPreElement>(null);
+  const output = script?.outputTail ?? null;
+  useLayoutEffect(() => {
+    const element = outputRef.current;
+    if (element !== null) {
+      element.scrollTop = element.scrollHeight;
+    }
+  }, [output]);
+  if (script === null) {
+    return null;
   }
-  return hasAgent ? "Background agents" : "Background commands";
+  const quiet =
+    script.currentCall === null &&
+    script.lastNotice === null &&
+    output === null;
+  return (
+    <div
+      className="ml-5 flex min-w-0 flex-col gap-0.5 pb-1 pr-3 text-xs text-muted-foreground"
+      aria-label={`What ${row.description} is doing`}
+    >
+      {script.currentCall === null ? null : (
+        <div className="flex min-w-0 items-baseline gap-1.5">
+          <span className="shrink-0 text-subtle-foreground">Waiting for</span>
+          <span
+            className="min-w-0 truncate font-mono text-2xs"
+            title={script.currentCall}
+          >
+            {script.currentCall}
+          </span>
+        </div>
+      )}
+      {script.lastNotice === null ? null : (
+        <div className="flex min-w-0 items-baseline gap-1.5">
+          <span className="shrink-0 text-subtle-foreground">Said</span>
+          <span className="min-w-0 line-clamp-2 break-words">
+            {script.lastNotice}
+          </span>
+        </div>
+      )}
+      {output === null ? null : (
+        <pre
+          ref={outputRef}
+          className="max-h-24 min-w-0 overflow-auto whitespace-pre-wrap break-all rounded-sm bg-muted/40 px-2 py-1 font-mono text-2xs leading-snug text-muted-foreground"
+          aria-label={`Output of ${row.description}`}
+        >
+          {output}
+        </pre>
+      )}
+      {quiet ? (
+        <span className="text-subtle-foreground">Nothing printed yet</span>
+      ) : null}
+    </div>
+  );
 }
 
 function backgroundActivityModel(row: TimelineWorkflowWorkRow): string | null {
@@ -96,26 +185,14 @@ function backgroundActivityAriaLabel(
 function compactBackgroundActivityLabel(
   rows: readonly TimelineWorkflowWorkRow[],
 ): string {
-  const agentCount = rows.filter((row) =>
-    isBackgroundAgentTaskType(row.taskType),
-  ).length;
-  const commandCount = rows.length - agentCount;
-  if (commandCount === 0) {
-    return `Running ${agentCount} background agent${agentCount === 1 ? "" : "s"}`;
+  const kind = sharedBackgroundActivityKind(rows);
+  if (kind === null) {
+    return `Running ${rows.length} background activities`;
   }
-  if (agentCount === 0) {
-    return `Running ${commandCount} background command${commandCount === 1 ? "" : "s"}`;
-  }
-  return `Running ${rows.length} background activities`;
+  return `Running ${rows.length} ${BACKGROUND_ACTIVITY_DISPLAY[kind].noun}${rows.length === 1 ? "" : "s"}`;
 }
 
-function BackgroundActivitySummary({
-  row,
-  showDuration,
-}: {
-  row: TimelineWorkflowWorkRow;
-  showDuration: boolean;
-}) {
+function BackgroundActivitySummary({ row }: { row: TimelineWorkflowWorkRow }) {
   const display = backgroundActivityDisplay(row);
   const model = backgroundActivityModel(row);
   return (
@@ -128,12 +205,13 @@ function BackgroundActivitySummary({
       >
         {display.runningPrefix}
       </span>
-      <span
-        className={cn("min-w-0 truncate", activityTextClass("active"))}
+      <ActivityRowText
+        state="active"
+        className="min-w-0 truncate"
         title={row.description}
       >
         {row.description}
-      </span>
+      </ActivityRowText>
       {model ? (
         <span
           className={cn(
@@ -145,12 +223,47 @@ function BackgroundActivitySummary({
           {model}
         </span>
       ) : null}
-      {showDuration ? (
-        <span
-          className={cn("shrink-0 tabular-nums", activityMetaClass("active"))}
-        >
-          <LiveDurationText startedAt={row.startedAt} />
-        </span>
+    </span>
+  );
+}
+
+function StopBackgroundActivityButton({
+  row,
+  onStop,
+}: {
+  row: TimelineWorkflowWorkRow;
+  onStop: (row: TimelineWorkflowWorkRow) => void;
+}) {
+  const label = backgroundActivityDisplay(row).label.toLowerCase();
+  return (
+    <button
+      type="button"
+      className="relative cursor-pointer rounded-sm text-muted-foreground underline decoration-transparent underline-offset-2 transition-colors after:absolute after:-inset-x-1.5 after:-inset-y-2 after:content-[''] hover:text-destructive-text hover:decoration-current focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      aria-label={`Stop ${label}: ${row.description}`}
+      onClick={() => onStop(row)}
+    >
+      Stop
+    </button>
+  );
+}
+
+function BackgroundActivityTrailing({
+  row,
+  onStop,
+}: {
+  row: TimelineWorkflowWorkRow;
+  onStop: (row: TimelineWorkflowWorkRow) => void;
+}) {
+  return (
+    <span className="flex shrink-0 items-center gap-1 whitespace-nowrap text-subtle-foreground">
+      <span className="tabular-nums">
+        <LiveDurationText startedAt={row.script?.startedAt ?? row.startedAt} />
+      </span>
+      {row.stoppable ? (
+        <>
+          <span aria-hidden="true">·</span>
+          <StopBackgroundActivityButton row={row} onStop={onStop} />
+        </>
       ) : null}
     </span>
   );
@@ -160,40 +273,69 @@ interface ThreadBackgroundCommandsCardProps {
   commands: TimelineWorkflowWorkRow[];
   isExpanded: boolean;
   onToggle: () => void;
+  onStop: (row: TimelineWorkflowWorkRow) => void;
+}
+
+function readIsCompactCard(width: number): boolean | null {
+  return width > 0 ? isCompactPromptShellWidth(width) : null;
 }
 
 export function ThreadBackgroundCommandsCard({
   commands,
   isExpanded,
   onToggle,
+  onStop,
 }: ThreadBackgroundCommandsCardProps) {
-  const isCompactViewport = useIsCompactViewport();
-  const cardRef = useRef<HTMLElement>(null!);
-  const [isCompactCard, setIsCompactCard] = useState<boolean | null>(null);
-  const focus = useDisclosureFocusHandoff(isExpanded, onToggle);
-  useResizeObserver({
-    ref: cardRef,
-    box: "border-box",
-    onResize: ({ width }) => {
-      if (width === undefined) return;
-      const nextIsCompact = isCompactPromptShellWidth(width);
-      setIsCompactCard((previous) =>
-        previous === nextIsCompact ? previous : nextIsCompact,
-      );
-    },
-  });
-  const primary = commands[0];
-  if (!primary) {
+  const newest = commands[0];
+  if (!newest) {
     return null;
   }
-  const others = commands.slice(1);
-  const hasMore = others.length > 0;
-  const useCompactSummary = isCompactCard ?? isCompactViewport;
-  const canExpand = hasMore || useCompactSummary;
-  const expandedRows = useCompactSummary ? commands : others;
-  const compactLabel = compactBackgroundActivityLabel(commands);
-  const primaryDisplay = backgroundActivityDisplay(primary);
+  return (
+    <BackgroundCommandsCard
+      commands={commands}
+      newest={newest}
+      isExpanded={isExpanded}
+      onToggle={onToggle}
+      onStop={onStop}
+    />
+  );
+}
+
+function BackgroundCommandsCard({
+  commands,
+  newest,
+  isExpanded,
+  onToggle,
+  onStop,
+}: ThreadBackgroundCommandsCardProps & { newest: TimelineWorkflowWorkRow }) {
+  const isCompactViewport = useIsCompactViewport();
+  const cardRef = useRef<HTMLElement>(null);
+  const [isCompactCard, setIsCompactCard] = useState<boolean | null>(null);
+  useLayoutEffect(() => {
+    const card = cardRef.current;
+    if (card === null || typeof ResizeObserver === "undefined") return;
+    setIsCompactCard(readIsCompactCard(card.getBoundingClientRect().width));
+    return observeSharedResize(card, {
+      read: (entry) =>
+        readIsCompactCard(
+          entry?.borderBoxSize?.[0]?.inlineSize ??
+            card.getBoundingClientRect().width,
+        ),
+      write: setIsCompactCard,
+    });
+  }, []);
+  const { triggerRef, collapseRef, onTriggerClick, onCollapseClick } =
+    useDisclosureFocusHandoff(isExpanded, onToggle);
+  const isCompact = isCompactCard ?? isCompactViewport;
+  const hasScript = commands.some(
+    (row) => backgroundActivityKind(row) === "script",
+  );
+  const canExpand = commands.length > 1 || isCompact || hasScript;
+  const summaryLabel = compactBackgroundActivityLabel(commands);
+  const showNewestInSummary = !isCompact && !isExpanded;
+  const newestDisplay = backgroundActivityDisplay(newest);
   const groupLabel = backgroundActivityGroupLabel(commands);
+  const showNewestTrailing = showNewestInSummary && commands.length === 1;
 
   return (
     <PromptStackCard
@@ -202,7 +344,12 @@ export function ThreadBackgroundCommandsCard({
       className="overflow-hidden"
       style={{ minHeight: PROMPT_STACK_CARD_ROW_HEIGHT }}
     >
-      <div className="flex items-center">
+      <div
+        className={activityRowClass(
+          "active",
+          "flex items-center rounded-none p-0",
+        )}
+      >
         {canExpand ? (
           <button
             type="button"
@@ -210,53 +357,71 @@ export function ThreadBackgroundCommandsCard({
             aria-expanded={isExpanded}
             aria-controls={BODY_ID}
             aria-label={
-              useCompactSummary
-                ? compactLabel
-                : backgroundActivityAriaLabel(primary, groupLabel)
+              showNewestInSummary
+                ? `${summaryLabel}: ${newest.description}`
+                : summaryLabel
             }
-            ref={focus.triggerRef}
-            onClick={focus.onTriggerClick}
-            className={activityRowClass(
-              "active",
-              cn(
-                PROMPT_STACK_CARD_HEADER_BUTTON_CLASS,
-                PROMPT_STACK_DISCLOSURE_TRIGGER_CLASS,
-              ),
+            ref={triggerRef}
+            onClick={onTriggerClick}
+            className={cn(
+              PROMPT_STACK_CARD_HEADER_BUTTON_CLASS,
+              PROMPT_STACK_DISCLOSURE_TRIGGER_CLASS,
             )}
           >
-            <Icon
-              name={primaryDisplay.icon}
-              className={activityIconClass("active", "size-3.5 shrink-0")}
-              aria-hidden="true"
+            <ActivityRowIcon
+              state="active"
+              name={newestDisplay.icon}
+              className="size-3.5 shrink-0"
             />
-            {useCompactSummary ? (
-              <>
-                <span className="min-w-0 flex-1 truncate text-left font-medium">
-                  {compactLabel}
-                </span>
-                <PromptStackHoverChevron isExpanded={isExpanded} />
-              </>
-            ) : (
-              <>
-                <BackgroundActivitySummary row={primary} showDuration={false} />
-                <PromptStackCountSlot count={others.length} />
-              </>
-            )}
+            <span className="flex min-w-0 flex-1 items-center gap-1 text-left">
+              <span
+                className={cn(
+                  "min-w-0 truncate font-medium",
+                  showNewestInSummary && "shrink-0",
+                )}
+              >
+                {summaryLabel}
+              </span>
+              {showNewestInSummary ? (
+                <>
+                  <span
+                    aria-hidden="true"
+                    className={activityMetaClass("active")}
+                  >
+                    ·
+                  </span>
+                  <span
+                    className={cn(
+                      "min-w-0 truncate",
+                      activityMetaClass("active"),
+                    )}
+                    title={newest.description}
+                  >
+                    {newest.description}
+                  </span>
+                </>
+              ) : null}
+            </span>
+            <PromptStackHoverChevron isExpanded={isExpanded} />
           </button>
-        ) : (
+        ) : null}
+        {canExpand && showNewestTrailing ? (
+          <span className="shrink-0 pr-3 text-xs">
+            <BackgroundActivityTrailing row={newest} onStop={onStop} />
+          </span>
+        ) : null}
+        {canExpand ? null : (
           <div
-            className={activityRowClass(
-              "active",
-              "flex min-h-8 w-full min-w-0 cursor-default items-center gap-1.5 rounded-none px-3 py-1.5 text-xs text-foreground",
-            )}
-            aria-label={backgroundActivityAriaLabel(primary)}
+            className="flex min-h-8 w-full min-w-0 cursor-default items-center gap-1.5 rounded-none px-3 py-1.5 text-xs text-foreground"
+            aria-label={backgroundActivityAriaLabel(newest)}
           >
-            <Icon
-              name={primaryDisplay.icon}
-              className={activityIconClass("active", "size-3.5 shrink-0")}
-              aria-hidden="true"
+            <ActivityRowIcon
+              state="active"
+              name={newestDisplay.icon}
+              className="size-3.5 shrink-0"
             />
-            <BackgroundActivitySummary row={primary} showDuration />
+            <BackgroundActivitySummary row={newest} />
+            <BackgroundActivityTrailing row={newest} onStop={onStop} />
           </div>
         )}
       </div>
@@ -267,52 +432,50 @@ export function ThreadBackgroundCommandsCard({
           isExpanded={isExpanded}
           collapsedBorder="none"
           collapseLabel={`Collapse ${groupLabel.toLowerCase()}`}
-          collapseRef={focus.collapseRef}
-          onCollapse={focus.onCollapseClick}
+          collapseRef={collapseRef}
+          onCollapse={onCollapseClick}
         >
           <div className="flex flex-col gap-0.5 py-1">
-            {expandedRows.map((row) => {
+            {commands.map((row) => {
               const display = backgroundActivityDisplay(row);
               const model = backgroundActivityModel(row);
               return (
-                <div
-                  key={row.id}
-                  className={cn(
-                    "flex min-w-0 gap-1.5 px-3 py-0.5 text-xs",
-                    useCompactSummary ? "items-start" : "items-center",
-                  )}
-                >
-                  <span className="flex h-[1lh] shrink-0 items-center">
-                    <Icon
-                      name={display.icon}
-                      className="size-3.5 text-muted-foreground/60"
-                      aria-hidden="true"
-                    />
-                  </span>
-                  <span
+                <div key={row.id} className="flex min-w-0 flex-col">
+                  <div
                     className={cn(
-                      "min-w-0 flex-1 text-muted-foreground",
-                      useCompactSummary
-                        ? "line-clamp-2 break-all"
-                        : "truncate",
+                      "flex min-w-0 gap-1.5 px-3 py-0.5 text-xs",
+                      isCompact ? "items-start" : "items-center",
                     )}
-                    title={row.description}
                   >
-                    {row.description}
-                  </span>
-                  {model ? (
-                    <span
-                      className="shrink-0 whitespace-nowrap font-mono text-2xs text-subtle-foreground"
-                      title={`Model: ${model}`}
-                    >
-                      {model}
+                    <span className="flex h-[1lh] shrink-0 items-center">
+                      <Icon
+                        name={display.icon}
+                        className="size-3.5 text-muted-foreground/60"
+                        aria-hidden="true"
+                      />
                     </span>
-                  ) : null}
-                  <span className="shrink-0 whitespace-nowrap tabular-nums text-subtle-foreground">
-                    {isExpanded ? (
-                      <LiveDurationText startedAt={row.startedAt} />
+                    <span
+                      className={cn(
+                        "min-w-0 flex-1 text-muted-foreground",
+                        isCompact ? "line-clamp-2 break-all" : "truncate",
+                      )}
+                      title={row.description}
+                    >
+                      {row.description}
+                    </span>
+                    {model ? (
+                      <span
+                        className="shrink-0 whitespace-nowrap font-mono text-2xs text-subtle-foreground"
+                        title={`Model: ${model}`}
+                      >
+                        {model}
+                      </span>
                     ) : null}
-                  </span>
+                    {isExpanded ? (
+                      <BackgroundActivityTrailing row={row} onStop={onStop} />
+                    ) : null}
+                  </div>
+                  {isExpanded ? <BackgroundScriptDetails row={row} /> : null}
                 </div>
               );
             })}

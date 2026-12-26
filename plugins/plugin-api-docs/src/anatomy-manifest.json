@@ -11,10 +11,7 @@
       },
       {
         "path": "apps/app/src/views/RootComposeSecondaryContent.tsx",
-        "anchors": [
-          "RootComposeCompactHome composer={children}",
-          "PluginHomepageSections"
-        ]
+        "anchors": ["isCompact={isCompactHomeLayout}", "PluginHomepageSections"]
       },
       {
         "path": "apps/app/src/components/secondary-panel/CompactSecondaryPanelShelf.tsx",
@@ -27,6 +24,56 @@
     ]
   },
   "surfaceFixtures": {
+    "message-metadata": {
+      "groupId": "app-shell",
+      "fidelity": "anchor",
+      "responsiveStrategy": "scale-together",
+      "requiredStates": ["anchor"],
+      "labels": { "anchor": ["Yesterday, 3:42 PM"] },
+      "fixtureClassAnchors": ["text-muted-foreground"],
+      "sources": [
+        {
+          "path": "apps/app/src/components/thread/timeline/MessageMetadata.tsx",
+          "anchors": ["aria-label=\"Message metadata\"", "<PluginSlotMount", "<slot.component message={message} />"]
+        },
+        {
+          "path": "apps/app/src/components/thread/timeline/ThreadTimelineRows.tsx",
+          "anchors": ["<MessageMetadata placement=\"above\" {...metadata} />", "slots: messageMetadata"]
+        }
+      ]
+    },
+    "composer-banners": {
+      "groupId": "composer",
+      "fidelity": "flow",
+      "responsiveStrategy": "scale-together",
+      "requiredStates": ["anchor", "triggered"],
+      "labels": {
+        "anchor": ["Your banner", "Your context", "Changed files"],
+        "triggered": ["Context details"]
+      },
+      "fixtureClassAnchors": ["overflow-hidden", "rounded-lg"],
+      "sources": [
+        {
+          "path": "apps/app/src/core-contributions/parent-thread.tsx",
+          "anchors": ["function ParentThreadSummary"]
+        },
+        {
+          "path": "apps/app/src/components/promptbox/banner/ThreadPromptContextBanner.tsx",
+          "anchors": [
+            "mount(slot, \"summary\")",
+            "mount(slot, \"details\")"
+          ]
+        },
+        {
+          "path": "plugins/git/ui/segment/ChangedFilesSegment.tsx",
+          "anchors": ["function ChangedFilesSegmentView"]
+        },
+        {
+          "path": "apps/app/src/components/plugin/PluginThreadContextSegments.tsx",
+          "anchors": ["const Content = slot.banner[part]", "onVisible(banner, threadId, visible)"]
+        }
+      ]
+    },
     "composer-actions": {
       "groupId": "composer",
       "fidelity": "flow",
@@ -39,7 +86,7 @@
       "fixtureClassAnchors": ["bottom-full", "bg-popover"],
       "sources": [
         {
-          "path": "apps/app/src/components/promptbox/ComposerPopupHost.tsx",
+          "path": "plugins/composer/src/ComposerPopupHost.tsx",
           "anchors": [
             "data-promptbox-typeahead-menu",
             "bottom-full mb-2",
@@ -59,7 +106,7 @@
       "responsiveStrategy": "scale-together",
       "requiredStates": ["anchor", "triggered", "outcome"],
       "labels": {
-        "anchor": ["Quick palette", "⇧⌘P"],
+        "anchor": ["Quick palette", "\u21e7\u2318P"],
         "triggered": ["Search commands", "Plugins", "Run release checklist"],
         "outcome": ["Release checklist"]
       },
@@ -111,6 +158,147 @@
             "fixed inset-0 z-50 bg-black/40",
             "bg-background p-6 shadow-sm",
             "sm:rounded-lg"
+          ]
+        }
+      ]
+    },
+    "thread-rail": {
+      "groupId": "app-shell",
+      "fidelity": "anchor",
+      "responsiveStrategy": "scale-together",
+      "requiredStates": ["anchor"],
+      "labels": { "anchor": [] },
+      "fixtureClassAnchors": ["h-[3px] shrink-0 rounded-full", "w-5 bg-foreground/30"],
+      "sources": [
+        {
+          "path": "apps/app/src/components/plugin/PluginThreadRail.tsx",
+          "anchors": [
+            "data-thread-rail=\"\"",
+            "slotKind=\"threadRailOutline\"",
+            "slotKind=\"threadRail\"",
+            "<BuiltInThreadRailOutline {...props} />",
+            "THREAD_RAIL_MIN_VISIBLE_WIDTH_PX = 56 * 16"
+          ]
+        },
+        {
+          "path": "apps/app/src/core-contributions/thread-outline.tsx",
+          "anchors": ["app.slots.experimental_threadRailOutline"]
+        },
+        {
+          "path": "apps/app/src/core-contributions/components/ThreadOutline.tsx",
+          "anchors": [
+            "aria-label=\"Thread table of contents\"",
+            "h-[3px] shrink-0 rounded-full",
+            "w-5 bg-foreground/30"
+          ]
+        },
+        {
+          "path": "apps/app/src/views/thread-detail/ThreadScreen.tsx",
+          "anchors": ["<PluginThreadRail", "<TimelineViewportProvider"]
+        },
+        {
+          "path": "apps/app/src/components/plugin/PluginThreadRail.test.tsx",
+          "anchors": [
+            "replaces bb's outline with an installed plugin's under Automatic, with rail items below it",
+            "falls back to bb's outline when the picked one crashes"
+          ]
+        }
+      ]
+    },
+    "thread-context-card": {
+      "groupId": "app-shell",
+      "fidelity": "anchor",
+      "responsiveStrategy": "scale-together",
+      "requiredStates": ["anchor"],
+      "labels": {
+        "anchor": ["fix/retry-flake", "Uncommitted"]
+      },
+      "fixtureClassAnchors": ["rounded-md", "bg-popover", "font-mono text-2xs"],
+      "sources": [
+        {
+          "path": "apps/app/src/components/plugin/PluginThreadContextCard.tsx",
+          "anchors": [
+            "data-thread-context-card=\"\"",
+            "slotKind=\"threadContextCardSection\"",
+            "crashFallback={null}",
+            "export function resolveThreadContextCardLayout",
+            "rounded-md border border-border bg-popover p-2"
+          ]
+        },
+        {
+          "path": "apps/app/src/views/thread-detail/ThreadScreen.tsx",
+          "anchors": ["<ThreadContextCard />"]
+        },
+        {
+          "path": "apps/app/src/views/thread-detail/ThreadDetailView.tsx",
+          "anchors": ["<ThreadContextCardProvider", "<ThreadContextCardHeaderButton />", "CORE_THREAD_CONTEXT_ITEMS"]
+        },
+        {
+          "path": "apps/app/src/components/plugin/PluginThreadContextCard.test.tsx",
+          "anchors": [
+            "orders rows by group, then order, core first on a tie, and puts titled sections below them",
+            "mounts one scoped instance per pane and drops only a crashing section"
+          ]
+        }
+      ]
+    },
+    "thread-header-title": {
+      "groupId": "app-shell",
+      "fidelity": "anchor",
+      "responsiveStrategy": "scale-together",
+      "requiredStates": ["anchor"],
+      "labels": {
+        "anchor": ["checkout › flaky-tests"]
+      },
+      "fixtureClassAnchors": ["flex h-6.5 min-w-0 items-center gap-1 px-1 text-foreground"],
+      "sources": [
+        {
+          "path": "apps/app/src/components/plugin/PluginThreadHeaderTitle.tsx",
+          "anchors": [
+            "slotKind=\"threadHeaderTitle\"",
+            "crashFallback={fallback}"
+          ]
+        },
+        {
+          "path": "apps/app/src/views/thread-detail/ThreadDetailHeader.tsx",
+          "anchors": ["<PluginThreadHeaderTitle", "isInteractiveTitleTarget(event)"]
+        },
+        {
+          "path": "apps/app/src/views/thread-detail/ThreadDetailHeader.test.tsx",
+          "anchors": [
+            "falls back to the core title when the plugin title crashes",
+            "shows the rename editor while renaming and the plugin title after"
+          ]
+        }
+      ]
+    },
+    "thread-header-row": {
+      "groupId": "app-shell",
+      "fidelity": "anchor",
+      "responsiveStrategy": "scale-together",
+      "requiredStates": ["anchor"],
+      "labels": {
+        "anchor": ["Review retries"]
+      },
+      "fixtureClassAnchors": ["border-b border-border-hairline"],
+      "sources": [
+        {
+          "path": "apps/app/src/components/plugin/PluginThreadHeaderRows.tsx",
+          "anchors": [
+            "slotKind=\"threadHeaderRow\"",
+            "crashFallback={null}",
+            "className=\"flex w-full min-w-0 shrink-0 flex-col\""
+          ]
+        },
+        {
+          "path": "apps/app/src/views/thread-detail/ThreadDetailView.tsx",
+          "anchors": ["<PluginThreadHeaderRows"]
+        },
+        {
+          "path": "apps/app/src/views/thread-detail/ThreadDetailView.contract.test.tsx",
+          "anchors": [
+            "stacks rows by order between the thread header and the timeline",
+            "drops only a crashing row and keeps the thread view"
           ]
         }
       ]
@@ -173,7 +361,7 @@
           ]
         },
         {
-          "path": "packages/plugin-sdk/src/internal/plugin-app-collector.ts",
+          "path": "packages/plugin-sdk/src/internal/plugin-app-registration-collector.ts",
           "anchors": [
             "adaptSidebarFooterAction",
             "experimental_sidebarFooter.register",
@@ -243,6 +431,94 @@
             "label=\"Details\"",
             "label={updatesWithBb ? \"Delivery\" : \"Installed\"}",
             "<PluginIncludes plugin={plugin} configurationPath={configurationPath} />"
+          ]
+        }
+      ]
+    },
+    "thread-row-metadata": {
+      "groupId": "app-shell",
+      "fidelity": "anchor",
+      "responsiveStrategy": "scale-together",
+      "requiredStates": ["anchor"],
+      "labels": {
+        "anchor": ["Ship dark mode"]
+      },
+      "fixtureClassAnchors": ["size-3", "tabular-nums", "bg-attention"],
+      "sources": [
+        {
+          "path": "apps/app/src/components/plugin/ThreadRowMetadata.tsx",
+          "anchors": [
+            "data-thread-row-metadata=\"\"",
+            "slotKind=\"threadRowMetadata\"",
+            "crashFallback={null}",
+            "min-w-0 flex-1"
+          ]
+        },
+        {
+          "path": "plugins/thread-list/app/rows/ThreadRow.tsx",
+          "anchors": ["<ThreadRowMetadata thread={thread} />", "showRowMetadata"]
+        },
+        {
+          "path": "plugins/github-pr-status/app.tsx",
+          "anchors": ["app.slots.experimental_threadRowMetadata"]
+        },
+        {
+          "path": "plugins/github-pr-status/ui/PullRequestRowMetadata.tsx",
+          "anchors": ["export function usePullRequestRows", "enabled: keys.length > 0"]
+        }
+      ]
+    },
+    "thread-info": {
+      "groupId": "app-shell",
+      "fidelity": "anchor",
+      "responsiveStrategy": "scale-together",
+      "requiredStates": ["anchor"],
+      "labels": {
+        "anchor": ["Project", "Branch", "Deploy", "Automations", "Commits"]
+      },
+      "fixtureClassAnchors": [
+        "grid-cols-[96px_minmax(0,1fr)]",
+        "mt-3",
+        "border-t",
+        "pt-3"
+      ],
+      "sources": [
+        {
+          "path": "apps/app/src/components/secondary-panel/info/ThreadInfo.tsx",
+          "anchors": [
+            "<ThreadInfoRows",
+            "<ThreadInfoSections",
+            "[&_[data-info-section]]:mt-3"
+          ]
+        },
+        {
+          "path": "apps/app/src/core-contributions/thread-info.tsx",
+          "anchors": [
+            "experimental_threadInfoRow",
+            "experimental_threadInfoSection"
+          ]
+        },
+        {
+          "path": "apps/app/src/components/secondary-panel/info/ThreadInfoSlots.tsx",
+          "anchors": [
+            "slotKind=\"threadInfoRow\"",
+            "slotKind=\"threadInfoSection\"",
+            "crashFallback={null}",
+            "value={`${pluginId}/${id}`}"
+          ]
+        },
+        {
+          "path": "apps/app/src/components/ui/detail-card.tsx",
+          "anchors": [
+            "grid grid-cols-[var(--detail-label-width,96px)_minmax(0,1fr)] gap-x-3"
+          ]
+        },
+        {
+          "path": "apps/app/src/components/secondary-panel/info/ThreadInfoSlots.test.tsx",
+          "anchors": [
+            "places rows and sections by group, then order, earlier registration first on a tie",
+            "drops only a crashing plugin row or section",
+            "collapses each section on its own, keyed by registration"
           ]
         }
       ]

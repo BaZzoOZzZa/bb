@@ -10,7 +10,11 @@ import {
 import { z } from "zod";
 import {
   applyCodexRateLimitUpdate,
+  beginCodexBackgroundCommandStop,
+  cancelCodexBackgroundCommandStop,
   normalizeCodexRateLimits,
+  settleCodexRunningCommand,
+  settleCodexRunningCommands,
   clearCodexEventTranslationThreadState,
   createCodexEventTranslationState,
   setCodexInjectedTools,
@@ -371,6 +375,7 @@ interface PreparedWorkspaceWriteGitRoots {
 }
 
 interface PrepareWorkspaceWriteGitRootsArgs {
+  supportsAgentsEnabled: boolean;
   command: CodexSessionConstructionInput;
 }
 
@@ -491,6 +496,7 @@ export function createCodexEventTranslator(
     }
     return {
       config: buildCodexConfig({
+        supportsAgentsEnabled: args.supportsAgentsEnabled,
         additionalWorkspaceWriteRoots,
         gitWritableRoots: writableRoots,
         options: command.options,
@@ -570,7 +576,12 @@ export function createCodexEventTranslator(
   }): ThreadDelta[] {
     rawCommandOutputStateByProviderThreadId.delete(providerThreadId);
     responseHandledTurnsByThreadId.delete(providerThreadId);
-    return clearCodexDelegationParentState(providerThreadId);
+    return [
+      ...settleCodexRunningCommands(eventTranslationState, {
+        providerThreadId,
+      }),
+      ...clearCodexDelegationParentState(providerThreadId),
+    ];
   }
 
   function clearCodexDelegationParentState(
@@ -959,9 +970,15 @@ export function createCodexEventTranslator(
       delta.providerTurnId !== undefined
     ) {
       const startedTurnId = delta.providerTurnId;
-      const mappedFromProviderThread = providerThreadId
+      let mappedFromProviderThread = providerThreadId
         ? delegationParentToolCallIdsByProviderThreadId.get(providerThreadId)
         : undefined;
+      if (!mappedFromProviderThread && providerThreadId) {
+        const tracked = findTrackedSubAgentByAgentThreadId(providerThreadId);
+        if (tracked && tracked.parentProviderThreadId !== providerThreadId) {
+          mappedFromProviderThread = tracked.callId;
+        }
+      }
       if (mappedFromProviderThread) {
         parentToolCallId = mappedFromProviderThread;
         removePendingDelegationCall(mappedFromProviderThread);
@@ -1060,6 +1077,9 @@ export function createCodexEventTranslator(
   function beginCodexTrackedSubAgent(
     activity: CodexSubAgentActivityEvent,
   ): ThreadDelta[] {
+    const previous = findTrackedSubAgentByAgentThreadId(
+      activity.item.agentThreadId,
+    );
     const tracked: CodexTrackedSubAgent = {
       agentPath: activity.item.agentPath,
       agentThreadId: activity.item.agentThreadId,
@@ -1069,6 +1089,13 @@ export function createCodexEventTranslator(
       pendingFollowups: 0,
       terminal: false,
     };
+    if (previous) {
+      for (const [turnId, callId] of delegationParentToolCallIdsByTurnId) {
+        if (callId === previous.callId) {
+          delegationParentToolCallIdsByTurnId.set(turnId, tracked.callId);
+        }
+      }
+    }
     trackedSubAgentsByCallId.set(tracked.callId, tracked);
     trackedSubAgentCallIdsByAgentThreadId.set(
       tracked.agentThreadId,
@@ -1689,8 +1716,32 @@ export function createCodexEventTranslator(
     setCodexInjectedTools(eventTranslationState, tools);
   }
 
+  function beginBackgroundCommandStop(args: {
+    providerThreadId: string;
+    itemId: string;
+  }): string | null {
+    return beginCodexBackgroundCommandStop(eventTranslationState, args);
+  }
+
+  function cancelBackgroundCommandStop(args: {
+    providerThreadId: string;
+    itemId: string;
+  }): void {
+    cancelCodexBackgroundCommandStop(eventTranslationState, args);
+  }
+
+  function settleBackgroundCommand(args: {
+    providerThreadId: string;
+    itemId: string;
+  }): ThreadDelta[] {
+    return settleCodexRunningCommand(eventTranslationState, args);
+  }
+
   return {
     activateThreadGitWritableRoots,
+    beginBackgroundCommandStop,
+    cancelBackgroundCommandStop,
+    settleBackgroundCommand,
     recoverRateLimits,
     resetRateLimits,
     clearExitedChildThreadState,

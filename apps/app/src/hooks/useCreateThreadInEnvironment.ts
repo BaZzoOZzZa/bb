@@ -1,7 +1,5 @@
 import { useCallback } from "react";
-import { useRouteNavigate } from "@/components/ui/app-route-anchor";
-import { getRootComposeRoutePath } from "@/lib/route-paths";
-import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
+import { useOpenNewThread } from "@/hooks/useOpenNewThread";
 
 interface UseCreateThreadInEnvironmentArgs {
   projectId: string;
@@ -16,23 +14,13 @@ export function useCreateThreadInEnvironment({
   sectionId,
   pinned,
 }: UseCreateThreadInEnvironmentArgs): () => void {
-  const navigate = useRouteNavigate();
-  const setRootComposeProjectId = useSetRootComposeProjectId();
+  const openNewThread = useOpenNewThread();
   return useCallback(() => {
-    setRootComposeProjectId(projectId);
-    navigate(getRootComposeRoutePath(), {
-      state: {
-        focusPrompt: true,
-        reuseEnvironmentId: environmentId,
-        placement: { sectionId, pinned },
-      },
+    openNewThread({
+      projectId,
+      environmentId,
+      placement: { sectionId, pinned },
+      focusPrompt: true,
     });
-  }, [
-    environmentId,
-    navigate,
-    projectId,
-    sectionId,
-    pinned,
-    setRootComposeProjectId,
-  ]);
+  }, [environmentId, openNewThread, projectId, sectionId, pinned]);
 }

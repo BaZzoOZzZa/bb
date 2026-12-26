@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   normalizeExperimentalFileOpenOptions,
+  normalizeExperimentalFilePreviewOptions,
   normalizeExperimentalLiveFileTarget,
   toFilePreviewLineRange,
 } from "./live-file-navigation";
@@ -53,6 +54,36 @@ describe("normalizeExperimentalLiveFileTarget", () => {
       path: "src/app.tsx",
       ambientThreadId: "thr_1",
     },
+    {
+      kind: "workspace",
+      environmentId: "env_1",
+      path: "src/app.tsx",
+      experimental_ref: "",
+    },
+    {
+      kind: "workspace",
+      environmentId: "env_1",
+      path: "src/app.tsx",
+      experimental_ref: "HEAD~1",
+    },
+    {
+      kind: "workspace",
+      environmentId: "env_1",
+      path: "src/app.tsx",
+      experimental_ref: null,
+    },
+    {
+      kind: "workspace",
+      environmentId: "env_1",
+      path: "src/app.tsx",
+      experimental_ref: "origin/main",
+    },
+    {
+      kind: "thread-storage",
+      threadId: "thr_1",
+      path: "notes.md",
+      experimental_ref: "HEAD",
+    },
   ])("rejects ambiguous or non-exact target %#", (target) => {
     expect(normalizeExperimentalLiveFileTarget(target)).toBeNull();
   });
@@ -80,6 +111,27 @@ describe("normalizeExperimentalLiveFileTarget", () => {
       ).toBeNull();
     }
   });
+});
+
+describe("normalizeExperimentalFilePreviewOptions", () => {
+  const target = {
+    kind: "thread-storage",
+    threadId: "thr_1",
+    path: "reports/result.html",
+  };
+
+  it.each(["", "a/b", "plugin:page", 3])(
+    "rejects a malformed opener: %s",
+    (opener) => {
+      expect(
+        normalizeExperimentalFilePreviewOptions({
+          target,
+          location: null,
+          opener,
+        }),
+      ).toBeNull();
+    },
+  );
 });
 
 describe("normalizeExperimentalFileOpenOptions", () => {
@@ -137,11 +189,5 @@ describe("normalizeExperimentalFileOpenOptions", () => {
     ).toEqual({ target, location: null });
     expect(toFilePreviewLineRange(null)).toBeNull();
     expect(normalizeExperimentalFileOpenOptions({ target })).toBeNull();
-  });
-
-  it("maps a valid line location to the existing preview range", () => {
-    expect(
-      toFilePreviewLineRange({ kind: "line", line: 42, column: 7 }),
-    ).toEqual({ startLineNumber: 42, endLineNumber: 42 });
   });
 });

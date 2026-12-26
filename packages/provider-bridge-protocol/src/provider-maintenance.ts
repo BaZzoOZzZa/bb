@@ -5,6 +5,7 @@ export const providerMaintenanceParamsSchema = z
     providerId: z.string().min(1),
     cwd: z.string().min(1).optional(),
     providerOptions: z.record(z.string(), z.unknown()).optional(),
+    envVars: z.record(z.string(), z.string()).optional(),
   })
   .passthrough();
 
@@ -45,6 +46,11 @@ export const providerHealthSchema = z
     canUpdate: z.boolean(),
     loginCommand: z.string().min(1).nullable(),
     localLoginCommand: z.string().min(1).nullable().optional(),
+    internal_DO_NOT_USE_setupGuidePlanLabel: z
+      .string()
+      .min(1)
+      .nullable()
+      .optional(),
   })
   .passthrough();
 

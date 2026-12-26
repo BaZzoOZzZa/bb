@@ -7,34 +7,43 @@
       "source": "./src/index.ts",
       "types": "./src/index.ts",
       "default": "./src/index.ts"
-    }
+    },
+    "./runtime-shims": {
+      "types": "./src/runtime-shims.d.mts",
+      "default": "./src/runtime-shims.mjs"
+    },
+    "./host-tailwind-version": "./src/generated/host-tailwind-version.ts",
+    "./host-tailwind.css": "./src/generated/host-tailwind.css"
   },
   "types": "./src/index.ts",
   "scripts": {
     "clean": "rimraf tsconfig.tsbuildinfo",
     "test": "vitest run --config vitest.config.ts",
     "generate": "node ./scripts/generate-plugin-theme.mjs && node ./scripts/generate-runtime-export-manifest.mjs",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsrs --noEmit",
+    "lint:type-aware": "oxlint -c ../../.oxlintrc.type-aware.json",
     "build": "node ../../scripts/build-node-entry.mjs src/cli.ts dist/cli.js --clean-dist"
   },
   "dependencies": {
+    "@bb/config": "workspace:*",
     "@bb/domain": "workspace:*",
     "@bb/process-utils": "workspace:*",
     "@get-bb/plugin-sdk": "workspace:*",
-    "es-module-lexer": "^2.0.0",
-    "npm": "11.16.0",
+    "es-module-lexer": "^3.0.5",
+    "fs-native-extensions": "1.5.0",
+    "npm": "11.21.2",
     "saxes": "^6.0.0"
   },
   "devDependencies": {
     "@bb/tsconfig": "workspace:*",
-    "@tailwindcss/node": "^4.3.0",
-    "@tailwindcss/oxide": "^4.3.0",
-    "@types/node": "^22.0.0",
-    "esbuild": "^0.28.0",
-    "tailwindcss": "^4.3.0",
+    "@tailwindcss/node": "4.3.0",
+    "@tailwindcss/oxide": "4.3.0",
+    "@types/node": "^22.20.5",
+    "esbuild": "^0.28.2",
+    "tailwindcss": "4.3.0",
+    "tsrs": "0.18.0-ts7.1.0-dev.20260929",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "typescript-7": "npm:typescript@^7.0.2",
-    "vitest": "^4.1.1"
+    "vitest": "^5.1.2"
   },
   "bin": {
     "bb-plugin-build": "./bin/bb-plugin-build.mjs"

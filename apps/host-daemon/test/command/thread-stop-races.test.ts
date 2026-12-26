@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,8 +20,11 @@ import {
 } from "@bb/domain";
 import type {
   HostDaemonBridgeLaunch,
+  HostDaemonCommand,
   HostDaemonOnlineRpcResponseMessage,
 } from "@bb/host-daemon-contract";
+import { BRIDGE_JSON_RPC_ERRORS } from "@bb/provider-bridge-protocol";
+import { makeTempDir } from "@bb/test-helpers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { dispatchCommand } from "../../src/command-dispatch.js";
 import {
@@ -32,14 +35,12 @@ import {
 import { CommandRouter } from "../../src/command-router.js";
 import { RuntimeManager } from "../../src/runtime-manager.js";
 import {
-  cleanupTempDirs,
+  artifactBody,
   createFakeWorkspace,
   makeDispatchOptions,
-  makeTempDir,
   noopEventSink,
   unexpectedProjectAttachmentFetch,
   unexpectedProviderMaintenance,
-  fetchDispatchTestArtifact,
 } from "./dispatch-helpers.js";
 
 const ENVIRONMENT_ID = "env-stop-race";
@@ -75,7 +76,6 @@ let nextRpcRequestIdValue = 1;
 afterEach(async () => {
   vi.useRealTimers();
   await Promise.all(managers.splice(0).map((manager) => manager.shutdownAll()));
-  await cleanupTempDirs();
 });
 
 function nextClientRequestId(): ClientTurnRequestId {
@@ -86,7 +86,7 @@ function nextClientRequestId(): ClientTurnRequestId {
   return requestId;
 }
 
-function flushMicrotasks(): Promise<void> {
+function nextMacrotask(): Promise<void> {
   return new Promise((resolve) => {
     setImmediate(resolve);
   });
@@ -144,7 +144,9 @@ async function scriptedEchoDispatchLaunch(
   };
 }
 
-async function createRaceHarness(): Promise<RaceHarness> {
+async function createRaceHarness(
+  providerEnv: Record<string, string> = {},
+): Promise<RaceHarness> {
   const workspacePath = await makeTempDir("bb-stop-race-workspace-");
   const events: ThreadEvent[] = [];
   const record = createScriptedEchoRequestRecord();
@@ -163,7 +165,7 @@ async function createRaceHarness(): Promise<RaceHarness> {
     createRuntime: (options) => {
       runtime = createAgentRuntime({
         ...options,
-        env: { ...options.env, ...record.env },
+        env: { ...options.env, ...record.env, ...providerEnv },
       });
       return runtime;
     },
@@ -188,7 +190,7 @@ async function createRaceHarness(): Promise<RaceHarness> {
         if (digest !== artifact.digest) {
           throw new Error(`unknown plugin host artifact ${digest}`);
         }
-        return artifact.bytes;
+        return artifactBody(artifact.bytes);
       },
     }),
     events,
@@ -236,7 +238,9 @@ function threadStartCommand(
       permissionEscalation: null,
     },
     instructions: "Be a helpful coding agent.",
+    additionalWorkspaceFolders: [],
     dynamicTools: [],
+    mcpServers: [],
     contributedEnv: [],
     injectedSkillSources: [],
     instructionMode: "append",
@@ -272,8 +276,11 @@ function turnSubmitCommand(
       projectId: "project-stop-race",
       providerId: "fake",
       providerThreadId: "prov-1",
+      providerThreadPrompted: true,
       instructions: "Be a helpful coding agent.",
+      additionalWorkspaceFolders: [],
       dynamicTools: [],
+      mcpServers: [],
       contributedEnv: [],
       injectedSkillSources: [],
       instructionMode: "append",
@@ -282,9 +289,13 @@ function turnSubmitCommand(
   };
 }
 
-function threadStopCommand(threadId: string): CommandOf<"thread.stop"> {
+function threadStopCommand(
+  threadId: string,
+  aimedAt: CommandOf<"thread.stop">["aimedAt"] = null,
+): CommandOf<"thread.stop"> {
   return {
     type: "thread.stop",
+    aimedAt,
     intent: "interrupt",
     environmentId: ENVIRONMENT_ID,
     threadId,
@@ -298,22 +309,197 @@ function recordedThreadStops(harness: RaceHarness): Record<string, unknown>[] {
     .map((request) => request.params ?? {});
 }
 
-function routerStop(
+function routerCommand(
   router: CommandRouter,
-  threadId: string,
+  command: HostDaemonCommand,
 ): Promise<HostDaemonOnlineRpcResponseMessage> {
   const requestId = `stop-race-rpc-${nextRpcRequestIdValue}`;
   nextRpcRequestIdValue += 1;
   return router.handleOnlineRpcRequest({
     type: "host-rpc.request",
     requestId,
-    command: threadStopCommand(threadId),
+    command,
   });
 }
 
-describe("thread.stop race semantics", () => {
-  it("resolves a stop dispatched before turn/started event-driven and stops the right turn", async () => {
+function routerStop(
+  router: CommandRouter,
+  threadId: string,
+): Promise<HostDaemonOnlineRpcResponseMessage> {
+  return routerCommand(router, threadStopCommand(threadId));
+}
+
+function createRaceRouter(harness: RaceHarness): CommandRouter {
+  return new CommandRouter({
+    dataDir: "/tmp/bb-stop-race-data",
+    eventSink: noopEventSink,
+    fetchProjectAttachment: unexpectedProjectAttachmentFetch,
+    fetchPluginHostArtifact: harness.dispatchOptions.fetchPluginHostArtifact,
+    ...unexpectedProviderMaintenance,
+    logger: { debug: () => undefined, warn: () => undefined },
+    runtimeManager: harness.manager,
+    threadStorageRootPath: "/tmp/bb-stop-race-thread-storage",
+  });
+}
+
+describe("deleted workspace commands", () => {
+  async function createReapedHarness(
+    scripted: ScriptedEchoLaunchScript = {},
+  ): Promise<RaceHarness> {
+    const harness = await createRaceHarness({
+      SCRIPTED_ECHO_OPTIONS: JSON.stringify(scripted),
+    });
+    harness.launch = await scriptedEchoDispatchLaunch({
+      scripted: { sessionRestorable: true, ...scripted },
+    });
+    await dispatchCommand(
+      threadStartCommand(harness, {
+        threadId: "thread-deleted-workspace",
+        inputText: "hello",
+      }),
+      harness.dispatchOptions,
+    );
+    await expect
+      .poll(() =>
+        harness.events.some((event) => event.type === "turn/completed"),
+      )
+      .toBe(true);
+    const result = await harness.manager.reapIdleProviderSessions({
+      idleForMs: 0,
+      nowMs: Date.now(),
+    });
+    expect(result.reapedSessions).toHaveLength(1);
+    await rm(harness.workspacePath, { recursive: true });
+    return harness;
+  }
+
+  it("identifies a deleted workspace instead of a missing bridge executable on submit", async () => {
+    const harness = await createReapedHarness();
+    const result = await routerCommand(
+      new CommandRouter(harness.dispatchOptions),
+      turnSubmitCommand(harness, {
+        threadId: "thread-deleted-workspace",
+        inputText: "hello",
+      }),
+    );
+    expect(result).toMatchObject({
+      ok: false,
+      errorCode: "path_not_found",
+      errorMessage: expect.stringContaining(harness.workspacePath),
+    });
+  });
+
+  it("archives through the provider after its workspace is deleted", async () => {
+    const harness = await createReapedHarness();
+    await expect(
+      dispatchCommand(
+        {
+          type: "thread.archive",
+          bridgeLaunch: harness.launch,
+          environmentId: ENVIRONMENT_ID,
+          threadId: "thread-deleted-workspace",
+          providerId: "fake",
+          providerThreadId: "prov-1",
+          workspaceContext: { workspacePath: harness.workspacePath },
+        },
+        harness.dispatchOptions,
+      ),
+    ).resolves.toEqual({});
+    expect(harness.record.last("thread/archive")?.params).toMatchObject({
+      providerThreadId: "prov-1",
+    });
+  });
+
+  it("archives a deleted workspace without a cached environment", async () => {
+    const harness = await createReapedHarness();
+    const manager = new RuntimeManager({
+      createRuntime: (options) =>
+        createAgentRuntime({
+          ...options,
+          env: { ...options.env, ...harness.record.env },
+        }),
+    });
+    managers.push(manager);
+    await expect(
+      dispatchCommand(
+        {
+          type: "thread.archive",
+          bridgeLaunch: harness.launch,
+          environmentId: ENVIRONMENT_ID,
+          threadId: "thread-deleted-workspace",
+          providerId: "fake",
+          providerThreadId: "prov-1",
+          workspaceContext: { workspacePath: harness.workspacePath },
+        },
+        { ...harness.dispatchOptions, runtimeManager: manager },
+      ),
+    ).resolves.toEqual({});
+    expect(harness.record.last("thread/archive")?.params).toMatchObject({
+      providerThreadId: "prov-1",
+    });
+  });
+
+  it("preserves a missing executable error when the workspace exists", async () => {
     const harness = await createRaceHarness();
+    harness.launch = await scriptedEchoDispatchLaunch({
+      scripted: {
+        failMethods: [
+          {
+            method: "thread/resume",
+            message: "provider executable unavailable",
+            code: BRIDGE_JSON_RPC_ERRORS.MISSING_EXECUTABLE,
+          },
+        ],
+      },
+    });
+    const result = await routerCommand(
+      new CommandRouter(harness.dispatchOptions),
+      turnSubmitCommand(harness, {
+        threadId: "thread-missing-executable",
+        inputText: "hello",
+      }),
+    );
+    expect(result).toMatchObject({
+      ok: false,
+      errorCode: "missing_executable",
+      errorMessage: expect.stringContaining("provider executable unavailable"),
+    });
+  });
+
+  it("preserves a missing executable error from the maintenance archive runtime", async () => {
+    const harness = await createReapedHarness({
+      failMethods: [
+        {
+          method: "thread/archive",
+          message: "provider executable unavailable",
+          code: BRIDGE_JSON_RPC_ERRORS.MISSING_EXECUTABLE,
+        },
+      ],
+    });
+    const result = await routerCommand(
+      new CommandRouter(harness.dispatchOptions),
+      {
+        type: "thread.archive",
+        bridgeLaunch: harness.launch,
+        environmentId: ENVIRONMENT_ID,
+        threadId: "thread-deleted-workspace",
+        providerId: "fake",
+        providerThreadId: "prov-1",
+        workspaceContext: { workspacePath: harness.workspacePath },
+      },
+    );
+    expect(result).toMatchObject({
+      ok: false,
+      errorCode: "missing_executable",
+      errorMessage: expect.stringContaining("provider executable unavailable"),
+    });
+  });
+});
+
+describe("thread.stop race semantics", () => {
+  it("interrupts the turn of a submit that was still in flight when the stop arrived", async () => {
+    const harness = await createRaceHarness();
+    const router = createRaceRouter(harness);
     await dispatchCommand(
       threadStartCommand(harness, { threadId: "t-race" }),
       harness.dispatchOptions,
@@ -322,22 +508,21 @@ describe("thread.stop race semantics", () => {
     expect(runtime.hasThread("t-race")).toBe(true);
     expect(runtime.getActiveTurnId("t-race")).toBeNull();
 
-    const stopPromise = dispatchCommand(
-      threadStopCommand("t-race"),
-      harness.dispatchOptions,
-    );
-    await flushMicrotasks();
-    expect(recordedThreadStops(harness)).toHaveLength(0);
-
-    const submitPromise = dispatchCommand(
+    const submitPromise = routerCommand(
+      router,
       turnSubmitCommand(harness, {
         threadId: "t-race",
         inputText: "delay:60000",
       }),
-      harness.dispatchOptions,
     );
-    await expect(stopPromise).resolves.toEqual({ providerCheckpointId: null });
-    await expect(submitPromise).resolves.toEqual({});
+    await nextMacrotask();
+    const stopPromise = routerStop(router, "t-race");
+
+    await expect(submitPromise).resolves.toMatchObject({ ok: true });
+    await expect(stopPromise).resolves.toMatchObject({
+      ok: true,
+      result: { providerCheckpointId: null },
+    });
 
     expect(recordedThreadStops(harness)).toEqual([
       expect.objectContaining({
@@ -357,7 +542,7 @@ describe("thread.stop race semantics", () => {
     expect(runtime.hasThread("t-race")).toBe(false);
   });
 
-  it("noops a stop after the turn-start wait times out without hanging", async () => {
+  it("stops an idle loaded thread without waiting for a turn to start", async () => {
     const harness = await createRaceHarness();
     await dispatchCommand(
       threadStartCommand(harness, { threadId: "t-idle" }),
@@ -366,16 +551,13 @@ describe("thread.stop race semantics", () => {
     const runtime = harness.requireRuntime();
     expect(runtime.getActiveTurnId("t-idle")).toBeNull();
 
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const stopPromise = dispatchCommand(
-      threadStopCommand("t-idle"),
-      harness.dispatchOptions,
+    const startedAt = performance.now();
+    await expect(
+      dispatchCommand(threadStopCommand("t-idle"), harness.dispatchOptions),
+    ).resolves.toEqual({ providerCheckpointId: null });
+    expect(performance.now() - startedAt).toBeLessThan(
+      THREAD_STOP_ACTIVE_TURN_WAIT_MS,
     );
-    await flushMicrotasks();
-    await vi.advanceTimersByTimeAsync(THREAD_STOP_ACTIVE_TURN_WAIT_MS);
-    vi.useRealTimers();
-
-    await expect(stopPromise).resolves.toEqual({ providerCheckpointId: null });
     expect(recordedThreadStops(harness)).toEqual([
       expect.objectContaining({
         threadId: "t-idle",
@@ -447,16 +629,7 @@ describe("thread.stop race semantics", () => {
 
   it("treats the second of two racing stops as an idempotent no-op", async () => {
     const harness = await createRaceHarness();
-    const router = new CommandRouter({
-      dataDir: "/tmp/bb-stop-race-data",
-      eventSink: noopEventSink,
-      fetchProjectAttachment: unexpectedProjectAttachmentFetch,
-      fetchPluginHostArtifact: fetchDispatchTestArtifact,
-      ...unexpectedProviderMaintenance,
-      logger: { debug: () => undefined, warn: () => undefined },
-      runtimeManager: harness.manager,
-      threadStorageRootPath: "/tmp/bb-stop-race-thread-storage",
-    });
+    const router = createRaceRouter(harness);
     await dispatchCommand(
       threadStartCommand(harness, {
         threadId: "t-double",
@@ -492,4 +665,42 @@ describe("thread.stop race semantics", () => {
     ]);
     expect(runtime.hasThread("t-double")).toBe(false);
   });
+
+  it.each([
+    { aimedAt: "its message", interrupted: true },
+    { aimedAt: "another turn", interrupted: false },
+  ])(
+    "interrupts a running turn only when the stop is aimed at it ($aimedAt)",
+    async ({ interrupted }) => {
+      const harness = await createRaceHarness();
+      const start = threadStartCommand(harness, {
+        threadId: "t-aimed",
+        inputText: "delay:60000",
+      });
+      await dispatchCommand(start, harness.dispatchOptions);
+      const runtime = harness.requireRuntime();
+      await vi.waitFor(
+        () => {
+          expect(runtime.getActiveTurnId("t-aimed")).not.toBeNull();
+        },
+        { timeout: 5_000 },
+      );
+
+      const result = await dispatchCommand(
+        threadStopCommand("t-aimed", {
+          turnId: interrupted ? null : "turn-before-this-one",
+          requestIds: interrupted ? [start.requestId] : [],
+        }),
+        harness.dispatchOptions,
+      );
+
+      expect(recordedThreadStops(harness)).toHaveLength(interrupted ? 1 : 0);
+      expect(result).toEqual(
+        interrupted
+          ? { providerCheckpointId: null }
+          : { providerCheckpointId: null, activeTurnRetained: true },
+      );
+      expect(runtime.getActiveTurnId("t-aimed") !== null).toBe(!interrupted);
+    },
+  );
 });

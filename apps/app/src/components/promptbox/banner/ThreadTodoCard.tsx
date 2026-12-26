@@ -3,16 +3,15 @@ import type {
   ThreadTimelinePendingTodoItemStatus,
   ThreadTimelinePendingTodos,
 } from "@bb/domain";
-import { AnimatedDisclosureBody } from "@/components/promptbox/banner/AnimatedBody";
 import {
   PROMPT_STACK_CARD_HEADER_BUTTON_CLASS,
   PROMPT_STACK_CARD_ROW_HEIGHT,
   PromptStackCard,
 } from "@/components/promptbox/banner/PromptStackCard";
+import { ActivityRowIcon, ActivityRowText } from "@bb/shared-ui/activity-row";
 import {
   activityIconClass,
   activityRowClass,
-  activityTextClass,
   type ActivityRowState,
 } from "@bb/shared-ui/activity-row-styles";
 import { Icon } from "@bb/shared-ui/icon";
@@ -21,6 +20,7 @@ import {
   PROMPT_STACK_DISCLOSURE_TRIGGER_CLASS,
   PromptStackHoverChevron,
   useDisclosureFocusHandoff,
+  AnimatedDisclosureBody,
 } from "@bb/shared-ui/prompt-stack-disclosure";
 
 const STATUS_SORT_RANK: Record<ThreadTimelinePendingTodoItemStatus, number> = {
@@ -129,15 +129,13 @@ function TodoBody({
             )}
           >
             <TodoStatusIcon status={item.status} />
-            <span
-              className={activityTextClass(
-                activityState,
-                "min-w-0 flex-1 truncate",
-              )}
+            <ActivityRowText
+              state={activityState}
+              className="min-w-0 flex-1 truncate"
               title={item.text}
             >
               {item.text}
-            </span>
+            </ActivityRowText>
           </li>
         );
       })}
@@ -150,7 +148,8 @@ export function ThreadTodoCard({
   isExpanded,
   onToggle,
 }: ThreadTodoCardProps) {
-  const focus = useDisclosureFocusHandoff(isExpanded, onToggle);
+  const { triggerRef, collapseRef, onTriggerClick, onCollapseClick } =
+    useDisclosureFocusHandoff(isExpanded, onToggle);
   const items = pendingTodos?.items ?? [];
   if (items.length === 0) {
     return null;
@@ -169,26 +168,24 @@ export function ThreadTodoCard({
           aria-expanded={isExpanded}
           aria-controls={BODY_ID}
           aria-label={`To-do list: ${summary.aria}`}
-          ref={focus.triggerRef}
-          onClick={focus.onTriggerClick}
+          ref={triggerRef}
+          onClick={onTriggerClick}
           className={cn(
             TODO_HEADER_BUTTON_CLASS,
             PROMPT_STACK_DISCLOSURE_TRIGGER_CLASS,
           )}
         >
-          <Icon
+          <ActivityRowIcon
+            state="active"
             name="ListTodo"
-            className={activityIconClass("active", "size-3.5 shrink-0")}
-            aria-hidden="true"
+            className="size-3.5 shrink-0"
           />
-          <span
-            className={activityTextClass(
-              "active",
-              "min-w-0 flex-1 truncate text-left",
-            )}
+          <ActivityRowText
+            state="active"
+            className="min-w-0 flex-1 truncate text-left"
           >
             {summary.visible}
-          </span>
+          </ActivityRowText>
           <PromptStackHoverChevron isExpanded={isExpanded} />
         </button>
       </div>
@@ -198,8 +195,8 @@ export function ThreadTodoCard({
         isExpanded={isExpanded}
         collapsedBorder="none"
         collapseLabel="Collapse to-do list"
-        collapseRef={focus.collapseRef}
-        onCollapse={focus.onCollapseClick}
+        collapseRef={collapseRef}
+        onCollapse={onCollapseClick}
       >
         <TodoBody items={items} />
       </AnimatedDisclosureBody>

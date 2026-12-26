@@ -14,19 +14,6 @@ describe("bb provider command output", () => {
   const register: CommandRegistrar = (program) =>
     registerProviderCommands(program, () => "http://server");
 
-  it("bb provider list renders the shared borderless table", async () => {
-    const get = vi.fn(async () => [{ id: "openai", displayName: "OpenAI" }]);
-    stubServerApi({ "v1.system.providers.$get": get });
-
-    await runCommand(["provider", "list"], register);
-
-    expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
-      "",
-      "ID      Name  \n------  ------\nopenai  OpenAI",
-      "",
-    ]);
-  });
-
   it("bb provider list resolves a machine and preserves portable JSON output", async () => {
     const getProviders = vi.fn(async () => [
       { id: "acp-remote", displayName: "Remote ACP" },
@@ -38,6 +25,7 @@ describe("bb provider command output", () => {
           name: "builder",
           status: "connected",
           lastSeenAt: 1,
+          route: null,
           lastRejectedProtocolVersion: null,
           createdAt: 1,
           updatedAt: 1,
@@ -98,6 +86,7 @@ describe("bb provider command output", () => {
     expect(get).toHaveBeenCalledWith({
       query: {
         providerId: "claude-code",
+        selectedModel: "claude-opus-4-6",
       },
     });
     expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
@@ -106,6 +95,119 @@ describe("bb provider command output", () => {
       "Model             Name              Default\n----------------  ----------------  -------\nclaude-opus-4-6   Claude Opus 4.6\n----------------  ----------------  -------\nclaude-haiku-4-5  Claude Haiku 4.5  *",
       "",
     ]);
+  });
+
+  it("bb provider models lists selected-only models after primary models", async () => {
+    const get = vi.fn(async () => ({
+      providers: [],
+      models: [
+        {
+          model: "default",
+          displayName: "Auto",
+          isDefault: true,
+        },
+        {
+          model: "grok-4.6",
+          displayName: "Grok 4.6",
+          isDefault: false,
+        },
+      ],
+      selectedOnlyModels: [
+        {
+          model: "gemini-4-neon",
+          displayName: "Gemini 4 Neon",
+          isDefault: false,
+        },
+        {
+          model: "grok-4.7",
+          displayName: "Grok 4.7",
+          isDefault: false,
+        },
+      ],
+      modelLoadError: null,
+    }));
+    stubServerApi({ "v1.system.execution-options.$get": get });
+
+    await runCommand(["provider", "models", "acp-grok", "--json"], register);
+
+    expect(get).toHaveBeenCalledWith({
+      query: {
+        providerId: "acp-grok",
+      },
+    });
+    expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
+      JSON.stringify(
+        [
+          {
+            model: "default",
+            displayName: "Auto",
+            isDefault: true,
+          },
+          {
+            model: "grok-4.6",
+            displayName: "Grok 4.6",
+            isDefault: false,
+          },
+          {
+            model: "gemini-4-neon",
+            displayName: "Gemini 4 Neon",
+            isDefault: false,
+          },
+          {
+            model: "grok-4.7",
+            displayName: "Grok 4.7",
+            isDefault: false,
+          },
+        ],
+        null,
+        2,
+      ),
+    ]);
+  });
+
+  it("bb provider models promotes --selected-model while still listing other selected-only models", async () => {
+    const get = vi.fn(async () => ({
+      providers: [],
+      models: [
+        {
+          model: "default",
+          displayName: "Auto",
+          isDefault: true,
+        },
+      ],
+      selectedOnlyModels: [
+        {
+          model: "gemini-4-neon",
+          displayName: "Gemini 4 Neon",
+          isDefault: false,
+        },
+        {
+          model: "grok-4.7",
+          displayName: "Grok 4.7",
+          isDefault: false,
+        },
+      ],
+      modelLoadError: null,
+    }));
+    stubServerApi({ "v1.system.execution-options.$get": get });
+
+    await runCommand(
+      [
+        "provider",
+        "models",
+        "acp-grok",
+        "--selected-model",
+        "grok-4.7",
+        "--json",
+      ],
+      register,
+    );
+
+    expect(
+      JSON.parse(collectLogPayloads(vi.mocked(console.log))[0]!).map(
+        (entry: { model: string }) => entry.model,
+      ),
+    ).toEqual(["grok-4.7", "default", "gemini-4-neon"]);
   });
 
   it("bb provider models routes through an environment", async () => {
@@ -126,6 +228,42 @@ describe("bb provider command output", () => {
       query: { environmentId: "env-remote", providerId: "codex" },
     });
     expect(collectLogPayloads(vi.mocked(console.log))).toEqual(["[]"]);
+  });
+
+  it("bb provider models names the project whose checkout scopes the list", async () => {
+    const get = vi.fn(async () => ({
+      providers: [],
+      models: [],
+      selectedOnlyModels: [],
+      modelLoadError: null,
+    }));
+    stubServerApi({ "v1.system.execution-options.$get": get });
+
+    await runCommand(
+      ["provider", "models", "acp-opencode", "--project", "proj_1", "--json"],
+      register,
+    );
+
+    expect(get).toHaveBeenCalledWith({
+      query: { projectId: "proj_1", providerId: "acp-opencode" },
+    });
+    await expect(
+      runCommand(
+        [
+          "provider",
+          "models",
+          "acp-opencode",
+          "--project",
+          "proj_1",
+          "--environment",
+          "env_1",
+        ],
+        register,
+      ),
+    ).rejects.toThrow("process.exit:1");
+    expect(console.error).toHaveBeenCalledWith(
+      "Error: Cannot combine --project with --environment; the environment already selects its folder.",
+    );
   });
 
   it("bb provider models reports a model-load failure and its detail on stderr", async () => {

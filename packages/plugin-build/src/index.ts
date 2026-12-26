@@ -1,5 +1,6 @@
 export {
   buildPluginApp,
+  PLUGIN_APP_CHUNK_DIRECTORY,
   RUNTIME_SLOT_BY_SPECIFIER,
   SHIMMED_TYPE_PACKAGES,
 } from "./build-plugin-app.js";
@@ -8,7 +9,12 @@ export {
   PLUGIN_SERVER_EXTERNALS,
 } from "./build-plugin-server.js";
 export { buildPluginHost } from "./build-plugin-host.js";
-export { resolveBundledNpmCli, resolveBundledNpxCli } from "./npm-cli.js";
+export { installedPluginSdkDirectory } from "./plugin-sdk-install.js";
+export { pluginBuildCodeDigest } from "./code-digest.js";
+export {
+  findPluginSdkInstallImports,
+  type PluginSdkInstallImport,
+} from "./plugin-sdk-install-imports.js";
 export * from "./plugin-dev-loop.js";
 export {
   PLUGIN_TOOLCHAIN_PINS,
@@ -28,3 +34,9 @@ export {
 } from "./plugin-manifest.js";
 
 export { copyPluginRuntime } from "./prepare-plugin-runtime.js";
+export {
+  dropAnonymousPluginRootScope,
+  dropHostProvidedTailwind,
+  findUnnamedPluginRoots,
+  keyPluginScopeOnAttribute,
+} from "./scope-plugin-utilities.js";

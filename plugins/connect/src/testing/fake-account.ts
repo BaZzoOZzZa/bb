@@ -1,10 +1,15 @@
+import { fakeService, type StartedPlugin } from "@get-bb/plugin/testing";
+import type { AccountFetchRequest } from "bb-plugin-bb-account/src/client.js";
+import {
+  Account as AccountContract,
+  AccountSetup,
+  type AccountFetchResult,
+  type AdoptResult,
+} from "bb-plugin-bb-account/src/contract.js";
 import type {
   Account,
-  AccountFetchRequest,
-  AccountFetchResult,
   AccountStatus,
-  AdoptResult,
-} from "../account-client.js";
+} from "bb-plugin-bb-account/src/schemas.js";
 
 export interface AdoptRequest {
   credential: string;
@@ -15,14 +20,6 @@ export interface AdoptRequest {
 type FetchRoute = (
   request: AccountFetchRequest,
 ) => AccountFetchResult | Promise<AccountFetchResult>;
-
-export interface FakeRpcArgs {
-  pluginId: string;
-  method: string;
-  input?: unknown;
-  outputSchema: { parse(value: unknown): unknown };
-  signal?: AbortSignal;
-}
 
 export const TEST_ACCOUNT: Account = {
   userId: "usr_1",
@@ -37,7 +34,50 @@ export const TEST_ACCOUNT: Account = {
 };
 
 export class FakeAccount {
-  available = true;
+  private plugin: StartedPlugin | null = null;
+  readonly services = [
+    fakeService(AccountContract, {
+      status: () => this.current,
+      waitForStatusChange: ({ afterRevision }, { signal }) =>
+        this.waitForChange(afterRevision, signal),
+      fetch: (request) => this.answer(request),
+    }),
+    fakeService(AccountSetup, {
+      adoptConnectCredential: (request) => {
+        this.adoptions.push(request);
+        const result = this.adopt(request);
+        if (result === "adopted") {
+          this.serverCredential = request.credential;
+          this.signIn();
+        }
+        return { result };
+      },
+      connectCredential: () => {
+        this.credentialReads += 1;
+        const account = this.current.account;
+        return {
+          credential:
+            account === null || this.serverCredential === null
+              ? null
+              : {
+                  baseUrl: account.baseUrl,
+                  serverUrl: account.serverUrl,
+                  serverId: account.serverId,
+                  credential: this.serverCredential,
+                },
+        };
+      },
+      confirmRefusedCredential: ({ credential }) => {
+        this.refusedCredentials.push(credential);
+        return this.current;
+      },
+      redeemCode: (input) => {
+        this.redemptions.push(input);
+        this.signIn(this.redeem(input));
+        return this.current;
+      },
+    }),
+  ];
   readonly fetches: AccountFetchRequest[] = [];
   readonly adoptions: unknown[] = [];
   readonly redemptions: unknown[] = [];
@@ -89,17 +129,18 @@ export class FakeAccount {
     this.routes.set(`${target} ${method} ${path}`, handler);
   }
 
-  readonly callRpc = async (args: FakeRpcArgs): Promise<unknown> => {
-    if (args.pluginId !== "bb-account" || !this.available) {
-      throw Object.assign(
-        new Error(`HTTP 503: plugin "${args.pluginId}" is not running`),
-        { status: 503 },
-      );
-    }
-    return args.outputSchema.parse(
-      await this.handle(args.method, args.input, args.signal),
-    );
-  };
+  attach(plugin: StartedPlugin): void {
+    this.plugin = plugin;
+  }
+
+  start(): void {
+    for (const service of this.services) this.plugin?.offer(service);
+  }
+
+  stop(): void {
+    this.plugin?.withdraw(AccountContract);
+    this.plugin?.withdraw(AccountSetup);
+  }
 
   private wake(): void {
     for (const waiter of [...this.waiters]) waiter();
@@ -132,71 +173,19 @@ export class FakeAccount {
     });
   }
 
-  private async handle(
-    method: string,
-    input: unknown,
-    signal: AbortSignal | undefined,
-  ): Promise<unknown> {
-    switch (method) {
-      case "bb-account.v1.status":
-        return this.current;
-      case "bb-account.v1.waitForStatusChange":
-        return this.waitForChange(
-          (input as { afterRevision: number }).afterRevision,
-          signal,
-        );
-      case "bb-account.v1.fetch": {
-        const request = input as AccountFetchRequest;
-        this.fetches.push(request);
-        if (this.current.state !== "signed-in") {
-          return { status: 401, body: { error: "signed-out" } };
-        }
-        const route = this.routes.get(
-          `${request.target} ${request.method} ${request.path}`,
-        );
-        if (route === undefined) {
-          return { status: 404, body: { error: "not-found" } };
-        }
-        return route(request);
-      }
-      case "bb-account.v1.adoptConnectCredential": {
-        const request = input as AdoptRequest;
-        this.adoptions.push(request);
-        const result = this.adopt(request);
-        if (result === "adopted") {
-          this.serverCredential = request.credential;
-          this.signIn();
-        }
-        return { result };
-      }
-      case "bb-account.v1.connectCredential": {
-        this.credentialReads += 1;
-        const account = this.current.account;
-        return {
-          credential:
-            account === null || this.serverCredential === null
-              ? null
-              : {
-                  baseUrl: account.baseUrl,
-                  serverUrl: account.serverUrl,
-                  serverId: account.serverId,
-                  credential: this.serverCredential,
-                },
-        };
-      }
-      case "bb-account.v1.confirmRefusedCredential": {
-        this.refusedCredentials.push((input as { credential: string }).credential);
-        return this.current;
-      }
-      case "redeemCode": {
-        this.redemptions.push(input);
-        const account = this.redeem(
-          input as { code: string; baseUrl: string | null },
-        );
-        this.signIn(account);
-        return this.current;
-      }
+  private answer(
+    request: AccountFetchRequest,
+  ): AccountFetchResult | Promise<AccountFetchResult> {
+    this.fetches.push(request);
+    if (this.current.state !== "signed-in") {
+      return { status: 401, body: { error: "signed-out" } };
     }
-    throw new Error(`unknown bb-account method ${method}`);
+    const route = this.routes.get(
+      `${request.target} ${request.method} ${request.path}`,
+    );
+    if (route === undefined) {
+      return { status: 404, body: { error: "not-found" } };
+    }
+    return route(request);
   }
 }

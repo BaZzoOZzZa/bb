@@ -1,7 +1,10 @@
-import { useQuery } from "@tanstack/react-query";
+import { queryOptions, useQuery } from "@tanstack/react-query";
 import { useCallback } from "react";
 import { PERSONAL_PROJECT_ID, type ThreadListEntry } from "@bb/domain";
-import type { SidebarBootstrapResponse } from "@bb/server-contract";
+import {
+  DEFAULT_SIDEBAR_THREAD_PAGE_LIMIT,
+  type SidebarBootstrapResponse,
+} from "@bb/server-contract";
 import { listSidebarNavigationThreads } from "@/hooks/cache-owners/query-cache";
 import { apiClient } from "@/lib/api-server";
 import { request, requestOptions } from "@/lib/api";
@@ -12,50 +15,111 @@ import {
   useThreadListRealtimeSubscription,
 } from "@/hooks/useRealtimeSubscription";
 import type { QueryOptions } from "./query-helpers";
-import { sidebarNavigationQueryKey } from "./query-keys";
+import { useSystemConfig } from "./system-queries";
+import {
+  compactSidebarNavigationQueryKey,
+  sidebarNavigationQueryKey,
+} from "./query-keys";
 import { REALTIME_OWNED_STATIC_CACHE_QUERY_POLICY } from "./query-policies";
 import {
   readCachedSidebarBootstrap,
+  readCachedCompactSidebarBootstrap,
+  writeCachedCompactSidebarBootstrap,
   writeCachedSidebarBootstrap,
 } from "@/lib/sidebar-bootstrap-cache";
 
 function fetchSidebarNavigation(
   signal?: AbortSignal,
+  compact = false,
+  limit = DEFAULT_SIDEBAR_THREAD_PAGE_LIMIT,
 ): Promise<SidebarBootstrapResponse> {
   return request<SidebarBootstrapResponse>(
-    apiClient["sidebar-bootstrap"].$get(undefined, requestOptions(signal)),
+    apiClient["sidebar-bootstrap"].$get(
+      compact
+        ? {
+            query: {
+              view: "compact",
+              ...(limit === DEFAULT_SIDEBAR_THREAD_PAGE_LIMIT
+                ? {}
+                : { limit: String(limit) }),
+              ...(typeof window !== "undefined" &&
+              window.bbDesktop?.setAttentionThreads !== undefined
+                ? { attention: "ids" }
+                : {}),
+            },
+          }
+        : undefined,
+      requestOptions(signal),
+    ),
   );
 }
 
-export function useSidebarNavigation(options?: QueryOptions) {
-  const enabled = options?.enabled ?? true;
+interface SidebarNavigationOptions extends QueryOptions {
+  view?: "full" | "compact";
+  limit?: number;
+}
+
+export function useSidebarNavigation(options?: SidebarNavigationOptions) {
+  const requested = options?.enabled ?? true;
+  const wantsCompact = options?.view !== "full";
+  const limit = options?.limit ?? DEFAULT_SIDEBAR_THREAD_PAGE_LIMIT;
+  const replayCompact = limit === DEFAULT_SIDEBAR_THREAD_PAGE_LIMIT;
+  const config = useSystemConfig({ enabled: requested && wantsCompact });
+  const waitingForExperiment = wantsCompact && config.isPending;
+  const compact =
+    wantsCompact && config.data?.experiments.sidebarPagination === true;
+  const enabled = requested && !waitingForExperiment;
   useEnvironmentListRealtimeSubscription({ enabled });
   useHostListRealtimeSubscription({ enabled });
   useProjectListRealtimeSubscription({ enabled });
   useThreadListRealtimeSubscription({ enabled });
 
-  return useQuery<SidebarBootstrapResponse>({
-    queryKey: sidebarNavigationQueryKey(),
+  return useQuery(
+    sidebarNavigationOptions({
+      compact,
+      waitingForExperiment,
+      limit,
+      enabled,
+      requested,
+      replayCompact,
+    }),
+  );
+}
+export function sidebarNavigationOptions({
+  compact = false,
+  waitingForExperiment = false,
+  limit = DEFAULT_SIDEBAR_THREAD_PAGE_LIMIT,
+  enabled = true,
+  requested = true,
+  replayCompact = true,
+} = {}) {
+  return queryOptions<SidebarBootstrapResponse>({
+    queryKey:
+      compact || waitingForExperiment
+        ? compactSidebarNavigationQueryKey(limit)
+        : sidebarNavigationQueryKey(),
     queryFn: async ({ signal }) => {
-      const response = await fetchSidebarNavigation(signal);
-      writeCachedSidebarBootstrap(response);
+      const response = await fetchSidebarNavigation(signal, compact, limit);
+      if (!compact) writeCachedSidebarBootstrap(response);
+      else if (replayCompact) writeCachedCompactSidebarBootstrap(response);
       return response;
     },
     enabled,
     ...REALTIME_OWNED_STATIC_CACHE_QUERY_POLICY,
-    placeholderData: () => readCachedSidebarBootstrap() ?? undefined,
+    placeholderData: () => {
+      if (!requested || waitingForExperiment) return undefined;
+      if (!compact) return readCachedSidebarBootstrap() ?? undefined;
+      return replayCompact
+        ? (readCachedCompactSidebarBootstrap() ?? undefined)
+        : undefined;
+    },
   });
 }
 
 export function useProjectDisplayName(
   projectId: string | undefined,
 ): string | undefined {
-  const { data } = useQuery<SidebarBootstrapResponse>({
-    queryKey: sidebarNavigationQueryKey(),
-    queryFn: ({ signal }) => fetchSidebarNavigation(signal),
-    ...REALTIME_OWNED_STATIC_CACHE_QUERY_POLICY,
-    enabled: Boolean(projectId),
-  });
+  const { data } = useSidebarNavigation({ enabled: Boolean(projectId) });
   if (!data || !projectId) {
     return undefined;
   }
@@ -65,9 +129,32 @@ export function useProjectDisplayName(
   return data.projects.find((project) => project.id === projectId)?.name;
 }
 
-interface SidebarNavigationThreadSelection<T> {
+export interface SidebarNavigationThreadSelection<T> {
   data: T | undefined;
   isBootstrapPending: boolean;
+}
+
+export function sidebarNavigationThreadSelectionQueryOptions<T>(
+  selectFromNavigation: (navigation: SidebarBootstrapResponse) => T,
+) {
+  return queryOptions<SidebarBootstrapResponse, Error, T>({
+    queryKey: sidebarNavigationQueryKey(),
+    queryFn: ({ signal }) => fetchSidebarNavigation(signal),
+    ...REALTIME_OWNED_STATIC_CACHE_QUERY_POLICY,
+    enabled: false,
+    select: selectFromNavigation,
+  });
+}
+
+export function toSidebarNavigationThreadSelection<T>(result: {
+  data: T | undefined;
+  isFetching: boolean;
+}): SidebarNavigationThreadSelection<T> {
+  const data = result.data;
+  return {
+    data,
+    isBootstrapPending: data === undefined && result.isFetching,
+  };
 }
 
 export function useSidebarNavigationThreadSelection<T>(
@@ -78,16 +165,9 @@ export function useSidebarNavigationThreadSelection<T>(
       select(listSidebarNavigationThreads(navigation)),
     [select],
   );
-  const result = useQuery<SidebarBootstrapResponse, Error, T>({
-    queryKey: sidebarNavigationQueryKey(),
-    queryFn: ({ signal }) => fetchSidebarNavigation(signal),
-    ...REALTIME_OWNED_STATIC_CACHE_QUERY_POLICY,
-    enabled: false,
-    select: selectFromNavigation,
-  });
-  const data = result.data;
-  return {
-    data,
-    isBootstrapPending: data === undefined && result.isFetching,
-  };
+  return toSidebarNavigationThreadSelection(
+    useQuery(
+      sidebarNavigationThreadSelectionQueryOptions(selectFromNavigation),
+    ),
+  );
 }

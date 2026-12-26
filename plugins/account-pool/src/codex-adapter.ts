@@ -7,13 +7,10 @@ import {
   type LimitWindow,
   type LimitWindowSlot,
 } from "./contracts.js";
-import {
-  codexAccessTokenExpiresAt,
-  importCodexCredentials,
-  type ImportedCodexCredentials,
-} from "./credentials.js";
+import { codexAccessTokenExpiresAt } from "./credentials.js";
 import type { ProviderAdapter } from "./provider-adapter.js";
 import {
+  failedUsageRefresh,
   fetchOAuthRefresh,
   filterRequestHeaders,
   mountedUpstreamUrl,
@@ -138,14 +135,7 @@ function orderedWindows(
 function withoutClaudeSlots(previous: AccountQuota): AccountQuota {
   return {
     ...previous,
-    fiveHourUtilization: null,
-    fiveHourResetAt: null,
-    fiveHourStatus: null,
-    sevenDayUtilization: null,
-    sevenDayResetAt: null,
-    sevenDayStatus: null,
     representativeClaim: null,
-
     familyWeekly: EMPTY_FAMILY_WEEKLY,
   };
 }
@@ -268,6 +258,7 @@ const usageResponseSchema = z
     rate_limit_reached_type: z.object({ type: z.string().min(1) }).nullish(),
     rate_limit: z
       .object({
+        allowed: z.boolean().nullish(),
         primary_window: usageWindowSchema.nullish(),
         secondary_window: usageWindowSchema.nullish(),
       })
@@ -279,6 +270,7 @@ const usageResponseSchema = z
 function windowFromUsage(
   slot: LimitWindowSlot,
   value: z.infer<typeof usageWindowSchema> | null | undefined,
+  allowed: boolean | null | undefined,
   now: number,
 ): LimitWindow | null {
   if (value === null || value === undefined) return null;
@@ -298,7 +290,7 @@ function windowFromUsage(
     windowMinutes: windowMinutesFromSeconds(value.limit_window_seconds),
     utilization,
     resetAt: reset,
-    status: utilization >= 1 ? "rejected" : "allowed",
+    status: allowed === false || utilization >= 1 ? "rejected" : "allowed",
     observedAt: now,
     source: "usage",
   };
@@ -343,8 +335,10 @@ export function codexQuotaFromUsage(
       reasonRestriction = null;
   }
   const restriction =
-    control?.reached === true ||
-    (individual != null && individual.remaining_percent <= 0)
+    (reasonRestriction === null ||
+      reasonRestriction.reason === "spend_control_reached") &&
+    (control?.reached === true ||
+      (individual != null && individual.remaining_percent <= 0))
       ? {
           reason: "spend_control_reached",
           resetAt:
@@ -372,10 +366,16 @@ export function codexQuotaFromUsage(
       data.rate_limit === undefined
         ? previous.limitWindows
         : orderedWindows([
-            windowFromUsage("primary", data.rate_limit?.primary_window, now),
+            windowFromUsage(
+              "primary",
+              data.rate_limit?.primary_window,
+              data.rate_limit?.allowed,
+              now,
+            ),
             windowFromUsage(
               "secondary",
               data.rate_limit?.secondary_window,
+              data.rate_limit?.allowed,
               now,
             ),
           ]),
@@ -386,30 +386,10 @@ export function codexQuotaFromUsage(
 export function createCodexAdapter(options: {
   refreshUrl: string;
   usageUrl: string;
-  importCredentials?: () => Promise<ImportedCodexCredentials>;
 }): ProviderAdapter {
   return {
     provider: "codex",
     upstreamName: "ChatGPT",
-    async importAccount() {
-      const imported = await (
-        options.importCredentials ?? importCodexCredentials
-      )();
-      return {
-        label: imported.email ?? "Codex account",
-        email: imported.email,
-        codexAccountId: imported.accountId,
-        subscriptionType: null,
-        rateLimitTier: null,
-        secret: {
-          kind: "oauth",
-          accessToken: imported.accessToken,
-          refreshToken: imported.refreshToken,
-          expiresAt: imported.expiresAt,
-          ...(imported.idToken === null ? {} : { idToken: imported.idToken }),
-        },
-      };
-    },
     parseRequest(body, headers) {
       const parsed = parseCodexRequestBody(body, headers);
       return {
@@ -478,7 +458,7 @@ export function createCodexAdapter(options: {
         secret.kind !== "oauth" ||
         context.account.codexAccountId === undefined
       )
-        return;
+        return { kind: "done" };
       const response = await context.fetch(options.usageUrl, {
         headers: {
           authorization: `Bearer ${secret.accessToken}`,
@@ -488,14 +468,11 @@ export function createCodexAdapter(options: {
         },
         signal: AbortSignal.timeout(USAGE_REQUEST_TIMEOUT_MS),
       });
-      if (!response.ok) {
-        await response.body?.cancel();
-        return;
-      }
+      if (!response.ok) return failedUsageRefresh(response, context.now());
       const parsed = usageResponseSchema.safeParse(
         await response.json().catch(() => null),
       );
-      if (!parsed.success) return;
+      if (!parsed.success) return { kind: "failed" };
       if (parsed.data.plan_type != null) {
         await context.accounts.setSubscriptionType(
           context.account.id,
@@ -509,6 +486,7 @@ export function createCodexAdapter(options: {
         context.now(),
       );
       if (quota !== null) context.quotas.put(quota);
+      return { kind: "done" };
     },
     errorResponse(status, message, headers) {
       return Response.json(
@@ -520,6 +498,20 @@ export function createCodexAdapter(options: {
           },
         },
         { status, headers },
+      );
+    },
+    quotaExhaustedResponse(message, resetAt, headers) {
+      return Response.json(
+        {
+          error: {
+            message,
+            type: "usage_limit_reached",
+            ...(resetAt === null
+              ? {}
+              : { resets_at: Math.ceil(resetAt / 1_000) }),
+          },
+        },
+        { status: 429, headers },
       );
     },
   };

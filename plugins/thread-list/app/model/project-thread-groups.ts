@@ -1,14 +1,10 @@
 import { compareCodepoint } from "./compare-codepoint.js";
 import { buildSectionKey } from "./section-keys.js";
 import type { SidebarThread } from "./sidebar-thread.js";
-import {
-  getCollapsedChildActivity,
-  type CollapsedChildActivity,
-} from "./thread-activity.js";
 
 interface ProjectThreadNodeStats {
   childCount: number;
-  childActivity: CollapsedChildActivity;
+  hiddenThreads: readonly SidebarThread[];
 }
 
 export interface ProjectThreadNode {
@@ -42,7 +38,7 @@ export interface SidebarSectionGroup {
   name: string;
   items: ProjectThreadItem[];
   threadCount: number;
-  activity: CollapsedChildActivity;
+  hiddenThreads: readonly SidebarThread[];
 }
 
 export type ProjectThreadItem =
@@ -60,6 +56,7 @@ type ThreadItemComparator = (
 export type ThreadComparator = ((
   left: SidebarThread,
   right: SidebarThread,
+  level?: "root" | "child",
 ) => number) & {
   compareItems?: ThreadItemComparator;
 };
@@ -93,22 +90,19 @@ export function compareByCreatedAtDescending(
   return compareCodepoint(left.id, right.id);
 }
 
-function compareByLatestAttentionAtDescending(
-  left: SidebarThread,
-  right: SidebarThread,
+function latestSortActivityAt(
+  thread: SidebarThread,
+  level: "root" | "child",
 ): number {
-  const latestAttentionAtDelta =
-    right.latestAttentionAt - left.latestAttentionAt;
-  if (latestAttentionAtDelta !== 0) {
-    return latestAttentionAtDelta;
-  }
-
-  return compareByCreatedAtDescending(left, right);
+  return level === "child"
+    ? Math.max(thread.latestAttentionAt, thread.experimental_statusChangedAt)
+    : thread.latestAttentionAt;
 }
 
 export function compareStandardThreads(
   left: SidebarThread,
   right: SidebarThread,
+  level: "root" | "child" = "root",
 ): number {
   const leftIsActive = left.status === "active";
   const rightIsActive = right.status === "active";
@@ -121,7 +115,16 @@ export function compareStandardThreads(
     return compareByCreatedAtDescending(left, right);
   }
 
-  return compareByLatestAttentionAtDescending(left, right);
+  const activityDelta =
+    latestSortActivityAt(right, level) - latestSortActivityAt(left, level);
+  return activityDelta || compareByCreatedAtDescending(left, right);
+}
+
+export function environmentComposeTarget(group: EnvironmentThreadGroup) {
+  return {
+    projectId: group.nodes[0].thread.projectId,
+    environmentId: group.environmentId,
+  };
 }
 
 function representativeThread(item: ProjectThreadItem): SidebarThread {
@@ -165,37 +168,148 @@ export function getProjectThreadItemDescendants(
   });
 }
 
+function hasSameElements<T>(left: readonly T[], right: readonly T[]): boolean {
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index] !== right[index]) return false;
+  }
+  return true;
+}
+
+const reusableThreadNodes = new WeakMap<SidebarThread, ProjectThreadNode>();
+
+function reuseThreadNode(next: ProjectThreadNode): ProjectThreadNode {
+  const previous = reusableThreadNodes.get(next.thread);
+  if (
+    previous !== undefined &&
+    previous.depth === next.depth &&
+    hasSameElements(previous.children, next.children) &&
+    hasSameElements(previous.stats.hiddenThreads, next.stats.hiddenThreads)
+  ) {
+    return previous;
+  }
+  reusableThreadNodes.set(next.thread, next);
+  return next;
+}
+
+const reusableEnvironmentGroups = new WeakMap<
+  ProjectThreadNode,
+  EnvironmentThreadGroup
+>();
+
+function reuseEnvironmentThreadGroup(
+  next: EnvironmentThreadGroup,
+): EnvironmentThreadGroup {
+  const previous = reusableEnvironmentGroups.get(next.nodes[0]);
+  if (
+    previous !== undefined &&
+    previous.environmentId === next.environmentId &&
+    previous.environmentProviderId === next.environmentProviderId &&
+    hasSameElements(previous.nodes, next.nodes)
+  ) {
+    return previous;
+  }
+  reusableEnvironmentGroups.set(next.nodes[0], next);
+  return next;
+}
+
+const reusableSectionGroups = new WeakMap<
+  ProjectThreadItem,
+  SidebarSectionGroup
+>();
+
+function reuseSectionGroup(next: SidebarSectionGroup): SidebarSectionGroup {
+  const firstItem = next.items[0];
+  if (firstItem === undefined) return next;
+  const previous = reusableSectionGroups.get(firstItem);
+  if (
+    previous !== undefined &&
+    previous.key === next.key &&
+    previous.id === next.id &&
+    previous.name === next.name &&
+    hasSameElements(previous.items, next.items)
+  ) {
+    return previous;
+  }
+  reusableSectionGroups.set(firstItem, next);
+  return next;
+}
+
+const threadItemsByNode = new WeakMap<ProjectThreadNode, ProjectThreadItem>();
+const environmentItemsByGroup = new WeakMap<
+  EnvironmentThreadGroup,
+  ProjectThreadItem
+>();
+const sectionItemsByGroup = new WeakMap<
+  SidebarSectionGroup,
+  Extract<ProjectThreadItem, { kind: "section" }>
+>();
+
 function buildStatsForHiddenThreads(
   threads: readonly SidebarThread[],
 ): ProjectThreadNodeStats {
-  return {
-    childCount: threads.length,
-    childActivity: getCollapsedChildActivity(threads),
-  };
+  return { childCount: threads.length, hiddenThreads: threads };
 }
 
 function buildEnvironmentThreadGroup(
   environmentId: string,
-  environmentProviderId: string | null,
   nodes: EnvironmentThreadGroupNodes,
 ): EnvironmentThreadGroup {
   const hiddenThreads = nodes.flatMap(getNodeAndDescendantThreads);
-  return {
+  return reuseEnvironmentThreadGroup({
     environmentId,
-    environmentProviderId,
+    environmentProviderId: nodes[0].thread.environment?.providerId ?? null,
     nodes,
     stats: buildStatsForHiddenThreads(hiddenThreads),
-  };
+  });
 }
 
 function buildThreadItem(node: ProjectThreadNode): ProjectThreadItem {
-  return { kind: "thread", node };
+  let item = threadItemsByNode.get(node);
+  if (item === undefined) {
+    item = { kind: "thread", node };
+    threadItemsByNode.set(node, item);
+  }
+  return item;
 }
 
 function buildEnvironmentItem(
   group: EnvironmentThreadGroup,
 ): ProjectThreadItem {
-  return { kind: "environment", group };
+  let item = environmentItemsByGroup.get(group);
+  if (item === undefined) {
+    item = { kind: "environment", group };
+    environmentItemsByGroup.set(group, item);
+  }
+  return item;
+}
+
+export function buildSectionGroupItem(
+  group: SidebarSectionGroup,
+): Extract<ProjectThreadItem, { kind: "section" }> {
+  const reused = reuseSectionGroup(group);
+  let item = sectionItemsByGroup.get(reused);
+  if (item === undefined) {
+    item = { kind: "section", group: reused };
+    sectionItemsByGroup.set(reused, item);
+  }
+  return item;
+}
+
+export function sortEnvironmentGroupNodes(
+  item: ProjectThreadItem,
+  compareThreads: (left: SidebarThread, right: SidebarThread) => number,
+): ProjectThreadItem {
+  if (item.kind !== "environment") return item;
+  const { environmentId, nodes } = item.group;
+  const [first, second, ...rest] = [...nodes].sort((left, right) =>
+    compareThreads(left.thread, right.thread),
+  );
+  if (first === undefined || second === undefined) return item;
+  return buildEnvironmentItem(
+    buildEnvironmentThreadGroup(environmentId, [first, second, ...rest]),
+  );
 }
 
 function buildSortedItems(
@@ -203,6 +317,7 @@ function buildSortedItems(
   compareThreads: ThreadComparator,
   groupEnvironmentThreads: boolean,
   respectSections = false,
+  parentEnvironmentId: string | null = null,
 ): ProjectThreadItem[] {
   if (groupEnvironmentThreads && respectSections) {
     const nodesBySectionId = new Map<string | null, ProjectThreadNode[]>();
@@ -228,6 +343,7 @@ function buildSortedItems(
   const { environmentThreadGroups, looseNodes } = bucketEnvironmentThreadGroups(
     nodes,
     compareThreads,
+    parentEnvironmentId,
   );
   const items = [
     ...looseNodes.map(buildThreadItem),
@@ -272,17 +388,19 @@ function buildThreadNode({
 
   const children = buildSortedItems(
     childNodes,
-    compareThreads,
+    (left, right) => compareThreads(left, right, "child"),
     groupEnvironmentThreads,
+    false,
+    thread.environment?.id ?? null,
   );
-  return {
+  return reuseThreadNode({
     thread,
     children,
     depth,
     stats: buildStatsForHiddenThreads(
       getProjectThreadItemDescendants(children),
     ),
-  };
+  });
 }
 
 function isRootThread(
@@ -443,14 +561,18 @@ export function isSidebarProjectThread(
 function bucketEnvironmentThreadGroups(
   nodes: ProjectThreadNode[],
   compareThreads: ThreadComparator,
+  parentEnvironmentId: string | null,
 ): BucketEnvironmentThreadGroupsResult {
   const nodesByEnvironmentId = new Map<string, ProjectThreadNode[]>();
-  const providerIdByEnvironmentId = new Map<string, string | null>();
   for (const node of nodes) {
     const environment = node.thread.environment;
     const environmentId = environment?.id ?? null;
-    if (environmentId === null || environment?.isWorktree !== true) continue;
-    providerIdByEnvironmentId.set(environmentId, environment.providerId);
+    if (
+      environmentId === null ||
+      environmentId === parentEnvironmentId ||
+      environment?.isWorktree !== true
+    )
+      continue;
     const bucket = nodesByEnvironmentId.get(environmentId);
     if (bucket) {
       bucket.push(node);
@@ -463,12 +585,10 @@ function bucketEnvironmentThreadGroups(
   const environmentThreadGroups: EnvironmentThreadGroup[] = [];
   for (const [environmentId, bucket] of nodesByEnvironmentId) {
     if (!hasAtLeastTwoThreadNodes(bucket)) continue;
-    const environmentProviderId =
-      providerIdByEnvironmentId.get(environmentId) ?? null;
     bucket.sort((left, right) => compareThreads(left.thread, right.thread));
     groupedEnvironmentIds.add(environmentId);
     environmentThreadGroups.push(
-      buildEnvironmentThreadGroup(environmentId, environmentProviderId, bucket),
+      buildEnvironmentThreadGroup(environmentId, bucket),
     );
   }
 
@@ -582,7 +702,7 @@ function buildSectionGroup(
     name: section.name,
     items,
     threadCount: descendantThreads.length,
-    activity: getCollapsedChildActivity(descendantThreads),
+    hiddenThreads: descendantThreads,
   };
 }
 
@@ -633,10 +753,9 @@ function bucketIntoSections(
         itemsBySectionId.get(section.id) ?? [],
         compareThreads,
       );
-      return {
-        kind: "section",
-        group: buildSectionGroup(containerId, section, children),
-      };
+      return buildSectionGroupItem(
+        buildSectionGroup(containerId, section, children),
+      );
     },
   );
   const sectionItems = compareThreads.compareItems
@@ -692,6 +811,16 @@ export function countProjectThreadItemRows(
         1,
       );
   }
+}
+
+export function selectedThreadIdWithin(
+  item: ProjectThreadItem,
+  selectedThreadId: string | undefined,
+): string | undefined {
+  return selectedThreadId !== undefined &&
+    projectThreadItemContainsThread(item, selectedThreadId)
+    ? selectedThreadId
+    : undefined;
 }
 
 export function projectThreadItemContainsThread(
@@ -781,4 +910,58 @@ export function collectProjectThreadItemNavigationEntries(
   const entries: ProjectThreadItemNavigationEntry[] = [];
   collectProjectThreadItemNavigationEntriesInto(item, context, entries);
   return entries;
+}
+
+function collectProjectThreadItemSelectionThreadIdsInto(
+  item: ProjectThreadItem,
+  context: ProjectThreadItemRowCountContext,
+  threadIds: string[],
+): void {
+  switch (item.kind) {
+    case "thread":
+      threadIds.push(item.node.thread.id);
+      if (context.collapsedThreadIds.has(item.node.thread.id)) return;
+      for (const child of item.node.children) {
+        collectProjectThreadItemSelectionThreadIdsInto(
+          child,
+          context,
+          threadIds,
+        );
+      }
+      return;
+    case "environment":
+      if (context.collapsedEnvironmentIds.has(item.group.environmentId)) {
+        for (const thread of item.group.stats.hiddenThreads) {
+          threadIds.push(thread.id);
+        }
+        return;
+      }
+      for (const node of item.group.nodes) {
+        collectProjectThreadItemSelectionThreadIdsInto(
+          { kind: "thread", node },
+          context,
+          threadIds,
+        );
+      }
+      return;
+    case "section":
+      if (context.collapsedSectionKeys.has(item.group.key)) return;
+      for (const child of item.group.items) {
+        collectProjectThreadItemSelectionThreadIdsInto(
+          child,
+          context,
+          threadIds,
+        );
+      }
+      return;
+  }
+}
+
+export function collectProjectThreadItemSelectionThreadIds(
+  item: ProjectThreadItem,
+  context: ProjectThreadItemRowCountContext,
+): string[] {
+  const threadIds: string[] = [];
+  collectProjectThreadItemSelectionThreadIdsInto(item, context, threadIds);
+  return threadIds;
 }

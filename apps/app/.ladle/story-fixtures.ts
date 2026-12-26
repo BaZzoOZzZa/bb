@@ -1,12 +1,12 @@
 import { useState } from "react";
-import { reconcileReasoningLevel } from "@bb/domain";
-import type {
-  Host,
-  ProjectSource,
-  ProviderInfo,
-  ReasoningLevel,
-  Thread,
-  WorkspaceStatus,
+import {
+  reconcileReasoningLevel,
+  type Host,
+  type ProjectSource,
+  type PromptMentionCommandTrigger,
+  type ProviderInfo,
+  type ReasoningLevel,
+  type Thread,
 } from "@bb/domain";
 import type {
   ProviderCliKey,
@@ -16,7 +16,6 @@ import type {
   ProjectResponse,
   SystemEnvironmentProvider,
 } from "@bb/server-contract";
-import { EMPTY_ORDERED_MENTION_SUGGESTIONS } from "@bb/client-core";
 import {
   makeEnvironment as makeEnvironmentFixture,
   makeHost as makeHostFixture,
@@ -26,18 +25,20 @@ import {
 } from "@bb/test-helpers/domain-fixtures";
 import { makeProjectResponse } from "../src/test/fixtures/projects";
 import { getProviderIconInfo } from "../src/lib/provider-icon";
-import type { PickerOption } from "../src/components/pickers/OptionPicker";
+import type { PickerOption } from "@bb/shared-ui/option-picker";
 import type { ModelPickerOption } from "../src/components/pickers/model-picker-option";
 import type { ProjectSelectorOption } from "../src/components/pickers/ProjectSelector";
 import type { ReuseThreadOption } from "../src/components/pickers/ReuseEnvironmentPicker";
 import type { ExecutionControlsProps } from "../src/components/promptbox/ExecutionControls";
+import type {
+  AttachmentsConfig,
+  TypeaheadConfig,
+} from "../src/components/promptbox/ComposerBox";
+import type { WorkspaceStatus } from "bb-plugin-bb--git/contract";
 import {
-  INERT_TYPEAHEAD_COMMAND_CONFIG,
-  type AttachmentsConfig,
-  type TypeaheadCommandConfig,
-  type TypeaheadConfig,
-  type TypeaheadMentionConfig,
-} from "../src/components/promptbox/PromptBoxInternal";
+  makeWorkspaceMergeBase,
+  makeWorkspaceStatus as makeGitWorkspaceStatus,
+} from "bb-plugin-bb--git/testing";
 
 const noop = () => {};
 
@@ -68,22 +69,21 @@ export const BRANCH_NAMES = {
   feature: "feat/sidebar-rail",
 } as const;
 
-export function makeTypeaheadConfig(
-  mentionOverrides: Partial<TypeaheadMentionConfig> = {},
-  commandOverrides: Partial<TypeaheadCommandConfig> = {},
-): TypeaheadConfig {
-  const mention: TypeaheadMentionConfig = {
-    results: EMPTY_ORDERED_MENTION_SUGGESTIONS,
-    isLoading: false,
-    isError: false,
-    onQueryChange: noop,
-    ...mentionOverrides,
-  };
+export function makeTypeaheadConfig({
+  commandTriggers = [],
+}: {
+  commandTriggers?: readonly PromptMentionCommandTrigger[];
+} = {}): TypeaheadConfig {
   return {
-    mention,
+    mention: { source: { projectId: undefined, environmentId: null } },
     command: {
-      ...INERT_TYPEAHEAD_COMMAND_CONFIG,
-      ...commandOverrides,
+      source: {
+        projectId: undefined,
+        providerId: undefined,
+        commandScope: "thread",
+        skillsTriggers: commandTriggers,
+        environmentId: null,
+      },
     },
   };
 }
@@ -92,10 +92,9 @@ export function makeAttachmentsConfig(
   overrides: Partial<AttachmentsConfig> = {},
 ): AttachmentsConfig {
   const base: AttachmentsConfig = {
-    items: [],
     projectId: PROJECT_IDS.bb,
-    onAttachFiles: noop,
-    onRemove: noop,
+    onAttachFiles: async () => [],
+    onUpdate: noop,
     isAttaching: false,
     error: null,
   };
@@ -128,12 +127,16 @@ const storyClaudeCodeProvider = makeStoryProvider(
   "Claude Code",
   "Brain",
 );
-const storyCursorProvider = makeStoryProvider("acp-cursor", "Cursor", "Zap");
+const storyGrokBuildProvider = makeStoryProvider(
+  "acp-grok",
+  "Grok Build",
+  "Zap",
+);
 export const STORY_CLAUDE_CODE_PROVIDER_ID = storyClaudeCodeProvider.id;
-export const STORY_CURSOR_PROVIDER_ID = storyCursorProvider.id;
+export const STORY_GROK_BUILD_PROVIDER_ID = storyGrokBuildProvider.id;
 
 export const STORY_PROVIDERS_BY_ID: ReadonlyMap<string, ProviderInfo> = new Map(
-  [storyCodexProvider, storyClaudeCodeProvider, storyCursorProvider].map(
+  [storyCodexProvider, storyClaudeCodeProvider, storyGrokBuildProvider].map(
     (provider) => [provider.id, provider],
   ),
 );
@@ -365,7 +368,7 @@ export const STORY_ENVIRONMENT_PROVIDERS: readonly SystemEnvironmentProvider[] =
     {
       machineProviderId: null,
       id: "personal-workspace",
-      displayName: "Personal workspace",
+      displayName: "Personal folder",
       description: "Create a personal directory without a project.",
       icon: "Folder",
       logoUrl: null,
@@ -417,6 +420,7 @@ export function makeExecutionControlsProps(
     reasoning: {
       value: "medium",
       options: STORY_CODEX_REASONING,
+      isLoading: false,
       onChange: noop,
     },
   };
@@ -500,6 +504,7 @@ export function useInteractiveExecutionControls(
     reasoning: {
       value: reasoning,
       options: catalog.reasoning,
+      isLoading: false,
       onChange: setReasoning,
     },
     ...(base.serviceTier
@@ -569,7 +574,7 @@ export function makeProviderCliStatus(
       ? { displayName: "Codex", executableName: "codex" }
       : provider === "claude-code"
         ? { displayName: "Claude Code", executableName: "claude" }
-        : { displayName: "Cursor", executableName: "agent" };
+        : { displayName: "Grok Build", executableName: "grok" };
   return {
     displayName: identity.displayName,
     executableName: identity.executableName,
@@ -607,15 +612,7 @@ export function makeEnvironment(
 export function makeWorkspaceStatus(
   overrides: Partial<WorkspaceStatus> = {},
 ): WorkspaceStatus {
-  const base: WorkspaceStatus = {
-    workingTree: {
-      hasUncommittedChanges: false,
-      state: "clean",
-      insertions: 0,
-      deletions: 0,
-      lineStatsComplete: true,
-      files: [],
-    },
+  return makeGitWorkspaceStatus({
     branch: {
       currentBranch: BRANCH_NAMES.feature,
       defaultBranch: BRANCH_NAMES.default,
@@ -625,18 +622,10 @@ export function makeWorkspaceStatus(
       branchName: BRANCH_NAMES.feature,
       headSha: null,
     },
-    mergeBase: {
+    mergeBase: makeWorkspaceMergeBase({
       mergeBaseBranch: BRANCH_NAMES.default,
       baseRef: null,
-      aheadCount: 0,
-      behindCount: 0,
-      hasCommittedUnmergedChanges: false,
-      commits: [],
-      insertions: 0,
-      deletions: 0,
-      lineStatsComplete: true,
-      files: [],
-    },
-  };
-  return { ...base, ...overrides };
+    }),
+    ...overrides,
+  });
 }

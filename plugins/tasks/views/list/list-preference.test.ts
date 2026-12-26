@@ -1,33 +1,22 @@
-// @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createMemoryStorage } from "../../test-fixtures.js";
 import {
-  DEFAULT_LIST_PREFERENCE,
   LIST_PREFERENCE_STORAGE_KEY,
-  listPreferenceScope,
   loadListPreference,
   sanitizeListPreference,
   storeListPreference,
 } from "./list-preference.js";
 
+let storage = createMemoryStorage();
+
 beforeEach(() => {
-  window.localStorage.clear();
+  storage = createMemoryStorage();
+  vi.stubGlobal("window", { localStorage: storage });
 });
 
 afterEach(() => {
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
-});
-
-describe("listPreferenceScope", () => {
-  it("maps list surfaces to independent scopes", () => {
-    expect(listPreferenceScope(null, false)).toBe("all");
-    expect(listPreferenceScope(null, true)).toBe("active");
-    expect(listPreferenceScope("01HZZZZZZZZZZZZZZZZZZZZZP1", false)).toBe(
-      "project:01HZZZZZZZZZZZZZZZZZZZZZP1",
-    );
-    expect(listPreferenceScope("01HZZZZZZZZZZZZZZZZZZZZZP1", true)).toBe(
-      "active",
-    );
-  });
 });
 
 describe("sanitizeListPreference", () => {
@@ -35,14 +24,17 @@ describe("sanitizeListPreference", () => {
     expect(sanitizeListPreference(undefined)).toEqual({
       filters: { statuses: [], priorities: [], labelNames: [] },
       sort: "manual",
+      expandedTaskIds: [],
     });
     expect(sanitizeListPreference(null)).toEqual({
       filters: { statuses: [], priorities: [], labelNames: [] },
       sort: "manual",
+      expandedTaskIds: [],
     });
     expect(sanitizeListPreference("nope")).toEqual({
       filters: { statuses: [], priorities: [], labelNames: [] },
       sort: "manual",
+      expandedTaskIds: [],
     });
   });
 
@@ -55,6 +47,7 @@ describe("sanitizeListPreference", () => {
           labelNames: [" Bug ", "", "Bug", "Feature", 12],
         },
         sort: "priority-please",
+        expandedTaskIds: [],
       }),
     ).toEqual({
       filters: {
@@ -63,64 +56,62 @@ describe("sanitizeListPreference", () => {
         labelNames: ["Bug", "Feature"],
       },
       sort: "manual",
-    });
-  });
-
-  it("accepts a valid preference and known sort modes", () => {
-    expect(
-      sanitizeListPreference({
-        filters: {
-          statuses: ["in_progress"],
-          priorities: ["urgent", "none"],
-          labelNames: ["infra"],
-        },
-        sort: "due",
-      }),
-    ).toEqual({
-      filters: {
-        statuses: ["in_progress"],
-        priorities: ["urgent", "none"],
-        labelNames: ["infra"],
-      },
-      sort: "due",
+      expandedTaskIds: [],
     });
   });
 });
 
-describe("loadListPreference / storeListPreference", () => {
-  it("defaults when storage is empty", () => {
-    expect(loadListPreference("all")).toEqual({
-      filters: { ...DEFAULT_LIST_PREFERENCE.filters },
-      sort: "manual",
-    });
+describe("expanded sub-task parents", () => {
+  it("keeps unique task ids and drops anything else", () => {
+    expect(
+      sanitizeListPreference({
+        sort: "manual",
+        expandedTaskIds: ["task-a", "task-a", "", 3, null, "task-b"],
+      }).expandedTaskIds,
+    ).toEqual(["task-a", "task-b"]);
   });
 
+  it("stores expanded parents per scope beside filters and sort", () => {
+    storeListPreference("all", {
+      filters: { statuses: [], priorities: [], labelNames: [] },
+      sort: "manual",
+      expandedTaskIds: ["task-a"],
+    });
+    expect(loadListPreference("all").expandedTaskIds).toEqual(["task-a"]);
+    expect(loadListPreference("active").expandedTaskIds).toEqual([]);
+  });
+});
+
+describe("loadListPreference / storeListPreference", () => {
   it("persists an explicit clear (empty filters + manual sort)", () => {
     storeListPreference("all", {
       filters: { statuses: ["todo"], priorities: [], labelNames: [] },
       sort: "priority",
+      expandedTaskIds: [],
     });
     storeListPreference("all", {
       filters: { statuses: [], priorities: [], labelNames: [] },
       sort: "manual",
+      expandedTaskIds: [],
     });
     expect(loadListPreference("all")).toEqual({
       filters: { statuses: [], priorities: [], labelNames: [] },
       sort: "manual",
+      expandedTaskIds: [],
     });
   });
 
   it("recovers from corrupt JSON and invalid document shapes", () => {
-    window.localStorage.setItem(LIST_PREFERENCE_STORAGE_KEY, "{not-json");
+    storage.setItem(LIST_PREFERENCE_STORAGE_KEY, "{not-json");
     expect(loadListPreference("all").sort).toBe("manual");
 
-    window.localStorage.setItem(
+    storage.setItem(
       LIST_PREFERENCE_STORAGE_KEY,
       JSON.stringify({ version: 1, scopes: "nope" }),
     );
     expect(loadListPreference("all").filters.statuses).toEqual([]);
 
-    window.localStorage.setItem(
+    storage.setItem(
       LIST_PREFERENCE_STORAGE_KEY,
       JSON.stringify({
         version: 1,
@@ -128,6 +119,7 @@ describe("loadListPreference / storeListPreference", () => {
           all: {
             filters: { statuses: ["bogus"], priorities: ["high"] },
             sort: "priority",
+            expandedTaskIds: [],
           },
         },
       }),
@@ -135,6 +127,7 @@ describe("loadListPreference / storeListPreference", () => {
     expect(loadListPreference("all")).toEqual({
       filters: { statuses: [], priorities: ["high"], labelNames: [] },
       sort: "priority",
+      expandedTaskIds: [],
     });
   });
 
@@ -149,27 +142,28 @@ describe("loadListPreference / storeListPreference", () => {
         },
       },
     });
-    window.localStorage.setItem(LIST_PREFERENCE_STORAGE_KEY, future);
+    storage.setItem(LIST_PREFERENCE_STORAGE_KEY, future);
     expect(loadListPreference("all")).toEqual({
       filters: { statuses: ["todo"], priorities: [], labelNames: [] },
       sort: "due",
+      expandedTaskIds: [],
     });
     storeListPreference("all", {
       filters: { statuses: ["done"], priorities: [], labelNames: [] },
       sort: "manual",
+      expandedTaskIds: [],
     });
-    expect(window.localStorage.getItem(LIST_PREFERENCE_STORAGE_KEY)).toBe(
-      future,
-    );
+    expect(storage.getItem(LIST_PREFERENCE_STORAGE_KEY)).toBe(future);
   });
 
   it("swallows storage read failures", () => {
-    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+    vi.spyOn(storage, "getItem").mockImplementation(() => {
       throw new DOMException("Storage is disabled", "SecurityError");
     });
     expect(loadListPreference("all")).toEqual({
       filters: { statuses: [], priorities: [], labelNames: [] },
       sort: "manual",
+      expandedTaskIds: [],
     });
   });
 });

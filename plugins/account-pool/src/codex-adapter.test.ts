@@ -8,12 +8,6 @@ const ACCOUNT_ID = "11111111-1111-4111-8111-111111111111";
 function emptyQuota(): AccountQuota {
   return {
     accountId: ACCOUNT_ID,
-    fiveHourUtilization: null,
-    fiveHourResetAt: null,
-    fiveHourStatus: null,
-    sevenDayUtilization: null,
-    sevenDayResetAt: null,
-    sevenDayStatus: null,
     representativeClaim: null,
     familyWeekly: {
       fable: null,
@@ -197,6 +191,46 @@ describe("Codex credit observations", () => {
 });
 
 describe("codexQuotaFromUsage", () => {
+  it("keeps a workspace hard stop over a simultaneous spending cap", () => {
+    const includedPlan = {
+      allowed: true,
+      primary_window: {
+        used_percent: 0,
+        limit_window_seconds: 604_800,
+        reset_at: 4_102_444_800,
+      },
+    };
+    const hardStop = {
+      reason: "workspace_owner_credits_depleted",
+      resetAt: null,
+    };
+    const together = codexQuotaFromUsage(
+      ACCOUNT_ID,
+      {
+        rate_limit: includedPlan,
+        rate_limit_reached_type: { type: "workspace_owner_credits_depleted" },
+        spend_control: { reached: true },
+      },
+      emptyQuota(),
+      1_000,
+    );
+    const afterward = codexQuotaFromUsage(
+      ACCOUNT_ID,
+      {
+        rate_limit: includedPlan,
+        credits: { has_credits: false, unlimited: false },
+        spend_control: { reached: true },
+      },
+      { ...emptyQuota(), usageRestriction: hardStop },
+      1_000,
+    );
+    for (const quota of [together, afterward]) {
+      if (quota === null) throw new Error("Usage payload was rejected.");
+      expect(quota.usageRestriction).toEqual(hardStop);
+      expect(isQuotaExhausted(quota, null, 1_000)).toBe(true);
+    }
+  });
+
   it("keeps a Pro account's single weekly window out of the Claude slots", () => {
     const quota = codexQuotaFromUsage(
       ACCOUNT_ID,
@@ -218,8 +252,6 @@ describe("codexQuotaFromUsage", () => {
       1_000,
     );
     expect(quota).toMatchObject({
-      fiveHourUtilization: null,
-      sevenDayUtilization: null,
       familyWeekly: { fable: null, other: null },
       limitWindows: [
         {
@@ -237,8 +269,6 @@ describe("codexQuotaFromUsage", () => {
   it("clears slots a pre-window adapter wrote for a Codex account", () => {
     const stale: AccountQuota = {
       ...emptyQuota(),
-      fiveHourUtilization: 1,
-      fiveHourStatus: "rejected",
       familyWeekly: {
         ...emptyQuota().familyWeekly,
         other: {
@@ -250,7 +280,7 @@ describe("codexQuotaFromUsage", () => {
         },
       },
     };
-    expect(isQuotaExhausted(stale, "other", 0.9, 2_000)).toBe(true);
+    expect(isQuotaExhausted(stale, "other", 2_000)).toBe(true);
     const refreshed = codexQuotaFromUsage(
       ACCOUNT_ID,
       {
@@ -262,12 +292,10 @@ describe("codexQuotaFromUsage", () => {
       2_000,
     );
     expect(refreshed).toMatchObject({
-      fiveHourUtilization: null,
-      fiveHourStatus: null,
       familyWeekly: { other: null },
     });
     if (refreshed === null) throw new Error("Expected a quota.");
-    expect(isQuotaExhausted(refreshed, "other", 0.9, 2_000)).toBe(false);
+    expect(isQuotaExhausted(refreshed, "other", 2_000)).toBe(false);
   });
 
   it("returns null for a payload without rate limits", () => {
@@ -296,7 +324,7 @@ describe("codex header quotas", () => {
         "other",
         3_000,
       );
-      expect(isQuotaExhausted(rejected, "other", 0.98, 3_000)).toBe(true);
+      expect(isQuotaExhausted(rejected, "other", 3_000)).toBe(true);
       expect(
         rejected.limitWindows.find((window) => window.slot === slot)?.resetAt,
       ).toBeNull();
@@ -311,7 +339,7 @@ describe("codex header quotas", () => {
         4_000,
       );
       if (recovered === null) throw new Error("Expected refreshed usage.");
-      expect(isQuotaExhausted(recovered, "other", 0.98, 4_000)).toBe(false);
+      expect(isQuotaExhausted(recovered, "other", 4_000)).toBe(false);
     },
   );
 
@@ -345,8 +373,8 @@ describe("codex header quotas", () => {
         source: "header",
       },
     ]);
-    expect(isQuotaExhausted(rejected, "other", 0.9, 2_000)).toBe(true);
-    expect(isQuotaExhausted(fromUsage, "other", 0.9, 2_000)).toBe(false);
+    expect(isQuotaExhausted(rejected, "other", 2_000)).toBe(true);
+    expect(isQuotaExhausted(fromUsage, "other", 2_000)).toBe(false);
   });
 
   it.each([

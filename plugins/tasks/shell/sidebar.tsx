@@ -6,12 +6,13 @@ import type {
   SidebarProjectSummary,
   Task,
 } from "../shared/contract.js";
-import { useTasksRpc } from "./data.js";
+import { useTasksUi } from "./data.js";
 import type { TasksRoute } from "./routes.js";
 import {
   PresetDialog,
   savePresetDraft,
 } from "../views/manage/preset-dialog.js";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Icon } from "@/components/ui/icon";
 import { DelayedLoading } from "@/components/ui/delayed-loading";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -104,9 +105,10 @@ function ProjectDot({ color }: { color: string }) {
 
 function WorkingDot() {
   return (
-    <span
+    <ActivityMotion
+      motion="pulse"
       aria-hidden
-      className="size-1.5 shrink-0 animate-pulse rounded-full bg-success"
+      className="size-1.5 shrink-0 rounded-full bg-success"
     />
   );
 }
@@ -181,7 +183,7 @@ export function TasksSidebar({
   const [collapsedFolders, setCollapsedFolders] = useState<ReadonlySet<string>>(
     new Set(),
   );
-  const rpc = useTasksRpc();
+  const api = useTasksUi();
   const [presetDialog, setPresetDialog] = useState<{
     key: number;
     editing: Preset | null;
@@ -368,7 +370,7 @@ export function TasksSidebar({
             if (!open) setPresetDialog(null);
           }}
           editing={presetDialog.editing}
-          onSave={(draft) => savePresetDraft(rpc, presetDialog.editing, draft)}
+          onSave={(draft) => savePresetDraft(api, presetDialog.editing, draft)}
         />
       ) : null}
     </div>

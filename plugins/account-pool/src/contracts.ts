@@ -4,6 +4,7 @@ export const DEFAULT_ACCOUNT_POOL_CONFIG = {
   anthropicUpstreamBaseUrl: "https://api.anthropic.com",
   codexUpstreamBaseUrl: "https://chatgpt.com/backend-api/codex",
   switchThreshold: 0.98,
+  accountSelection: "stay" as const,
   parentMode: "proxy" as const,
 };
 
@@ -23,6 +24,14 @@ const switchThresholdSchema = z
 
 export const parentModeSchema = z.enum(["proxy", "isolate"]);
 
+export const accountSelectionSchema = z.enum([
+  "stay",
+  "first",
+  "spread",
+  "expiring-first",
+]);
+export type AccountSelection = z.infer<typeof accountSelectionSchema>;
+
 export const accountPoolConfigSchema = z
   .object({
     anthropicUpstreamBaseUrl: httpUrlSchema.default(
@@ -33,6 +42,9 @@ export const accountPoolConfigSchema = z
     ),
     switchThreshold: switchThresholdSchema.default(
       DEFAULT_ACCOUNT_POOL_CONFIG.switchThreshold,
+    ),
+    accountSelection: accountSelectionSchema.default(
+      DEFAULT_ACCOUNT_POOL_CONFIG.accountSelection,
     ),
     parentMode: parentModeSchema.default(
       DEFAULT_ACCOUNT_POOL_CONFIG.parentMode,
@@ -47,6 +59,7 @@ export const accountPoolConfigSetInputSchema = z
     anthropicUpstreamBaseUrl: httpUrlSchema.optional(),
     codexUpstreamBaseUrl: httpUrlSchema.optional(),
     switchThreshold: switchThresholdSchema.optional(),
+    accountSelection: accountSelectionSchema.optional(),
     parentMode: parentModeSchema.optional(),
   })
   .strict();
@@ -189,12 +202,6 @@ const quotaFieldsShape = {
     .strict()
     .nullable(),
   extraUsage: extraUsageSchema.nullable(),
-  fiveHourUtilization: z.number().nullable(),
-  fiveHourResetAt: z.number().int().nullable(),
-  fiveHourStatus: z.string().nullable(),
-  sevenDayUtilization: z.number().nullable(),
-  sevenDayResetAt: z.number().int().nullable(),
-  sevenDayStatus: z.string().nullable(),
   representativeClaim: z.string().nullable(),
   familyWeekly: familyWeeklySchema,
   limitWindows: z.array(limitWindowSchema),
@@ -216,10 +223,26 @@ export const accountSummarySchema = accountSchema.extend({
   lastUsedHostName: z.string().min(1).nullable(),
   ...quotaFieldsShape,
   inFlight: z.number().int().nonnegative(),
+  active: z.boolean(),
   status: z.enum(["disabled", "ready", "held", "exhausted", "error"]),
 });
 
 export type AccountSummary = z.infer<typeof accountSummarySchema>;
+
+export function accountPlan(
+  account: Pick<AccountSummary, "subscriptionType" | "rateLimitTier">,
+): { id: string; label: string } | null {
+  const tier = account.rateLimitTier ?? "";
+  if (/max_20x/u.test(tier)) return { id: "ultra", label: "Ultra" };
+  if (/max_\d+x/u.test(tier)) return { id: "max", label: "Max" };
+  const subscription = account.subscriptionType;
+  return subscription
+    ? {
+        id: subscription.toLowerCase(),
+        label: subscription.charAt(0).toUpperCase() + subscription.slice(1),
+      }
+    : null;
+}
 
 export const hubTokenSummarySchema = z
   .object({
@@ -276,19 +299,29 @@ export type PoolStatusReport = z.infer<typeof statusReportSchema>;
 
 export const accountAddInputSchema = z
   .object({
-    provider: providerSchema,
-    source: z.discriminatedUnion("kind", [
-      z.object({ kind: z.literal("import") }).strict(),
-      z
-        .object({ kind: z.literal("api-key"), apiKey: z.string().min(1) })
-        .strict(),
-    ]),
+    provider: z.literal("claude"),
+    apiKey: z.string().min(1),
     label: z.string().min(1).nullable(),
     priority: z.number().int(),
   })
   .strict();
 
 export type AccountAddInput = z.infer<typeof accountAddInputSchema>;
+
+export const loginTargetSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("add"),
+      label: z.string().min(1).nullable(),
+      priority: z.number().int(),
+    })
+    .strict(),
+  z
+    .object({ kind: z.literal("relogin"), accountId: z.string().uuid() })
+    .strict(),
+]);
+
+export type LoginTarget = z.infer<typeof loginTargetSchema>;
 
 export const loginStartSchema = z
   .object({

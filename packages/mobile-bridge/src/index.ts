@@ -5,14 +5,18 @@ export {
   isBridgeUsable,
 } from "./version.js";
 export {
+  parseBridgeServers,
   parseNativeShellHandshake,
   safeAreaInsetsSchema,
+  type BridgeServer,
   type NativeCapability,
+  type NativeDeviceAccessMode,
   type NativeShellHandshake,
   type SafeAreaInsets,
 } from "./handshake.js";
 export {
   type NativeScreen,
+  type PageCapability,
   parsePageToShellMessage,
   type BridgeSharePayload,
   type PageToShellMessage,

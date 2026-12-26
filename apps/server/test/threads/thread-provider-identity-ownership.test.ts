@@ -1,4 +1,4 @@
-import { listEvents, listQueuedThreadMessages } from "@bb/db";
+import { listQueuedThreadMessages } from "@bb/db";
 import { threadScope, turnScope, type PromptInput } from "@bb/domain";
 import { describe, expect, it, vi } from "vitest";
 import { ApiError } from "../../src/errors.js";
@@ -11,6 +11,7 @@ import {
 import {
   type HostRpcHandlerResult,
   registerHostRpcResponder,
+  EMPTY_WORKSPACE_AGENT_CONTEXT,
 } from "../helpers/host-rpc.js";
 import { textInput } from "../helpers/prompt-input.js";
 import {
@@ -24,6 +25,7 @@ import {
   seedThreadRuntimeState,
 } from "../helpers/seed.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
+import { listEvents } from "@bb/db/testing";
 
 const OWN_SESSION = "session-alpha";
 const FOREIGN_SESSION = "session-beta";
@@ -161,6 +163,8 @@ async function sendUserMessage(
   },
 ): Promise<void> {
   await sendThreadMessage(harness.deps, {
+    senderUserId: null,
+    originPluginId: null,
     environment: args.environment,
     payload: {
       input: args.input ?? textInput("continue"),
@@ -326,15 +330,9 @@ describe("provider session ownership on dispatch", () => {
                 result: { providerThreadId: "session-fresh" },
               };
             case "turn.submit":
-              return { ok: true, result: {} };
-            case "host.list_files":
-              return { ok: true, result: { files: [], truncated: false } };
-            case "host.read_file":
-              return {
-                ok: false,
-                errorCode: "ENOENT",
-                errorMessage: "Missing",
-              };
+              return { ok: true, result: { trace: { spans: [] } } };
+            case "host.read_workspace_agent_context":
+              return { ok: true, result: EMPTY_WORKSPACE_AGENT_CONTEXT };
             default:
               throw new Error(`Unexpected command: ${command.type}`);
           }

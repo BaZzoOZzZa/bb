@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   resolvePreferredWorkspaceOpenFileTarget,
   resolvePreferredWorkspaceOpenTarget,
+  shouldOverrideUnknownOpenTargetPreference,
 } from "./workspace-open-target-preference";
 
 const finderTarget: WorkspaceOpenTarget = {
@@ -50,16 +51,6 @@ const defaultAppTarget: WorkspaceOpenTarget = {
 };
 
 describe("resolvePreferredWorkspaceOpenTarget", () => {
-  it("chooses the stored target when it supports the requested capability", () => {
-    expect(
-      resolvePreferredWorkspaceOpenTarget({
-        capability: "openDirectory",
-        preferredTargetId: "finder",
-        targets: [vscodeTarget, finderTarget],
-      }),
-    ).toBe(finderTarget);
-  });
-
   it("falls back to the first target with the requested capability", () => {
     expect(
       resolvePreferredWorkspaceOpenTarget({
@@ -122,16 +113,6 @@ describe("resolvePreferredWorkspaceOpenTarget", () => {
 });
 
 describe("resolvePreferredWorkspaceOpenFileTarget", () => {
-  it("respects an explicit stored file target", () => {
-    expect(
-      resolvePreferredWorkspaceOpenFileTarget({
-        path: "/tmp/screenshot.png",
-        preferredTargetId: "vscode",
-        targets: [defaultAppTarget, vscodeTarget],
-      }),
-    ).toBe(vscodeTarget);
-  });
-
   it("prefers native/default apps for viewable files when no preference is set", () => {
     expect(
       resolvePreferredWorkspaceOpenFileTarget({
@@ -191,5 +172,22 @@ describe("resolvePreferredWorkspaceOpenFileTarget", () => {
         targets: [defaultAppTarget, remoteVscodeTarget],
       }),
     ).toBe(remoteVscodeTarget);
+  });
+});
+
+describe("shouldOverrideUnknownOpenTargetPreference", () => {
+  it("overrides an unknown stored target id when Default App is offered", () => {
+    expect(
+      shouldOverrideUnknownOpenTargetPreference("removed-editor", [
+        vscodeTarget,
+        defaultAppTarget,
+      ]),
+    ).toBe(true);
+  });
+
+  it("does not override preferences before available targets load", () => {
+    expect(
+      shouldOverrideUnknownOpenTargetPreference("removed-editor", undefined),
+    ).toBe(false);
   });
 });

@@ -1,9 +1,5 @@
-import {
-  definePluginApp,
-  useBbNavigate,
-  useRealtime,
-  useRpc,
-} from "@get-bb/plugin-sdk/app";
+import { Navigate, Shell } from "@get-bb/plugin";
+import { definePlugin, useEvent, useService } from "@get-bb/plugin/app";
 import { Badge as BbBadge } from "@/components/ui/badge";
 import { Button as BbButton } from "@/components/ui/button";
 import { Checkbox as BbCheckbox } from "@/components/ui/checkbox";
@@ -44,6 +40,7 @@ import {
   HoverCardTrigger,
 } from "@/components/ui/hover-card";
 import { Icon, type IconName } from "@/components/ui/icon";
+import { observeSharedResize } from "@/lib/shared-resize-observer";
 import { Input as BbInput } from "@/components/ui/input";
 import { PluginCompactIconMask } from "@/components/ui/plugin-icon";
 import {
@@ -77,7 +74,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import type { rpcContract } from "./server";
+import { ThemePreview } from "./contract";
 import {
   contentInsetForWidth,
   SURFACE_RAIL_WIDTH,
@@ -1600,11 +1597,9 @@ function Frame({
   useLayoutEffect(() => {
     const el = hostRef.current;
     if (!el) return;
-    const measure = () => setWidth(el.clientWidth);
-    measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
-    return () => ro.disconnect();
+    const readWidth = () => el.clientWidth;
+    setWidth(readWidth());
+    return observeSharedResize(el, { read: readWidth, write: setWidth });
   }, []);
   return (
     <div ref={hostRef} style={{ minWidth: 0 }}>
@@ -3380,9 +3375,9 @@ function useColorMode(): [Mode, (next: Mode) => void] {
 }
 
 function PreviewPage({ subPath }: { subPath: string }) {
-  const rpc = useRpc<typeof rpcContract>();
+  const service = useService(ThemePreview);
   const [mode, setMode] = useColorMode();
-  const navigate = useBbNavigate();
+  const navigate = useService(Navigate);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const headerRef = useRef<HTMLDivElement | null>(null);
   const [headerHeight, setHeaderHeight] = useState(0);
@@ -3421,7 +3416,7 @@ function PreviewPage({ subPath }: { subPath: string }) {
       catalogLoadQueued.current = false;
       catalogLoadPending.current = true;
       const request = catalogRequests.current.begin();
-      withRpcTimeout(rpc.call("themeCatalog", {}), "Theme catalog")
+      withRpcTimeout(service.themeCatalog({}), "Theme catalog")
         .then((c) => {
           if (
             !cancelled &&
@@ -3453,8 +3448,8 @@ function PreviewPage({ subPath }: { subPath: string }) {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [rpc]);
-  useRealtime("theme-preview:changed", () => loadRef.current());
+  }, [service]);
+  useEvent(ThemePreview, "changed", () => loadRef.current());
 
   useEffect(() => {
     if (!pendingSelection) {
@@ -3468,18 +3463,19 @@ function PreviewPage({ subPath }: { subPath: string }) {
   useLayoutEffect(() => {
     const header = headerRef.current;
     if (!header) return;
-    const measure = () => setHeaderHeight(header.offsetHeight);
-    measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(header);
-    return () => ro.disconnect();
+    const readHeight = () => header.offsetHeight;
+    setHeaderHeight(readHeight());
+    return observeSharedResize(header, {
+      read: readHeight,
+      write: setHeaderHeight,
+    });
   }, []);
 
   useLayoutEffect(() => {
     const el = rootRef.current;
     if (!el) return;
-    const measure = () => {
-      const width = el.clientWidth;
+    const readWidth = () => el.clientWidth;
+    const applyWidth = (width: number) => {
       const band = layoutBandForWidth(width);
       setLayout((current) =>
         current.band === band && current.width === width
@@ -3487,12 +3483,15 @@ function PreviewPage({ subPath }: { subPath: string }) {
           : { band, width },
       );
     };
+    const measure = () => applyWidth(readWidth());
     measure();
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
+    const unobserve = observeSharedResize(el, {
+      read: readWidth,
+      write: applyWidth,
+    });
     window.addEventListener("resize", measure);
     return () => {
-      ro.disconnect();
+      unobserve();
       window.removeEventListener("resize", measure);
     };
   }, []);
@@ -3506,7 +3505,7 @@ function PreviewPage({ subPath }: { subPath: string }) {
     setError(null);
     const request = catalogRequests.current.begin();
     withRpcTimeout(
-      rpc.call("setTheme", { themeId: selection.themeId }),
+      service.setTheme({ themeId: selection.themeId }),
       "Theme selection",
     )
       .then((next) => {
@@ -3739,12 +3738,15 @@ function PreviewPage({ subPath }: { subPath: string }) {
   );
 }
 
-export default definePluginApp((app) => {
-  app.slots.navPanel({
-    id: "preview",
-    title: "Theme Preview",
-    icon: "Palette",
-    path: "preview",
-    component: PreviewPage,
-  });
+export default definePlugin({
+  inject: [Navigate, Shell, ThemePreview],
+  apply(ctx) {
+    ctx.shell.navPanel.add({
+      id: "preview",
+      title: "Theme Preview",
+      icon: "Palette",
+      path: "preview",
+      component: PreviewPage,
+    });
+  },
 });

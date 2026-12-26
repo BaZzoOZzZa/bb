@@ -7,20 +7,24 @@ it("makes machine settings available to arbitrary child commands and removes sta
   const environment = new MachineEnvironment(target, {
     MACHINE_EXISTING: "shell-original",
   });
-  environment.replace([
+  const firstEntries = [
     {
       name: "MACHINE_EXISTING",
       value: "configured",
       source: { core: "machine-environment" },
       reason: "test",
+      recordValue: false,
     },
     {
       name: "MACHINE_NEW",
       value: "first",
       source: { core: "machine-environment" },
       reason: "test",
+      recordValue: false,
     },
-  ]);
+  ] as const;
+  expect(environment.replace(firstEntries)).toBe(true);
+  expect(environment.replace(firstEntries)).toBe(false);
   const readChild = () =>
     execFileSync(
       process.execPath,
@@ -35,16 +39,20 @@ it("makes machine settings available to arbitrary child commands and removes sta
     MACHINE_EXISTING: "configured",
     MACHINE_NEW: "first",
   });
-  environment.replace([
-    {
-      name: "MACHINE_NEW",
-      value: "second",
-      source: { core: "machine-environment" },
-      reason: "test",
-    },
-  ]);
+  expect(
+    environment.replace([
+      {
+        name: "MACHINE_NEW",
+        value: "second",
+        source: { core: "machine-environment" },
+        reason: "test",
+        recordValue: false,
+      },
+    ]),
+  ).toBe(true);
   expect(JSON.parse(readChild())).toEqual(["original", "second"]);
-  environment.replace([]);
+  expect(environment.replace([])).toBe(true);
+  expect(environment.replace([])).toBe(false);
   expect(JSON.parse(readChild())).toEqual(["original", null]);
   expect(
     environment.shellEnvironment({
@@ -66,12 +74,14 @@ it("resolves server-relative entries and preserves explicitly empty values", () 
       value: "",
       source: { core: "machine-environment" },
       reason: "test",
+      recordValue: false,
     },
     {
       name: "MACHINE_URL",
       value: { serverPath: "/api/proxy" },
       source: { plugin: "test" },
       reason: "test",
+      recordValue: false,
     },
   ]);
   expect(environment.shellEnvironment({})).toEqual({

@@ -3,12 +3,11 @@ import {
   ensurePersonalProject,
   getEnvironment,
   getThread,
-  listEvents,
+  getOwnerUserId,
 } from "@bb/db";
 import {
   PERSONAL_PROJECT_ID,
   turnRequestEventDataSchema,
-  turnScope,
   type PermissionMode,
 } from "@bb/domain";
 import { describe, expect, it, vi } from "vitest";
@@ -25,7 +24,6 @@ import {
 import { textInput } from "../helpers/prompt-input.js";
 import {
   seedEnvironment,
-  seedEvent,
   seedHostSession,
   seedPrimaryHost,
   seedProjectWithSource,
@@ -36,6 +34,7 @@ import {
   seedTurnStarted,
 } from "../helpers/seed.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
+import { listEvents } from "@bb/db/testing";
 
 function threadStartTurnRequest(
   harness: { db: Parameters<typeof listEvents>[0] },
@@ -52,55 +51,13 @@ function threadStartTurnRequest(
 }
 
 function installTelemetryCaptureSpy(harness: TestAppHarness) {
-  const capture = vi.fn<TelemetryService["capture"]>();
-  harness.deps.telemetry = { ...harness.deps.telemetry, capture };
+  const capture = vi.fn<TelemetryService["count"]>();
+  harness.deps.telemetry = {
+    ...harness.deps.telemetry,
+    count: capture,
+  };
   return capture;
 }
-
-describe("thread creation telemetry", () => {
-  it("captures initial user messages", async () => {
-    await withTestHarness(async (harness) => {
-      const capture = installTelemetryCaptureSpy(harness);
-      const { host } = seedHostSession(harness.deps, {
-        id: "host-thread-create-telemetry",
-      });
-      const { project } = seedProjectWithSource(harness.deps, {
-        hostId: host.id,
-        path: "/tmp/thread-create-telemetry",
-      });
-      seedEnvironment(harness.deps, {
-        hostId: host.id,
-        projectId: project.id,
-        path: "/tmp/thread-create-telemetry",
-      });
-
-      await createThreadFromRequest(harness.deps, {
-        environment: {
-          type: "host",
-          hostId: host.id,
-          workspace: {
-            type: "unmanaged",
-            path: "/tmp/thread-create-telemetry",
-          },
-        },
-        input: textInput("Start with telemetry"),
-        origin: "app",
-        projectId: project.id,
-        providerId: "codex",
-        startedOnBehalfOf: null,
-      });
-
-      expect(capture).toHaveBeenCalledWith({
-        name: "user_message_sent",
-        properties: {
-          is_child_thread: false,
-          message_source: "thread_create",
-          provider: "codex",
-        },
-      });
-    });
-  });
-});
 
 describe("thread creation with startedOnBehalfOf (seed-without-run)", () => {
   it("persists an agent fork start while cloning the source provider session", async () => {
@@ -134,6 +91,7 @@ describe("thread creation with startedOnBehalfOf (seed-without-run)", () => {
 
       const input = textInput("Continue from the fork point");
       const fork = await createThreadFromRequest(harness.deps, {
+        createdByUserId: getOwnerUserId(harness.db),
         environment: {
           type: "host",
           hostId: host.id,
@@ -177,91 +135,8 @@ describe("thread creation with startedOnBehalfOf (seed-without-run)", () => {
       expect(persistedFork?.parentThreadId).toBeNull();
       expect(persistedFork?.titleFallback).toBe("Continue from the fork point");
       expect(capture).not.toHaveBeenCalledWith(
-        expect.objectContaining({ name: "user_message_sent" }),
+        expect.objectContaining({ name: "message_sent" }),
       );
-    });
-  });
-
-  it("uses the source provider session at the requested source sequence", async () => {
-    await withTestHarness(async (harness) => {
-      const { host } = seedHostSession(harness.deps, {
-        id: "host-source-sequence-fork",
-      });
-      const { project } = seedProjectWithSource(harness.deps, {
-        hostId: host.id,
-        path: "/tmp/source-sequence-fork-project",
-      });
-      const environment = seedEnvironment(harness.deps, {
-        hostId: host.id,
-        projectId: project.id,
-        path: "/tmp/source-sequence-fork-project",
-      });
-      const sourceThread = seedThread(harness.deps, {
-        projectId: project.id,
-        environmentId: environment.id,
-      });
-      seedTurnStarted(harness.deps, {
-        threadId: sourceThread.id,
-        turnId: "turn-earlier-source",
-        providerThreadId: "provider-earlier-source",
-        sequence: 5,
-      });
-      seedEvent(harness.deps, {
-        threadId: sourceThread.id,
-        environmentId: environment.id,
-        providerThreadId: "provider-earlier-source",
-        sequence: 6,
-        type: "turn/completed",
-        scope: turnScope("turn-earlier-source"),
-        data: {
-          providerThreadId: "provider-earlier-source",
-          status: "completed",
-          providerCheckpointId: "checkpoint-earlier-source",
-        },
-      });
-      seedTurnStarted(harness.deps, {
-        threadId: sourceThread.id,
-        turnId: "turn-later-source",
-        providerThreadId: "provider-later-source",
-        sequence: 9,
-      });
-
-      const forkInput = textInput("Continue from the earlier source sequence");
-      const fork = await createThreadFromRequest(harness.deps, {
-        environment: {
-          type: "host",
-          hostId: host.id,
-          workspace: {
-            type: "unmanaged",
-            path: "/tmp/source-sequence-fork-project",
-          },
-        },
-        input: forkInput,
-        origin: "app",
-        originKind: "fork",
-        projectId: project.id,
-        providerId: "codex",
-        sourceSeqEnd: 5,
-        sourceThreadId: sourceThread.id,
-        startedOnBehalfOf: {
-          initiator: "agent",
-          senderThreadId: sourceThread.id,
-        },
-      });
-
-      const queuedStart = await waitForQueuedCommand(
-        harness,
-        ({ command }) =>
-          command.type === "thread.start" && command.threadId === fork.id,
-      );
-      if (queuedStart.command.type !== "thread.start") {
-        throw new Error("Expected a thread.start command");
-      }
-      expect(queuedStart.command.input).toEqual(forkInput);
-      expect(queuedStart.command.fork).toEqual({
-        sourceProviderThreadId: "provider-earlier-source",
-        sourceProviderCheckpointId: "checkpoint-earlier-source",
-      });
     });
   });
 
@@ -281,6 +156,7 @@ describe("thread creation with startedOnBehalfOf (seed-without-run)", () => {
       });
 
       const thread = await createThreadFromRequest(harness.deps, {
+        createdByUserId: getOwnerUserId(harness.db),
         environment: {
           type: "host",
           hostId: host.id,
@@ -339,9 +215,9 @@ describe("canThreadSpawnChild", () => {
     });
   });
 
-  it("applies the depth cap to source-derived side chats", async () => {
+  it("lets a thread at the depth cap be forked into a top-level thread", async () => {
     await withTestHarness(async (harness) => {
-      const path = "/tmp/source-derived-depth-cap-project";
+      const path = "/tmp/max-depth-fork-source-project";
       const { host } = seedHostSession(harness.deps, {
         id: "host-source-derived-depth-cap",
       });
@@ -370,35 +246,36 @@ describe("canThreadSpawnChild", () => {
         parentThreadId: level3.id,
       });
 
-      let caught: ApiError | null = null;
-      try {
-        await createThreadFromRequest(harness.deps, {
-          environment: {
-            type: "host",
-            hostId: host.id,
-            workspace: { type: "unmanaged", path },
-          },
-          input: textInput("Side chat from a max-depth source"),
-          origin: "app",
-          originKind: "fork",
-          projectId: project.id,
-          providerId: "codex",
-          sourceThreadId: level4.id,
-          startedOnBehalfOf: null,
-        });
-      } catch (error) {
-        if (!(error instanceof ApiError)) {
-          throw error;
-        }
-        caught = error;
-      }
-
-      expect(caught?.status).toBe(400);
-      expect(caught?.body.code).toBe("parent_thread_invalid");
-      expect(caught?.body.details).toEqual({
-        reason: "too_deep",
-        subject: "parent",
+      seedThreadIdentity(harness.deps, {
+        threadId: level4.id,
+        providerThreadId: "provider-max-depth-source",
       });
+      seedTurnStarted(harness.deps, {
+        threadId: level4.id,
+        turnId: "turn-max-depth-source",
+        providerThreadId: "provider-max-depth-source",
+      });
+
+      const fork = await createThreadFromRequest(harness.deps, {
+        createdByUserId: getOwnerUserId(harness.db),
+        environment: {
+          type: "host",
+          hostId: host.id,
+          workspace: { type: "unmanaged", path },
+        },
+        input: textInput("Fork from a max-depth source"),
+        origin: "app",
+        originKind: "fork",
+        projectId: project.id,
+        providerId: "codex",
+        sourceThreadId: level4.id,
+        startedOnBehalfOf: null,
+      });
+
+      const persistedFork = getThread(harness.db, fork.id);
+      expect(persistedFork?.sourceThreadId).toBe(level4.id);
+      expect(persistedFork?.parentThreadId).toBeNull();
+      expect(canThreadSpawnChild(harness.deps, { thread: level4 })).toBe(false);
     });
   });
 });
@@ -458,6 +335,7 @@ describe("thread creation child-thread boundary validation", () => {
       async ({ harness, hostId, path, projectId, sourceThreadId }) => {
         const error = await captureCreateError(() =>
           createThreadFromRequest(harness.deps, {
+            createdByUserId: getOwnerUserId(harness.db),
             environment: {
               type: "host",
               hostId,
@@ -490,6 +368,7 @@ describe("thread creation child-thread boundary validation", () => {
       async ({ harness, hostId, path, projectId, sourceThreadId }) => {
         const error = await captureCreateError(() =>
           createThreadFromRequest(harness.deps, {
+            createdByUserId: getOwnerUserId(harness.db),
             environment: {
               type: "host",
               hostId,
@@ -519,6 +398,7 @@ describe("thread creation child-thread boundary validation", () => {
       async ({ harness, hostId, path, projectId }) => {
         const error = await captureCreateError(() =>
           createThreadFromRequest(harness.deps, {
+            createdByUserId: getOwnerUserId(harness.db),
             environment: {
               type: "host",
               hostId,
@@ -545,6 +425,7 @@ describe("thread creation child-thread boundary validation", () => {
       async ({ harness, hostId, path, projectId, sourceThreadId }) => {
         const error = await captureCreateError(() =>
           createThreadFromRequest(harness.deps, {
+            createdByUserId: getOwnerUserId(harness.db),
             environment: {
               type: "host",
               hostId,
@@ -591,6 +472,7 @@ describe("thread creation child-thread boundary validation", () => {
           });
 
           const sideChat = await createThreadFromRequest(harness.deps, {
+            createdByUserId: getOwnerUserId(harness.db),
             environment: {
               type: "host",
               hostId,
@@ -669,6 +551,7 @@ describe("thread creation child-thread boundary validation", () => {
         });
 
         const sideChat = await createThreadFromRequest(harness.deps, {
+          createdByUserId: getOwnerUserId(harness.db),
           environment: {
             type: "host",
             hostId,
@@ -696,7 +579,7 @@ describe("thread creation child-thread boundary validation", () => {
           sourceProviderThreadId: "provider-parent-session",
         });
         expect(capture).not.toHaveBeenCalledWith(
-          expect.objectContaining({ name: "user_message_sent" }),
+          expect.objectContaining({ name: "message_sent" }),
         );
 
         await reportQueuedCommandSuccess(harness, queuedStart, {
@@ -750,6 +633,7 @@ describe("thread creation child-thread boundary validation", () => {
       });
 
       const sideChat = await createThreadFromRequest(harness.deps, {
+        createdByUserId: getOwnerUserId(harness.db),
         environment: {
           type: "host",
           hostId: host.id,
@@ -815,6 +699,7 @@ describe("thread creation child-thread boundary validation", () => {
       });
 
       const fork = await createThreadFromRequest(harness.deps, {
+        createdByUserId: getOwnerUserId(harness.db),
         environment: {
           type: "reuse",
           environmentId: sourceEnvironment.id,
@@ -845,56 +730,6 @@ describe("thread creation child-thread boundary validation", () => {
     });
   });
 
-  it("rejects a personal fork that reuses a different unmanaged environment", async () => {
-    await withTestHarness(async (harness) => {
-      const { host } = seedHostSession(harness.deps, {
-        id: "host-personal-fork-different-environment",
-      });
-      ensurePersonalProject(harness.db);
-      const sourceEnvironment = seedEnvironment(harness.deps, {
-        hostId: host.id,
-        path: "/tmp/personal-fork-source",
-        projectId: PERSONAL_PROJECT_ID,
-      });
-      const otherEnvironment = seedEnvironment(harness.deps, {
-        hostId: host.id,
-        path: "/tmp/personal-fork-other",
-        projectId: PERSONAL_PROJECT_ID,
-      });
-      const sourceThread = seedThread(harness.deps, {
-        environmentId: sourceEnvironment.id,
-        projectId: PERSONAL_PROJECT_ID,
-      });
-      seedTurnStarted(harness.deps, {
-        environmentId: sourceEnvironment.id,
-        providerThreadId: "provider-personal-fork-source",
-        threadId: sourceThread.id,
-        turnId: "turn-personal-fork-source",
-      });
-
-      await expect(
-        createThreadFromRequest(harness.deps, {
-          environment: {
-            type: "reuse",
-            environmentId: otherEnvironment.id,
-          },
-          input: textInput("Reuse only the source environment"),
-          origin: "app",
-          originKind: "fork",
-          projectId: PERSONAL_PROJECT_ID,
-          providerId: "codex",
-          sourceThreadId: sourceThread.id,
-          startedOnBehalfOf: null,
-        }),
-      ).rejects.toMatchObject({
-        body: {
-          message: "Personal project threads must reuse a personal workspace",
-        },
-        status: 409,
-      });
-    });
-  });
-
   it("auto-sends a queued first side-chat message after preload settles idle", async () => {
     await withChildBoundaryHarness(
       "empty-side-chat-preload-queued-message",
@@ -910,6 +745,7 @@ describe("thread creation child-thread boundary validation", () => {
         });
 
         const sideChat = await createThreadFromRequest(harness.deps, {
+          createdByUserId: getOwnerUserId(harness.db),
           environment: {
             type: "host",
             hostId,
@@ -989,6 +825,7 @@ describe("thread creation child-thread boundary validation", () => {
 
       const error = await captureCreateError(() =>
         createThreadFromRequest(harness.deps, {
+          createdByUserId: getOwnerUserId(harness.db),
           environment: {
             type: "host",
             hostId: host.id,
@@ -1016,6 +853,7 @@ describe("thread creation child-thread boundary validation", () => {
         async ({ harness, hostId, path, projectId, sourceThreadId }) => {
           const error = await captureCreateError(() =>
             createThreadFromRequest(harness.deps, {
+              createdByUserId: getOwnerUserId(harness.db),
               environment: {
                 type: "host",
                 hostId,

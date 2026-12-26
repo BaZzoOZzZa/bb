@@ -1,8 +1,13 @@
 import { useMemo } from "react";
 import { matchPath, useLocation } from "react-router-dom";
 import { useHostDaemon, useLocalHostDaemonAccess } from "@/hooks/useHostDaemon";
-import { usePluginSlots, type PluginFileOpenerSlot } from "@/lib/plugin-slots";
-import { usePluginList } from "@/hooks/queries/plugin-settings-queries";
+import type { LocalHostDaemonAccessState } from "@/lib/local-host-daemon-access";
+import {
+  usePluginSlotKind,
+  type PluginFileOpenerSlot,
+} from "@/lib/plugin-slots";
+import { usePluginShellSummary } from "@/hooks/queries/plugin-shell-summary-queries";
+import { useSystemConfig } from "@/hooks/queries/system-queries";
 import {
   SETTINGS_MACHINE_ROUTE_PATH,
   SETTINGS_PLUGIN_ROUTE_PATH,
@@ -28,50 +33,51 @@ export interface SettingsNavState {
   sections: readonly SettingsNavSection[];
 }
 
-export function useSettingsNavSections(
-  fileOpeners: readonly PluginFileOpenerSlot[],
-): readonly SettingsNavSection[] {
-  const { hasDaemon } = useHostDaemon();
-  const { accessState } = useLocalHostDaemonAccess();
-
-  return useMemo(
-    () =>
-      SETTINGS_NAV_SECTIONS.filter(
-        (section) =>
-          section.id !== "files" ||
-          hasDaemon ||
-          accessState !== "unavailable" ||
-          fileOpeners.length > 0,
-      ),
-    [accessState, fileOpeners.length, hasDaemon],
-  );
+export function filterSettingsNavSections({
+  hasDaemon,
+  accessState,
+  fileOpenerCount,
+  serverRoutes,
+}: {
+  hasDaemon: boolean;
+  accessState: LocalHostDaemonAccessState;
+  fileOpenerCount: number;
+  serverRoutes: boolean;
+}): readonly SettingsNavSection[] {
+  return SETTINGS_NAV_SECTIONS.filter((section) => {
+    switch (section.id) {
+      case "files":
+        return (
+          hasDaemon || accessState !== "unavailable" || fileOpenerCount > 0
+        );
+      case "devices":
+        return serverRoutes;
+      default:
+        return true;
+    }
+  });
 }
 
-export function useSettingsNavState(): SettingsNavState {
-  const location = useLocation();
-  const { fileOpeners, settingsSections } = usePluginSlots();
-  const sections = useSettingsNavSections(fileOpeners);
-  const pluginListQuery = usePluginList({ enabled: true });
-
-  const sectionMatch = matchPath(
-    SETTINGS_SECTION_ROUTE_PATH,
-    location.pathname,
-  );
-  const pluginMatch = matchPath(SETTINGS_PLUGIN_ROUTE_PATH, location.pathname);
+export function resolveSettingsRoute({
+  pathname,
+  search,
+}: {
+  pathname: string;
+  search: string;
+}): Pick<
+  SettingsNavState,
+  "activePluginId" | "activeSection" | "hasUnknownSection"
+> {
+  const sectionMatch = matchPath(SETTINGS_SECTION_ROUTE_PATH, pathname);
+  const pluginMatch = matchPath(SETTINGS_PLUGIN_ROUTE_PATH, pathname);
   const isInstalledDetail =
-    new URLSearchParams(location.search).get("view") === "installed";
+    new URLSearchParams(search).get("view") === "installed";
   const activePluginId = isInstalledDetail
     ? null
     : (pluginMatch?.params.pluginId ?? null);
-  const machineMatch = matchPath(
-    SETTINGS_MACHINE_ROUTE_PATH,
-    location.pathname,
-  );
+  const machineMatch = matchPath(SETTINGS_MACHINE_ROUTE_PATH, pathname);
   const activeMachineId = machineMatch?.params.hostId ?? null;
-  const projectMatch = matchPath(
-    SETTINGS_PROJECT_ROUTE_PATH,
-    location.pathname,
-  );
+  const projectMatch = matchPath(SETTINGS_PROJECT_ROUTE_PATH, pathname);
   const activeProjectId = projectMatch?.params.projectId ?? null;
   const sectionParam = sectionMatch?.params.section;
   const hasUnknownSection =
@@ -88,8 +94,40 @@ export function useSettingsNavState(): SettingsNavState {
             : sectionParam !== undefined && isSettingsSectionId(sectionParam)
               ? sectionParam
               : "general";
+  return { activePluginId, activeSection, hasUnknownSection };
+}
 
-  const installedPlugins = pluginListQuery.data?.plugins ?? [];
+export function useSettingsNavSections(
+  fileOpeners: readonly PluginFileOpenerSlot[],
+): readonly SettingsNavSection[] {
+  const { hasDaemon } = useHostDaemon();
+  const { accessState } = useLocalHostDaemonAccess();
+  const serverRoutes =
+    useSystemConfig().data?.experiments.serverRoutes ?? false;
+
+  return useMemo(
+    () =>
+      filterSettingsNavSections({
+        hasDaemon,
+        accessState,
+        fileOpenerCount: fileOpeners.length,
+        serverRoutes,
+      }),
+    [accessState, serverRoutes, fileOpeners.length, hasDaemon],
+  );
+}
+
+export function useSettingsNavState(): SettingsNavState {
+  const location = useLocation();
+  const fileOpeners = usePluginSlotKind("fileOpeners");
+  const settingsSections = usePluginSlotKind("settingsSections");
+  const sections = useSettingsNavSections(fileOpeners);
+  const pluginListQuery = usePluginShellSummary();
+
+  const { activePluginId, activeSection, hasUnknownSection } =
+    resolveSettingsRoute(location);
+
+  const installedPlugins = pluginListQuery.data ?? [];
   const pluginEntries = buildPluginSettingsEntries({
     installedPlugins,
     settingsSections,

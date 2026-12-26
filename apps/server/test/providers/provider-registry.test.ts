@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createProviderRegistryService } from "../../src/services/providers/provider-registry.js";
 import { minimalProviderRegistration } from "../helpers/provider-registry.js";
 
-const CURSOR_LIKE_INFO = {
+const ACP_LIKE_INFO = {
   pluginId: "provider-acp",
   available: true,
   maintenance: { health: true, usage: true, installation: false },
@@ -39,7 +39,7 @@ function registerProvider(
   return registry.register({
     ...minimalProviderRegistration({
       pluginId,
-      info: { ...CURSOR_LIKE_INFO, id },
+      info: { ...ACP_LIKE_INFO, id },
       serverCapabilities: MINIMAL_SERVER_CAPABILITIES,
     }),
     ...(installRank === undefined ? {} : { installRank }),
@@ -53,10 +53,10 @@ describe("provider registry policy accessors", () => {
       minimalProviderRegistration({
         pluginId: "provider-codex",
         info: {
-          ...CURSOR_LIKE_INFO,
+          ...ACP_LIKE_INFO,
           id: "codex",
           capabilities: {
-            ...CURSOR_LIKE_INFO.capabilities,
+            ...ACP_LIKE_INFO.capabilities,
             supportsFork: true,
             supportsSessionRewind: true,
             modelCatalogScope: "workspace",
@@ -76,21 +76,12 @@ describe("provider registry policy accessors", () => {
     expect(registry.supportsFork("codex")).toBe(true);
   });
 
-  it("answers for an unregistered acp-* id exactly as for any unknown id", () => {
-    const registry = createProviderRegistryService();
-    expect(registry.getServerCapabilities("acp-custom-agent")).toBeNull();
-    expect(registry.getSupportedPermissionModes("acp-custom-agent")).toBeNull();
-    expect(registry.supportsFork("acp-custom-agent")).toBe(false);
-    expect(registry.supportsSessionRewind("acp-custom-agent")).toBe(false);
-    expect(registry.supportsManualCompaction("acp-opencode")).toBe(false);
-  });
-
   it("stops claiming capabilities for a provider whose plugin is gone", () => {
     const registry = createProviderRegistryService();
     const handle = registry.register(
       minimalProviderRegistration({
         pluginId: "provider-codex",
-        info: { ...CURSOR_LIKE_INFO, id: "codex" },
+        info: { ...ACP_LIKE_INFO, id: "codex" },
         serverCapabilities: {
           ...MINIMAL_SERVER_CAPABILITIES,
           supportsManualCompaction: true,
@@ -160,7 +151,7 @@ describe("provider registry ordering", () => {
       bundledIndex: 1,
       installedAt: 0,
     });
-    registerProvider(registry, "acp-cursor", "provider-acp", {
+    registerProvider(registry, "acp-grok", "provider-acp", {
       bundledIndex: 2,
       installedAt: 0,
     });
@@ -168,7 +159,7 @@ describe("provider registry ordering", () => {
     pi.dispose();
     expect(registry.list().map((entry) => entry.info.id)).toStrictEqual([
       "codex",
-      "acp-cursor",
+      "acp-grok",
     ]);
 
     registerProvider(registry, "pi", "provider-pi", {
@@ -178,13 +169,13 @@ describe("provider registry ordering", () => {
     expect(registry.list().map((entry) => entry.info.id)).toStrictEqual([
       "codex",
       "pi",
-      "acp-cursor",
+      "acp-grok",
     ]);
   });
 
   it("lets the user's providerOrder lead and reads a default only when registered", () => {
     const preferences = {
-      providerOrder: ["acp-cursor", "ghost", "pi"],
+      providerOrder: ["acp-grok", "ghost", "pi"],
       defaultProviderId: "ghost" as string | null,
     };
     const registry = createProviderRegistryService({
@@ -198,13 +189,13 @@ describe("provider registry ordering", () => {
       bundledIndex: 1,
       installedAt: 0,
     });
-    registerProvider(registry, "acp-cursor", "provider-acp", {
+    registerProvider(registry, "acp-grok", "provider-acp", {
       bundledIndex: 2,
       installedAt: 0,
     });
 
     expect(registry.list().map((entry) => entry.info.id)).toStrictEqual([
-      "acp-cursor",
+      "acp-grok",
       "pi",
       "codex",
     ]);
@@ -215,19 +206,15 @@ describe("provider registry ordering", () => {
     expect(registry.list().map((entry) => entry.info.id)).toStrictEqual([
       "codex",
       "pi",
-      "acp-cursor",
+      "acp-grok",
     ]);
   });
 });
 
 describe("provider registry", () => {
-  it("starts empty: providers exist only while a plugin declares them", () => {
-    expect(createProviderRegistryService().list()).toStrictEqual([]);
-  });
-
   it("frees an id the moment its registration is disposed", () => {
     const registry = createProviderRegistryService();
-    for (const providerId of ["codex", "pi", "acp-cursor", "acp-anything"]) {
+    for (const providerId of ["codex", "pi", "acp-grok", "acp-anything"]) {
       const handle = registerProvider(registry, providerId, "first-plugin");
       expect(() =>
         registerProvider(registry, providerId, "second-plugin"),
@@ -242,7 +229,7 @@ describe("provider registry", () => {
     const handle = registry.register(
       minimalProviderRegistration({
         pluginId: "some-plugin",
-        info: CURSOR_LIKE_INFO,
+        info: ACP_LIKE_INFO,
         serverCapabilities: MINIMAL_SERVER_CAPABILITIES,
       }),
     );
@@ -258,7 +245,7 @@ describe("provider registry", () => {
     const second = registry.register(
       minimalProviderRegistration({
         pluginId: "other-plugin",
-        info: CURSOR_LIKE_INFO,
+        info: ACP_LIKE_INFO,
         serverCapabilities: MINIMAL_SERVER_CAPABILITIES,
       }),
     );
@@ -304,7 +291,7 @@ describe("provider registry", () => {
       released = true;
     });
 
-    registerProvider(registry, "acp-cursor", "provider-acp");
+    registerProvider(registry, "acp-grok", "provider-acp");
     await Promise.resolve();
     expect(released).toBe(false);
 

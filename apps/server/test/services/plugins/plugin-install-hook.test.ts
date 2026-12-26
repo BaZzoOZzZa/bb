@@ -2,9 +2,10 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createConnection, migrate, type DbConnection } from "@bb/db";
+import { type DbConnection } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import type { Logger } from "@bb/logger";
-import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
+import { createAiServices } from "../../../src/services/ai/ai-services.js";
 import {
   createPluginService,
   type PluginService,
@@ -58,15 +59,16 @@ describe("bb.onInstall", () => {
   let service: PluginService;
 
   beforeEach(async () => {
-    db = createConnection(":memory:");
-    migrate(db);
+    db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-plugin-install-hook-"));
     service = createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: () => {},
       },
@@ -75,12 +77,17 @@ describe("bb.onInstall", () => {
       appVersion: "0.9.0",
       loadTimeoutMs: 5000,
       installHandlerTimeoutMs: 200,
+      serviceStopTimeoutMs: 100,
     });
   });
 
   afterEach(async () => {
-    await service.stop();
-    await rm(workDir, { recursive: true, force: true });
+    try {
+      await service.stop();
+    } finally {
+      db.$client.close();
+      await rm(workDir, { recursive: true, force: true });
+    }
   });
 
   it("runs once on a fresh install and again only after removal", async () => {
@@ -119,15 +126,17 @@ describe("bb.onInstall", () => {
 
   it("stops waiting for a handler that never settles", async () => {
     const rootDir = join(workDir, "hanging");
+    const startedPath = join(workDir, "hook-started.txt");
     await writeHookPlugin(rootDir, {
       name: "bb-plugin-hanging",
-      handlerBody: `await new Promise(() => {});`,
+      handlerBody: `appendFileSync(${JSON.stringify(startedPath)}, String(performance.now())); await new Promise(() => {});`,
     });
 
-    const startedAt = Date.now();
     const entry = await service.install(rootDir, { kind: "root" });
+    const finishedAt = performance.now();
+    const startedAt = Number(await readFile(startedPath, "utf8"));
 
     expect(entry).toMatchObject({ id: "hanging", status: "running" });
-    expect(Date.now() - startedAt).toBeLessThan(4000);
+    expect(finishedAt - startedAt).toBeLessThan(4000);
   });
 });

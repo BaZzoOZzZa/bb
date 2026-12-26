@@ -37,15 +37,15 @@ Both surfaces are implemented by the plugin app with bb's registry components
 and BB theme tokens. Directive attributes and restored panel parameters are
 treated as untrusted input. The backend additionally binds every requested run
 to the directive message or panel thread, so a run ID from another thread
-cannot be inspected or stopped through these UI RPCs. The service publishes a
-`workflow-runs` realtime signal for the origin thread when a run starts, is
-claimed, settles, or is cancelled, and whenever its phase or one of its agent
-calls changes, so the composer status surface and the message cards follow a
-run from signals instead of a standing poll. While the page is visible they
-refresh on each signal (a burst folds into one follow-up request), refresh once
-when the page or the realtime connection comes back, and keep only a 15-second
-fallback poll while a run is active. A failing refresh retries with backoff from
-2 seconds up to one minute, and everything stops when the run is terminal.
+cannot be inspected or stopped through these UI RPCs. Both reads carry the
+origin thread's `runs:<threadId>` tag, and the service invalidates it when a run
+starts, is claimed, settles, or is cancelled, and whenever its phase or one of
+its agent calls changes. Stopping a run invalidates the same tag. bb's shared
+live-read lifecycle refreshes the composer status surface, message cards, and
+panel after those invalidations, a realtime reconnect, or a page resume; the
+plugin has no poll or retry timer of its own. A failed refresh keeps the loaded
+run visible with a warning until the next refresh succeeds. Elapsed labels tick
+locally once per second while a run is active.
 
 The security boundary is the QuickJS context: workflow code has JSON data and
 explicit orchestration capabilities, but no Node, filesystem, shell, network,
@@ -72,15 +72,15 @@ An agent-level `phase` applies only to that call and does not change the current
 phase.
 
 Workflow input follows the native Claude source modes: provide exactly one of
-an inline `script`, a workspace `scriptPath`, or a workflow `name`. The older
+an inline `script`, a folder `scriptPath`, or a workflow `name`. The older
 `source` field remains an explicit alias for inline `script`; `script` and
 `source` cannot be supplied together. Name lookup is project-local at
 `.bb/workflows/<name>.js`. There is no plugin-bundled workflow discovery.
 
 File and name sources are resolved on the workflow origin environment's host,
 not on the bb server machine. BB reads them through the environment `hostId`
-with `rootPath` confinement to its workspace. Traversal and outside absolute or
-UNC paths, missing workspace roots, non-UTF-8 content, and sources larger than
+with `rootPath` confinement to its folder. Traversal and outside absolute or
+UNC paths, missing folder roots, non-UTF-8 content, and sources larger than
 512 KiB are rejected. QuickJS receives only the resolved source text and never
 receives a filesystem capability.
 
@@ -93,7 +93,7 @@ invocation order, so concurrency does not stop replay. The first edited, new,
 failed, cancelled, incomplete, or null-result call and the entire suffix run
 live. Successful calls are reusable regardless of which tools they used,
 including file edits and other writes, because resume is restricted to the same
-environment workspace where those effects remain. Runs created before
+environment where those effects remain. Runs created before
 replay-safety metadata existed replay nothing.
 
 Agent calls retry transient provider failures twice with bounded backoff before
@@ -101,7 +101,10 @@ the failure reaches the workflow script. Retryability comes from an explicit
 SDK `retryable` marker when available or conservative overload, rate-limit,
 provider 5xx, and network-error signatures. Authentication, configuration,
 schema, and other deterministic failures are not retried. Retry attempts are
-persisted on the call so a plugin restart cannot reset the retry budget.
+persisted on the call so a plugin restart cannot reset the retry budget. A
+failure the provider retry plugin declined as `attempts-exhausted`,
+`beyond-maximum-wait`, or `pool-unavailable` is not retried, because a
+replacement worker would hit the same limit.
 
 Worker output is either the final assistant text or an Ajv-validated value
 submitted through `bb_workflow_result`. Structured workers receive two
@@ -119,7 +122,7 @@ temporary Workflow folder.
 
 Workflows may invoke one child workflow level with
 `workflow(nameOrRef, args)`. A string and `{ name }` resolve under
-`.bb/workflows`, `{ scriptPath }` uses the same origin-workspace confinement as
+`.bb/workflows`, `{ scriptPath }` uses the same origin-folder confinement as
 top-level runs, and `{ script }` is inline source. Each child is parsed,
 schema-validated, and evaluated in a separate QuickJS VM. Parent and child VMs
 share one FIFO agent scheduler, call budget, cancellation signal, replay order,
@@ -233,8 +236,8 @@ mismatches, and unsupported reasoning levels.
 
 For the CLI, a relative `--file` is resolved from the invoking CLI's current
 directory. That directory and the final path must both remain inside the
-origin environment workspace; absolute and traversal escapes are rejected.
-Relative agent-tool `scriptPath` values remain rooted at the workspace root.
+origin environment's folder; absolute and traversal escapes are rejected.
+Relative agent-tool `scriptPath` values remain rooted at the folder root.
 
 Agent options accept native `label`, `phase`, and `schema` alongside BB's
 existing `title` and `outputSchema`. `label` resolves to canonical `title`, and
@@ -246,10 +249,10 @@ are display-only and do not participate in resume cache identity. The canonical
 output schema does participate, regardless of which accepted spelling supplied
 it.
 
-Resume requires a terminal prior run from the same project and environment
-workspace. Another origin thread may resume it only when that thread uses the
+Resume requires a terminal prior run from the same project and environment.
+Another origin thread may resume it only when that thread uses the
 same environment. Successful writer calls are cached just like read-only calls;
-their effects are not copied into another workspace.
+their effects are not copied into another environment.
 
 ## Worker lifecycle and upgrades
 

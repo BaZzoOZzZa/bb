@@ -1,60 +1,63 @@
 ---
 name: acp-provider
-description: "Configure or troubleshoot ACP agent discovery, custom models, skills, and compaction in BB."
+description: "Adds, configures, and troubleshoots ACP agents: OpenCode, Grok Build, Antigravity, omp, Hermes, fx, and custom ones. Use when one is missing, fails, or shows wrong models or permissions."
 ---
 
 # ACP providers
 
-Known agents can be discovered automatically when their CLI is installed on the
-host: `opencode`, `omp`, `grok`, and `hermes` appear as `acp-opencode`, `acp-omp`,
-`acp-grok`, and `acp-hermes-agent`. Inspect the target host's catalog with
-`bb provider list` and `bb provider models <provider-id>` using its environment
-or machine selector.
+What an ACP agent offers depends on the machine it runs on. Start by looking at
+the machine or environment in question:
 
-To hide a detected ACP agent, use `bb provider disable acp-opencode`, or Disable
-on Settings → Providers. Restore it with `bb provider enable acp-opencode`.
-This leaves other ACP agents and the host CLI intact. Disabled agents skip
-background capability probing. `bb provider list --all` includes disabled agents.
+```sh
+bb provider list --all --environment <environment-id>
+bb provider models <provider-id> --environment <environment-id>
+```
 
-Cursor project skills come from `.cursor/skills`, which can link to
-`.agents/skills`. BB lists these linked skills as read-only under `cursor-project`.
+## Which agents appear
 
-ACP agents may reject unlisted model IDs. OpenCode requires models in its own
-configuration; BB discovers them there. OpenCode agents are session modes, not
-models selectable through BB's model field. Grok Build advertises models and
-`thought_level` options over ACP, so the picker follows the connected agent
-(including `xhigh` on grok-4.6).
+| Provider ID                                                                | Listed when                                                             |
+| -------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `acp-grok` (Grok Build)                                                    | always                                                                  |
+| `acp-opencode`, `acp-omp`, `acp-hermes-agent`, `acp-antigravity`, `acp-fx` | `opencode`, `omp`, `hermes`, `agy`, or `fx` is installed on the machine |
+| `acp-<agent-id>`                                                           | added from the registry or as a custom agent                            |
 
-BB launches OpenCode sessions with `OPENCODE_CLIENT=acp` and
-`OPENCODE_ENABLE_QUESTION_TOOL=false`, overriding inherited and custom launch
-values. Native questions have no ACP interaction handler in BB; agents use the
-ask-user-question plugin’s `AskUserQuestion` tool instead. This also applies to
-custom agents with `dialect: "opencode"` and does not change OpenCode config files.
+Hide one with `bb provider disable <provider-id>` and bring it back with
+`enable`. The CLI on the machine and other agents are untouched.
 
-OpenCode and Grok ACP support the core `bb thread compact` command; Cursor ACP
-does not expose compatible compaction. Check the actual agent's capabilities
-before attempting provider-specific recovery.
+bb asks opencode, omp, Hermes Agent, and Antigravity whether they support
+forking the first time a thread runs on a machine, and hides Fork if they don't.
 
-OpenCode Go subscription usage is available in Provider usage when the selected
-machine has OpenCode installed and a Go subscription. Sign in to Go in OpenCode
-on that machine, then refresh its OpenCode tab. Verify with
-`bb settings usage --machine <id-or-name> --json`; the SDK equivalent is
-`bb.sdk.system.usageLimits({ hostId, providerId: "acp-opencode" })`.
-BB reports Go's five-hour, weekly, and monthly usage and reset times, not local
-session token totals or other OpenCode providers' subscriptions.
+## Add an agent from the ACP registry
 
-The collector checks `OPENCODE_API_KEY`, then the active official Console account
-and organization in `$XDG_DATA_HOME/opencode/opencode.db`, then active v2
-`credential` table API keys or official Console OAuth credentials
-(`opencode-go` before `opencode`), then
-`OPENCODE_AUTH_CONTENT` or `$XDG_DATA_HOME/opencode/auth.json`.
-The default data directory is `~/.local/share/opencode`. Database storage is read
-only; expired Console sessions must be refreshed by OpenCode. V2 OAuth requires
-the device login method and account/organization metadata for the official
-Console server. API-key login
-prefers the `opencode-go` credential and accepts the shared `opencode` credential
-when Go is subscribed. Custom launch `env` values take precedence over the host
-environment. A custom OpenCode wrapper must declare
-`dialect: "opencode"` and `providerUsage: true` to expose its usage.
-Missing credentials, rejected keys, and collection errors remain unavailable
-states rather than zero usage. Never print API keys when diagnosing setup.
+```sh
+bb acp registry [--refresh] [--json]
+bb acp add <agent-id>
+bb acp remove <agent-id>
+```
+
+- `registry` gives each agent a status: `available`, `added`,
+  `update available`, `built in` (bb ships it), or `manual install` (it comes
+  only as a binary).
+- `add` on an agent you already have moves it to the registry's current version
+  and keeps fields edited by hand.
+- An added agent runs through `npx -y` or `uvx` on the thread's machine, which
+  needs Node.js or uv.
+- The list is cached for six hours. When the registry can't be reached, bb shows
+  the saved copy and the reason.
+
+## Rules
+
+- An ACP agent reports its own models and may reject others. For OpenCode, add a
+  model to OpenCode's config, not to bb's `customModels`.
+- Never print API keys while diagnosing a sign-in.
+
+## Read what the task needs
+
+| Task                                                                                      | Read                                                                           |
+| ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| OpenCode models, agent modes, agent files, permissions, launch variables                  | [references/opencode.md](references/opencode.md)                               |
+| Reasoning levels missing or unknown, a model probe failing, Grok Build models and sign-in | [references/models.md](references/models.md)                                   |
+| Approvals, bb tools missing in an agent (Antigravity), a folder's `.mcp.json` servers     | [references/permissions-and-tools.md](references/permissions-and-tools.md)     |
+| A steered message cancels or waits, compaction rows                                       | [references/messages-and-compaction.md](references/messages-and-compaction.md) |
+| OpenCode Go or Antigravity quota                                                          | [references/usage.md](references/usage.md)                                     |
+| Add an agent that isn't in the registry, or change its launch flags                       | [references/custom-agents.md](references/custom-agents.md)                     |

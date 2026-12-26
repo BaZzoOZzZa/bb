@@ -29,8 +29,19 @@ export const pluginUpdateOutcomeSchema = z.enum([
 
 export const pluginResolvedVersionSchema = z.object({
   version: z.string(),
+  label: z.string(),
   display: z.string(),
 });
+
+export const pluginRangeUpgradeSchema = z.object({
+  currentRange: z.string(),
+  range: z.string(),
+  basis: z.enum(["catalog", "release"]),
+  candidate: pluginResolvedVersionSchema,
+  breaking: z.boolean(),
+  reasons: z.array(z.string()),
+});
+export type PluginRangeUpgrade = z.infer<typeof pluginRangeUpgradeSchema>;
 
 export const pluginUpdateCheckEntrySchema = z.object({
   id: z.string(),
@@ -39,8 +50,13 @@ export const pluginUpdateCheckEntrySchema = z.object({
   installed: pluginResolvedVersionSchema,
   candidate: pluginResolvedVersionSchema.optional(),
   blocked: z
-    .object({ version: z.string(), reasons: z.array(z.string()) })
+    .object({
+      version: z.string(),
+      label: z.string(),
+      reasons: z.array(z.string()),
+    })
     .optional(),
+  rangeUpgrade: pluginRangeUpgradeSchema.optional(),
   detail: z.string().optional(),
 });
 export type PluginUpdateCheckEntry = z.infer<
@@ -55,7 +71,15 @@ export const pluginUpdateCheckResponseSchema = z.object({
   results: z.array(pluginUpdateCheckEntrySchema),
 });
 
-export const pluginApplyUpdateRequestSchema = z.object({}).strict();
+export const pluginApplyUpdateRequestSchema = z
+  .object({
+    range: z.string().min(1).optional(),
+    expectedVersion: z.string().min(1).optional(),
+  })
+  .strict();
+export type PluginApplyUpdateRequest = z.infer<
+  typeof pluginApplyUpdateRequestSchema
+>;
 
 export const pluginApplyUpdateResultSchema = z.object({
   applied: z.boolean(),
@@ -135,11 +159,19 @@ export const pluginUpdateStateSchema = z.object({
   outcome: pluginUpdateOutcomeSchema.optional(),
   detail: z.string().optional(),
   availableVersion: z.string().optional(),
+  availableLabel: z.string().optional(),
   blockedVersion: z.string().optional(),
+  blockedLabel: z.string().optional(),
   blockedReasons: z.array(z.string()).optional(),
+  rangeUpgrade: pluginRangeUpgradeSchema.optional(),
   lastCheckAt: z.number().optional(),
   lastFailure: z
-    .object({ version: z.string(), at: z.number(), detail: z.string() })
+    .object({
+      version: z.string(),
+      label: z.string(),
+      at: z.number(),
+      detail: z.string(),
+    })
     .optional(),
 });
 
@@ -175,6 +207,10 @@ export const pluginAppStateSchema = z.object({
       sdkMajor: z.number(),
       sdkVersion: z.string(),
       compatible: z.boolean(),
+      runtimeSlots: z.array(z.string()),
+      staticChunkUrls: z.array(z.string()),
+      lazyChunkUrls: z.array(z.string()),
+      lazyRuntimeSlots: z.array(z.string()),
     })
     .nullable(),
 });
@@ -192,6 +228,12 @@ export type PluginCapabilitySummary = z.infer<
   typeof pluginCapabilitySummarySchema
 >;
 
+export const installedPluginOfferedBySchema = z.object({
+  sourceId: z.string(),
+  sourceName: z.string(),
+  installedBy: z.enum(["source", "user"]),
+});
+
 export const installedPluginSchema = z.object({
   id: z.string(),
   source: z.string(),
@@ -201,8 +243,10 @@ export const installedPluginSchema = z.object({
   isOrphanedBuiltin: z.boolean(),
   catalogEntryId: z.string().optional(),
   catalogMarketplaceName: z.string().optional(),
+  offeredBy: installedPluginOfferedBySchema.nullable().default(null),
   publisherLabel: z.string().nullable().default(null),
   sourceDisplay: z.string(),
+  sourceNotice: z.string().nullable().default(null),
   updateState: pluginUpdateStateSchema,
   enabled: z.boolean(),
   description: z.string().nullable(),
@@ -223,6 +267,14 @@ export const installedPluginSchema = z.object({
   status: pluginRuntimeStatusSchema,
   statusDetail: z.string().nullable(),
   handlerStats: pluginHandlerStatsSchema,
+  context: z
+    .object({
+      state: z.enum(["active", "waiting", "standby"]),
+      provides: z.array(z.string()),
+      requires: z.array(z.string()),
+      missing: z.array(z.string()),
+    })
+    .optional(),
   services: z.array(pluginServiceEntrySchema),
   schedules: z.array(pluginScheduleEntrySchema),
   cliCommand: z.object({ name: z.string(), summary: z.string() }).nullable(),
@@ -250,6 +302,112 @@ export const pluginListResponseSchema = z.object({
   plugins: z.array(installedPluginSchema),
 });
 export type PluginListResponse = z.infer<typeof pluginListResponseSchema>;
+
+export const pluginShellUpdateSchema = z.object({
+  tracked: z.boolean(),
+  availableLabel: z.string().optional(),
+  blockedLabel: z.string().optional(),
+  blockedReasons: z.array(z.string()).optional(),
+  lastFailure: pluginUpdateStateSchema.shape.lastFailure,
+});
+export type PluginShellUpdate = z.infer<typeof pluginShellUpdateSchema>;
+
+const pluginShellSummaryFields = {
+  id: true,
+  name: true,
+  version: true,
+  provenance: true,
+  catalogMarketplaceName: true,
+  enabled: true,
+  status: true,
+  statusDetail: true,
+  icon: true,
+  iconUrl: true,
+  logoUrl: true,
+  logoDarkUrl: true,
+  icons: true,
+  hasSettings: true,
+  app: true,
+} as const;
+
+export const pluginShellSummarySchema = installedPluginSchema
+  .pick(pluginShellSummaryFields)
+  .extend({ update: pluginShellUpdateSchema });
+export type PluginShellSummary = z.infer<typeof pluginShellSummarySchema>;
+
+export const PLUGIN_SHELL_SUMMARY_VERSION = 1;
+
+export const pluginShellSummaryResponseSchema = z.object({
+  version: z.literal(PLUGIN_SHELL_SUMMARY_VERSION),
+  plugins: z.array(pluginShellSummarySchema),
+});
+export type PluginShellSummaryResponse = z.infer<
+  typeof pluginShellSummaryResponseSchema
+>;
+
+export type PluginShellSource = Pick<
+  InstalledPlugin,
+  keyof typeof pluginShellSummaryFields | "source" | "updateState"
+>;
+
+export function pluginHasUpdateSurfaces(
+  plugin: Pick<InstalledPlugin, "source" | "provenance">,
+): boolean {
+  if (plugin.source.startsWith("builtin:") || plugin.source.startsWith("path:"))
+    return false;
+  return plugin.provenance === "direct" || plugin.provenance === "catalog";
+}
+
+export function pluginShellUpdate(
+  plugin: Pick<InstalledPlugin, "source" | "provenance" | "updateState">,
+): PluginShellUpdate {
+  const state = plugin.updateState;
+  if (!pluginHasUpdateSurfaces(plugin) || state.outcome === "pinned") {
+    return { tracked: false };
+  }
+  return {
+    tracked: true,
+    ...(state.availableLabel === undefined
+      ? {}
+      : { availableLabel: state.availableLabel }),
+    ...(state.blockedLabel === undefined
+      ? {}
+      : {
+          blockedLabel: state.blockedLabel,
+          blockedReasons: state.blockedReasons ?? [],
+        }),
+    ...(state.lastFailure === undefined
+      ? {}
+      : { lastFailure: state.lastFailure }),
+  };
+}
+
+export function toPluginShellSummary(
+  plugin: PluginShellSource,
+): PluginShellSummary {
+  return {
+    id: plugin.id,
+    name: plugin.name,
+    version: plugin.version,
+    provenance: plugin.provenance,
+    ...(plugin.catalogMarketplaceName === undefined
+      ? {}
+      : { catalogMarketplaceName: plugin.catalogMarketplaceName }),
+    enabled: plugin.enabled,
+    status: plugin.status,
+    statusDetail: plugin.statusDetail,
+    icon: plugin.icon,
+    iconUrl: plugin.iconUrl,
+    logoUrl: plugin.logoUrl,
+    logoDarkUrl: plugin.logoDarkUrl,
+    icons: plugin.icons,
+    hasSettings: plugin.hasSettings,
+    app: plugin.app,
+    update: pluginShellUpdate(plugin),
+  };
+}
+
+export const APP_SHELL_PLUGIN_LIST_ELEMENT_ID = "bb-plugin-list";
 
 export const pluginSourceSelectionSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("root") }).strict(),
@@ -392,6 +550,9 @@ export const pluginSettingDescriptorSchema = z.discriminatedUnion("type", [
       ...pluginSettingBaseSchema,
       type: z.literal("select"),
       options: z.array(z.string().min(1)).min(1),
+      experimental_optionLabels: z
+        .record(z.string().min(1), z.string().min(1))
+        .optional(),
       default: z.string().optional(),
     })
     .strict(),
@@ -505,6 +666,16 @@ export type PluginCatalogCollection = z.infer<
   typeof pluginCatalogCollectionSchema
 >;
 
+export const pluginCatalogListingSchema = z.object({
+  marketplace: z.string(),
+  marketplaceDisplayName: z.string(),
+  publisherLabel: z.string(),
+  entryId: z.string(),
+  official: z.boolean(),
+  source: z.string(),
+});
+export type PluginCatalogListing = z.infer<typeof pluginCatalogListingSchema>;
+
 export const pluginCatalogSearchResultSchema = z.object({
   entryId: z.string(),
   pluginId: z.string(),
@@ -527,6 +698,7 @@ export const pluginCatalogSearchResultSchema = z.object({
   publisherKey: z.string(),
   publisherLabel: z.string(),
   official: z.boolean(),
+  listings: z.array(pluginCatalogListingSchema).default([]),
   author: pluginCatalogAuthorSchema.nullable(),
   installed: z.boolean(),
   installedByDefault: z.boolean().default(false),
@@ -623,8 +795,11 @@ export const pluginMarketplaceSchema = z.object({
   displayName: z.string(),
   description: z.string().nullable(),
   official: z.boolean(),
+  enabled: z.boolean(),
+  canDisable: z.boolean(),
   sourceKind: pluginMarketplaceSourceKindSchema,
   source: z.string(),
+  subdirectory: z.string().nullable().default(null),
   resolvedCommit: z.string().nullable(),
   entryCount: z.number(),
   lastRefreshAt: z.number().nullable(),
@@ -640,6 +815,7 @@ export const pluginMarketplaceListResponseSchema = z.object({
 export const pluginMarketplaceAddRequestSchema = z
   .object({
     source: z.string().min(1),
+    subdirectory: z.string().min(1).optional(),
   })
   .strict();
 
@@ -652,6 +828,12 @@ export const pluginMarketplaceRemoveResponseSchema = z.object({
   ok: z.literal(true),
   convertedPluginIds: z.array(z.string()),
 });
+
+export const pluginMarketplaceSetEnabledRequestSchema = z
+  .object({
+    enabled: z.boolean(),
+  })
+  .strict();
 
 export const pluginMarketplaceRefreshRequestSchema = z
   .object({
@@ -696,3 +878,45 @@ export type PublishedPluginRpcMethod = z.infer<
 export const pluginRpcDiscoveryResponseSchema = z.array(
   publishedPluginRpcMethodSchema,
 );
+
+export const pluginServiceInfoSchema = z.object({
+  id: z.string(),
+  on: z.enum(["server", "host"]),
+  version: z.string().nullable(),
+  description: z.string().nullable(),
+  plugins: z.array(z.string()),
+  core: z.boolean(),
+  active: z.string().nullable(),
+  selected: z.string().nullable(),
+  members: z.array(
+    z.object({
+      name: z.string(),
+      kind: z.enum(["method", "state", "event", "hook", "slot", "local"]),
+      description: z.string().nullable(),
+      id: z.boolean(),
+      inputSchema: z.record(z.string(), jsonValueSchema).nullable(),
+      outputSchema: z.record(z.string(), jsonValueSchema).nullable(),
+    }),
+  ),
+});
+export type PluginServiceInfo = z.infer<typeof pluginServiceInfoSchema>;
+export function needsProviderChoice(service: PluginServiceInfo): boolean {
+  return service.active === null && service.plugins.length > 1;
+}
+export const pluginServicesResponseSchema = z.object({
+  services: z.array(pluginServiceInfoSchema),
+});
+export const pluginServiceUseRequestSchema = z.object({
+  service: z.string().min(1),
+  pluginId: z.string().min(1).nullable(),
+});
+export const pluginServiceCallRequestSchema = z.object({
+  service: z.string().min(1),
+  member: z.string().min(1),
+  id: jsonValueSchema.optional(),
+  input: jsonValueSchema.optional(),
+  hostId: z.string().min(1).optional(),
+});
+export type PluginServiceCallRequest = z.infer<
+  typeof pluginServiceCallRequestSchema
+>;

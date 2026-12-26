@@ -84,6 +84,26 @@ function run(calls: WorkflowCallInspection[]): WorkflowRunInspection {
 }
 
 describe("workflow UI view", () => {
+  it.each([
+    ["a".repeat(80), "a".repeat(80)],
+    ["a".repeat(79) + "👨‍👩‍👧", "a".repeat(79) + "…"],
+    ["文".repeat(41), "文".repeat(39) + "…"],
+    ["a".repeat(78) + "文", "a".repeat(78) + "文"],
+    ["   ", "Agent 1"],
+  ])("fits untitled calls into 80 columns: %s", (prompt, expected) => {
+    const entry = call(0, null);
+    const view = buildWorkflowRunView(
+      run([
+        {
+          ...entry,
+          prompt,
+          options: { ...entry.options, title: null },
+        },
+      ]),
+    );
+    expect(view.unphasedCalls[0]?.label).toBe(expected);
+  });
+
   it("preserves distinct undeclared phases and an empty current phase", () => {
     const inspection = run([
       call(0, "Declared"),
@@ -104,15 +124,5 @@ describe("workflow UI view", () => {
       view.phases.map((phase) => phase.calls.map((entry) => entry.id)),
     ).toEqual([["wfc_0"], ["wfc_1"], ["wfc_3"], []]);
     expect(view.unphasedCalls.map((entry) => entry.id)).toEqual(["wfc_2"]);
-  });
-
-  it("truncates fallback labels by display width", () => {
-    const workflowCall = call(0, null);
-    workflowCall.prompt = "调".repeat(100);
-    workflowCall.options.title = null;
-
-    const view = buildWorkflowRunView(run([workflowCall]));
-
-    expect(view.unphasedCalls[0]?.label).toBe(`${"调".repeat(39)}…`);
   });
 });

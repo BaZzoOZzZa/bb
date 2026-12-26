@@ -12,6 +12,7 @@ import {
 const MARKDOWN_OPENER = {
   component: () => null,
   extensions: ["md"],
+  filenames: [],
   generation: 1,
   id: "markdown",
   pluginId: "docs",
@@ -55,8 +56,9 @@ describe("createFileOpenerTabForRequest thread-tabs contract", () => {
     "produces a %s tab the thread-tabs contract accepts",
     (_label, request) => {
       const tab = createFileOpenerTabForRequest({
+        boot: { bbPluginIds: new Set(), settledOnce: true },
         fileOpeners: [MARKDOWN_OPENER],
-        preference: {},
+        picks: { byExtension: {}, byFilename: {} },
         projectId: null,
         request,
         resolvedEnvironmentId: "env_docs",
@@ -70,8 +72,9 @@ describe("createFileOpenerTabForRequest thread-tabs contract", () => {
 
   it("keeps a projectless workspace opener tab contract-valid", () => {
     const tab = createFileOpenerTabForRequest({
+      boot: { bbPluginIds: new Set(), settledOnce: true },
       fileOpeners: [MARKDOWN_OPENER],
-      preference: {},
+      picks: { byExtension: {}, byFilename: {} },
       projectId: null,
       request: {
         kind: "workspace-file-preview",
@@ -97,8 +100,9 @@ describe("createFileOpenerTabForRequest thread-tabs contract", () => {
 
   it("preserves the selected host for a project-backed opener", () => {
     const tab = createFileOpenerTabForRequest({
+      boot: { bbPluginIds: new Set(), settledOnce: true },
       fileOpeners: [MARKDOWN_OPENER],
-      preference: {},
+      picks: { byExtension: {}, byFilename: {} },
       projectHostId: "host_remote",
       projectId: "proj_1",
       request: {

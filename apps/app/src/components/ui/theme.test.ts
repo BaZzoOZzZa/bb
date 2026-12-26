@@ -123,6 +123,28 @@ describe("theme.css neutral ramp", () => {
     );
   });
 
+  it("brings hover-collapsed sidebar controls back into the row under the same states that reserve the actions inset", () => {
+    const activeRowStates = (target: string, declaration: string) => {
+      const rule = [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)].find(
+        ([, selector, body]) =>
+          selector.includes(".bb-sidebar-hover-actions-row") &&
+          selector.includes(target) &&
+          body.includes(declaration),
+      );
+      expect(rule).toBeDefined();
+      return rule![1].replaceAll(target, "").replace(/\s+/g, " ").trim();
+    };
+
+    expect(
+      activeRowStates(
+        ".bb-sidebar-hover-actions-collapse",
+        "position: relative",
+      ),
+    ).toEqual(
+      activeRowStates(".bb-sidebar-hover-actions-inset", "padding-right: var("),
+    );
+  });
+
   it("backs selected sticky sidebar rows with an opaque sidebar layer", () => {
     const rule = css.match(
       /\[data-sidebar-sticky-tier\]\.bb-sidebar-selected-row\s*\{([^}]*)\}/s,
@@ -363,7 +385,7 @@ describe("theme.css desktop portal hit testing", () => {
   });
 });
 
-describe("theme.css sidebar width registration", () => {
+describe("theme.css resize width registration", () => {
   it("registers --sidebar-width as a non-inherited length", () => {
     const rule = css.match(/@property --sidebar-width\s*\{([^}]*)\}/)?.[1];
 
@@ -372,106 +394,15 @@ describe("theme.css sidebar width registration", () => {
     expect(rule).toMatch(/inherits:\s*false;/);
     expect(rule).toMatch(/initial-value:\s*\d+px;/);
   });
-});
 
-describe("theme.css shimmer and scroll-anchor paint scope", () => {
-  function ruleBody(selector: string, source = css): string {
-    const at = source.indexOf(`${selector} {`);
-    if (at === -1) throw new Error(`no ${selector} rule in theme.css`);
-    return source.slice(at, source.indexOf("}", at));
-  }
-
-  const sweepPng = readFileSync(
-    join(dirname(fileURLToPath(import.meta.url)), "shine-sweep.png"),
-  );
-
-  function sweepChunks(png: Buffer): { type: string; data: Buffer }[] {
-    const chunks: { type: string; data: Buffer }[] = [];
-    let at = 8;
-    while (at < png.length) {
-      const length = png.readUInt32BE(at);
-      chunks.push({
-        type: png.toString("ascii", at + 4, at + 8),
-        data: png.subarray(at + 8, at + 8 + length),
-      });
-      at += length + 12;
-    }
-    return chunks;
-  }
-
-  it("promotes shimmering elements to their own layer only while active", () => {
-    expect(ruleBody("  .animate-shine-icon")).toMatch(
-      /will-change:\s*transform;/,
-    );
-  });
-
-  it("sweeps with the animated mask image instead of a CSS animation", () => {
-    const shared = ruleBody("  .animate-shine-icon");
-
-    expect(css).toMatch(/ {2}\.animate-shine,\n {2}\.animate-shine-icon \{/);
-    expect(shared).toMatch(
-      /-webkit-mask-image:\s*url\("\.\/shine-sweep\.png"\);/,
-    );
-    expect(shared).toMatch(
-      /(?<!-)mask-image:\s*url\("\.\/shine-sweep\.png"\);/,
-    );
-    expect(shared).toMatch(/(?<!-)mask-size:\s*100% 100%;/);
-    expect(shared).toMatch(/(?<!-)mask-repeat:\s*no-repeat;/);
-    expect(shared).not.toMatch(/animation/);
-    expect(ruleBody("  .animate-shine")).not.toMatch(/animation|background/);
-    expect(css).not.toMatch(/@keyframes shine/);
-  });
-
-  it("ships a looping one-second sweep small enough for Vite to inline", () => {
-    const chunks = sweepChunks(sweepPng);
-    const control = chunks.find((chunk) => chunk.type === "acTL")?.data;
-    const frames = chunks.filter((chunk) => chunk.type === "fcTL");
-    const seconds = frames.reduce(
-      (total, frame) =>
-        total + frame.data.readUInt16BE(20) / frame.data.readUInt16BE(22),
-      0,
-    );
-
-    expect(sweepPng.length).toBeLessThan(4096);
-    expect(control?.readUInt32BE(0)).toBe(frames.length);
-    expect(control?.readUInt32BE(4)).toBe(0);
-    expect(frames.length).toBeGreaterThanOrEqual(20);
-    expect(seconds).toBeCloseTo(1, 5);
-  });
-
-  it("drops the mask and releases the layer under inert or aria-hidden hosts", () => {
+  it("registers --secondary-swipe-width as non-inherited, keeping its var() fallback", () => {
     const rule = css.match(
-      /\[inert\] \.animate-shine,\s*\[inert\] \.animate-shine-icon,\s*\[aria-hidden="true"\] \.animate-shine,\s*\[aria-hidden="true"\] \.animate-shine-icon \{([^}]*)\}/,
-    )?.[1];
-    expect(rule).toBeDefined();
-    expect(rule).toMatch(/(?<!-)mask-image:\s*none;/);
-    expect(rule).toMatch(/-webkit-mask-image:\s*none;/);
-    expect(rule).toMatch(/will-change:\s*auto;/);
-  });
-
-  it("drops the sweep under reduced motion", () => {
-    const reduced = css.slice(
-      css.lastIndexOf(
-        "@media (prefers-reduced-motion: reduce)",
-        css.indexOf("-webkit-text-fill-color: currentColor;"),
-      ),
-    );
-    const rule = reduced.match(
-      /\.animate-shine,\s*\.animate-shine-icon \{([^}]*)\}/,
+      /@property --secondary-swipe-width\s*\{([^}]*)\}/,
     )?.[1];
 
     expect(rule).toBeDefined();
-    expect(rule).toMatch(/(?<!-)mask-image:\s*none;/);
-    expect(rule).toMatch(/-webkit-mask-image:\s*none;/);
-  });
-
-  it("excludes the bottom-anchored wrapper without a universal descendant rule", () => {
-    expect(css).not.toMatch(/\.scroll-bottom-anchor-content\s*\*/);
-    expect(ruleBody(".scroll-bottom-anchor-content")).toMatch(
-      /overflow-anchor:\s*none;/,
-    );
-    expect(ruleBody(".scroll-bottom-anchor")).toMatch(
-      /overflow-anchor:\s*auto;/,
-    );
+    expect(rule).toMatch(/syntax:\s*"\*";/);
+    expect(rule).toMatch(/inherits:\s*false;/);
+    expect(rule).not.toMatch(/initial-value/);
   });
 });

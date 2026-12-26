@@ -1,16 +1,22 @@
-import { ScopedMachineEnvironmentSettings } from "@/components/settings/MachineEnvironmentSettings";
+import {
+  ENVIRONMENT_VARIABLES_SCOPE_DESCRIPTION,
+  ScopedMachineEnvironmentSettings,
+} from "@/components/settings/MachineEnvironmentSettings";
+import { getSettingsSectionLabel } from "@/components/settings/settings-sections";
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import "@bb/shared-ui/icon-extended";
 import {
   findLocalPathProjectSourceForHost,
+  getHostPathBasename,
   type Host,
   type LocalPathProjectSource,
+  type ProjectSourceFolder,
 } from "@bb/domain";
 import { Button } from "@bb/shared-ui/button";
 import { Icon } from "@bb/shared-ui/icon";
+import { persistentHostIconName } from "@/lib/host-display";
 import { cn } from "@bb/shared-ui/lib/utils";
-import { Pill } from "@bb/shared-ui/pill";
 import { ResourceOverflowMenu } from "@bb/shared-ui/resource-list";
 import { ProjectPathDialog } from "@/components/dialogs/ProjectPathDialog";
 import {
@@ -29,32 +35,42 @@ import {
   ProjectSourceDeleteDialog,
   type ProjectSourceDeleteDialogTarget,
 } from "@/components/dialogs/ProjectSourceDeleteDialog";
-import { MachineStatusDot } from "@/components/machines/MachineStatusDot";
 import {
   formatGitRemote,
   pluralize,
 } from "@/components/settings/ProjectsSettingsSection";
 import { PageShell } from "@/components/ui/page-shell.js";
+import { PageHeaderActions } from "@/components/layout/page-header-actions";
 import {
   SettingsBadge,
   SettingsDetailRow,
   SettingsRow,
+  SettingsListAction,
+  SettingsListItem,
+  SettingsListMessage,
+  SettingsListRows,
   SettingsRowList,
   SettingsSection,
-} from "@/components/ui/settings-section";
+} from "@bb/shared-ui/settings-section";
 import {
   useAddLocalProjectSource,
-  useDeleteLocalProjectSource,
   useDeleteProject,
-  useUpdateLocalProjectSource,
   useUpdateProject,
 } from "@/hooks/mutations/project-mutations";
+import {
+  useAddProjectSourceFolder,
+  useDeleteLocalProjectSource,
+  useRemoveProjectSourceFolder,
+  useUpdateProjectSourceFolder,
+  useUpdateLocalProjectSource,
+} from "@/hooks/mutations/project-settings-mutations";
 import {
   isHostPathMissing,
   useHostPathExistence,
 } from "@/hooks/queries/host-path-queries";
 import { selectHosts, useHosts } from "@/hooks/queries/host-queries";
 import { useProjectDefaultExecutionOptions } from "@/hooks/queries/project-default-execution-options-query";
+import { useProjectSourceFolders } from "@/hooks/queries/project-source-folders-query";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import {
@@ -63,96 +79,128 @@ import {
 } from "@/hooks/useLocalPathPicker";
 import { PERMISSION_MODE_OPTIONS } from "@/lib/permission-mode-options";
 import { formatRelativeTime } from "@/lib/relative-time";
-import {
-  getSettingsMachineRoutePath,
-  getSettingsRoutePath,
-} from "@/lib/route-paths";
+import { getSettingsTargetPath } from "@/components/settings/settings-sections";
 
-const CHECKOUTS_DESCRIPTION =
-  "Where this project lives on each machine. A machine needs a checkout before it can run threads for this project.";
+const FOLDERS_DESCRIPTION =
+  "Where this project lives on each machine, plus extra folders its threads there can also read and write. A machine needs a main folder before it can run threads for this project. Folder changes apply from each thread's next turn.";
 
 const DEFAULTS_DESCRIPTION =
   "What new threads in this project start with. bb remembers the last options you used here.";
 
-interface CheckoutRowProps {
+interface FolderItemProps {
+  path: string;
+  badge?: string;
+  missing: boolean;
+  menu: ReactNode;
+}
+
+function FolderItem({ path, badge, missing, menu }: FolderItemProps) {
+  return (
+    <SettingsListItem
+      leading={<Icon name="Folder" className="size-4 text-muted-foreground" />}
+      title={getHostPathBasename(path) ?? path}
+      badge={badge}
+      description={<span className="block truncate font-mono">{path}</span>}
+      error={missing ? "Not found on this machine." : null}
+      control={menu}
+    />
+  );
+}
+
+interface ExtraFolderItemProps {
+  folder: ProjectSourceFolder;
   host: Host;
-  isPrimary: boolean;
-  source: LocalPathProjectSource | null;
-  isPathInvalid: boolean;
-  canEditPath: boolean;
-  isOnlySource: boolean;
   pending: boolean;
-  onSetUp: () => void;
-  onChangePath: () => void;
+  onChange: () => void;
   onRemove: () => void;
 }
 
-function CheckoutRow({
+function ExtraFolderItem({
+  folder,
   host,
-  isPrimary,
+  pending,
+  onChange,
+  onRemove,
+}: ExtraFolderItemProps) {
+  const connected = host.status === "connected";
+  const existence = useHostPathExistence(connected ? host.id : null, [
+    folder.path,
+  ]);
+  return (
+    <FolderItem
+      path={folder.path}
+      missing={isHostPathMissing(existence, folder.path)}
+      menu={
+        <ResourceOverflowMenu
+          label={`${folder.path} actions`}
+          items={[
+            {
+              label: "Change folder",
+              icon: "Folder",
+              disabled: !connected || pending,
+              disabledReason: connected
+                ? undefined
+                : "Bring this machine online to change its folder.",
+              onSelect: onChange,
+            },
+            {
+              label: "Remove folder",
+              icon: "Trash2",
+              tone: "destructive",
+              disabled: pending,
+              onSelect: onRemove,
+            },
+          ]}
+        />
+      }
+    />
+  );
+}
+
+interface MachineFoldersProps {
+  host: Host;
+  source: LocalPathProjectSource;
+  isPathInvalid: boolean;
+  isOnlySource: boolean;
+  pending: boolean;
+  onChangePath: () => void;
+  onRemove: () => void;
+  onChangeFolder: (folder: ProjectSourceFolder) => void;
+}
+
+function MachineFolders({
+  host,
   source,
   isPathInvalid,
-  canEditPath,
   isOnlySource,
   pending,
-  onSetUp,
   onChangePath,
   onRemove,
-}: CheckoutRowProps) {
+  onChangeFolder,
+}: MachineFoldersProps) {
   const connected = host.status === "connected";
+  const foldersQuery = useProjectSourceFolders({
+    projectId: source.projectId,
+    sourceId: source.id,
+  });
+  const removeFolder = useRemoveProjectSourceFolder();
   return (
-    <SettingsRow className="items-start">
-      <div className="min-w-0 flex-1 space-y-0.5">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <Icon
-            name="Laptop"
-            className={cn(
-              "size-4 shrink-0 text-muted-foreground",
-              !connected && "opacity-60",
-            )}
-          />
-          <MachineStatusDot connected={connected} />
-          <Link
-            to={getSettingsMachineRoutePath(host.id)}
-            className="min-w-0 truncate text-sm font-medium text-foreground hover:underline"
-          >
-            {host.name}
-          </Link>
-          {isPrimary ? <SettingsBadge>primary</SettingsBadge> : null}
-          {isPathInvalid ? (
-            <Pill variant="destructive">Path not found</Pill>
-          ) : null}
-        </div>
-        <div className="min-w-0 truncate font-mono text-xs text-subtle-foreground/75">
-          {source === null ? (
-            <span className="font-sans italic">Not set up on this machine</span>
-          ) : (
-            source.path
-          )}
-        </div>
-      </div>
-      <div className="flex shrink-0 items-center gap-1">
-        {source === null ? (
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={pending || !connected}
-            onClick={onSetUp}
-          >
-            {connected ? "Set up" : "Offline"}
-          </Button>
-        ) : (
+    <>
+      <FolderItem
+        path={source.path}
+        badge="main"
+        missing={isPathInvalid}
+        menu={
           <ResourceOverflowMenu
             label={`${host.name} checkout actions`}
             items={[
               {
                 label: "Change folder",
                 icon: "Folder",
-                disabled: !canEditPath || pending,
-                disabledReason: canEditPath
+                disabled: !connected || pending,
+                disabledReason: connected
                   ? undefined
-                  : "Folders on other machines are changed from that machine.",
+                  : "Bring this machine online to change its folder.",
                 onSelect: onChangePath,
               },
               {
@@ -167,25 +215,112 @@ function CheckoutRow({
               },
             ]}
           />
-        )}
-      </div>
-    </SettingsRow>
+        }
+      />
+      {foldersQuery.isError ? (
+        <SettingsListMessage tone="error">
+          Couldn't load folders.
+        </SettingsListMessage>
+      ) : (
+        (foldersQuery.data ?? []).map((folder) => (
+          <ExtraFolderItem
+            key={folder.id}
+            folder={folder}
+            host={host}
+            pending={pending || removeFolder.isPending}
+            onChange={() => onChangeFolder(folder)}
+            onRemove={() =>
+              removeFolder.mutate({
+                projectId: source.projectId,
+                sourceId: source.id,
+                folderId: folder.id,
+              })
+            }
+          />
+        ))
+      )}
+    </>
+  );
+}
+
+interface MachineItemProps extends Omit<MachineFoldersProps, "source"> {
+  isPrimary: boolean;
+  source: LocalPathProjectSource | null;
+  onSetUp: () => void;
+  onAddFolder: () => void;
+}
+
+function MachineItem({
+  host,
+  isPrimary,
+  source,
+  pending,
+  onSetUp,
+  onAddFolder,
+  ...folderProps
+}: MachineItemProps) {
+  const connected = host.status === "connected";
+  return (
+    <SettingsListItem
+      leading={
+        <Icon
+          name={persistentHostIconName(host)}
+          className={cn(
+            "size-4 text-muted-foreground",
+            !connected && "opacity-60",
+          )}
+        />
+      }
+      title={
+        <Link
+          to={getSettingsTargetPath({ machineId: host.id })}
+          className="hover:underline"
+        >
+          {host.name}
+        </Link>
+      }
+      badge={isPrimary ? "primary" : undefined}
+      meta={[!connected && "Offline"]}
+      description={source === null ? "Not set up on this machine" : undefined}
+      control={
+        source === null ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            aria-label={`Set up on ${host.name}`}
+            disabled={pending || !connected}
+            onClick={onSetUp}
+          >
+            Set up
+          </Button>
+        ) : undefined
+      }
+    >
+      {source === null ? undefined : (
+        <>
+          <MachineFolders
+            host={host}
+            source={source}
+            pending={pending}
+            {...folderProps}
+          />
+          <SettingsListAction
+            disabled={pending || !connected}
+            onClick={onAddFolder}
+          >
+            {connected ? "Add folder" : "Add folder (machine offline)"}
+          </SettingsListAction>
+        </>
+      )}
+    </SettingsListItem>
   );
 }
 
 function LoadingShell({ children }: { children: ReactNode }) {
   return (
     <PageShell contentClassName="pt-4 md:pt-5">
-      <div className="mx-auto w-full max-w-3xl space-y-3">
-        <Link
-          to={getSettingsRoutePath("projects")}
-          className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
-        >
-          <Icon name="ChevronLeft" className="size-3.5" />
-          Projects
-        </Link>
-        {children}
-      </div>
+      <div className="mx-auto w-full max-w-3xl">{children}</div>
     </PageShell>
   );
 }
@@ -202,6 +337,8 @@ export function ProjectDetailSettingsView() {
   const addLocalSource = useAddLocalProjectSource();
   const updateLocalSource = useUpdateLocalProjectSource();
   const deleteSource = useDeleteLocalProjectSource();
+  const addFolder = useAddProjectSourceFolder();
+  const updateFolder = useUpdateProjectSourceFolder();
 
   const [renameTarget, setRenameTarget] =
     useState<ProjectRenameDialogTarget | null>(null);
@@ -211,9 +348,13 @@ export function ProjectDetailSettingsView() {
     useState<ProjectSourceDeleteDialogTarget | null>(null);
   const [machineSetupTarget, setMachineSetupTarget] =
     useState<ProjectMachineSetupDialogTarget | null>(null);
+  const [now] = useState(Date.now);
 
   const projects = sidebarNavigationQuery.data?.projects;
-  const project = projects?.find((entry) => entry.id === projectId) ?? null;
+  const project = useMemo(
+    () => projects?.find((entry) => entry.id === projectId) ?? null,
+    [projectId, projects],
+  );
   const projectSources = project?.sources;
   const sources = useMemo(() => projectSources ?? [], [projectSources]);
   const projectName = project?.name ?? "";
@@ -231,13 +372,31 @@ export function ProjectDetailSettingsView() {
   const primaryHostId = systemConfig.data?.primaryHostId ?? null;
 
   const localSourcePending =
-    addLocalSource.isPending || updateLocalSource.isPending;
+    addLocalSource.isPending ||
+    updateLocalSource.isPending ||
+    addFolder.isPending ||
+    updateFolder.isPending;
   const localSourceSubmit = useCallback(
     ({ path, hostId, target, closeDialog }: LocalPathSubmitParams) => {
       if (!projectId) return;
       if (target.kind === "add-source") {
         addLocalSource.mutate(
           { projectId, path, hostId },
+          { onSuccess: closeDialog },
+        );
+      } else if (target.kind === "add-folder") {
+        addFolder.mutate(
+          { projectId, sourceId: target.sourceId, path },
+          { onSuccess: closeDialog },
+        );
+      } else if (target.kind === "change-folder") {
+        updateFolder.mutate(
+          {
+            projectId,
+            sourceId: target.sourceId,
+            folderId: target.folderId,
+            path,
+          },
           { onSuccess: closeDialog },
         );
       } else if (target.kind === "update") {
@@ -249,7 +408,14 @@ export function ProjectDetailSettingsView() {
         );
       }
     },
-    [addLocalSource, projectId, sources, updateLocalSource],
+    [
+      addFolder,
+      addLocalSource,
+      projectId,
+      sources,
+      updateFolder,
+      updateLocalSource,
+    ],
   );
   const localSourcePicker = useLocalPathPicker({
     isPending: localSourcePending,
@@ -335,69 +501,50 @@ export function ProjectDetailSettingsView() {
       : (PERMISSION_MODE_OPTIONS.find(
           (option) => option.value === defaults.permissionMode,
         )?.label ?? defaults.permissionMode);
-  const now = Date.now();
 
   return (
     <PageShell contentClassName="pt-4 md:pt-5">
       <div className="mx-auto w-full max-w-3xl space-y-6 pb-10">
-        <div className="space-y-3">
-          <Link
-            to={getSettingsRoutePath("projects")}
-            className="inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
-          >
-            <Icon name="ChevronLeft" className="size-3.5" />
-            Projects
-          </Link>
-          <div className="flex min-w-0 items-start justify-between gap-3">
-            <div className="min-w-0">
-              <div className="flex min-w-0 items-center gap-2">
-                <Icon
-                  name="FolderGit"
-                  className="size-4 shrink-0 text-muted-foreground"
-                />
-                <h1 className="min-w-0 truncate text-sm font-semibold text-foreground">
-                  {project.name}
-                </h1>
-                {configuredCount === 0 ? (
-                  <SettingsBadge>needs setup</SettingsBadge>
-                ) : null}
-              </div>
-              <p className="mt-1 min-w-0 truncate text-xs text-subtle-foreground/75">
-                {remoteLabel ?? "No git remote"}
-                {" · "}
-                {hosts.length > 1
-                  ? `${configuredCount} of ${pluralize(hosts.length, "machine")}`
-                  : pluralize(configuredCount, "machine")}
-                {" · "}
-                {pluralize(project.threads.length, "thread")}
-              </p>
-            </div>
-            <ResourceOverflowMenu
-              label={`${project.name} actions`}
-              items={[
-                {
-                  label: "Rename",
-                  icon: "Edit",
-                  onSelect: () => {
-                    updateProject.reset();
-                    setRenameTarget({
-                      id: project.id,
-                      currentName: project.name,
-                    });
-                  },
+        <PageHeaderActions>
+          <ResourceOverflowMenu
+            label={`${project.name} actions`}
+            items={[
+              {
+                label: "Rename",
+                icon: "Edit",
+                onSelect: () => {
+                  updateProject.reset();
+                  setRenameTarget({
+                    id: project.id,
+                    currentName: project.name,
+                  });
                 },
-              ]}
-            />
-          </div>
+              },
+            ]}
+          />
+        </PageHeaderActions>
+        <div className="flex min-w-0 items-center gap-2">
+          {configuredCount === 0 ? (
+            <SettingsBadge>needs setup</SettingsBadge>
+          ) : null}
+          <p className="min-w-0 truncate text-sm leading-5 text-muted-foreground">
+            {remoteLabel ?? "No git remote"}
+            {" · "}
+            {hosts.length > 1
+              ? `${configuredCount} of ${pluralize(hosts.length, "machine")}`
+              : pluralize(configuredCount, "machine")}
+            {" · "}
+            {pluralize(project.threads.length, "thread")}
+          </p>
         </div>
 
-        <SettingsSection title="Checkouts" description={CHECKOUTS_DESCRIPTION}>
+        <SettingsSection title="Folders" description={FOLDERS_DESCRIPTION}>
           {hosts.length === 0 ? (
             <p className="text-sm text-muted-foreground">
               No machines are paired yet.
             </p>
           ) : (
-            <SettingsRowList>
+            <SettingsListRows label="Machines" dividers={false}>
               {hosts.map((host) => {
                 const source = findLocalPathProjectSourceForHost(
                   sources,
@@ -405,7 +552,7 @@ export function ProjectDetailSettingsView() {
                 );
                 const isPickerHost = host.id === pickerHostId;
                 return (
-                  <CheckoutRow
+                  <MachineItem
                     key={host.id}
                     host={host}
                     isPrimary={hosts.length > 1 && host.id === primaryHostId}
@@ -415,7 +562,6 @@ export function ProjectDetailSettingsView() {
                       isPickerHost &&
                       isHostPathMissing(pathExistence, source.path)
                     }
-                    canEditPath={isPickerHost}
                     isOnlySource={sources.length <= 1}
                     pending={localSourcePending || deleteSource.isPending}
                     onSetUp={() => openSetUp(host)}
@@ -426,6 +572,32 @@ export function ProjectDetailSettingsView() {
                         projectId: project.id,
                         projectName,
                         currentPath: source.path,
+                        hostId: host.id,
+                        hostName: host.name,
+                      });
+                    }}
+                    onAddFolder={() => {
+                      if (!source) return;
+                      localSourcePicker.openPicker({
+                        kind: "add-folder",
+                        projectId: project.id,
+                        projectName,
+                        sourceId: source.id,
+                        hostId: host.id,
+                        hostName: host.name,
+                      });
+                    }}
+                    onChangeFolder={(folder) => {
+                      if (!source) return;
+                      localSourcePicker.openPicker({
+                        kind: "change-folder",
+                        projectId: project.id,
+                        projectName,
+                        sourceId: source.id,
+                        folderId: folder.id,
+                        currentPath: folder.path,
+                        hostId: host.id,
+                        hostName: host.name,
                       });
                     }}
                     onRemove={() => {
@@ -438,7 +610,7 @@ export function ProjectDetailSettingsView() {
                   />
                 );
               })}
-            </SettingsRowList>
+            </SettingsListRows>
           )}
           {hiddenMachineCount > 0 ? (
             <button
@@ -517,7 +689,11 @@ export function ProjectDetailSettingsView() {
           </SettingsRowList>
         </SettingsSection>
 
-        <ScopedMachineEnvironmentSettings projectId={project.id} />
+        <ScopedMachineEnvironmentSettings
+          projectId={project.id}
+          title={getSettingsSectionLabel("environment-variables")}
+          description={ENVIRONMENT_VARIABLES_SCOPE_DESCRIPTION}
+        />
 
         <SettingsSection
           title="Danger zone"
@@ -597,7 +773,9 @@ export function ProjectDetailSettingsView() {
           deleteProject.mutate(id, {
             onSuccess: () => {
               setDeleteTarget(null);
-              navigate(getSettingsRoutePath("projects"), { replace: true });
+              void navigate(getSettingsTargetPath({ section: "projects" }), {
+                replace: true,
+              });
             },
           })
         }

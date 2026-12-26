@@ -9,7 +9,6 @@ import { HttpError } from "./api";
 type LifecycleErrorSeverity = "info" | "warning" | "error";
 export type LifecycleErrorOperation =
   | "archive_thread"
-  | "commit"
   | "create_thread"
   | "edit_message"
   | "load_diff"
@@ -94,8 +93,6 @@ function operationTitle(operation: LifecycleErrorOperation): string {
   switch (operation) {
     case "archive_thread":
       return "Failed to archive thread";
-    case "commit":
-      return "Commit failed";
     case "create_thread":
       return "Failed to create thread";
     case "edit_message":
@@ -103,7 +100,7 @@ function operationTitle(operation: LifecycleErrorOperation): string {
     case "load_diff":
       return "Failed to load diff";
     case "load_git_status":
-      return "Workspace status unavailable";
+      return "Git status unavailable";
     case "load_thread_storage":
       return "Failed to load thread storage";
     case "open_terminal":
@@ -178,26 +175,26 @@ function describeEnvironmentNotReady({
     case "provisioning":
       return info({
         operation,
-        title: "Workspace starting",
-        body: "Workspace is still starting.",
+        title: "Environment starting",
+        body: "Environment is still starting.",
       });
     case "ready":
       return warning({
         operation,
-        title: "Workspace unavailable",
-        body: "Workspace is unavailable.",
+        title: "Environment unavailable",
+        body: "Environment is unavailable.",
       });
     case "error":
       return errorDescription({
         operation,
-        title: "Workspace setup failed",
-        body: "Workspace setup failed.",
+        title: "Environment setup failed",
+        body: "Environment setup failed.",
       });
     case "destroyed":
       return warning({
         operation,
-        title: "Workspace unavailable",
-        body: "Workspace no longer exists.",
+        title: "Environment unavailable",
+        body: "Environment no longer exists.",
       });
     default:
       return assertNever(details.environmentStatus);
@@ -213,26 +210,26 @@ function describeThreadEnvironmentUnavailable({
     case "never_attached":
       return info({
         operation,
-        title: "Workspace unavailable",
-        body: "Workspace is not available yet.",
+        title: "Environment unavailable",
+        body: "Environment is not available yet.",
       });
     case "destroyed":
       return warning({
         operation,
-        title: "Workspace unavailable",
-        body: "Workspace no longer exists.",
+        title: "Environment unavailable",
+        body: "Environment no longer exists.",
       });
     case "provisioning":
       return info({
         operation,
-        title: "Workspace starting",
-        body: "Workspace is still starting.",
+        title: "Environment starting",
+        body: "Environment is still starting.",
       });
     case "errored":
       return errorDescription({
         operation,
-        title: "Workspace setup failed",
-        body: "Workspace setup failed.",
+        title: "Environment setup failed",
+        body: "Environment setup failed.",
       });
     default:
       return assertNever(details.reason);
@@ -430,7 +427,7 @@ function describeDispatchHookFailed({
   });
 }
 
-export function parseLifecycleError(error: unknown): LifecycleApiError | null {
+function parseLifecycleError(error: unknown): LifecycleApiError | null {
   if (!(error instanceof HttpError) && !(error instanceof BbHttpError)) {
     return null;
   }

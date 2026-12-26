@@ -1,30 +1,47 @@
-import type { BrowserWindowConstructorOptions } from "electron";
+import { nextZoomFactor } from "./desktop-zoom.js";
+import type { BbDesktopZoomCommand } from "@bb/desktop-contract";
+import type { BrowserWindowConstructorOptions, Event } from "electron";
 import {
   MIN_WINDOW_HEIGHT,
   MIN_WINDOW_WIDTH,
   PRIMARY_WINDOW_STATE_KEY,
   type DisplayWorkArea,
   type WindowBounds,
+  type PersistedWindowStateEntry,
   type WindowStateKey,
 } from "./types.js";
 import {
-  persistBrowserWindowStates,
-  readPersistedWindowStateEntries,
-  removePersistedWindowState,
+  createPersistedWindowStateEntry,
+  readPersistedWindowStateFile,
   restoreBrowserWindowState,
-  type PersistBrowserWindowStateSnapshot,
+  writePersistedWindowStateFile,
   type StatefulBrowserWindow,
 } from "./window-state.js";
 import { resolveDesktopExternalUrl } from "./desktop-external-url.js";
 import type { DesktopContextMenuWebContents } from "./desktop-context-menu.js";
+import {
+  MACOS_TRAFFIC_LIGHT_INSET_PX,
+  MACOS_TRAFFIC_LIGHT_SIZE_PX,
+  MACOS_TRAFFIC_LIGHT_TOP_INSET_PX,
+} from "@bb/desktop-contract";
+import { BB_DESKTOP_ZOOM_CHANGED_CHANNEL } from "./desktop-update-ipc.js";
 
 type DesktopWindowIcon = BrowserWindowConstructorOptions["icon"];
 
-const MACOS_TRAFFIC_LIGHT_DIAGONAL_INSET = 18;
 const MACOS_TRAFFIC_LIGHT_POSITION = {
-  x: MACOS_TRAFFIC_LIGHT_DIAGONAL_INSET,
-  y: MACOS_TRAFFIC_LIGHT_DIAGONAL_INSET,
+  x: MACOS_TRAFFIC_LIGHT_INSET_PX,
+  y: MACOS_TRAFFIC_LIGHT_TOP_INSET_PX,
 };
+
+function getMacosTrafficLightPosition(zoomFactor: number) {
+  const halfSize = MACOS_TRAFFIC_LIGHT_SIZE_PX / 2;
+  return {
+    x: MACOS_TRAFFIC_LIGHT_INSET_PX,
+    y: Math.round(
+      (MACOS_TRAFFIC_LIGHT_TOP_INSET_PX + halfSize) * zoomFactor - halfSize,
+    ),
+  };
+}
 
 interface DesktopWindowOpenDetails {
   url: string;
@@ -44,9 +61,20 @@ export interface DesktopWindowOpenDevToolsOptions {
 
 export interface DesktopWindowWebContents extends DesktopContextMenuWebContents {
   id: number;
+  on(...args: Parameters<DesktopContextMenuWebContents["on"]>): void;
+  on(
+    eventName: "did-change-theme-color",
+    listener: (event: Event, color: string | null) => void,
+  ): void;
   openDevTools(options: DesktopWindowOpenDevToolsOptions): void;
   setWindowOpenHandler(handler: DesktopWindowOpenHandler): void;
+  getZoomFactor(): number;
   setZoomFactor(factor: number): void;
+  ipc: { on(channel: string, listener: () => void): void };
+  on(eventName: "dom-ready", listener: () => void): void;
+  on(eventName: "did-navigate", listener: () => void): void;
+  off(eventName: "did-navigate", listener: () => void): void;
+  stop(): void;
 }
 
 export interface DesktopBrowserWindow extends StatefulBrowserWindow {
@@ -56,12 +84,25 @@ export interface DesktopBrowserWindow extends StatefulBrowserWindow {
   loadURL(url: string): Promise<void>;
   maximize(): void;
   on(
-    eventName: "close" | "closed" | "enter-full-screen" | "leave-full-screen",
+    eventName: "close",
+    listener: (event: { preventDefault(): void }) => void,
+  ): void;
+  on(
+    eventName:
+      | "closed"
+      | "enter-full-screen"
+      | "leave-full-screen"
+      | "move"
+      | "resize"
+      | "maximize"
+      | "unmaximize",
     listener: () => void,
   ): void;
   once(eventName: "ready-to-show", listener: () => void): void;
   restore(): void;
   setFullScreen(isFullScreen: boolean): void;
+  setBackgroundColor(color: string): void;
+  setWindowButtonPosition(position: { x: number; y: number }): void;
   show(): void;
   webContents: DesktopWindowWebContents;
 }
@@ -83,7 +124,10 @@ interface CreateDesktopWindowFactoryArgs {
   isMac: boolean;
   isLinuxFrameless: boolean;
   isQuitting(): boolean;
+  shouldUseDarkColors(): boolean;
   openExternalUrl(args: OpenExternalUrlArgs): void;
+  onWindowCreated(browserWindow: DesktopBrowserWindow): void;
+  shouldCloseWindow(): boolean;
   preloadPath: string;
   userDataPath: string;
 }
@@ -98,6 +142,7 @@ interface RestoreDesktopWindowsArgs {
 }
 
 interface LoadDesktopWindowsUrlArgs {
+  responseTimeoutMs: number | null;
   url: string;
 }
 
@@ -108,6 +153,7 @@ export interface DesktopWindowFactory {
   loadUrl(args: LoadDesktopWindowsUrlArgs): Promise<void>;
   openDevTools(): void;
   persistOpenWindows(): Promise<void>;
+  zoom(webContentsId: number, command: BbDesktopZoomCommand): boolean;
   restoreSavedWindows(
     args: RestoreDesktopWindowsArgs,
   ): Promise<DesktopBrowserWindow[]>;
@@ -122,10 +168,12 @@ interface ResolveWindowStateKeyArgs {
 
 interface LoadUrlIntoWindowArgs {
   browserWindow: DesktopBrowserWindow;
+  responseTimeoutMs: number | null;
   url: string;
 }
 
 interface CreateWindowOptionsArgs {
+  backgroundColor: string;
   bounds: WindowBounds;
   icon: DesktopWindowIcon;
   isLinuxTransparent: boolean;
@@ -161,6 +209,7 @@ function createWindowOptions(
   args: CreateWindowOptionsArgs,
 ): BrowserWindowConstructorOptions {
   return {
+    backgroundColor: args.backgroundColor,
     ...(args.isLinuxFrameless ? { frame: false } : {}),
     ...(args.isLinuxTransparent
       ? { backgroundColor: "#00000000", transparent: true }
@@ -191,16 +240,52 @@ function createWindowOptions(
   };
 }
 
+const NET_ERROR_ABORTED = -3;
+const NET_ERROR_TIMED_OUT = -7;
+
+function isAbortedLoad(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    "errno" in error &&
+    error.errno === NET_ERROR_ABORTED
+  );
+}
+
 async function loadUrlIntoWindow(args: LoadUrlIntoWindowArgs): Promise<void> {
-  args.browserWindow.webContents.setZoomFactor(1);
+  const { responseTimeoutMs } = args;
+  const { webContents } = args.browserWindow;
+  let timedOut = false;
+  let responseTimer: ReturnType<typeof setTimeout> | null = null;
+  const onResponse = (): void => {
+    if (responseTimer !== null) clearTimeout(responseTimer);
+  };
+  if (responseTimeoutMs !== null) {
+    responseTimer = setTimeout(() => {
+      timedOut = true;
+      webContents.stop();
+    }, responseTimeoutMs);
+    webContents.on("did-navigate", onResponse);
+  }
   try {
     await args.browserWindow.loadURL(args.url);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (message.includes("ERR_ABORTED")) {
+    if (timedOut) {
+      throw Object.assign(
+        new Error(
+          `ERR_TIMED_OUT (${NET_ERROR_TIMED_OUT}) loading '${args.url}'`,
+        ),
+        { code: "ERR_TIMED_OUT", errno: NET_ERROR_TIMED_OUT, url: args.url },
+      );
+    }
+    if (isAbortedLoad(error)) {
       return;
     }
     throw error;
+  } finally {
+    if (responseTimer !== null) {
+      clearTimeout(responseTimer);
+      webContents.off("did-navigate", onResponse);
+    }
   }
 }
 
@@ -209,6 +294,51 @@ export function createDesktopWindowFactory(
 ): DesktopWindowFactory {
   const activeWindows = new Map<WindowStateKey, DesktopBrowserWindow>();
   const pendingStateKeys = new Set<WindowStateKey>();
+  let zoomFactor: number | null = null;
+  let pendingWrite = Promise.resolve();
+  let saveTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function clearSaveTimer(): void {
+    if (saveTimer !== null) clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+
+  function snapshotWindows(): PersistedWindowStateEntry[] {
+    return [...activeWindows]
+      .filter(([, window]) => !window.isDestroyed())
+      .map(([stateKey, browserWindow]) =>
+        createPersistedWindowStateEntry({ browserWindow, stateKey }),
+      );
+  }
+
+  function settledWrite(): Promise<void> {
+    return pendingWrite.catch(() => {});
+  }
+
+  function writeEntries(windows: PersistedWindowStateEntry[]): Promise<void> {
+    pendingWrite = settledWrite().then(() =>
+      writePersistedWindowStateFile({
+        file: { windows, zoomFactor: zoomFactor ?? 1 },
+        userDataPath: args.userDataPath,
+      }),
+    );
+    return pendingWrite;
+  }
+
+  function applyZoomFactor(browserWindow: DesktopBrowserWindow): void {
+    browserWindow.webContents.setZoomFactor(zoomFactor ?? 1);
+  }
+
+  function scheduleSave(): void {
+    if (args.isQuitting()) return;
+    clearSaveTimer();
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      void persistOpenWindows().catch((error) =>
+        console.error("Could not save desktop window state", error),
+      );
+    }, 500);
+  }
 
   async function createWindow(
     createArgs: CreateDesktopWindowArgs,
@@ -222,13 +352,19 @@ export function createDesktopWindowFactory(
     pendingStateKeys.add(stateKey);
 
     try {
-      const restoredState = await restoreBrowserWindowState({
+      await settledWrite();
+      const savedState = await readPersistedWindowStateFile({
+        userDataPath: args.userDataPath,
+      });
+      zoomFactor ??= savedState.zoomFactor;
+      const restoredState = restoreBrowserWindowState({
         displayWorkAreas: args.displayWorkAreas,
         stateKey,
-        userDataPath: args.userDataPath,
+        windows: savedState.windows,
       });
       const browserWindow = args.browserWindowCreator.create(
         createWindowOptions({
+          backgroundColor: args.shouldUseDarkColors() ? "#151515" : "#ffffff",
           bounds: restoredState.bounds,
           icon: args.icon,
           isLinuxTransparent: args.isLinuxTransparent,
@@ -237,6 +373,25 @@ export function createDesktopWindowFactory(
           preloadPath: args.preloadPath,
         }),
       );
+      if (!args.isLinuxTransparent) {
+        browserWindow.webContents.on(
+          "did-change-theme-color",
+          (_event, color) => {
+            if (color !== null) {
+              browserWindow.setBackgroundColor(color);
+            }
+          },
+        );
+      }
+      if (args.isMac) {
+        browserWindow.webContents.ipc.on(BB_DESKTOP_ZOOM_CHANGED_CHANNEL, () =>
+          browserWindow.setWindowButtonPosition(
+            getMacosTrafficLightPosition(
+              browserWindow.webContents.getZoomFactor(),
+            ),
+          ),
+        );
+      }
       browserWindow.webContents.session.setSpellCheckerEnabled(true);
 
       activeWindows.set(stateKey, browserWindow);
@@ -251,14 +406,48 @@ export function createDesktopWindowFactory(
       browserWindow.once("ready-to-show", () => {
         browserWindow.show();
       });
+      let closing = false;
+      const saveOnChange = () => {
+        if (!closing) scheduleSave();
+      };
+      for (const event of [
+        "move",
+        "resize",
+        "maximize",
+        "unmaximize",
+        "enter-full-screen",
+        "leave-full-screen",
+      ] as const) {
+        browserWindow.on(event, saveOnChange);
+      }
+      browserWindow.on("close", (event) => {
+        if (!args.shouldCloseWindow()) {
+          event.preventDefault();
+          return;
+        }
+        closing = true;
+        if (args.isQuitting()) return;
+        clearSaveTimer();
+        const entries = snapshotWindows().filter(
+          (entry) => entry.stateKey !== stateKey,
+        );
+        if (entries.length === 0) {
+          entries.push(
+            createPersistedWindowStateEntry({
+              browserWindow,
+              stateKey: PRIMARY_WINDOW_STATE_KEY,
+            }),
+          );
+        }
+        void writeEntries(entries).catch((error) =>
+          console.error("Could not save desktop window state", error),
+        );
+      });
       browserWindow.on("closed", () => {
         activeWindows.delete(stateKey);
-        if (!args.isQuitting()) {
-          void removePersistedWindowState({
-            stateKey,
-            userDataPath: args.userDataPath,
-          });
-        }
+      });
+      browserWindow.webContents.on("dom-ready", () => {
+        applyZoomFactor(browserWindow);
       });
       browserWindow.webContents.setWindowOpenHandler((details) => {
         const url = resolveDesktopExternalUrl(details.url);
@@ -268,9 +457,11 @@ export function createDesktopWindowFactory(
         return { action: "deny" };
       });
 
+      args.onWindowCreated(browserWindow);
       if (createArgs.initialUrl !== null) {
         await loadUrlIntoWindow({
           browserWindow,
+          responseTimeoutMs: null,
           url: createArgs.initialUrl,
         });
       }
@@ -284,7 +475,7 @@ export function createDesktopWindowFactory(
   async function restoreSavedWindows(
     restoreArgs: RestoreDesktopWindowsArgs,
   ): Promise<DesktopBrowserWindow[]> {
-    const entries = await readPersistedWindowStateEntries({
+    const { windows: entries } = await readPersistedWindowStateFile({
       userDataPath: args.userDataPath,
     });
     if (entries.length === 0) {
@@ -296,16 +487,14 @@ export function createDesktopWindowFactory(
       ];
     }
 
-    const restoredWindows: DesktopBrowserWindow[] = [];
-    for (const entry of entries) {
-      restoredWindows.push(
-        await createWindow({
+    return Promise.all(
+      entries.map((entry) =>
+        createWindow({
           initialUrl: restoreArgs.initialUrl,
           stateKey: entry.stateKey,
         }),
-      );
-    }
-    return restoredWindows;
+      ),
+    );
   }
 
   async function loadUrl(args: LoadDesktopWindowsUrlArgs): Promise<void> {
@@ -314,6 +503,7 @@ export function createDesktopWindowFactory(
       loadPromises.push(
         loadUrlIntoWindow({
           browserWindow,
+          responseTimeoutMs: args.responseTimeoutMs,
           url: args.url,
         }),
       );
@@ -339,15 +529,10 @@ export function createDesktopWindowFactory(
   }
 
   async function persistOpenWindows(): Promise<void> {
-    const snapshots: PersistBrowserWindowStateSnapshot[] = [];
-    for (const [stateKey, browserWindow] of activeWindows.entries()) {
-      snapshots.push({ browserWindow, stateKey });
-    }
-
-    await persistBrowserWindowStates({
-      snapshots,
-      userDataPath: args.userDataPath,
-    });
+    clearSaveTimer();
+    const entries = snapshotWindows();
+    if (entries.length > 0) await writeEntries(entries);
+    else await settledWrite();
   }
 
   return {
@@ -359,6 +544,17 @@ export function createDesktopWindowFactory(
     loadUrl,
     openDevTools,
     persistOpenWindows,
+    zoom(webContentsId, command) {
+      const windows = [...activeWindows.values()];
+      if (!windows.some((window) => window.webContents.id === webContentsId))
+        return false;
+      zoomFactor = nextZoomFactor(zoomFactor ?? 1, command);
+      for (const window of windows) applyZoomFactor(window);
+      void persistOpenWindows().catch((error) =>
+        console.error("Could not save desktop window state", error),
+      );
+      return true;
+    },
     restoreSavedWindows,
   };
 }

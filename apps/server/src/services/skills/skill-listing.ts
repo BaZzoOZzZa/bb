@@ -1,8 +1,12 @@
+import { createAsyncTtlMemo, type AsyncTtlMemo } from "@bb/async-cache";
+import { firstPerIdentity, skillRegistrationId } from "@bb/skill-index";
 import { Buffer } from "node:buffer";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { resolveDataDirSkillsRootPath } from "@bb/config/skill-storage-paths";
+import { getRelativeHostPathSegments } from "@bb/domain";
+import { replaceFile } from "@bb/file-transfer";
 import type { DiscoveredSkill, SkillRootKind } from "@bb/host-daemon-contract";
 import type {
   SkillProvider,
@@ -12,24 +16,45 @@ import type {
 import { editableSkillScopeSchema } from "@bb/server-contract";
 import { COMMAND_TIMEOUT_MS } from "../../constants.js";
 import { ApiError } from "../../errors.js";
+import {
+  remapDaemonFileRouteError,
+  requireDaemonFileContentResult,
+} from "../hosts/daemon-file-response.js";
 import type { AppDeps } from "../../types.js";
+import {
+  hostPathBasename,
+  hostPathDirname,
+  joinHostPathSegments,
+} from "../lib/host-path.js";
 import {
   callHostOnlineRpcForWork,
   callHostRetryableOnlineRpc,
 } from "../hosts/online-rpc.js";
-import type { ProjectCommandWorkspace as CommandWorkspace } from "../projects/project-workspace.js";
+import type { ProjectSkillWorkspace as CommandWorkspace } from "../projects/project-workspace.js";
 import { resolveServerOwnedSkillCatalogEntries } from "./injected-skills.js";
 import { resolveSkillCatalog } from "./skill-catalog.js";
 import { readRegistrySkillProvenance } from "./registry-skill-provenance.js";
-import { hostPathDirname, resolveSharedSkills } from "./shared-skills.js";
+import {
+  sharedSkillNativeRoots,
+  toResolvedSharedSkills,
+} from "./shared-skills.js";
 import {
   DEFAULT_PATH_LIST_EXCLUDE_NAMES,
   SKILL_PATH_LIST_INCLUDE_HIDDEN,
 } from "../../routes/path-list-policy.js";
 import {
+  listNativeRootSkills,
   providerHasNativeRootSurface,
-  scanProviderNativeRoots,
 } from "../providers/native-roots.js";
+import { listSystemProviderInfosForHost } from "../system/execution-options.js";
+
+export type SkillRegistration = Omit<SkillSummary, "providers"> & {
+  provider: SkillProvider | null;
+};
+type IndexedSkillRegistration = SkillRegistration & { realPath: string };
+type ListedSkillWithLegacyProvider = SkillSummary & {
+  provider: SkillProvider | null;
+};
 
 const SKILL_FILE_NAME = "SKILL.md";
 const SERVER_SKILL_FILE_LIMIT = 200;
@@ -45,12 +70,6 @@ const SKILL_SCOPE_ORDER: readonly SkillScope[] = [
   "provider-user",
   "plugin",
 ];
-
-function hostPathBasename(filePath: string): string {
-  return /^[a-zA-Z]:[\\/]/u.test(filePath)
-    ? path.win32.basename(filePath)
-    : path.posix.basename(filePath);
-}
 
 function isBundledProviderSkill(filePath: string): boolean {
   return /(^|[\\/])\.system([\\/]|$)/u.test(filePath);
@@ -96,40 +115,33 @@ interface ProviderSkillDiscovery {
   skills: DiscoveredSkill[];
 }
 
-function compareSkillSummaries(
-  left: SkillSummary,
-  right: SkillSummary,
-): number {
-  const scopeDelta =
+function compareSkillsBy<
+  T extends Pick<SkillSummary, "scope" | "name" | "filePath">,
+>(providerKey: (skill: T) => string): (left: T, right: T) => number {
+  return (left, right) =>
     SKILL_SCOPE_ORDER.indexOf(left.scope) -
-    SKILL_SCOPE_ORDER.indexOf(right.scope);
-  if (scopeDelta !== 0) {
-    return scopeDelta;
-  }
-  const providerDelta = (left.provider ?? "").localeCompare(
-    right.provider ?? "",
-  );
-  if (providerDelta !== 0) {
-    return providerDelta;
-  }
-  const nameDelta = left.name.localeCompare(right.name);
-  if (nameDelta !== 0) {
-    return nameDelta;
-  }
-  return left.filePath.localeCompare(right.filePath);
+      SKILL_SCOPE_ORDER.indexOf(right.scope) ||
+    providerKey(left).localeCompare(providerKey(right)) ||
+    left.name.localeCompare(right.name) ||
+    left.filePath.localeCompare(right.filePath);
 }
+
+const compareSkillRegistrations = compareSkillsBy<SkillRegistration>(
+  (skill) => skill.provider ?? "",
+);
+
+const compareSkillSummaries = compareSkillsBy<SkillSummary>((skill) =>
+  skill.providers.join(","),
+);
 
 export function assembleSkillList(
   perProvider: readonly ProviderSkillDiscovery[],
-): SkillSummary[] {
-  const byPath = new Map<string, SkillSummary>();
+): SkillRegistration[] {
+  const registrations: SkillRegistration[] = [];
   for (const { provider, skills } of perProvider) {
     for (const skill of skills) {
-      if (byPath.has(skill.filePath)) {
-        continue;
-      }
       const mapped = mapSkillScope(provider, skill.rootKind, skill.filePath);
-      byPath.set(skill.filePath, {
+      registrations.push({
         id: skill.id,
         name: skill.name,
         description: skill.description,
@@ -145,23 +157,23 @@ export function assembleSkillList(
       });
     }
   }
-  return [...byPath.values()].sort(compareSkillSummaries);
+  return firstPerIdentity(registrations, (skill) => skill.id).sort(
+    compareSkillRegistrations,
+  );
 }
 
-function skillId(identitySeed: string, logicalPath: string): string {
-  return `skill_${createHash("sha256")
-    .update(`${identitySeed}\0${logicalPath}`)
-    .digest("hex")}`;
-}
-
-function listServerOwnedSkills(deps: AppDeps): SkillSummary[] {
-  return resolveServerOwnedSkillCatalogEntries({
-    builtinSkillsRootPath: null,
-    dataDir: deps.config.dataDir,
-    logger: deps.logger,
-    skillTreeRegistry: deps.skillTreeRegistry,
-  })
-    .map(({ runtimeSource }): SkillSummary | null => {
+async function listServerOwnedSkills(
+  deps: AppDeps,
+): Promise<SkillRegistration[]> {
+  return (
+    await resolveServerOwnedSkillCatalogEntries({
+      builtinSkillsRootPath: null,
+      dataDir: deps.config.dataDir,
+      logger: deps.logger,
+      skillTreeRegistry: deps.skillTreeRegistry,
+    })
+  )
+    .map(({ runtimeSource }): SkillRegistration | null => {
       if (runtimeSource.kind !== "tree") return null;
       const rootPath = path.join(
         resolveDataDirSkillsRootPath(deps.config.dataDir),
@@ -169,7 +181,7 @@ function listServerOwnedSkills(deps: AppDeps): SkillSummary[] {
       );
       const logicalPath = `${runtimeSource.name}/${runtimeSource.entryPath}`;
       return {
-        id: skillId("bb-data-dir", logicalPath),
+        id: skillRegistrationId("bb-data-dir", logicalPath),
         name: runtimeSource.name,
         description: runtimeSource.description,
         provider: null,
@@ -180,13 +192,13 @@ function listServerOwnedSkills(deps: AppDeps): SkillSummary[] {
         registrySkillId: readRegistrySkillProvenance(rootPath),
       };
     })
-    .filter((skill): skill is SkillSummary => skill !== null)
-    .sort(compareSkillSummaries);
+    .filter((skill): skill is SkillRegistration => skill !== null)
+    .sort(compareSkillRegistrations);
 }
 
-function listBbPluginSkills(deps: AppDeps): SkillSummary[] {
-  return resolveSkillCatalog(deps)
-    .map(({ provenance, runtimeSource }): SkillSummary | null => {
+async function listBbPluginSkills(deps: AppDeps): Promise<SkillRegistration[]> {
+  return (await resolveSkillCatalog(deps))
+    .map(({ provenance, runtimeSource }): SkillRegistration | null => {
       if (provenance.kind !== "plugin" || runtimeSource.kind !== "tree") {
         return null;
       }
@@ -194,7 +206,10 @@ function listBbPluginSkills(deps: AppDeps): SkillSummary[] {
       if (rootPath === undefined) return null;
       const logicalPath = `${runtimeSource.name}/${runtimeSource.entryPath}`;
       return {
-        id: skillId(`bb-plugin:${provenance.pluginId}`, logicalPath),
+        id: skillRegistrationId(
+          `bb-plugin:${provenance.pluginId}`,
+          logicalPath,
+        ),
         name: runtimeSource.name,
         description: runtimeSource.description,
         provider: null,
@@ -205,45 +220,238 @@ function listBbPluginSkills(deps: AppDeps): SkillSummary[] {
         registrySkillId: null,
       };
     })
-    .filter((skill): skill is SkillSummary => skill !== null)
-    .sort(compareSkillSummaries);
+    .filter((skill): skill is SkillRegistration => skill !== null)
+    .sort(compareSkillRegistrations);
+}
+
+async function listServerSkills(deps: AppDeps): Promise<SkillRegistration[]> {
+  return [
+    ...(await listServerOwnedSkills(deps)),
+    ...(await listBbPluginSkills(deps)),
+  ];
+}
+
+async function confirmServerSkillManageable(
+  skill: SkillRegistration,
+): Promise<void> {
+  if (!skill.manageable) return;
+  const directory = path.dirname(skill.filePath);
+  const stats = await Promise.all(
+    [path.dirname(directory), directory, skill.filePath].map((entry) =>
+      fs.lstat(entry).catch(() => null),
+    ),
+  );
+  skill.manageable = stats.every(
+    (stat) => stat !== null && !stat.isSymbolicLink(),
+  );
+}
+
+export interface ProjectSkillIndex {
+  registrations: IndexedSkillRegistration[];
+  entries: ListedSkillWithLegacyProvider[];
+}
+
+export type ProjectSkillIndexCache = AsyncTtlMemo<string, ProjectSkillIndex>;
+
+export const PROJECT_SKILL_INDEX_TTL_MS = 5 * 60_000;
+
+export function createProjectSkillIndexCache(
+  options: { now?: () => number } = {},
+): ProjectSkillIndexCache {
+  return createAsyncTtlMemo({
+    ttlMs: PROJECT_SKILL_INDEX_TTL_MS,
+    maxEntries: 64,
+    ...options,
+  });
+}
+
+function workspaceSkillRegistrations(
+  skills: readonly DiscoveredSkill[],
+): SkillRegistration[] {
+  return skills.map((skill) => ({
+    id: skill.id,
+    name: skill.name,
+    description: skill.description,
+    provider: null,
+    scope: "bb-project",
+    pluginId: null,
+    filePath: skill.filePath,
+    manageable: !skill.linked,
+    registrySkillId: null,
+  }));
+}
+
+function requireSkillHostId(workspace: CommandWorkspace): string {
+  if (workspace.hostId === null) {
+    throw new ApiError(
+      409,
+      "host_unavailable",
+      "This skill's files are on a machine, and this server has no machine of its own",
+    );
+  }
+  return workspace.hostId;
+}
+
+async function buildServerSkillIndex(
+  deps: AppDeps,
+): Promise<ProjectSkillIndex> {
+  const registrations: IndexedSkillRegistration[] = [];
+  for (const skill of await listServerSkills(deps)) {
+    await confirmServerSkillManageable(skill);
+    registrations.push({
+      ...skill,
+      realPath: await fs.realpath(skill.filePath).catch(() => skill.filePath),
+    });
+  }
+  return {
+    registrations,
+    entries: firstPerIdentity(
+      registrations,
+      (skill) => `${skill.name}\0${skill.realPath}`,
+    ).map(({ provider, realPath: _realPath, ...skill }) => ({
+      ...skill,
+      providers: [],
+      provider,
+    })),
+  };
+}
+
+async function buildProjectSkillIndex(
+  deps: AppDeps,
+  args: { workspace: CommandWorkspace },
+): Promise<ProjectSkillIndex> {
+  const hostId = args.workspace.hostId;
+  if (hostId === null) {
+    return buildServerSkillIndex(deps);
+  }
+  const visibleProviderIds = new Set(
+    (await listSystemProviderInfosForHost(deps, hostId)).map(
+      (provider) => provider.id,
+    ),
+  );
+  const skillProviders = deps.providerRegistry
+    .list()
+    .filter(
+      (registration) =>
+        visibleProviderIds.has(registration.info.id) &&
+        providerHasNativeRootSurface(registration),
+    );
+  const [listing, serverSkills] = await Promise.all([
+    listNativeRootSkills(deps, {
+      registrations: skillProviders,
+      sharedRoots: sharedSkillNativeRoots(deps),
+      hostId,
+      cwd: args.workspace.cwd,
+    }),
+    listServerSkills(deps),
+  ]);
+  const perProvider = listing.providers.map(
+    ({ providerId, skills }): ProviderSkillDiscovery => ({
+      provider: providerId,
+      skills,
+    }),
+  );
+  const sharedSkills = toResolvedSharedSkills(deps, listing.sharedSkills);
+  const identities = new Map(sharedSkills.identities);
+  for (const skills of [
+    listing.workspaceSkills,
+    ...perProvider.map((discovery) => discovery.skills),
+  ]) {
+    for (const skill of skills)
+      identities.set(skill.id, {
+        contentSha256: skill.contentSha256,
+        realPath: skill.realPath,
+      });
+  }
+  for (const skill of serverSkills) {
+    await confirmServerSkillManageable(skill);
+    const bytes = await fs.readFile(skill.filePath).catch(() => null);
+    const realPath = await fs.realpath(skill.filePath).catch(() => null);
+    if (bytes !== null && realPath !== null)
+      identities.set(skill.id, {
+        contentSha256: createHash("sha256").update(bytes).digest("hex"),
+        realPath,
+      });
+  }
+  const registrations = [
+    ...workspaceSkillRegistrations(listing.workspaceSkills),
+    ...assembleSkillList(perProvider),
+    ...sharedSkills.summaries,
+    ...serverSkills,
+  ]
+    .sort(
+      (left, right) =>
+        Number(left.provider !== null) - Number(right.provider !== null) ||
+        Number(left.scope.endsWith("project")) -
+          Number(right.scope.endsWith("project")) ||
+        compareSkillRegistrations(left, right),
+    )
+    .map((skill) => ({
+      ...skill,
+      realPath: identities.get(skill.id)?.realPath ?? skill.filePath,
+    }));
+  const readersByFile = new Map<string, Set<SkillProvider>>();
+  for (const { provider, skills } of perProvider) {
+    for (const skill of skills) {
+      const mapped = mapSkillScope(provider, skill.rootKind, skill.filePath);
+      if (mapped.provider !== null) {
+        const key = `${skill.name}\0${skill.realPath}`;
+        const readers = readersByFile.get(key) ?? new Set();
+        readers.add(provider);
+        readersByFile.set(key, readers);
+      }
+    }
+  }
+  return {
+    registrations,
+    entries: firstPerIdentity(
+      registrations,
+      (skill) =>
+        `${skill.name}\0${identities.get(skill.id)?.contentSha256 ?? skill.realPath}`,
+    ).map(({ provider, realPath, ...skill }): ListedSkillWithLegacyProvider => {
+      const providers =
+        provider === null
+          ? []
+          : [
+              ...(readersByFile.get(`${skill.name}\0${realPath}`) ?? [
+                provider,
+              ]),
+            ].sort((left, right) => left.localeCompare(right));
+      const [soleReader, ...otherReaders] = providers;
+      return {
+        ...skill,
+        providers,
+        provider: otherReaders.length === 0 ? (soleReader ?? null) : null,
+      };
+    }),
+  };
+}
+
+function projectSkillIndex(
+  deps: AppDeps,
+  args: { workspace: CommandWorkspace; refresh: boolean },
+): Promise<ProjectSkillIndex> {
+  return deps.projectSkillIndexes.run(
+    JSON.stringify([
+      args.workspace.hostId,
+      args.workspace.cwd,
+      deps.providerRegistry.getRegistrationRevision(),
+    ]),
+    () => buildProjectSkillIndex(deps, { workspace: args.workspace }),
+    { refresh: args.refresh },
+  );
 }
 
 export async function listProjectSkills(
   deps: AppDeps,
   args: { workspace: CommandWorkspace },
-): Promise<SkillSummary[]> {
-  const skillProviders = deps.providerRegistry
-    .list()
-    .filter(providerHasNativeRootSurface);
-  const [perProvider, sharedSkills] = await Promise.all([
-    Promise.all(
-      skillProviders.map(
-        async (registration): Promise<ProviderSkillDiscovery> => {
-          const result = await scanProviderNativeRoots(deps, {
-            type: "host.list_skills",
-            registration,
-            hostId: args.workspace.hostId,
-            cwd: args.workspace.cwd,
-          });
-          return { provider: registration.info.id, skills: result.skills };
-        },
-      ),
-    ),
-    resolveSharedSkills(deps, {
-      hostId: args.workspace.hostId,
-      cwd: args.workspace.cwd,
-    }),
-  ]);
+): Promise<ListedSkillWithLegacyProvider[]> {
   return [
-    ...assembleSkillList(perProvider),
-    ...sharedSkills.summaries,
-    ...listServerOwnedSkills(deps),
-    ...listBbPluginSkills(deps),
+    ...(await projectSkillIndex(deps, { ...args, refresh: true })).entries,
   ].sort(compareSkillSummaries);
 }
 
-function isServerOwnedSkill(deps: AppDeps, skill: SkillSummary): boolean {
+function isServerOwnedSkill(deps: AppDeps, skill: SkillRegistration): boolean {
   const skillDirectoryPath = path.dirname(skill.filePath);
   if (
     skill.scope === "plugin" &&
@@ -265,23 +473,11 @@ function isServerOwnedSkill(deps: AppDeps, skill: SkillSummary): boolean {
 }
 
 function validateServerSkillRelativePath(relativePath: string): string[] {
-  if (
-    relativePath.includes("\0") ||
-    relativePath.includes("\\") ||
-    path.posix.isAbsolute(relativePath)
-  ) {
-    throw new ApiError(400, "invalid_path", "Path must be relative");
+  const segments = getRelativeHostPathSegments(relativePath);
+  if (segments === null) {
+    throw new ApiError(400, "invalid_path", "Invalid file path");
   }
-  const segments = relativePath.split("/");
-  if (
-    segments.some(
-      (segment) =>
-        segment.length === 0 ||
-        segment === "." ||
-        segment === ".." ||
-        segment.startsWith("."),
-    )
-  ) {
+  if (segments.some((segment) => segment.startsWith("."))) {
     throw new ApiError(404, "not_found", "Skill file not found");
   }
   return segments;
@@ -296,7 +492,7 @@ function isPathWithinRoot(candidatePath: string, rootPath: string): boolean {
 }
 
 async function resolveServerSkillFile(
-  skill: SkillSummary,
+  skill: SkillRegistration,
   relativePath: string,
 ): Promise<string> {
   const segments = validateServerSkillRelativePath(relativePath);
@@ -321,7 +517,7 @@ async function resolveServerSkillFile(
 }
 
 async function listServerSkillFiles(
-  skill: SkillSummary,
+  skill: SkillRegistration,
 ): Promise<{ files: string[]; truncated: boolean }> {
   const rootPath = path.dirname(skill.filePath);
   const files: string[] = [];
@@ -350,6 +546,7 @@ async function listServerSkillFiles(
     }
   }
   await walk(rootPath);
+  if (!files.includes(SKILL_FILE_NAME)) files.push(SKILL_FILE_NAME);
   files.sort((left, right) => {
     if (left === SKILL_FILE_NAME) return -1;
     if (right === SKILL_FILE_NAME) return 1;
@@ -363,10 +560,28 @@ async function resolveProjectSkill(
   args: {
     skillId: string;
     workspace: CommandWorkspace;
+    freshness: "listed" | "current";
   },
-): Promise<SkillSummary> {
-  const skills = await listProjectSkills(deps, { workspace: args.workspace });
-  const match = skills.find((skill) => skill.id === args.skillId);
+): Promise<IndexedSkillRegistration> {
+  const serverSkill = (await listServerSkills(deps)).find(
+    (skill) => skill.id === args.skillId,
+  );
+  if (serverSkill !== undefined) {
+    await confirmServerSkillManageable(serverSkill);
+    return {
+      ...serverSkill,
+      realPath: await fs
+        .realpath(serverSkill.filePath)
+        .catch(() => serverSkill.filePath),
+    };
+  }
+  const find = async (refresh: boolean) =>
+    (
+      await projectSkillIndex(deps, { workspace: args.workspace, refresh })
+    ).registrations.find((skill) => skill.id === args.skillId);
+  const refresh = args.freshness === "current";
+  const match =
+    (await find(refresh)) ?? (refresh ? undefined : await find(true));
   if (!match) {
     throw new ApiError(404, "not_found", "Skill not found");
   }
@@ -380,16 +595,20 @@ export async function listProjectSkillFiles(
     workspace: CommandWorkspace;
   },
 ): Promise<{ files: string[]; truncated: boolean }> {
-  const skill = await resolveProjectSkill(deps, args);
+  const skill = await resolveProjectSkill(deps, {
+    ...args,
+    freshness: "listed",
+  });
   if (isServerOwnedSkill(deps, skill)) {
     return listServerSkillFiles(skill);
   }
   const rootPath = hostPathDirname(skill.filePath);
   const result = await callHostRetryableOnlineRpc(deps, {
-    hostId: args.workspace.hostId,
+    hostId: requireSkillHostId(args.workspace),
     timeoutMs: COMMAND_TIMEOUT_MS,
     command: {
       type: "host.list_files",
+      followRootSymlink: true,
       path: rootPath,
       limit: 200,
       includeHidden: SKILL_PATH_LIST_INCLUDE_HIDDEN,
@@ -397,13 +616,13 @@ export async function listProjectSkillFiles(
       excludeNames: [...DEFAULT_PATH_LIST_EXCLUDE_NAMES],
     },
   });
-  const files = result.files
-    .map((file) => file.path)
-    .sort((left, right) => {
-      if (left === "SKILL.md") return -1;
-      if (right === "SKILL.md") return 1;
-      return left.localeCompare(right);
-    });
+  const files = [
+    ...new Set([SKILL_FILE_NAME, ...result.files.map((file) => file.path)]),
+  ].sort((left, right) => {
+    if (left === "SKILL.md") return -1;
+    if (right === "SKILL.md") return 1;
+    return left.localeCompare(right);
+  });
   return { files, truncated: result.truncated };
 }
 
@@ -415,9 +634,15 @@ export async function readProjectSkill(
     workspace: CommandWorkspace;
   },
 ): Promise<{ content: string; revision: string }> {
-  const skill = await resolveProjectSkill(deps, args);
+  const skill = await resolveProjectSkill(deps, {
+    ...args,
+    freshness: "listed",
+  });
   if (isServerOwnedSkill(deps, skill)) {
-    const filePath = await resolveServerSkillFile(skill, args.path);
+    const filePath =
+      args.path === SKILL_FILE_NAME
+        ? skill.realPath
+        : await resolveServerSkillFile(skill, args.path);
     const stat = await fs.stat(filePath);
     if (stat.size > SERVER_SKILL_CONTENT_LIMIT_BYTES) {
       throw new ApiError(413, "file_too_large", "Skill file is too large");
@@ -428,23 +653,32 @@ export async function readProjectSkill(
       revision: createHash("sha256").update(contents).digest("hex"),
     };
   }
-  const rootPath = hostPathDirname(skill.filePath);
+  const rootPath = hostPathDirname(
+    args.path === SKILL_FILE_NAME ? skill.realPath : skill.filePath,
+  );
   const result = await callHostRetryableOnlineRpc(deps, {
-    hostId: args.workspace.hostId,
+    hostId: requireSkillHostId(args.workspace),
     timeoutMs: COMMAND_TIMEOUT_MS,
     command: {
-      type: "host.read_file_relative",
+      type: "host.read_file",
+      path:
+        args.path === SKILL_FILE_NAME
+          ? skill.realPath
+          : joinHostPathSegments(
+              rootPath,
+              ...validateServerSkillRelativePath(args.path),
+            ),
       rootPath,
-      path: args.path,
-      dotfiles: "deny",
+      followRootSymlink: true,
     },
-  });
+  }).catch(remapDaemonFileRouteError);
+  const content = requireDaemonFileContentResult(result);
   return {
     content:
-      result.contentEncoding === "utf8"
-        ? result.content
-        : Buffer.from(result.content, "base64").toString("utf8"),
-    revision: result.sha256,
+      content.contentEncoding === "utf8"
+        ? content.content
+        : Buffer.from(content.content, "base64").toString("utf8"),
+    revision: content.sha256,
   };
 }
 
@@ -457,7 +691,10 @@ export async function writeProjectSkill(
     workspace: CommandWorkspace;
   },
 ): Promise<{ filePath: string; revision: string }> {
-  const skill = await resolveProjectSkill(deps, args);
+  const skill = await resolveProjectSkill(deps, {
+    ...args,
+    freshness: "current",
+  });
   const editableScope = editableSkillScopeSchema.safeParse(skill.scope);
   if (!skill.manageable || !editableScope.success) {
     throw new ApiError(
@@ -470,49 +707,24 @@ export async function writeProjectSkill(
     throw new ApiError(
       409,
       "invalid_request",
-      "No workspace resolved for this project's skills",
+      "No folder resolved for this project's skills",
     );
   }
   if (editableScope.data === "bb-user" && isServerOwnedSkill(deps, skill)) {
     const skillFilePath = await resolveServerSkillFile(skill, SKILL_FILE_NAME);
-    const currentContents = await fs.readFile(skillFilePath);
-    const currentRevision = createHash("sha256")
-      .update(currentContents)
-      .digest("hex");
-    if (currentRevision !== args.revision) {
+    const result = await replaceFile({
+      contents: Buffer.from(args.content, "utf8"),
+      expectedSha256: args.revision,
+      path: skillFilePath,
+    });
+    if (result.outcome === "conflict") {
       throw new ApiError(409, "conflict", "Skill changed before it was saved");
     }
-    const currentMode = (await fs.stat(skillFilePath)).mode & 0o777;
-    const temporaryPath = `${skillFilePath}.bb-write-${randomUUID()}`;
-    try {
-      const handle = await fs.open(temporaryPath, "wx", currentMode);
-      try {
-        await handle.writeFile(args.content, "utf8");
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-      const latestContents = await fs.readFile(skillFilePath);
-      const latestRevision = createHash("sha256")
-        .update(latestContents)
-        .digest("hex");
-      if (latestRevision !== args.revision) {
-        throw new ApiError(
-          409,
-          "conflict",
-          "Skill changed before it was saved",
-        );
-      }
-      await fs.rename(temporaryPath, skillFilePath);
-    } finally {
-      await fs.rm(temporaryPath, { force: true }).catch(() => undefined);
-    }
-    const revision = createHash("sha256").update(args.content).digest("hex");
-    return { filePath: skillFilePath, revision };
+    return { filePath: skillFilePath, revision: result.sha256 };
   }
   if (editableScope.data !== "bb-user" && editableScope.data !== "bb-project") {
     const result = await callHostOnlineRpcForWork(deps, {
-      hostId: args.workspace.hostId,
+      hostId: requireSkillHostId(args.workspace),
       timeoutMs: COMMAND_TIMEOUT_MS,
       command: {
         type: "host.write_file",
@@ -530,7 +742,7 @@ export async function writeProjectSkill(
     return { filePath: skill.filePath, revision: result.sha256 };
   }
   const result = await callHostOnlineRpcForWork(deps, {
-    hostId: args.workspace.hostId,
+    hostId: requireSkillHostId(args.workspace),
     timeoutMs: COMMAND_TIMEOUT_MS,
     command: {
       type: "host.write_skill",
@@ -554,7 +766,10 @@ export async function deleteProjectSkill(
     workspace: CommandWorkspace;
   },
 ): Promise<string> {
-  const skill = await resolveProjectSkill(deps, args);
+  const skill = await resolveProjectSkill(deps, {
+    ...args,
+    freshness: "current",
+  });
   const editableScope = editableSkillScopeSchema.safeParse(skill.scope);
   if (!skill.manageable || !editableScope.success) {
     throw new ApiError(
@@ -567,7 +782,7 @@ export async function deleteProjectSkill(
     throw new ApiError(
       409,
       "invalid_request",
-      "No workspace resolved for this project's skills",
+      "No folder resolved for this project's skills",
     );
   }
   if (editableScope.data === "bb-user" && isServerOwnedSkill(deps, skill)) {
@@ -606,7 +821,7 @@ export async function deleteProjectSkill(
     rootPath = hostPathDirname(skillDirPath);
   }
   const result = await callHostOnlineRpcForWork(deps, {
-    hostId: args.workspace.hostId,
+    hostId: requireSkillHostId(args.workspace),
     timeoutMs: COMMAND_TIMEOUT_MS,
     command: {
       type: "host.delete_skill",

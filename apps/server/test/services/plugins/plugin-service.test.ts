@@ -13,21 +13,20 @@ import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import semver from "semver";
 import {
-  createConnection,
   createEnvironment,
   createProject,
   getInstalledPlugin,
-  migrate,
   noopNotifier,
   upsertHost,
   upsertInstalledPlugin,
   upsertPluginMarketplace,
   type DbConnection,
 } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import { PLUGIN_SDK_VERSION, type SystemChangeKind } from "@bb/domain";
 import type { Logger } from "@bb/logger";
 import { pluginListResponseSchema } from "@bb/server-contract";
-import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
+import { createAiServices } from "../../../src/services/ai/ai-services.js";
 import {
   createPluginService,
   type PluginService,
@@ -114,15 +113,16 @@ describe("plugin service", () => {
   let service: PluginService;
 
   beforeEach(async () => {
-    db = createConnection(":memory:");
-    migrate(db);
+    db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-plugin-test-"));
     service = createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: () => {},
       },
@@ -138,10 +138,12 @@ describe("plugin service", () => {
     fixture = { db, workDir },
   ): PluginService {
     return createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       db: fixture.db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: () => {},
       },
@@ -628,7 +630,6 @@ describe("plugin service", () => {
         rootDir,
         version: "0.1.0",
         enabled: true,
-        enabledFollowsDefault: false,
       });
     };
     install("aaa-slow", slowRoot);
@@ -636,11 +637,13 @@ describe("plugin service", () => {
     install("zzz-broken", brokenRoot);
 
     const booting = createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: () => {},
       },
@@ -689,11 +692,13 @@ describe("plugin service", () => {
     } as unknown as Logger;
     const makeService = (appVersion: string) =>
       createPluginService({
-        aiServices: createAiServiceRegistry(),
+        aiServices: createAiServices({ changed: () => {} }),
         telemetry: createNoopTelemetryService(),
         db,
         hub: {
           getDaemonSessionIdForHost: () => null,
+          notifyPluginChanged: () => {},
+          onWatchedTargets: () => () => {},
           notifyPluginSignal: () => 0,
           notifySystem: () => {},
         },
@@ -726,7 +731,6 @@ describe("plugin service", () => {
       rootDir,
       version: "0.2.1",
       enabled: true,
-      enabledFollowsDefault: false,
     });
 
     const after = makeService("0.39.0");
@@ -737,7 +741,7 @@ describe("plugin service", () => {
       "requires bb >=0.38.0 <0.39.0, this is 0.39.0",
     );
     expect(lines).toContain(
-      "warn plugin notify not loaded (incompatible): requires bb >=0.38.0 <0.39.0, this is 0.39.0",
+      "warn [plugin:notify] not loaded (incompatible): requires bb >=0.38.0 <0.39.0, this is 0.39.0",
     );
     await after.stop();
   });
@@ -775,15 +779,16 @@ describe("plugin service", () => {
       rootDir,
       version: "0.1.0",
       enabled: true,
-      enabledFollowsDefault: false,
     });
 
     const upgraded = createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: () => {},
       },
@@ -808,11 +813,13 @@ describe("plugin service", () => {
 
   it("skips the engines gate on 0.0.0 dev builds instead of marking everything incompatible", async () => {
     const devService = createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: () => {},
       },
@@ -848,6 +855,8 @@ describe("plugin service", () => {
           provenance: "direct",
           marketplace: null,
           source_kind: "path",
+          is_fresh_install: true,
+          entry_id: null,
         },
       },
     ]);
@@ -855,11 +864,32 @@ describe("plugin service", () => {
     expect(tracked.list().find((entry) => entry.id === "tracked")?.status).toBe(
       "running",
     );
-    expect((await tracked.setEnabled("tracked", false))?.status).toBe(
+    expect((await tracked.setEnabled("tracked", false))?.plugin.status).toBe(
       "disabled",
     );
-    expect((await tracked.setEnabled("tracked", true))?.status).toBe("running");
+    expect((await tracked.setEnabled("tracked", true))?.plugin.status).toBe(
+      "running",
+    );
     expect(captured).toHaveLength(1);
+    await tracked.stop();
+  });
+
+  it("marks a reinstall of an installed plugin as not fresh", async () => {
+    const captured: TelemetryEvent[] = [];
+    const tracked = createTelemetryTrackedService(captured);
+    const rootDir = await writePlugin(workDir, {
+      name: "bb-plugin-reinstalled",
+      serverSource: "export default function plugin() {}",
+    });
+    await tracked.installPath(rootDir);
+    await tracked.installPath(rootDir);
+    expect(
+      captured.map((event) =>
+        event.name === "plugin_installed"
+          ? event.properties.is_fresh_install
+          : undefined,
+      ),
+    ).toEqual([true, false]);
     await tracked.stop();
   });
 
@@ -897,27 +927,35 @@ describe("plugin service", () => {
         subdirectory: null,
         selector: { kind: "ref", ref: "main", refKind: "branch" },
       },
+      true,
     ).properties;
     expect(properties).toEqual({
       plugin_id: null,
       provenance: "catalog",
       marketplace: null,
       source_kind: "git",
+      is_fresh_install: true,
+      entry_id: null,
     });
-    expect(
-      pluginInstalledTelemetryEvent(
-        "tasks",
-        { kind: "builtin" },
-        { kind: "builtin", name: "tasks" },
-      ).properties.plugin_id,
-    ).toBe("tasks");
+    const builtin = pluginInstalledTelemetryEvent(
+      "tasks",
+      { kind: "builtin" },
+      { kind: "builtin", name: "tasks" },
+      true,
+    ).properties;
+    expect(builtin.plugin_id).toBe("tasks");
+    expect(builtin.entry_id).toBeNull();
   });
 
   it("names public plugins in the install event so PostHog can rank them", () => {
     expect(
       pluginInstalledTelemetryEvent(
         "tasks",
-        { kind: "catalog", marketplace: "bb-community", entryId: "tasks" },
+        {
+          kind: "catalog",
+          marketplace: "bb-community",
+          entryId: "tasks-entry",
+        },
         {
           kind: "npm",
           packageName: "@get-bb/tasks",
@@ -925,149 +963,168 @@ describe("plugin service", () => {
           requestedSpec: "^1",
           specKind: "range",
         },
+        true,
       ).properties,
     ).toEqual({
       plugin_id: "tasks",
       provenance: "catalog",
       marketplace: "bb-community",
       source_kind: "npm",
+      is_fresh_install: true,
+      entry_id: "tasks-entry",
     });
   });
 
-  it("adds marketplace discovery metadata to an installed plugin", () => {
-    upsertPluginMarketplace(db, {
-      name: "acme",
-      sourceKind: "https",
-      manifestUrl: "https://plugins.acme.test/marketplace.json",
-      sourceGitRef: null,
-      sourceGitCommit: null,
-      manifestJson: JSON.stringify({
-        schemaVersion: 2,
+  it.each(["https", "git", "path"] as const)(
+    "adds marketplace discovery metadata to an installed plugin from %s without logging on reads",
+    (sourceKind) => {
+      upsertPluginMarketplace(db, {
         name: "acme",
-        displayName: "Acme",
-        categories: [
-          {
-            id: "acme-tools",
-            displayName: "Acme tools",
-            description: "Tools from Acme.",
-          },
-        ],
-        collections: [
-          {
-            id: "featured",
-            displayName: "Featured",
-            pluginIds: ["missing-plugin", "installed-tool"],
-          },
-        ],
-        plugins: [
-          {
-            id: "installed-tool",
-            displayName: "Installed tool",
-            description: "An installed tool.",
-            icon: "Zap",
-            category: "acme-tools",
-            screenshots: ["./screenshots/installed-tool/installed-tool.png"],
-            publishedAt: "2026-08-20T11:47:04-07:00",
-            updatedAt: "2026-08-27T16:12:00Z",
-            author: { name: "Acme" },
-            source: {
-              git: {
-                url: "https://github.com/acme/plugins.git",
-                ref: "v1.0.0",
+        sourceKind,
+        manifestUrl: "https://plugins.acme.test/marketplace.json",
+        sourceGitRef: null,
+        sourceGitSubdirectory: null,
+        sourceGitCommit: null,
+        manifestJson: JSON.stringify({
+          schemaVersion: 2,
+          name: "acme",
+          displayName: "Acme",
+          categories: [
+            {
+              id: "acme-tools",
+              displayName: "Acme tools",
+              description: "Tools from Acme.",
+            },
+          ],
+          collections: [
+            {
+              id: "featured",
+              displayName: "Featured",
+              pluginIds: ["missing-plugin", "installed-tool"],
+            },
+          ],
+          plugins: [
+            {
+              id: "installed-tool",
+              displayName: "Installed tool",
+              description: "An installed tool.",
+              icon: "Zap",
+              category: "acme-tools",
+              screenshots: [
+                "./screenshots/installed-tool/installed-tool.png",
+                "https://images.acme.test/installed-tool.png",
+              ],
+              publishedAt: "2026-08-20T11:47:04-07:00",
+              updatedAt: "2026-08-27T16:12:00Z",
+              author: { name: "Acme" },
+              source: {
+                git: {
+                  url: "https://github.com/acme/plugins.git",
+                  ref: "v1.0.0",
+                },
               },
             },
-          },
-        ],
-      }),
-      statsJson: null,
-      etag: null,
-      lastModified: null,
-      lastSuccessfulRefreshAt: 1,
-      lastAttemptedRefreshAt: 1,
-      lastError: null,
-    });
-    upsertInstalledPlugin(db, {
-      id: "installed-tool",
-      source: "git:https://github.com/acme/plugins.git@v1.0.0",
-      provenance: {
-        kind: "catalog",
-        marketplace: "acme",
-        entryId: "installed-tool",
-      },
-      sourceIntent: {
-        kind: "git",
-        url: "https://github.com/acme/plugins.git",
-        subdirectory: null,
-        selector: { kind: "ref", ref: "v1.0.0", refKind: "tag" },
-      },
-      exactResolution: { kind: "git", commit: "a".repeat(40) },
-      updateState: {
-        lastCheckAt: null,
-        availableCompatibleVersion: null,
-        newestIncompatibleVersion: null,
-        statusDetail: null,
-      },
-      activeArtifactId: null,
-      rootDir: "/managed/installed-tool",
-      version: "1.0.0",
-      enabled: false,
-      enabledFollowsDefault: false,
-    });
+          ],
+        }),
+        statsJson: null,
+        etag: null,
+        lastModified: null,
+        lastSuccessfulRefreshAt: 1,
+        lastAttemptedRefreshAt: 1,
+        lastError: null,
+      });
+      upsertInstalledPlugin(db, {
+        id: "installed-tool",
+        source: "git:https://github.com/acme/plugins.git@v1.0.0",
+        provenance: {
+          kind: "catalog",
+          marketplace: "acme",
+          entryId: "installed-tool",
+        },
+        sourceIntent: {
+          kind: "git",
+          url: "https://github.com/acme/plugins.git",
+          subdirectory: null,
+          selector: { kind: "ref", ref: "v1.0.0", refKind: "tag" },
+        },
+        exactResolution: { kind: "git", commit: "a".repeat(40) },
+        updateState: {
+          lastCheckAt: null,
+          availableCompatibleVersion: null,
+          newestIncompatibleVersion: null,
+          statusDetail: null,
+        },
+        activeArtifactId: null,
+        rootDir: "/managed/installed-tool",
+        version: "1.0.0",
+        enabled: false,
+      });
 
-    expect(
-      service.list().find((entry) => entry.id === "installed-tool"),
-    ).toMatchObject({
-      categoryId: "acme-tools",
-      category: "Acme tools",
-      screenshots: [
-        "https://plugins.acme.test/screenshots/installed-tool/installed-tool.png",
-      ],
-      collections: [{ id: "featured", rank: 0 }],
-      publishedAt: "2026-08-20T11:47:04-07:00",
-      updatedAt: "2026-08-27T16:12:00Z",
-    });
+      const warnSpy = vi.spyOn(logger, "warn");
+      for (let listCall = 0; listCall < 3; listCall += 1) {
+        expect(
+          service.list().find((entry) => entry.id === "installed-tool"),
+        ).toMatchObject({
+          categoryId: "acme-tools",
+          category: "Acme tools",
+          screenshots: [
+            ...(sourceKind === "https"
+              ? [
+                  "https://plugins.acme.test/screenshots/installed-tool/installed-tool.png",
+                ]
+              : []),
+            "https://images.acme.test/installed-tool.png",
+          ],
+          collections: [{ id: "featured", rank: 0 }],
+          publishedAt: "2026-08-20T11:47:04-07:00",
+          updatedAt: "2026-08-27T16:12:00Z",
+        });
+      }
+      expect(warnSpy.mock.calls).toEqual([]);
 
-    upsertPluginMarketplace(db, {
-      name: "acme",
-      sourceKind: "https",
-      manifestUrl: "https://plugins.acme.test/marketplace.json",
-      sourceGitRef: null,
-      sourceGitCommit: null,
-      manifestJson: JSON.stringify({
-        schemaVersion: 2,
+      upsertPluginMarketplace(db, {
         name: "acme",
-        displayName: "Acme",
-        categories: [
-          {
-            id: "acme-tools",
-            displayName: "Updated Acme tools",
-            description: "Updated tools from Acme.",
-          },
-        ],
-        plugins: [
-          {
-            id: "installed-tool",
-            displayName: "Installed tool",
-            description: "An installed tool.",
-            icon: "Zap",
-            category: "acme-tools",
-            author: { name: "Acme" },
-            source: { npm: { package: "bb-plugin-installed-tool" } },
-          },
-        ],
-      }),
-      statsJson: null,
-      etag: null,
-      lastModified: null,
-      lastSuccessfulRefreshAt: 2,
-      lastAttemptedRefreshAt: 2,
-      lastError: null,
-    });
+        sourceKind: "https",
+        manifestUrl: "https://plugins.acme.test/marketplace.json",
+        sourceGitRef: null,
+        sourceGitSubdirectory: null,
+        sourceGitCommit: null,
+        manifestJson: JSON.stringify({
+          schemaVersion: 2,
+          name: "acme",
+          displayName: "Acme",
+          categories: [
+            {
+              id: "acme-tools",
+              displayName: "Updated Acme tools",
+              description: "Updated tools from Acme.",
+            },
+          ],
+          plugins: [
+            {
+              id: "installed-tool",
+              displayName: "Installed tool",
+              description: "An installed tool.",
+              icon: "Zap",
+              category: "acme-tools",
+              author: { name: "Acme" },
+              source: { npm: { package: "bb-plugin-installed-tool" } },
+            },
+          ],
+        }),
+        statsJson: null,
+        etag: null,
+        lastModified: null,
+        lastSuccessfulRefreshAt: 2,
+        lastAttemptedRefreshAt: 2,
+        lastError: null,
+      });
 
-    expect(
-      service.list().find((entry) => entry.id === "installed-tool")?.category,
-    ).toBe("Updated Acme tools");
-  });
+      expect(
+        service.list().find((entry) => entry.id === "installed-tool")?.category,
+      ).toBe("Updated Acme tools");
+    },
+  );
 
   it("times out a hung factory and reports error", async () => {
     const rootDir = await writePlugin(workDir, {
@@ -1082,8 +1139,7 @@ describe("plugin service", () => {
 
   it("holds every plugin a hold names at start without running its factory or starting its services", async () => {
     const globals = globalThis as Record<string, unknown>;
-    const db = createConnection(":memory:");
-    migrate(db);
+    const db = createMigratedConnection();
     const workDir = await mkdtemp(join(tmpdir(), "bb-plugin-hold-test-"));
     const fixture = { db, workDir };
     let service = createTelemetryTrackedService([], fixture);
@@ -1204,14 +1260,18 @@ describe("plugin service", () => {
     }
 
     it("keeps it unloaded when it is enabled, even when it is already enabled", async () => {
-      expect(await service.setEnabled("held-copy", true)).toMatchObject({
+      expect(
+        (await service.setEnabled("held-copy", true))?.plugin,
+      ).toMatchObject({
         status: "disabled",
         statusDetail: HELD_DETAIL,
       });
       expectHeld();
 
       await service.setEnabled("held-copy", false);
-      expect(await service.setEnabled("held-copy", true)).toMatchObject({
+      expect(
+        (await service.setEnabled("held-copy", true))?.plugin,
+      ).toMatchObject({
         status: "disabled",
         statusDetail: HELD_DETAIL,
       });
@@ -1235,7 +1295,9 @@ describe("plugin service", () => {
     it("loads it on enable or reload once the hold is released, without a restart", async () => {
       holdActive = false;
 
-      expect(await service.setEnabled("held-copy", true)).toMatchObject({
+      expect(
+        (await service.setEnabled("held-copy", true))?.plugin,
+      ).toMatchObject({
         status: "running",
       });
       expect(service.getApi("held-copy")).toBeDefined();
@@ -1252,7 +1314,9 @@ describe("plugin service", () => {
       serverSource: `export default function plugin() {}`,
     });
     await service.install(rootDir, { kind: "root" });
-    expect(await service.setEnabled("reinstalled", false)).toMatchObject({
+    expect(
+      (await service.setEnabled("reinstalled", false))?.plugin,
+    ).toMatchObject({
       enabled: false,
       status: "disabled",
     });
@@ -1281,11 +1345,13 @@ describe("plugin service", () => {
         }`,
     });
     const observing = createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem: () => {},
       },
@@ -1377,6 +1443,82 @@ describe("plugin service", () => {
     });
   });
 
+  it("copies a path plugin out of a directory bb is deleting and keeps running it from the copy", async () => {
+    const storage = join(workDir, "data", "thread-storage", "thr_kept");
+    const inside = await writePlugin(storage, {
+      name: "bb-plugin-kept",
+      serverSource: `
+        export default function plugin(bb) {
+          bb.settings.define({
+            token: { type: "string", label: "Token", secret: true },
+          });
+        }`,
+    });
+    await mkdir(join(inside, "lib"), { recursive: true });
+    await writeFile(join(inside, "lib", "helper.js"), "export {};\n");
+    const outside = await writePlugin(join(workDir, "elsewhere"), {
+      name: "bb-plugin-elsewhere",
+      serverSource: `export default function plugin() {}`,
+    });
+    const preserved = join(
+      workDir,
+      "data",
+      "plugins",
+      "kept",
+      "preserved-source",
+    );
+    expect((await service.installPath(inside)).sourceNotice).toBe(
+      `Installed from a thread's storage folder. When bb deletes that thread, it copies this plugin to ${preserved} and runs it from there.`,
+    );
+    expect((await service.installPath(outside)).sourceNotice).toBeNull();
+    await service.updateSettings("kept", { token: "s3cret" });
+
+    await service.preservePathPluginsInside(storage);
+    await rm(storage, { recursive: true, force: true });
+    await service.reload("kept");
+
+    expect(service.list().find((p) => p.id === "kept")).toMatchObject({
+      source: `path:${preserved}`,
+      status: "running",
+      sourceNotice: null,
+    });
+    expect(await readFile(join(preserved, "lib", "helper.js"), "utf8")).toBe(
+      "export {};\n",
+    );
+    expect((await service.getSettings("kept"))?.values).toEqual({
+      token: { set: true },
+    });
+    expect(getInstalledPlugin(db, "elsewhere")?.sourcePath).toBe(outside);
+  });
+
+  it("keeps the copied files when the plugin cannot move to them", async () => {
+    const storage = join(workDir, "data", "thread-storage", "thr_brittle");
+    const inside = await writePlugin(storage, {
+      name: "bb-plugin-brittle-copy",
+      serverSource: `
+        export default function plugin() {
+          if (!import.meta.url.includes("thread-storage")) {
+            throw new Error("boom outside storage");
+          }
+        }`,
+    });
+    await service.installPath(inside);
+
+    await service.preservePathPluginsInside(storage);
+
+    const preserved = join(
+      workDir,
+      "data",
+      "plugins",
+      "brittle-copy",
+      "preserved-source",
+    );
+    expect(getInstalledPlugin(db, "brittle-copy")?.sourcePath).toBe(inside);
+    expect(await readFile(join(preserved, "server.ts"), "utf8")).toContain(
+      "boom outside storage",
+    );
+  });
+
   it("keeps a moved path plugin disabled instead of starting it", async () => {
     const serverSource = (marker: string) => `
       export default function plugin() {
@@ -1391,7 +1533,7 @@ describe("plugin service", () => {
       serverSource: serverSource("b"),
     });
     await service.installPath(checkoutA);
-    expect(await service.setEnabled("dormant", false)).toMatchObject({
+    expect((await service.setEnabled("dormant", false))?.plugin).toMatchObject({
       enabled: false,
       status: "disabled",
     });
@@ -1414,7 +1556,7 @@ describe("plugin service", () => {
     ).toBeUndefined();
     expect(service.getApi("dormant")).toBeUndefined();
 
-    expect(await service.setEnabled("dormant", true)).toMatchObject({
+    expect((await service.setEnabled("dormant", true))?.plugin).toMatchObject({
       status: "running",
     });
     expect((globalThis as Record<string, unknown>).__disabledMoveStarted).toBe(
@@ -1468,8 +1610,7 @@ describe("plugin service", () => {
     });
   });
 
-  it("warns when a path plugin is installed from inside a managed workspace", async () => {
-    const warnSpy = vi.spyOn(logger, "warn");
+  it("tells the user to reinstall a path plugin installed from bb's data folder", async () => {
     const managedRoot = join(
       workDir,
       "data",
@@ -1484,15 +1625,12 @@ describe("plugin service", () => {
     await mkdir(dirname(managedRoot), { recursive: true });
     await rename(written, managedRoot);
 
-    await service.installPath(managedRoot);
-    expect(warnSpy).toHaveBeenCalledWith(
-      expect.stringContaining("bb-managed workspace"),
+    expect((await service.installPath(managedRoot)).sourceNotice).toBe(
+      `Installed from inside bb's data folder, where bb can delete it. Reinstall it from a folder outside ${join(workDir, "data")} to keep it.`,
     );
   });
 
-  it("does not warn for a plugin installed from a directory a provider only attached to", async () => {
-    const warnSpy = vi.spyOn(logger, "warn");
-    warnSpy.mockClear();
+  it("adds no notice for a plugin installed from a directory a provider only attached to", async () => {
     const checkoutRoot = await writePlugin(join(workDir, "checkout"), {
       name: "bb-plugin-attached",
       serverSource: `export default function plugin() {}`,
@@ -1503,10 +1641,7 @@ describe("plugin service", () => {
       providerOwnsPath: false,
     });
 
-    await service.installPath(checkoutRoot);
-    expect(warnSpy).not.toHaveBeenCalledWith(
-      expect.stringContaining("bb-managed workspace"),
-    );
+    expect((await service.installPath(checkoutRoot)).sourceNotice).toBeNull();
   });
 
   it("warns for a plugin installed inside a directory a provider owns", async () => {
@@ -1524,7 +1659,7 @@ describe("plugin service", () => {
 
     await service.installPath(ownedRoot);
     expect(warnSpy).toHaveBeenCalledWith(
-      expect.stringContaining("bb-managed workspace"),
+      expect.stringContaining("bb-managed folder"),
     );
   });
 });
@@ -1539,17 +1674,18 @@ describe("plugins-changed broadcast", () => {
   let service: PluginService;
 
   beforeEach(async () => {
-    db = createConnection(":memory:");
-    migrate(db);
+    db = createMigratedConnection();
     workDir = await mkdtemp(join(tmpdir(), "bb-plugin-notify-test-"));
     notifySystem = vi.fn<(changes: SystemChangeKind[]) => void>();
     providerRegistry = createProviderRegistryService();
     service = createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
         getDaemonSessionIdForHost: () => null,
+        notifyPluginChanged: () => {},
+        onWatchedTargets: () => () => {},
         notifyPluginSignal: () => 0,
         notifySystem,
       },

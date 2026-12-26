@@ -1,3 +1,4 @@
+import { isAbsolute } from "node:path";
 import type { z } from "zod";
 import {
   type DeltaItemShape,
@@ -26,11 +27,13 @@ import {
 import {
   claudeApiRetryMessageSchema,
   claudeAssistantMessageSchema,
+  claudeBlockingInformationalSystemMessageSchema,
   claudeCompactBoundarySystemMessageSchema,
   claudeConversationResetMessageSchema,
   claudeModelFallbackSystemMessageSchema,
   claudeModelRefusalNoFallbackSystemMessageSchema,
   claudePermissionDeniedSystemMessageSchema,
+  claudePromptBlockedByHookOutcomeSchema,
   claudeRateLimitEventSchema,
   claudeResultMessageSchema,
   claudeSdkMessageTypeSchema,
@@ -39,6 +42,7 @@ import {
   claudeSystemMessageSchema,
   claudeTaskStartedMessageSchema,
   claudeUserMessageSchema,
+  toolResultContentBlocksSchema,
   type ClaudeApiRetryMessage,
   type ClaudeAssistantMessage,
   type ClaudeRateLimitEvent,
@@ -66,6 +70,7 @@ import {
 import {
   extractAssistantText,
   extractClaudeCommandExecutionOutput,
+  extractClaudeCommandExitCode,
   extractClaudeContextWindowUsage,
   extractClaudeRequestContextTokens,
   extractClaudeResultTokenUsage,
@@ -100,10 +105,25 @@ function terminalToolShape(
   return shape;
 }
 
+const IMAGE_READ_PATH_PATTERN = /\.(?:png|jpe?g|gif|webp|bmp)$/i;
+
+function imageReadPath(shape: DeltaItemShape): string | null {
+  return shape.type === "fileRead" &&
+    isAbsolute(shape.path) &&
+    IMAGE_READ_PATH_PATTERN.test(shape.path)
+    ? shape.path
+    : null;
+}
+
+function hasImageContent(content: unknown): boolean {
+  const parsed = toolResultContentBlocksSchema.safeParse(content);
+  return parsed.success && parsed.data.some((block) => block.type === "image");
+}
+
 function terminalCloseFields(
   shape: DeltaItemShape,
   outputText: string | undefined,
-  isError: boolean,
+  exitCode: number,
 ): Pick<
   Extract<ThreadDelta, { kind: "item.close" }>,
   "exitCode" | "aggregatedOutput" | "resultText"
@@ -111,7 +131,7 @@ function terminalCloseFields(
   switch (shape.type) {
     case "command":
       return {
-        exitCode: isError ? 1 : 0,
+        exitCode,
         ...(outputText === undefined ? {} : { aggregatedOutput: outputText }),
       };
     case "fileRead":
@@ -349,6 +369,10 @@ function isHardClaudeRateLimitRejection(
   );
 }
 
+function isHumanOriginResult(message: ClaudeResultMessage): boolean {
+  return message.origin === undefined || message.origin.kind === "human";
+}
+
 function isClaudeResultFailure(message: ClaudeResultMessage): boolean {
   return message.is_error === true || message.subtype.startsWith("error");
 }
@@ -387,42 +411,57 @@ interface HeldSkillOpen {
 interface ClaudeThreadDialectState {
   mirror: ClaudeTurnMirror;
   cumulativeTokens: ThreadEventTokenUsageBreakdown;
+  promptCacheTtlMs: number | undefined;
   latestRequestContextTokens: number | undefined;
   latestProviderCheckpointId: string | undefined;
   lastModelFallback:
     | (ClaudeModelFallbackTransition & { segment: number })
     | undefined;
   armedHardRateLimitRejection: { detail: string; segment: number } | undefined;
+  mainRunIdle: boolean;
   selectedModelContextWindow: number | null;
   suppressUnacceptedTurnStart: boolean;
+  continuationBlocked: boolean;
   openCompaction: { segment: number } | undefined;
   startedTools: Map<string, ClaudeClassifiedTool>;
+  deferredImageReads: Set<string>;
   heldSkillOpen: HeldSkillOpen | undefined;
   tasksById: ClaudeTaskMap;
   taskPlan: ClaudeTaskPlanState;
+  unconsumedPromptIds: Set<string>;
+  promptConsumedSinceResult: boolean;
+  promptConsumptionReported: boolean;
 }
 
 function createThreadState(): ClaudeThreadDialectState {
   return {
     mirror: { turnOpen: false, responseStarted: false, segment: 0 },
     cumulativeTokens: ZERO_TOKEN_USAGE,
+    promptCacheTtlMs: undefined,
     latestRequestContextTokens: undefined,
     latestProviderCheckpointId: undefined,
     lastModelFallback: undefined,
     armedHardRateLimitRejection: undefined,
+    mainRunIdle: false,
     selectedModelContextWindow: null,
     suppressUnacceptedTurnStart: false,
+    continuationBlocked: false,
     openCompaction: undefined,
     startedTools: new Map(),
+    deferredImageReads: new Set(),
     heldSkillOpen: undefined,
     tasksById: new Map(),
     taskPlan: new Map(),
+    unconsumedPromptIds: new Set(),
+    promptConsumedSinceResult: false,
+    promptConsumptionReported: false,
   };
 }
 
 export interface ClaudeDeltaTranslatorOptions {
   cwd?: string | undefined;
   sandboxEnabled: boolean;
+  commandDescriptionsEnabled: boolean;
 }
 
 export function createClaudeDeltaTranslator(
@@ -430,6 +469,7 @@ export function createClaudeDeltaTranslator(
 ) {
   const sessionCwd = options.cwd;
   let sandboxEnabled = options.sandboxEnabled;
+  let commandDescriptionsEnabled = options.commandDescriptionsEnabled;
   const statesByThreadId = new Map<string, ClaudeThreadDialectState>();
   let injectedToolsByName = new Map<string, ClaudeInjectedTool>();
 
@@ -456,16 +496,47 @@ export function createClaudeDeltaTranslator(
     state.mirror.turnOpen = true;
     state.mirror.segment += 1;
     state.mirror.responseStarted = false;
+    state.continuationBlocked = false;
     state.latestRequestContextTokens = undefined;
     state.latestProviderCheckpointId = undefined;
     state.armedHardRateLimitRejection = undefined;
     state.startedTools.clear();
+    state.deferredImageReads.clear();
   }
 
   function mirrorCloseTurn(state: ClaudeThreadDialectState): void {
     state.mirror.turnOpen = false;
     state.armedHardRateLimitRejection = undefined;
+    state.mainRunIdle = false;
     state.startedTools.clear();
+    state.deferredImageReads.clear();
+  }
+
+  function holdTurnForBackgroundWork(
+    state: ClaudeThreadDialectState,
+  ): ThreadDelta[] {
+    if (state.mainRunIdle) {
+      return [];
+    }
+    state.mainRunIdle = true;
+    return [{ kind: "turn.mainRun", state: "idle" }];
+  }
+
+  function resumeMainRun(
+    state: ClaudeThreadDialectState,
+    type: ClaudeSdkMessageType,
+    context: ClaudeDeltaTranslationContext | undefined,
+  ): ThreadDelta[] {
+    if (
+      !state.mainRunIdle ||
+      !state.mirror.turnOpen ||
+      context?.parentToolCallId !== undefined ||
+      (type !== "assistant" && type !== "stream_event")
+    ) {
+      return [];
+    }
+    state.mainRunIdle = false;
+    return [{ kind: "turn.mainRun", state: "running" }];
   }
 
   function withMirror(
@@ -613,6 +684,27 @@ export function createClaudeDeltaTranslator(
     state: ClaudeThreadDialectState,
     context: ClaudeDeltaTranslationContext | undefined,
   ): ThreadDelta[] {
+    const blockingInformationalMessage =
+      claudeBlockingInformationalSystemMessageSchema.safeParse(event);
+    if (blockingInformationalMessage.success) {
+      if (isTurnStartSuppressed(state)) {
+        return [];
+      }
+      const deltas = withMirror(state, [{ kind: "turn.open" }]);
+      state.continuationBlocked = true;
+      const hookBlock = claudePromptBlockedByHookOutcomeSchema.safeParse(
+        blockingInformationalMessage.data.prompt_submit_outcome,
+      );
+      deltas.push({
+        kind: "provider.error",
+        message: "Provider error",
+        detail: hookBlock.success
+          ? `Prompt blocked by a UserPromptSubmit hook: ${hookBlock.data.reason}`
+          : blockingInformationalMessage.data.content,
+      });
+      return deltas;
+    }
+
     const apiRetryMessage = claudeApiRetryMessageSchema.safeParse(event);
     if (apiRetryMessage.success) {
       const errorInfo = buildClaudeProviderErrorInfo({
@@ -673,6 +765,7 @@ export function createClaudeDeltaTranslator(
     const compactBoundaryMessage =
       claudeCompactBoundarySystemMessageSchema.safeParse(event);
     if (compactBoundaryMessage.success) {
+      state.latestRequestContextTokens = undefined;
       return [
         {
           kind: "context.compacted",
@@ -825,7 +918,7 @@ export function createClaudeDeltaTranslator(
         state.latestProviderCheckpointId = providerCheckpointId;
       }
       if (hasCompletionBlockingClaudeTasks(state.tasksById)) {
-        return deltas;
+        return [...deltas, ...holdTurnForBackgroundWork(state)];
       }
       deltas.push(
         ...withMirror(state, [
@@ -885,9 +978,14 @@ export function createClaudeDeltaTranslator(
         input: toolUse.input,
         injectedTools: injectedToolsByName,
         sandboxEnabled,
+        commandDescriptionsEnabled,
       });
       state.startedTools.set(toolUse.id, classified);
       deltas.push(...releaseHeldSkillOpen(state, undefined));
+      if (imageReadPath(classified.shape) !== null) {
+        state.deferredImageReads.add(toolUse.id);
+        continue;
+      }
       const open: Extract<ThreadDelta, { kind: "item.open" }> = {
         kind: "item.open",
         key: { providerItemId: toolUse.id, ...parentRefField },
@@ -967,6 +1065,9 @@ export function createClaudeDeltaTranslator(
     const toolResults = extractToolResults(parsedMessage.data);
     if (toolResults.length === 0) {
       const message = parsedMessage.data;
+      if (message.uuid !== undefined) {
+        consumePrompt(state, message.uuid);
+      }
       if (
         message.uuid === undefined ||
         message.isSynthetic === true ||
@@ -1005,15 +1106,42 @@ export function createClaudeDeltaTranslator(
         : extractResultText(result.content);
       const resultToolName =
         startedShape?.type === "tool" ? startedShape.tool : result.toolName;
-      const base =
+      const fallback =
         started ??
         classifyClaudeToolResultFallback(result.toolName, sessionCwd);
+      const deferredImageRead = state.deferredImageReads.delete(
+        result.toolUseId,
+      );
+      const viewedImagePath =
+        deferredImageRead && !result.isError && hasImageContent(result.content)
+          ? imageReadPath(fallback.shape)
+          : null;
+      const base =
+        viewedImagePath === null
+          ? fallback
+          : {
+              shape: { type: "imageView" as const, path: viewedImagePath },
+              presentation: undefined,
+            };
+      const key = { providerItemId: result.toolUseId, ...parentRefField };
+      if (deferredImageRead) {
+        deltas.push({
+          kind: "item.open",
+          key,
+          item: base.shape,
+          presentation: base.presentation,
+        });
+      }
       const status = result.isError ? "failed" : "completed";
       deltas.push({
         kind: "item.close",
-        key: { providerItemId: result.toolUseId, ...parentRefField },
+        key,
         status,
-        ...terminalCloseFields(base.shape, outputText, result.isError),
+        ...terminalCloseFields(
+          base.shape,
+          outputText,
+          extractClaudeCommandExitCode(result),
+        ),
         item: terminalToolShape(base.shape, outputText),
         presentation: base.presentation,
       });
@@ -1033,6 +1161,44 @@ export function createClaudeDeltaTranslator(
     return deltas;
   }
 
+  function consumePrompt(
+    state: ClaudeThreadDialectState,
+    promptId: string,
+  ): void {
+    if (state.unconsumedPromptIds.delete(promptId)) {
+      state.promptConsumedSinceResult = true;
+    }
+  }
+
+  function hasQueuedPromptAfterResult(
+    state: ClaudeThreadDialectState,
+    message: ClaudeResultMessage,
+  ): boolean {
+    if (!isHumanOriginResult(message)) {
+      return (
+        state.promptConsumptionReported && state.unconsumedPromptIds.size > 0
+      );
+    }
+    const consumedPromptIds = message.user_message_uuids;
+    if (consumedPromptIds === undefined) {
+      state.unconsumedPromptIds.clear();
+      state.promptConsumedSinceResult = false;
+      return false;
+    }
+    state.promptConsumptionReported = true;
+    for (const promptId of consumedPromptIds) {
+      consumePrompt(state, promptId);
+    }
+    if (!state.promptConsumedSinceResult) {
+      const oldest = state.unconsumedPromptIds.values().next();
+      if (!oldest.done) {
+        state.unconsumedPromptIds.delete(oldest.value);
+      }
+    }
+    state.promptConsumedSinceResult = false;
+    return state.unconsumedPromptIds.size > 0;
+  }
+
   function translateResultMessage(
     event: unknown,
     state: ClaudeThreadDialectState,
@@ -1043,11 +1209,10 @@ export function createClaudeDeltaTranslator(
       return unexpectedSdkEventDeltas(event, context);
     }
     const message = parsedMessage.data;
-    const resultCanSettleBeforeResponse =
-      message.origin === undefined || message.origin.kind === "human";
+    const promptQueued = hasQueuedPromptAfterResult(state, message);
     if (
       !state.mirror.turnOpen ||
-      (!state.mirror.responseStarted && !resultCanSettleBeforeResponse)
+      (!state.mirror.responseStarted && !isHumanOriginResult(message))
     ) {
       return [];
     }
@@ -1079,11 +1244,16 @@ export function createClaudeDeltaTranslator(
         state.cumulativeTokens,
         tokenUsage.last,
       );
+      state.promptCacheTtlMs =
+        tokenUsage.promptCacheTtlMs ?? state.promptCacheTtlMs;
       deltas.push({
         kind: "usage",
         total: state.cumulativeTokens,
         last: tokenUsage.last,
         modelContextWindow: tokenUsage.modelContextWindow,
+        ...(state.promptCacheTtlMs === undefined
+          ? {}
+          : { promptCacheTtlMs: state.promptCacheTtlMs }),
       });
     }
 
@@ -1093,8 +1263,11 @@ export function createClaudeDeltaTranslator(
         ? state.armedHardRateLimitRejection
         : undefined;
     const resultFailed = isClaudeResultFailure(message);
-    const failed = resultFailed || pendingHardRateLimitRejection !== undefined;
-    if (failed) {
+    const failed =
+      resultFailed ||
+      pendingHardRateLimitRejection !== undefined ||
+      state.continuationBlocked;
+    if (resultFailed || pendingHardRateLimitRejection !== undefined) {
       const resultErrorInfo = buildClaudeProviderErrorInfo({
         httpStatusCode: message.api_error_status,
         resultSubtype: message.subtype,
@@ -1118,8 +1291,11 @@ export function createClaudeDeltaTranslator(
       });
     }
     state.armedHardRateLimitRejection = undefined;
-    if (!failed && hasCompletionBlockingClaudeTasks(state.tasksById)) {
+    if (promptQueued) {
       return deltas;
+    }
+    if (!failed && hasCompletionBlockingClaudeTasks(state.tasksById)) {
+      return [...deltas, ...holdTurnForBackgroundWork(state)];
     }
     state.suppressUnacceptedTurnStart = failed;
     deltas.push(
@@ -1178,13 +1354,15 @@ export function createClaudeDeltaTranslator(
       return [];
     }
     const state = stateFor(context);
+    const resumed = resumeMainRun(state, messageType.data.type, context);
     if (messageType.data.type === "stream_event") {
       const deltas = translateStreamEvent(event, state, context);
       return deltas.length === 0
-        ? deltas
-        : [...releaseHeldSkillOpen(state, event), ...deltas];
+        ? resumed
+        : [...resumed, ...releaseHeldSkillOpen(state, event), ...deltas];
     }
     return [
+      ...resumed,
       ...releaseHeldSkillOpen(state, event),
       ...translateSdkMessageOfType(
         event,
@@ -1333,6 +1511,10 @@ export function createClaudeDeltaTranslator(
     return [{ kind: "turn.open" }, { kind: "input.accepted", clientRequestId }];
   }
 
+  function trackPushedPrompt(threadId: string, promptId: string): void {
+    stateFor({ threadId }).unconsumedPromptIds.add(promptId);
+  }
+
   function buildSessionSettlementDeltas(threadId: string): ThreadDelta[] {
     const state = stateFor({ threadId });
     const deltas = releaseHeldSkillOpen(state, undefined);
@@ -1343,6 +1525,15 @@ export function createClaudeDeltaTranslator(
       ...buildInterruptedClaudeTaskDeltas({ tasks: state.tasksById }),
     );
     return deltas;
+  }
+
+  function buildBackgroundTaskSettlementDeltas(
+    threadId: string,
+  ): ThreadDelta[] {
+    const state = statesByThreadId.get(threadId);
+    return state === undefined
+      ? []
+      : buildInterruptedClaudeTaskDeltas({ tasks: state.tasksById });
   }
 
   function hasOpenTurn(threadId: string): boolean {
@@ -1360,24 +1551,32 @@ export function createClaudeDeltaTranslator(
   function setClaudeReportedContextWindow(
     threadId: string,
     size: number,
-  ): ThreadDelta {
+  ): ThreadDelta[] {
     const state = stateFor({ threadId });
     state.selectedModelContextWindow = size;
-    return {
-      kind: "contextWindow",
-      used: state.latestRequestContextTokens ?? null,
-      size,
-      estimated: true,
-      attach: "currentOrLast",
-    };
+    if (state.latestRequestContextTokens === undefined) return [];
+    return [
+      {
+        kind: "contextWindow",
+        used: state.latestRequestContextTokens,
+        size,
+        estimated: true,
+        attach: "currentOrLast",
+      },
+    ];
   }
 
   return {
     acceptInput,
+    trackPushedPrompt,
+    buildBackgroundTaskSettlementDeltas,
     buildSessionSettlementDeltas,
     configureInjectedTools,
     configureSandbox: (enabled: boolean) => {
       sandboxEnabled = enabled;
+    },
+    configureCommandDescriptions: (enabled: boolean) => {
+      commandDescriptionsEnabled = enabled;
     },
     hasOpenTurn,
     setClaudeModelContextWindowHint,

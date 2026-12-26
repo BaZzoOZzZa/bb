@@ -1,3 +1,4 @@
+import { inheritedNodeNetworkArgs } from "@bb/process-utils";
 import {
   createBridgeProtocolAdapter,
   type BridgeProtocolAdapter,
@@ -8,13 +9,7 @@ import type { CreateBridgeAdapterOptions } from "./provider-adapter.js";
 function buildPluginStaticProviderOptions(
   options: CreateBridgeAdapterOptions,
 ): { staticProviderOptions?: Record<string, unknown> } {
-  const additionalWorkspaceWriteRoots = options.additionalWorkspaceWriteRoots;
-  const staticProviderOptions = {
-    ...options.bridgeLaunch.providerOptions,
-    ...(additionalWorkspaceWriteRoots.length > 0
-      ? { additionalWorkspaceWriteRoots: [...additionalWorkspaceWriteRoots] }
-      : {}),
-  };
+  const staticProviderOptions = options.bridgeLaunch.providerOptions;
   return Object.keys(staticProviderOptions).length > 0
     ? { staticProviderOptions }
     : {};
@@ -34,6 +29,7 @@ export function createProviderForId(
     process: {
       command: adapterOptions.bridgeNodeExecutablePath ?? "node",
       args: [
+        ...inheritedNodeNetworkArgs(process.execArgv),
         ...resolveBridgeWorkerProcessArgs({
           ...(adapterOptions.bridgeBundleDir === undefined
             ? {}

@@ -6,23 +6,16 @@ import {
   ContextMenuSubContent,
   ContextMenuSubTrigger,
 } from "@bb/shared-ui/context-menu";
-import { useLocalOpenTargets } from "@/hooks/useLocalOpenTargets";
-import { useResolvedLiveFileTarget } from "@/hooks/useResolvedLiveFileTarget";
+import { useLiveFileOpenTargets } from "@/hooks/useLiveFileOpenTargets";
+import { resolveLiveFilePath } from "@/hooks/useResolvedLiveFileTarget";
 import { useAppNavigationHost } from "@/lib/app-navigation-host";
 import { copyToClipboardWithToast } from "@/lib/clipboard";
 import {
   getFileBasename,
   getExperimentalFileLocationStart,
 } from "@/lib/live-file-navigation";
-import { usePluginSlots } from "@/lib/plugin-slots";
-
-function getFileExtension(path: string): string | null {
-  const name = getFileBasename(path);
-  const dotIndex = name.lastIndexOf(".");
-  return dotIndex > 0 && dotIndex < name.length - 1
-    ? name.slice(dotIndex + 1).toLowerCase()
-    : null;
-}
+import { getFileOpenerClaim } from "@/lib/plugin-slot-resolvers";
+import { usePluginSlotKind } from "@/lib/plugin-slots";
 
 export function ExperimentalFileLinkMenu({
   intent,
@@ -30,19 +23,17 @@ export function ExperimentalFileLinkMenu({
   intent: ExperimentalFileOpenOptions;
 }) {
   const navigation = useAppNavigationHost();
-  const resolved = useResolvedLiveFileTarget(intent.target, { enabled: true });
-  const localTargets = useLocalOpenTargets({
-    enabled: resolved.status === "available",
-    ...(resolved.status === "available"
-      ? { openContext: resolved.openContext }
-      : {}),
-  });
-  const { fileOpeners } = usePluginSlots();
-  const extension = getFileExtension(intent.target.path);
+  const localTargets = useLiveFileOpenTargets(intent.target);
+  const absolutePath =
+    localTargets.root.status === "available"
+      ? resolveLiveFilePath(localTargets.root, intent.target.path)
+      : null;
+  const fileOpeners = usePluginSlotKind("fileOpeners");
   const matchingOpeners =
-    extension === null
+    intent.target.kind === "workspace" &&
+    intent.target.experimental_ref !== undefined
       ? []
-      : fileOpeners.filter((opener) => opener.extensions.includes(extension));
+      : (getFileOpenerClaim(fileOpeners, intent.target.path)?.claimants ?? []);
   const location = getExperimentalFileLocationStart(intent.location);
 
   return (
@@ -81,17 +72,12 @@ export function ExperimentalFileLinkMenu({
         </ContextMenuSub>
       ) : null}
       <ContextMenuItem
-        disabled={
-          resolved.status !== "available" ||
-          localTargets.isLoading ||
-          !localTargets.canOpenPreferredFileTarget
-        }
+        disabled={!localTargets.canOpenExternally}
         onSelect={() => navigation.openFileExternally(intent)}
       >
         Open externally
       </ContextMenuItem>
-      {resolved.status === "available" &&
-      localTargets.fileOpenTargets.length > 0 ? (
+      {absolutePath !== null && localTargets.fileOpenTargets.length > 0 ? (
         <ContextMenuSub>
           <ContextMenuSubTrigger>Open in</ContextMenuSubTrigger>
           <ContextMenuSubContent className="min-w-52">
@@ -102,7 +88,7 @@ export function ExperimentalFileLinkMenu({
                   void localTargets.openPathInFileTarget({
                     columnNumber: location.columnNumber,
                     lineNumber: location.lineNumber,
-                    path: resolved.absolutePath,
+                    path: absolutePath,
                     rememberTarget: false,
                     targetId: target.id,
                   });
@@ -117,15 +103,10 @@ export function ExperimentalFileLinkMenu({
       <ContextMenuSeparator />
       <ContextMenuItem
         onSelect={() => {
-          void copyToClipboardWithToast(
-            resolved.status === "available"
-              ? resolved.absolutePath
-              : intent.target.path,
-            {
-              successMessage: "File path copied",
-              errorMessage: "Failed to copy file path",
-            },
-          );
+          void copyToClipboardWithToast(absolutePath ?? intent.target.path, {
+            successMessage: "File path copied",
+            errorMessage: "Failed to copy file path",
+          });
         }}
       >
         Copy file path

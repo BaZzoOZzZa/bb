@@ -7,13 +7,13 @@ import type {
   HostDaemonOnlineRpcRequestMessage,
 } from "@bb/host-daemon-contract";
 import { commandListResponseSchema } from "@bb/server-contract";
-import type { ExperimentalNativeRootsResolveAnswer } from "@get-bb/plugin-sdk/host";
 import { describe, expect, it, vi } from "vitest";
-import { COMMAND_TIMEOUT_MS } from "../../src/constants.js";
+import { PROVIDER_LISTING_BUDGET_FLOOR_MS } from "../../src/services/providers/native-roots.js";
+import { PROVIDER_LIVE_COMMANDS_FRESH_MS } from "../../src/services/providers/provider-live-commands.js";
 import { registerHostRpcResponder } from "../helpers/host-rpc.js";
 import {
   configuredAcpProvider,
-  declaredNativeRootSet,
+  declaredNativeRootScan,
   stubHostArtifact,
 } from "../helpers/provider-registry.js";
 import { readJson } from "../helpers/json.js";
@@ -27,7 +27,7 @@ import {
 import { withTestHarness } from "../helpers/test-app.js";
 import type { PluginProviderDeclaration } from "@get-bb/plugin-sdk";
 
-const NO_RESOLVED_ROOTS = { skills: [], commands: [] };
+const ANY_RESOLUTION = { contributedEnv: [], timeoutMs: expect.any(Number) };
 
 function root(path: string) {
   return { path, recursive: false, ancestors: false, namePrefix: "" };
@@ -61,9 +61,10 @@ function resolvingProvider(id: string): {
 
 interface CommandRpcStub {
   commands: HostProviderCommand[];
+  liveCommands: { name: string; description: string }[];
+  liveRequests: HostDaemonOnlineRpcRequestMessage[];
   requests: HostDaemonOnlineRpcRequestMessage[];
   skillRequests: HostDaemonOnlineRpcRequestMessage[];
-  resolveRequests: HostDaemonOnlineRpcRequestMessage[];
 }
 
 interface RegisterCommandRpcArgs {
@@ -71,8 +72,7 @@ interface RegisterCommandRpcArgs {
   sessionId: string;
   commands: HostProviderCommand[];
   skills?: DiscoveredSkill[];
-  resolved?: ExperimentalNativeRootsResolveAnswer;
-  resolveDelayMs?: number;
+  liveCommands?: { name: string; description: string }[];
 }
 
 function registerCommandRpc(
@@ -81,40 +81,46 @@ function registerCommandRpc(
 ): CommandRpcStub {
   const stub: CommandRpcStub = {
     commands: args.commands,
+    liveCommands: args.liveCommands ?? [],
+    liveRequests: [],
     requests: [],
     skillRequests: [],
-    resolveRequests: [],
   };
   registerHostRpcResponder(harness, {
     hostId: args.hostId,
     sessionId: args.sessionId,
     handle: (request) => {
-      if (request.command.type === "host.list_files") {
-        return { ok: true, result: { files: [], truncated: false } };
-      }
-      if (request.command.type === "plugin.host.call") {
-        if (request.command.method !== "resolveNativeRoots") {
-          throw new Error(
-            `Unexpected plugin host call ${request.command.method} in command typeahead test`,
-          );
-        }
-        stub.resolveRequests.push(request);
-        const answer = {
-          ok: true as const,
-          result: { output: args.resolved ?? NO_RESOLVED_ROOTS },
+      if (request.command.type === "host.read_workspace_agent_context") {
+        stub.skillRequests.push(request);
+        return {
+          ok: true,
+          result: {
+            agentInstructions: null,
+            projectSkills: [],
+            projectSkillsTruncated: false,
+            sharedSkills: args.skills ?? [],
+            folders: [],
+          },
         };
-        if (args.resolveDelayMs === undefined) return answer;
-        return new Promise((settle) =>
-          setTimeout(() => settle(answer), args.resolveDelayMs),
-        );
       }
       if (request.command.type === "host.list_commands") {
         stub.requests.push(request);
         return { ok: true, result: { commands: stub.commands } };
       }
+      if (request.command.type === "provider.list_commands") {
+        stub.liveRequests.push(request);
+        return { ok: true, result: { commands: stub.liveCommands } };
+      }
       if (request.command.type === "host.list_skills") {
         stub.skillRequests.push(request);
-        return { ok: true, result: { skills: args.skills ?? [] } };
+        return {
+          ok: true,
+          result: {
+            workspaceSkills: [],
+            sharedSkills: args.skills ?? [],
+            providers: [],
+          },
+        };
       }
       throw new Error(
         `Unexpected RPC command ${request.command.type} in command typeahead test`,
@@ -182,6 +188,9 @@ describe("public project command typeahead route", () => {
               filePath:
                 "/tmp/shared-skills/.agents/skills/portable-review/SKILL.md",
               rootKind: "shared-project",
+              realPath:
+                "/tmp/shared-skills/.agents/skills/portable-review/SKILL.md",
+              contentSha256: "a".repeat(64),
               linked: false,
             },
           ],
@@ -198,18 +207,15 @@ describe("public project command typeahead route", () => {
           origin: "project",
           description: "Review code from one shared source.",
           argumentHint: null,
+          submitOnSelect: false,
         });
-        expect(stub.skillRequests[0]?.command).toEqual({
-          type: "host.list_skills",
-          providerId: "bb-shared",
-          cwd: "/tmp/shared-skills",
-          nativeRoots: {
-            skills: {
-              user: [root(".agents/skills")],
-              project: [root(".agents/skills")],
-            },
-            commands: { user: [], project: [] },
-            resolved: NO_RESOLVED_ROOTS,
+        expect(stub.skillRequests[0]?.command).toMatchObject({
+          includeAgentInstructions: false,
+          type: "host.read_workspace_agent_context",
+          rootPath: "/tmp/shared-skills",
+          sharedSkillRoots: {
+            user: [root(".agents/skills")],
+            project: [root(".agents/skills")],
           },
         });
       },
@@ -253,28 +259,29 @@ describe("public project command typeahead route", () => {
         expect(response.status).toBe(200);
         expect(stub.requests[0]?.command).toEqual({
           type: "host.list_commands",
-          providerId: "acp-amp",
           cwd: "/tmp/custom-acp-skills",
-          nativeRoots: {
-            skills: {
-              user: [root(".agents/skills")],
-              project: [root(".agents/skills")],
+          provider: {
+            providerId: "acp-amp",
+            declaredRoots: {
+              skills: {
+                user: [root(".agents/skills")],
+                project: [root(".agents/skills")],
+              },
+              commands: { user: [], project: [] },
             },
-            commands: { user: [], project: [] },
-            resolved: NO_RESOLVED_ROOTS,
+            resolver: null,
           },
+          resolution: ANY_RESOLUTION,
         });
       },
     );
   });
 
-  it("asks a resolving plugin for roots on the workspace host and forwards them", async () => {
+  it("hands a resolving plugin's host entry to the scan in one host call, leaving the scan time after the resolver", async () => {
     const provider = resolvingProvider("resolving");
     await withTestHarness({ extraProviders: [provider] }, async (harness) => {
-      harness.deps.pluginHostArtifacts.set(
-        provider.pluginId,
-        stubHostArtifact(provider.pluginId),
-      );
+      const artifact = stubHostArtifact(provider.pluginId);
+      harness.deps.pluginHostArtifacts.set(provider.pluginId, artifact);
       const { host, session } = seedHostSession(harness.deps, {
         id: "host-commands-resolving",
       });
@@ -287,25 +294,8 @@ describe("public project command typeahead route", () => {
         hostId: host.id,
         sessionId: session.id,
         commands: [skill("vendor:review", "user")],
-        resolved: {
-          skills: [
-            { path: "/home/me/.vendor/skills", origin: "user" },
-            {
-              path: "/home/me/.vendor/plugins/tools/skills",
-              origin: "user",
-              namePrefix: "tools:",
-              recursive: true,
-            },
-          ],
-          commands: [
-            {
-              path: "/tmp/resolving-project/.vendor/commands",
-              origin: "project",
-              ancestors: true,
-            },
-          ],
-        },
       });
+      const hubRpc = vi.spyOn(harness.hub, "requestHostOnlineRpc");
 
       const response = await harness.app.request(
         `/api/v1/projects/${project.id}/commands?provider=resolving`,
@@ -314,113 +304,46 @@ describe("public project command typeahead route", () => {
       expect(response.status).toBe(200);
       const body = commandListResponseSchema.parse(await readJson(response));
       expect(body.commands.map((command) => command.name)).toEqual([
-        "clear",
         "vendor:review",
-      ]);
-      expect(stub.resolveRequests.map((request) => request.command)).toEqual([
-        expect.objectContaining({
-          type: "plugin.host.call",
-          contributedEnv: [],
-          pluginId: provider.pluginId,
-          method: "resolveNativeRoots",
-          input: { providerId: "resolving", cwd: "/tmp/resolving-project" },
-        }),
-      ]);
-      expect(stub.requests[0]?.command).toEqual({
-        type: "host.list_commands",
-        providerId: "resolving",
-        cwd: "/tmp/resolving-project",
-        nativeRoots: {
-          skills: { user: [], project: [] },
-          commands: { user: [], project: [] },
-          resolved: {
-            skills: [
-              {
-                path: "/home/me/.vendor/skills",
-                origin: "user",
-                recursive: false,
-                ancestors: false,
-                namePrefix: "",
-                shape: "skills",
-              },
-              {
-                path: "/home/me/.vendor/plugins/tools/skills",
-                origin: "user",
-                recursive: true,
-                ancestors: false,
-                namePrefix: "tools:",
-                shape: "skills",
-              },
-            ],
-            commands: [
-              {
-                path: "/tmp/resolving-project/.vendor/commands",
-                origin: "project",
-                recursive: false,
-                ancestors: true,
-                namePrefix: "",
-                shape: "commands",
-              },
-            ],
-          },
-        },
-      });
-    });
-  });
-
-  it("shares one command timeout between the resolver call and the daemon scan", async () => {
-    const provider = resolvingProvider("slow-resolver");
-    const resolveDelayMs = 200;
-    await withTestHarness({ extraProviders: [provider] }, async (harness) => {
-      harness.deps.pluginHostArtifacts.set(
-        provider.pluginId,
-        stubHostArtifact(provider.pluginId),
-      );
-      const { host, session } = seedHostSession(harness.deps, {
-        id: "host-commands-slow-resolver",
-      });
-      seedPrimaryHost(harness.deps, host.id);
-      const { project } = seedProjectWithSource(harness.deps, {
-        hostId: host.id,
-        path: "/tmp/slow-resolver-project",
-      });
-      const stub = registerCommandRpc(harness, {
-        hostId: host.id,
-        sessionId: session.id,
-        commands: [skill("after-the-wait", "user")],
-        resolved: {
-          skills: [{ path: "/home/me/.slow/skills", origin: "user" }],
-        },
-        resolveDelayMs,
-      });
-      const hubRpc = vi.spyOn(harness.hub, "requestHostOnlineRpc");
-
-      const response = await harness.app.request(
-        `/api/v1/projects/${project.id}/commands?provider=slow-resolver`,
-      );
-
-      expect(response.status).toBe(200);
-      const body = commandListResponseSchema.parse(await readJson(response));
-      expect(body.commands.map((command) => command.name)).toEqual([
         "clear",
-        "after-the-wait",
       ]);
-      const resolverCommand = stub.resolveRequests[0]?.command;
-      if (resolverCommand?.type !== "plugin.host.call") {
-        throw new Error("expected the resolver call");
-      }
-      expect(resolverCommand.timeoutMs).toBeLessThanOrEqual(COMMAND_TIMEOUT_MS);
-      expect(resolverCommand.timeoutMs).toBeGreaterThan(
-        COMMAND_TIMEOUT_MS - 1_000,
-      );
+      expect(stub.requests.map((request) => request.command)).toEqual([
+        {
+          type: "host.list_commands",
+          cwd: "/tmp/resolving-project",
+          provider: {
+            providerId: "resolving",
+            declaredRoots: {
+              skills: { user: [], project: [] },
+              commands: { user: [], project: [] },
+            },
+            resolver: {
+              pluginId: provider.pluginId,
+              generation: artifact.generation,
+              artifact: {
+                digest: artifact.digest,
+                byteLength: artifact.byteLength,
+              },
+            },
+          },
+          resolution: ANY_RESOLUTION,
+        },
+      ]);
       const scan = hubRpc.mock.calls
         .map(([args]) => args)
         .find((args) => args.message.command.type === "host.list_commands");
-      expect(scan).toBeDefined();
-      expect(scan?.timeoutMs).toBeGreaterThan(0);
-      expect(scan?.timeoutMs).toBeLessThanOrEqual(
-        COMMAND_TIMEOUT_MS - resolveDelayMs + 50,
+      const command = scan?.message.command;
+      if (command?.type !== "host.list_commands") {
+        throw new Error("expected the scan");
+      }
+      expect(command.resolution.timeoutMs).toBeLessThan(
+        (scan?.timeoutMs ?? 0) - PROVIDER_LISTING_BUDGET_FLOOR_MS,
       );
+      expect(
+        hubRpc.mock.calls.filter(
+          ([args]) => args.message.command.type === "plugin.host.call",
+        ),
+      ).toEqual([]);
     });
   });
 
@@ -460,7 +383,6 @@ describe("public project command typeahead route", () => {
           "never-asked",
         );
         expect(stub.requests).toEqual([]);
-        expect(stub.resolveRequests).toEqual([]);
       },
     );
   });
@@ -512,15 +434,13 @@ describe("public project command typeahead route", () => {
         origin: "user",
         description: "Synced remote skill",
         argumentHint: null,
+        submitOnSelect: false,
       });
       expect(stub.requests[0]?.command).toEqual({
         type: "host.list_commands",
-        providerId: "codex",
         cwd: "/tmp/remote-commands-env",
-        nativeRoots: declaredNativeRootSet(
-          harness.deps.providerRegistry,
-          "codex",
-        ),
+        provider: declaredNativeRootScan(harness.deps, "codex"),
+        resolution: ANY_RESOLUTION,
       });
     });
   });
@@ -564,25 +484,12 @@ describe("public project command typeahead route", () => {
       const body = commandListResponseSchema.parse(await readJson(response));
       expect(body.commands).toEqual([
         {
-          name: "clear",
-          source: "command",
-          origin: "builtin",
-          description: "Start fresh context in this thread",
-          argumentHint: null,
-        },
-        {
-          name: "compact",
-          source: "command",
-          origin: "builtin",
-          description: "Compact context",
-          argumentHint: null,
-        },
-        {
           name: "deploy",
           source: "skill",
           origin: "user",
           description: null,
           argumentHint: null,
+          submitOnSelect: false,
         },
         {
           name: "refactor",
@@ -590,6 +497,7 @@ describe("public project command typeahead route", () => {
           origin: "project",
           description: null,
           argumentHint: null,
+          submitOnSelect: false,
         },
         {
           name: "review",
@@ -597,6 +505,7 @@ describe("public project command typeahead route", () => {
           origin: "project",
           description: "Project review skill",
           argumentHint: "<path>",
+          submitOnSelect: false,
         },
         {
           name: "review",
@@ -604,18 +513,32 @@ describe("public project command typeahead route", () => {
           origin: "project",
           description: "Legacy review command",
           argumentHint: null,
+          submitOnSelect: false,
+        },
+        {
+          name: "clear",
+          source: "command",
+          origin: "builtin",
+          description: "Start fresh context in this thread",
+          argumentHint: null,
+          submitOnSelect: true,
+        },
+        {
+          name: "compact",
+          source: "command",
+          origin: "builtin",
+          description: "Compact context",
+          argumentHint: null,
+          submitOnSelect: true,
         },
       ]);
 
       expect(stub.requests.map((request) => request.command)).toEqual([
         {
           type: "host.list_commands",
-          providerId: "claude-code",
           cwd: "/tmp/claude-commands-env",
-          nativeRoots: declaredNativeRootSet(
-            harness.deps.providerRegistry,
-            "claude-code",
-          ),
+          provider: declaredNativeRootScan(harness.deps, "claude-code"),
+          resolution: ANY_RESOLUTION,
         },
       ]);
     });
@@ -652,50 +575,18 @@ describe("public project command typeahead route", () => {
         expect(response.status).toBe(200);
         const body = commandListResponseSchema.parse(await readJson(response));
         expect(body.commands.map((command) => command.name)).toEqual([
+          "stories",
           "clear",
           "compact",
-          "stories",
         ]);
         expect(stub.requests[0]?.command).toEqual({
           type: "host.list_commands",
-          providerId: "codex",
           cwd: "/tmp/inherited-skills-project",
-          nativeRoots: declaredNativeRootSet(
-            harness.deps.providerRegistry,
-            "codex",
-          ),
+          provider: declaredNativeRootScan(harness.deps, "codex"),
+          resolution: ANY_RESOLUTION,
         });
       },
     );
-  });
-
-  it("returns an empty list without an RPC for a provider with no command surface", async () => {
-    await withTestHarness(async (harness) => {
-      const { host, session } = seedHostSession(harness.deps, {
-        id: "host-commands-unknown",
-      });
-      const { project } = seedProjectWithSource(harness.deps, {
-        hostId: host.id,
-      });
-      const environment = seedEnvironment(harness.deps, {
-        hostId: host.id,
-        projectId: project.id,
-      });
-      const stub = registerCommandRpc(harness, {
-        hostId: host.id,
-        sessionId: session.id,
-        commands: [skill("anything", "user")],
-      });
-
-      const response = await harness.app.request(
-        `/api/v1/projects/${project.id}/commands?provider=unknown-provider&environmentId=${environment.id}`,
-      );
-
-      expect(response.status).toBe(200);
-      const body = commandListResponseSchema.parse(await readJson(response));
-      expect(body).toEqual({ commands: [] });
-      expect(stub.requests).toEqual([]);
-    });
   });
 
   it("degrades to the project source (no 409) when the given environment is still provisioning", async () => {
@@ -727,18 +618,15 @@ describe("public project command typeahead route", () => {
       expect(response.status).toBe(200);
       const body = commandListResponseSchema.parse(await readJson(response));
       expect(body.commands.map((command) => command.name)).toEqual([
+        "user-only",
         "clear",
         "compact",
-        "user-only",
       ]);
       expect(stub.requests[0]?.command).toEqual({
         type: "host.list_commands",
-        providerId: "claude-code",
         cwd: "/tmp/provisioning-project",
-        nativeRoots: declaredNativeRootSet(
-          harness.deps.providerRegistry,
-          "claude-code",
-        ),
+        provider: declaredNativeRootScan(harness.deps, "claude-code"),
+        resolution: ANY_RESOLUTION,
       });
     });
   });
@@ -767,23 +655,20 @@ describe("public project command typeahead route", () => {
       expect(response.status).toBe(200);
       const body = commandListResponseSchema.parse(await readJson(response));
       expect(body.commands.map((command) => command.name)).toEqual([
+        "user-only",
         "clear",
         "compact",
-        "user-only",
       ]);
       expect(stub.requests[0]?.command).toEqual({
         type: "host.list_commands",
-        providerId: "claude-code",
         cwd: null,
-        nativeRoots: declaredNativeRootSet(
-          harness.deps.providerRegistry,
-          "claude-code",
-        ),
+        provider: declaredNativeRootScan(harness.deps, "claude-code"),
+        resolution: ANY_RESOLUTION,
       });
     });
   });
 
-  it("lists user-home commands for the personal project", async () => {
+  it("lists user-home skills and live provider commands for the personal project", async () => {
     await withTestHarness(async (harness) => {
       const { host, session } = seedHostSession(harness.deps, {
         id: "host-commands-personal",
@@ -793,29 +678,100 @@ describe("public project command typeahead route", () => {
         hostId: host.id,
         sessionId: session.id,
         commands: [skill("home-skill", "user")],
+        liveCommands: [
+          { name: "loop", description: "Run a prompt repeatedly" },
+        ],
       });
 
       const response = await harness.app.request(
-        `/api/v1/projects/${PERSONAL_PROJECT_ID}/commands?provider=codex&environmentId=`,
+        `/api/v1/projects/${PERSONAL_PROJECT_ID}/commands?provider=claude-code&environmentId=`,
       );
 
       expect(response.status).toBe(200);
       const body = commandListResponseSchema.parse(await readJson(response));
       expect(body.commands.map((command) => command.name)).toEqual([
+        "home-skill",
         "clear",
         "compact",
-        "home-skill",
+        "loop",
       ]);
       expect(stub.requests[0]?.command).toEqual({
         type: "host.list_commands",
-        providerId: "codex",
         cwd: null,
-        nativeRoots: declaredNativeRootSet(
-          harness.deps.providerRegistry,
-          "codex",
-        ),
+        provider: declaredNativeRootScan(harness.deps, "claude-code"),
+        resolution: ANY_RESOLUTION,
       });
     });
+  });
+
+  it("serves cached live commands while refreshing them, then pushes the change", async () => {
+    let clock = 1_000;
+    await withTestHarness(
+      { liveCommandsClock: () => clock },
+      async (harness) => {
+        const { host, session } = seedHostSession(harness.deps, {
+          id: "host-commands-live-cache",
+        });
+        seedPrimaryHost(harness.deps, host.id);
+        const stub = registerCommandRpc(harness, {
+          hostId: host.id,
+          sessionId: session.id,
+          commands: [],
+          liveCommands: [
+            { name: "loop", description: "Run a prompt repeatedly" },
+          ],
+        });
+        const listNames = async () => {
+          const response = await harness.app.request(
+            `/api/v1/projects/${PERSONAL_PROJECT_ID}/commands?provider=claude-code&environmentId=`,
+          );
+          expect(response.status).toBe(200);
+          const body = commandListResponseSchema.parse(
+            await readJson(response),
+          );
+          return body.commands.map((command) => command.name);
+        };
+
+        expect(await listNames()).toEqual(["clear", "compact", "loop"]);
+        clock += PROVIDER_LIVE_COMMANDS_FRESH_MS - 1;
+        stub.commands = [skill("added-skill", "user")];
+        expect(await listNames()).toEqual([
+          "added-skill",
+          "clear",
+          "compact",
+          "loop",
+        ]);
+        expect(stub.liveRequests).toHaveLength(1);
+        stub.commands = [];
+
+        stub.liveCommands = [
+          { name: "loop", description: "Run a prompt repeatedly" },
+          { name: "review", description: "Review a pull request" },
+        ];
+        const pushed = new Promise<void>((resolve) => {
+          harness.deps.hub.onChangedMessage((message) => {
+            if (
+              message.entity === "host" &&
+              message.id === host.id &&
+              message.changes.includes("provider-commands-changed")
+            ) {
+              resolve();
+            }
+          });
+        });
+        clock += 1;
+        expect(await listNames()).toEqual(["clear", "compact", "loop"]);
+        await pushed;
+        expect(stub.liveRequests).toHaveLength(2);
+        expect(await listNames()).toEqual([
+          "clear",
+          "compact",
+          "loop",
+          "review",
+        ]);
+        expect(stub.liveRequests).toHaveLength(2);
+      },
+    );
   });
 
   it("returns an error response when the host is offline", async () => {

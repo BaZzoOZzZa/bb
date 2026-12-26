@@ -123,13 +123,6 @@ describe("plugin manifest", () => {
     );
   });
 
-  it("keeps a named branding.icon as a host icon hint", async () => {
-    await writeManifest();
-    const manifest = await readPluginManifest(rootDir);
-    expect(manifest.branding.icon).toBe("Zap");
-    expect(manifest.branding.compactIconPath).toBeUndefined();
-  });
-
   it("requires path-shaped branding.icon to be a readable SVG", async () => {
     await writeManifest(undefined, {
       ...validBb,
@@ -148,12 +141,6 @@ describe("plugin manifest", () => {
 
   it.each([
     ["non-SVG XML", "<html/>", /<svg> root element/],
-    ["malformed XML", "<svg><path></svg>", /not valid SVG XML/],
-    [
-      "entity declarations",
-      '<!DOCTYPE svg [<!ENTITY mark "x">]><svg>&mark;</svg>',
-      /must not contain a doctype declaration/,
-    ],
     ["a foreign namespace", '<x:svg xmlns:x="urn:not-svg"/>', /<svg> root/],
   ])(
     "rejects a path-shaped branding.icon with %s",

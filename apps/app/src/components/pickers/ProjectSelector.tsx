@@ -18,9 +18,9 @@ import {
   OPTION_TRIGGER_CONTENT_CLASS_NAME,
 } from "@bb/shared-ui/option-display";
 import { Popover, PopoverContent, PopoverTrigger } from "@bb/shared-ui/popover";
-import { useScrollOverflowState } from "../thread/timeline/useScrollOverflowState";
-import { searchPickerOptions } from "./picker-search";
-import { useResetPickerScroll } from "./useResetPickerScroll";
+import { useScrollOverflowState } from "@bb/shared-ui/use-scroll-overflow-state";
+import { searchPickerOptions } from "@bb/fuzzy-match";
+import { useResetPickerScroll } from "@bb/shared-ui/hooks/use-reset-picker-scroll";
 
 const PROJECT_SEARCH_MIN_OPTIONS = 5;
 const NO_HIGHLIGHT_VALUE = "__project-picker-idle__";
@@ -43,6 +43,8 @@ interface ProjectSelectorProps {
   value: string | null;
   onChange: (projectId: string | null) => void;
   allowNoProject?: boolean;
+  noProjectLabel?: string;
+  noProjectIcon?: string;
   allProjectsValue?: string;
   variant?: "ghost" | "outline";
   createProject?: ProjectSelectorCreateProjectConfig;
@@ -59,6 +61,8 @@ export function ProjectSelector({
   value,
   onChange,
   allowNoProject = false,
+  noProjectLabel,
+  noProjectIcon = "FolderMinus",
   allProjectsValue,
   variant = "ghost",
   createProject,
@@ -67,7 +71,7 @@ export function ProjectSelector({
   showChevronWhenDisabled = false,
   className,
   defaultOpen,
-  modal = true,
+  modal = false,
 }: ProjectSelectorProps) {
   const [open, setOpen] = useState(defaultOpen ?? false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -115,17 +119,23 @@ export function ProjectSelector({
     : (selected?.name ??
       fallback?.name ??
       (allProjectsSelected ? "All projects" : undefined) ??
-      (noProjectSelected ? "No project" : "Work in a project"));
+      (noProjectSelected
+        ? (noProjectLabel ?? "No project")
+        : "Work in a project"));
   const compactTriggerLabel = isLoading
     ? "Loading…"
     : (selected?.name ??
       fallback?.name ??
-      (allProjectsSelected ? "All projects" : "No project"));
+      (allProjectsSelected
+        ? "All projects"
+        : noProjectSelected && noProjectLabel !== undefined
+          ? noProjectLabel
+          : "No project"));
   const triggerIcon =
     isLoading || selected || fallback || allProjectsSelected
       ? "Folder"
       : noProjectSelected
-        ? "FolderMinus"
+        ? noProjectIcon
         : "FolderPlus";
   const createProjectAction = createProject;
   const createProjectLabel = createProjectAction?.isCreating
@@ -201,7 +211,7 @@ export function ProjectSelector({
             commandRef.current?.focus();
           }
         }}
-        className="flex max-h-[min(var(--radix-popover-content-available-height),calc(100dvh-0.5rem))] w-52 flex-col overflow-hidden p-0 max-md:min-h-0 max-md:flex-1"
+        className="flex w-52 flex-col overflow-hidden p-0 max-md:min-h-0 max-md:flex-1"
       >
         <Command
           ref={commandRef}
@@ -328,11 +338,11 @@ export function ProjectSelector({
                       className={PROJECT_PICKER_ITEM_CLASS_NAME}
                     >
                       <Icon
-                        name="FolderMinus"
+                        name={noProjectIcon}
                         className="size-4 text-muted-foreground"
                         aria-hidden
                       />
-                      Don&apos;t work in a project
+                      {noProjectLabel ?? "Don't work in a project"}
                       <Icon
                         name="Check"
                         className={cn(

@@ -1,10 +1,12 @@
 import { prepareCachedQuery } from "../connection.js";
-import { and, eq, inArray, isNull, ne, placeholder } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, ne, placeholder } from "drizzle-orm";
 import {
   resolveEnvironmentHostLifecycle,
   type HostChangeKind,
+  type HostOs,
   type HostType,
   type JsonValue,
+  type MachineKind,
   type PermissionMode,
 } from "@bb/domain";
 import type {
@@ -36,9 +38,14 @@ export interface UpdateHostInput {
   pendingLog?: string;
   destroyedAt?: number | null;
   lastRejectedProtocolVersion?: number | null;
+  machineKind?: MachineKind | null;
+  machineKindOverride?: MachineKind | null;
+  machineModel?: string | null;
   maxPermissionMode?: PermissionMode;
   name?: string;
   machineProviderId?: string | null;
+  notifyWhenOffline?: boolean | null;
+  os?: HostOs | null;
   phase?:
     | "creating"
     | "active"
@@ -50,9 +57,9 @@ export interface UpdateHostInput {
   resource?: JsonValue | null;
   removeRetryAt?: number | null;
   statusMessage?: string | null;
-  suspendRetryAt?: number | null;
   suspendedAt?: number | null;
   teardownAttempt?: number;
+  teardownBlockedByEnvironmentId?: string | null;
   teardownStatus?: "running" | "failed" | "removed" | null;
 }
 
@@ -146,9 +153,9 @@ export function upsertHost(
         phase: "active",
         suspendedAt: null,
         statusMessage: null,
-        suspendRetryAt: null,
         removeRetryAt: null,
         teardownAttempt: 0,
+        teardownBlockedByEnvironmentId: null,
         teardownStatus: null,
         destroyedAt: input.destroyedAt ?? null,
         lastSeenAt: null,
@@ -185,14 +192,15 @@ export function getHost(db: HostWriteConnection, id: string) {
   return prepareCachedQuery(db, prepareGetHost).get({ id }) ?? null;
 }
 
+const prepareGetNonDestroyedHost = (db: DbQueryConnection) =>
+  db
+    .select()
+    .from(hosts)
+    .where(and(eq(hosts.id, placeholder("id")), isNull(hosts.destroyedAt)))
+    .prepare();
+
 export function getNonDestroyedHost(db: DbConnection, id: string) {
-  return (
-    db
-      .select()
-      .from(hosts)
-      .where(and(eq(hosts.id, id), isNull(hosts.destroyedAt)))
-      .get() ?? null
-  );
+  return prepareCachedQuery(db, prepareGetNonDestroyedHost).get({ id }) ?? null;
 }
 
 export function getNonDestroyedHostByLaunchKey(
@@ -208,13 +216,24 @@ export function getNonDestroyedHostByLaunchKey(
   );
 }
 
+export function hostIdForConnectMachine(db: DbConnection, connectMachineId: string): string | null {
+  const matches = db.select({ id: hosts.id }).from(hosts)
+    .where(and(eq(hosts.connectMachineId, connectMachineId), isNull(hosts.destroyedAt)))
+    .limit(2).all();
+  return matches.length === 1 ? matches[0]!.id : null;
+}
+
 export function listHosts(db: DbConnection) {
   return db.select().from(hosts).all();
 }
 
 export function listPublicHosts(
   db: DbConnection,
-  options?: { includeCreating?: boolean; type?: HostType },
+  options?: {
+    includeCreating?: boolean;
+    ownerThreadId?: string;
+    type?: HostType;
+  },
 ) {
   return db
     .select()
@@ -223,9 +242,20 @@ export function listPublicHosts(
       and(
         isNull(hosts.destroyedAt),
         ...(options?.includeCreating ? [] : [ne(hosts.phase, "creating")]),
+        ...(options?.ownerThreadId
+          ? [eq(hosts.ownerThreadId, options.ownerThreadId)]
+          : []),
         ...(options?.type ? [eq(hosts.type, options.type)] : []),
       ),
     )
+    .all();
+}
+
+export function listHostsOwnedByThread(db: DbConnection, threadId: string) {
+  return db
+    .select()
+    .from(hosts)
+    .where(and(eq(hosts.ownerThreadId, threadId), isNull(hosts.destroyedAt)))
     .all();
 }
 
@@ -281,6 +311,19 @@ export function updateHost(
       ...(input.machineProviderId !== undefined
         ? { machineProviderId: input.machineProviderId }
         : {}),
+      ...(input.machineKind !== undefined
+        ? { machineKind: input.machineKind }
+        : {}),
+      ...(input.os !== undefined ? { os: input.os } : {}),
+      ...(input.machineModel !== undefined
+        ? { machineModel: input.machineModel }
+        : {}),
+      ...(input.machineKindOverride !== undefined
+        ? { machineKindOverride: input.machineKindOverride }
+        : {}),
+      ...(input.notifyWhenOffline !== undefined
+        ? { notifyWhenOffline: input.notifyWhenOffline }
+        : {}),
       ...(input.machineOperationId !== undefined
         ? { machineOperationId: input.machineOperationId }
         : {}),
@@ -300,11 +343,14 @@ export function updateHost(
       ...(input.statusMessage !== undefined
         ? { statusMessage: input.statusMessage }
         : {}),
-      ...(input.suspendRetryAt !== undefined
-        ? { suspendRetryAt: input.suspendRetryAt }
-        : {}),
       ...(input.teardownAttempt !== undefined
         ? { teardownAttempt: input.teardownAttempt }
+        : {}),
+      ...(input.teardownBlockedByEnvironmentId !== undefined
+        ? {
+            teardownBlockedByEnvironmentId:
+              input.teardownBlockedByEnvironmentId,
+          }
         : {}),
       ...(input.teardownStatus !== undefined
         ? { teardownStatus: input.teardownStatus }
@@ -317,4 +363,34 @@ export function updateHost(
   const updated = getHost(db, hostId);
   notifyHostMutation(db, notifier, existing, updated);
   return updated;
+}
+
+export function setHostColumns(
+  db: DbQueryConnection,
+  hostId: string,
+  change: Partial<HostRow>,
+): void {
+  db.update(hosts).set(change).where(eq(hosts.id, hostId)).run();
+}
+
+export function getLatestHostAttemptForLaunchKey(
+  db: DbQueryConnection,
+  launchKey: string,
+): number | null {
+  return (
+    db
+      .select({ attempt: hosts.attempt })
+      .from(hosts)
+      .where(eq(hosts.launchKey, launchKey))
+      .orderBy(desc(hosts.attempt))
+      .limit(1)
+      .get()?.attempt ?? null
+  );
+}
+
+export function insertHost(
+  db: DbQueryConnection,
+  values: typeof hosts.$inferInsert,
+): void {
+  db.insert(hosts).values(values).run();
 }

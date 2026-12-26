@@ -3,7 +3,9 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createElement, type ReactNode } from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { getDefaultStore } from "jotai";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { fileOpenerPreferenceAtom } from "@/lib/file-opener-preference";
 import { getActiveSecondaryPanelTab } from "@bb/client-core";
 import { useFixedPanelTabsState } from "@/lib/fixed-panel-tabs";
 import {
@@ -18,9 +20,8 @@ import {
   type SecondaryFixedPanelTab,
 } from "@/lib/fixed-panel-tabs-state";
 import { buildFileOpenerPanelTab } from "@/components/plugin/file-opener-tabs";
-import { usePluginDetailPanelState } from "@/components/plugin/plugin-detail-navigation";
+import { useThreadRecentItems } from "./threadRecentItems";
 import { resetBrowserViewPersistence } from "./browserViewVisibilityCoordinator";
-import { getPanelTabHistoryKey } from "./recentlyClosedPanelTabs";
 import {
   resetRecentlyClosedPanelTabsForTest,
   useThreadFileTabs,
@@ -105,6 +106,104 @@ afterEach(() => {
   delete window.bbDesktop;
 });
 
+describe("file recents", () => {
+  function renderRecents(threadId: string, environmentId: string | null) {
+    return renderThreadHook(() => ({
+      ...useThreadFileTabsWithActiveTab({
+        panelStateId: threadId,
+        syncThreadId: threadId,
+        environmentId,
+        workEnvironmentIds: ["env_a", "env_b"],
+        storageFiles: undefined,
+        terminalSessions: undefined,
+      }),
+      recents: useThreadRecentItems(threadId),
+    }));
+  }
+
+  it("reopens a machine file without a worktree and keeps identical paths on other machines separate", () => {
+    const { result } = renderRecents("recent-hosts", null);
+    const path = "/tmp/mockup.html";
+    for (const hostId of ["host_a", "host_b"]) {
+      act(() => {
+        result.current.openTab({
+          kind: "host-file-preview",
+          hostId,
+          tab: { path, lineRange: null },
+        });
+      });
+    }
+    const [second, first] = result.current.recents;
+    expect(second).toMatchObject({ source: "host", hostId: "host_b", path });
+    expect(first).toMatchObject({ source: "host", hostId: "host_a", path });
+    if (!first) throw new Error("Missing first machine");
+    act(() => {
+      result.current.selectFileSearchResult(first, null);
+    });
+    expect(result.current.activeTab).toMatchObject({
+      kind: "host-file-preview",
+      hostId: "host_a",
+      path,
+    });
+    expect(result.current.recents).toHaveLength(2);
+    expect(result.current.recents[0]).toMatchObject({ hostId: "host_a" });
+    act(() => {
+      result.current.selectFileSearchResult(first, {
+        id: "env_b",
+        hostId: "host_b",
+      });
+    });
+    expect(result.current.activeTab).toMatchObject({ hostId: "host_a" });
+  });
+
+  it("keeps a thread-scoped machine file on its environment", () => {
+    const { result } = renderRecents("recent-thread-host", "env_a");
+    const path = "/tmp/report.txt";
+    act(() => {
+      result.current.openTab({
+        kind: "host-file-preview",
+        tab: { path, lineRange: null },
+      });
+    });
+    const [recent] = result.current.recents;
+    expect(recent).toMatchObject({ source: "host", hostId: null, path });
+    if (!recent) throw new Error("Missing thread host");
+    act(() => {
+      result.current.selectFileSearchResult(recent, null);
+    });
+    expect(result.current.activeTab).toMatchObject({
+      kind: "host-file-preview",
+      threadId: "recent-thread-host",
+      environmentId: "env_a",
+      path,
+    });
+  });
+
+  it("reopens the original worktree even after a different one is picked", () => {
+    const { result } = renderRecents("recent-worktrees", null);
+    const file = { source: "workspace" as const, path: "src/index.ts" };
+    const other = { id: "env_b", hostId: "host_b" };
+    act(() => {
+      result.current.selectFileSearchResult(file, {
+        id: "env_a",
+        hostId: "host_a",
+      });
+      result.current.selectFileSearchResult(file, other);
+    });
+    expect(result.current.recents).toHaveLength(2);
+    const first = result.current.recents[1];
+    if (!first) throw new Error("Missing first worktree");
+    act(() => {
+      result.current.selectFileSearchResult(first, other);
+    });
+    expect(result.current.activeTab).toMatchObject({
+      kind: "workspace-file-preview",
+      environmentId: "env_a",
+      path: file.path,
+    });
+  });
+});
+
 describe("useThreadFileTabs recently closed tabs", () => {
   it("preserves desktop ownership when a reopened browser becomes inactive", async () => {
     const desktopTarget = {
@@ -158,7 +257,9 @@ describe("useThreadFileTabs recently closed tabs", () => {
         terminalSessions: undefined,
       }),
     );
-    act(() => result.current.openTab({ kind: "new-tab" }));
+    act(() => {
+      result.current.openTab({ kind: "new-tab" });
+    });
     act(() => {
       result.current.closeTab("new-tab:new-tab:none");
       result.current.closeTab("browser:native-browser:none");
@@ -179,71 +280,51 @@ describe("useThreadFileTabs recently closed tabs", () => {
   it("restores mixed plugin-detail and content history across a remount", () => {
     const params = {
       panelStateId: "mixed-history",
-      syncThreadId: "thr_current",
+      syncThreadId: null,
       environmentId: "env_1",
       storageFiles: undefined,
       terminalSessions: undefined,
     };
-    const useMixedHistory = () => {
-      const details = usePluginDetailPanelState(
-        params.panelStateId,
-        true,
-        getPanelTabHistoryKey({
-          panelStateId: params.panelStateId,
-          environmentId: params.environmentId,
-          fileOwnerThreadId: params.syncThreadId,
-        }),
-      );
-      return { details, tabs: useThreadFileTabsWithActiveTab(params) };
-    };
-    const first = renderThreadHook(useMixedHistory);
+    const first = renderThreadHook(() =>
+      useThreadFileTabsWithActiveTab(params),
+    );
     let browserId = "";
     act(() => {
       browserId =
-        first.result.current.tabs.openTab({
+        first.result.current.openTab({
           kind: "browser",
           url: "https://older.example",
         })?.id ?? "";
     });
-    act(() => first.result.current.tabs.closeTab(browserId));
-    act(() =>
-      first.result.current.details.open({
-        pluginId: "secrets",
-        title: "Secrets",
-      }),
-    );
-    act(() =>
-      first.result.current.details.open({ pluginId: "docs", title: "Docs" }),
-    );
+    act(() => first.result.current.closeTab(browserId));
+    let secretsId = "";
+    let docsId = "";
     act(() => {
-      first.result.current.details.close("secrets");
-      first.result.current.details.close("docs");
+      secretsId = first.result.current.openPluginDetail({
+        detailKey: "secrets",
+        title: "Secrets",
+      }).id;
+      docsId = first.result.current.openPluginDetail({
+        detailKey: "docs",
+        title: "Docs",
+      }).id;
+    });
+    act(() => {
+      first.result.current.closeTab(secretsId);
+      first.result.current.closeTab(docsId);
     });
     first.unmount();
 
-    const { result } = renderThreadHook(useMixedHistory);
-    act(() =>
-      expect(result.current.tabs.reopenClosedTab(result.current.details)).toBe(
-        true,
-      ),
+    const { result } = renderThreadHook(() =>
+      useThreadFileTabsWithActiveTab(params),
     );
-    expect(result.current.details.activePluginId).toBe("docs");
-    act(() =>
-      expect(result.current.tabs.reopenClosedTab(result.current.details)).toBe(
-        true,
-      ),
-    );
-    expect(result.current.details.activePluginId).toBe("secrets");
-    act(() =>
-      expect(result.current.tabs.reopenClosedTab(result.current.details)).toBe(
-        true,
-      ),
-    );
-    expect(result.current.details.activePluginId).toBeNull();
-    expect(result.current.tabs.activeTab?.id).toBe(browserId);
-    expect(result.current.tabs.reopenClosedTab(result.current.details)).toBe(
-      false,
-    );
+    act(() => expect(result.current.reopenClosedTab()).toBe(true));
+    expect(result.current.activeTab?.id).toBe(docsId);
+    act(() => expect(result.current.reopenClosedTab()).toBe(true));
+    expect(result.current.activeTab?.id).toBe(secretsId);
+    act(() => expect(result.current.reopenClosedTab()).toBe(true));
+    expect(result.current.activeTab?.id).toBe(browserId);
+    expect(result.current.reopenClosedTab()).toBe(false);
   });
 
   it.each([
@@ -1017,6 +1098,73 @@ describe("useThreadFileTabs active owners", () => {
 });
 
 describe("useThreadFileTabs plugin panel tabs", () => {
+  it("consumes the launcher when its action focuses an existing plugin tab", () => {
+    const threadId = "plugin-panel-reopen-from-new-tab";
+    const { result } = renderThreadHook(() =>
+      useThreadFileTabsWithActiveTab({
+        panelStateId: threadId,
+        syncThreadId: threadId,
+        environmentId: "env_1",
+        storageFiles: undefined,
+        terminalSessions: undefined,
+      }),
+    );
+    const action = {
+      pluginId: "demo",
+      actionId: "issue",
+      title: "Issue",
+      paramsJson: '{"n":1}',
+    };
+    act(() => result.current.openPluginPanel(action));
+    const originalTab = result.current.activeTab;
+    act(() => {
+      result.current.openTab({ kind: "new-tab" });
+    });
+    act(() =>
+      result.current.openPluginPanel({ ...action, title: "Renamed issue" }),
+    );
+
+    expect(result.current.orderedSecondaryFileTabs).toEqual([
+      { ...originalTab, title: "Renamed issue" },
+    ]);
+    expect(result.current.activeTab?.id).toBe(originalTab?.id);
+    expect(syncMocks.scheduleThreadTabsPersistence).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        threadId,
+        tabs: [{ ...originalTab, title: "Renamed issue" }],
+      }),
+    );
+  });
+
+  it("replaces the browser launcher while preserving existing browser tabs", () => {
+    const { result } = renderThreadHook(() =>
+      useThreadFileTabsWithActiveTab({
+        panelStateId: "browser-replace-new-tab",
+        syncThreadId: null,
+        environmentId: "env_1",
+        storageFiles: undefined,
+        terminalSessions: undefined,
+      }),
+    );
+    act(() => {
+      result.current.openTab({ kind: "browser", url: "https://example.com" });
+    });
+    const originalTab = result.current.activeTab;
+    act(() => {
+      result.current.openTab({ kind: "new-tab" });
+    });
+    act(() => {
+      result.current.openTab({ kind: "browser", url: "" });
+    });
+
+    expect(result.current.orderedSecondaryFileTabs).toEqual([
+      originalTab,
+      expect.objectContaining({ kind: "browser", url: "" }),
+    ]);
+    expect(result.current.activeTab?.kind).toBe("browser");
+    expect(result.current.activeTab?.id).not.toBe(originalTab?.id);
+  });
+
   it("opens, focuses identical re-opens (title refreshed), and opens siblings for new params", () => {
     const threadId = "plugin-panel-open";
     const { result } = renderThreadHook(() =>
@@ -1088,7 +1236,9 @@ describe("useThreadFileTabs plugin panel tabs", () => {
         terminalSessions: undefined,
       }),
     );
-    act(() => result.current.openTab({ kind: "new-tab" }));
+    act(() => {
+      result.current.openTab({ kind: "new-tab" });
+    });
     expect(result.current.activeTab?.kind).toBe("new-tab");
     act(() =>
       result.current.openPluginPanel({
@@ -1119,6 +1269,7 @@ describe("useThreadFileTabs file opener diversion", () => {
             id: "editor",
             title: "Notes editor",
             extensions: ["md"],
+            filenames: [],
             component: NotesEditor,
           },
         ],
@@ -1138,7 +1289,7 @@ describe("useThreadFileTabs file opener diversion", () => {
       }),
     );
 
-    act(() =>
+    act(() => {
       result.current.openTab({
         kind: "workspace-file-preview",
         tab: {
@@ -1147,8 +1298,8 @@ describe("useThreadFileTabs file opener diversion", () => {
           source: { kind: "working-tree" },
           statusLabel: null,
         },
-      }),
-    );
+      });
+    });
 
     const firstTab = requirePluginPanelTab(result.current.activeTab);
     expect(firstTab).toMatchObject({
@@ -1174,37 +1325,7 @@ describe("useThreadFileTabs file opener diversion", () => {
     expect(result.current.activeWorkspaceFilePath).toBe("notes/todo.md");
 
     const firstTabId = firstTab.id;
-    act(() =>
-      result.current.openTab({
-        kind: "workspace-file-preview",
-        tab: {
-          lineRange: { startLineNumber: 15, endLineNumber: 15 },
-          path: "notes/todo.md",
-          source: { kind: "working-tree" },
-          statusLabel: null,
-        },
-      }),
-    );
-    const refreshedTab = requirePluginPanelTab(result.current.activeTab);
-    expect(refreshedTab.id).toBe(firstTabId);
-    expect(refreshedTab.fileOpenerOwner?.tab.lineRange).toEqual({
-      startLineNumber: 15,
-      endLineNumber: 15,
-    });
-  });
-
-  it("refreshes an identical target in the active opener tab", () => {
-    registerNotesOpener();
-    const { result } = renderThreadHook(() =>
-      useThreadFileTabsWithActiveTab({
-        panelStateId: "opener-repeat",
-        syncThreadId: "opener-repeat",
-        environmentId: "env_1",
-        storageFiles: undefined,
-        terminalSessions: undefined,
-      }),
-    );
-    const open = () =>
+    act(() => {
       result.current.openTab({
         kind: "workspace-file-preview",
         tab: {
@@ -1214,13 +1335,10 @@ describe("useThreadFileTabs file opener diversion", () => {
           statusLabel: null,
         },
       });
-    act(open);
-    const first = requirePluginPanelTab(result.current.activeTab);
-    act(open);
-    const second = requirePluginPanelTab(result.current.activeTab);
-    expect(second.id).toBe(first.id);
-    expect(second.fileOpenerOwner).not.toBe(first.fileOpenerOwner);
-    expect(second.fileOpenerOwner?.tab.lineRange).toEqual({
+    });
+    const refreshedTab = requirePluginPanelTab(result.current.activeTab);
+    expect(refreshedTab.id).toBe(firstTabId);
+    expect(refreshedTab.fileOpenerOwner?.tab.lineRange).toEqual({
       startLineNumber: 15,
       endLineNumber: 15,
     });
@@ -1238,15 +1356,15 @@ describe("useThreadFileTabs file opener diversion", () => {
       }),
     );
 
-    act(() =>
+    act(() => {
       result.current.openTab({
         kind: "host-file-preview",
         tab: {
           lineRange: { startLineNumber: 11, endLineNumber: 12 },
           path: "/tmp/readme.md",
         },
-      }),
-    );
+      });
+    });
     expect(
       requirePluginPanelTab(result.current.activeTab).fileOpenerOwner,
     ).toEqual({
@@ -1265,15 +1383,15 @@ describe("useThreadFileTabs file opener diversion", () => {
       endLineNumber: 12,
     });
 
-    act(() =>
+    act(() => {
       result.current.openTab({
         kind: "thread-storage-file-preview",
         tab: {
           lineRange: { startLineNumber: 2, endLineNumber: 5 },
           path: "artifacts/report.md",
         },
-      }),
-    );
+      });
+    });
     const storageOpenerTab = requirePluginPanelTab(result.current.activeTab);
     expect(storageOpenerTab.fileOpenerOwner).toEqual({
       kind: "thread-storage-file-preview",
@@ -1303,7 +1421,7 @@ describe("useThreadFileTabs file opener diversion", () => {
       }),
     );
 
-    act(() =>
+    act(() => {
       result.current.openTab({
         kind: "workspace-file-preview",
         tab: {
@@ -1312,12 +1430,12 @@ describe("useThreadFileTabs file opener diversion", () => {
           source: { kind: "head" },
           statusLabel: null,
         },
-      }),
-    );
+      });
+    });
     expect(result.current.activeTab?.kind).toBe("workspace-file-preview");
     expect(result.current.activeWorkspaceFilePath).toBe("notes/todo.md");
 
-    act(() =>
+    act(() => {
       result.current.openTab({
         kind: "workspace-file-preview",
         tab: {
@@ -1326,8 +1444,8 @@ describe("useThreadFileTabs file opener diversion", () => {
           source: { kind: "working-tree" },
           statusLabel: null,
         },
-      }),
-    );
+      });
+    });
     expect(result.current.activeTab?.kind).toBe("workspace-file-preview");
     expect(result.current.activeWorkspaceFilePath).toBe("src/index.ts");
   });
@@ -1344,12 +1462,17 @@ describe("useThreadFileTabs file opener diversion", () => {
       }),
     );
 
-    act(() => result.current.openTab({ kind: "new-tab" }));
+    act(() => {
+      result.current.openTab({ kind: "new-tab" });
+    });
     act(() =>
-      result.current.selectFileSearchResult({
-        source: "workspace",
-        path: "notes/todo.md",
-      }),
+      result.current.selectFileSearchResult(
+        {
+          source: "workspace",
+          path: "notes/todo.md",
+        },
+        null,
+      ),
     );
 
     const pluginTab = requirePluginPanelTab(result.current.activeTab);
@@ -1388,12 +1511,17 @@ describe("useThreadFileTabs file opener diversion", () => {
       }),
     );
 
-    act(() => result.current.openTab({ kind: "new-tab" }));
+    act(() => {
+      result.current.openTab({ kind: "new-tab" });
+    });
     act(() =>
-      result.current.selectFileSearchResult({
-        source: "thread-storage",
-        path: "artifacts/notes.md",
-      }),
+      result.current.selectFileSearchResult(
+        {
+          source: "thread-storage",
+          path: "artifacts/notes.md",
+        },
+        null,
+      ),
     );
 
     expect(result.current.activeTab).toMatchObject({
@@ -1414,6 +1542,50 @@ describe("useThreadFileTabs file opener diversion", () => {
     ).toEqual(["plugin-panel"]);
   });
 
+  it("opens a file search result in the worktree it was searched in when the thread runs in no environment", () => {
+    const { result } = renderThreadHook(() =>
+      useThreadFileTabsWithActiveTab({
+        panelStateId: "worktree-search",
+        syncThreadId: "worktree-search",
+        environmentId: null,
+        storageFiles: undefined,
+        terminalSessions: undefined,
+      }),
+    );
+    const worktree = { id: "env_work_b", hostId: "host_b" };
+
+    act(() => {
+      result.current.openTab({ kind: "new-tab" });
+    });
+    act(() =>
+      result.current.selectFileSearchResult(
+        { source: "workspace", path: "src/index.ts" },
+        worktree,
+      ),
+    );
+    expect(result.current.activeTab).toMatchObject({
+      kind: "workspace-file-preview",
+      environmentId: "env_work_b",
+      path: "src/index.ts",
+    });
+
+    act(() => {
+      result.current.openTab({ kind: "new-tab" });
+    });
+    act(() =>
+      result.current.selectFileSearchResult(
+        { source: "host", path: "/etc/hosts" },
+        worktree,
+      ),
+    );
+    expect(result.current.activeTab).toMatchObject({
+      kind: "host-file-preview",
+      environmentId: null,
+      hostId: "host_b",
+      path: "/etc/hosts",
+    });
+  });
+
   it("falls back to the built-in preview when no opener is registered", () => {
     const { result } = renderThreadHook(() =>
       useThreadFileTabsWithActiveTab({
@@ -1425,7 +1597,7 @@ describe("useThreadFileTabs file opener diversion", () => {
       }),
     );
 
-    act(() =>
+    act(() => {
       result.current.openTab({
         kind: "workspace-file-preview",
         tab: {
@@ -1434,17 +1606,15 @@ describe("useThreadFileTabs file opener diversion", () => {
           source: { kind: "working-tree" },
           statusLabel: null,
         },
-      }),
-    );
+      });
+    });
     expect(result.current.activeTab?.kind).toBe("workspace-file-preview");
     expect(result.current.activeWorkspaceFilePath).toBe("notes/todo.md");
   });
 
   it("keeps the built-in preview when Settings pins it", () => {
-    window.localStorage.setItem(
-      "bb.fileOpenerByExtension",
-      JSON.stringify({ md: "__builtin__" }),
-    );
+    getDefaultStore().set(fileOpenerPreferenceAtom, { md: "__builtin__" });
+    onTestFinished(() => getDefaultStore().set(fileOpenerPreferenceAtom, {}));
     registerNotesOpener();
     const { result } = renderThreadHook(() =>
       useThreadFileTabsWithActiveTab({
@@ -1456,7 +1626,7 @@ describe("useThreadFileTabs file opener diversion", () => {
       }),
     );
 
-    act(() =>
+    act(() => {
       result.current.openTab({
         kind: "workspace-file-preview",
         tab: {
@@ -1465,8 +1635,8 @@ describe("useThreadFileTabs file opener diversion", () => {
           source: { kind: "working-tree" },
           statusLabel: null,
         },
-      }),
-    );
+      });
+    });
 
     expect(result.current.activeTab?.kind).toBe("workspace-file-preview");
     expect(result.current.activeWorkspaceFilePath).toBe("notes/todo.md");
@@ -1484,7 +1654,7 @@ describe("useThreadFileTabs file opener diversion", () => {
       }),
     );
 
-    act(() =>
+    act(() => {
       result.current.openTab(
         {
           kind: "workspace-file-preview",
@@ -1496,12 +1666,12 @@ describe("useThreadFileTabs file opener diversion", () => {
           },
         },
         { viewer: "builtin" },
-      ),
-    );
+      );
+    });
     expect(result.current.activeTab?.kind).toBe("workspace-file-preview");
     expect(result.current.activeWorkspaceFilePath).toBe("notes/todo.md");
 
-    act(() =>
+    act(() => {
       result.current.openTab(
         {
           kind: "workspace-file-preview",
@@ -1513,8 +1683,8 @@ describe("useThreadFileTabs file opener diversion", () => {
           },
         },
         { viewer: { pluginId: "notes", openerId: "editor" } },
-      ),
-    );
+      );
+    });
     expect(result.current.activeTab).toMatchObject({
       kind: "plugin-panel",
       pluginId: "notes",

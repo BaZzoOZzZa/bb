@@ -116,6 +116,8 @@ describe("web normalization integration", () => {
       });
 
       await ctx.runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         threadId,
         clientRequestId: "creq_23456789ab",
         input: [promptTextInput({ text: buildCodexSearchPrompt() })],
@@ -135,6 +137,8 @@ describe("web normalization integration", () => {
         !webSearchEvents.some((event) => matchesExpectedWebQuery(event.item))
       ) {
         await ctx.runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           threadId,
           clientRequestId: "creq_23456789ac",
           input: [promptTextInput({ text: buildCodexSearchRetryPrompt() })],
@@ -188,6 +192,8 @@ describe("web normalization integration", () => {
       });
 
       await ctx.runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         threadId,
         clientRequestId: "creq_23456789ab",
         input: [promptTextInput({ text: buildCodexOpenPagePrompt() })],
@@ -251,6 +257,8 @@ describe("web normalization integration", () => {
       });
 
       await ctx.runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         threadId,
         clientRequestId: "creq_23456789ab",
         input: [promptTextInput({ text: buildClaudeWebPrompt() })],

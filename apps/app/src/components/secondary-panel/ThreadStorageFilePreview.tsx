@@ -4,7 +4,11 @@ import {
   type FilePreviewState,
   type TextFilePreviewKind,
 } from "./FilePreview";
+import { useEffect, type ReactNode } from "react";
+import { MarkdownLocalImageRecheckContext } from "@/components/ui/markdown-local-image-recheck";
+import { BbSourceCodeSplit } from "@/components/code/BbSourceCodeSplit";
 import { hashSourceContents } from "@/components/code/source-code-budget";
+import { useRequestPierreWorkerPool } from "@/lib/pierre-worker-pool-gate";
 import type { MarkdownLinkRouting } from "@/components/ui/markdown-link-routing.js";
 import { asHttpError, getHttpErrorMessage } from "@/lib/http-error";
 import { extractErrorMessage } from "@bb/core-ui";
@@ -12,7 +16,6 @@ import type {
   FilePreview,
   FilePreviewLineRange,
   TextFilePreview,
-  WorkspaceFilePreviewStatusLabel,
 } from "@bb/client-core";
 import {
   FILE_PREVIEW_HTML_MAX_BYTES,
@@ -25,6 +28,7 @@ const GENERIC_HTML_IFRAME_SANDBOX = "allow-scripts";
 
 interface SecondaryPanelFilePreviewProps {
   activePath: string;
+  contentUpdatedAt: number;
   copyPath?: string | null;
   error?: Error | null;
   filePreview: FilePreview | undefined;
@@ -36,7 +40,9 @@ interface SecondaryPanelFilePreviewProps {
   onSelectionAddToChat?: (text: string) => void;
   onOpenInEditor?: (path: string) => void;
   onRefresh?: () => void;
-  statusLabel?: WorkspaceFilePreviewStatusLabel | null;
+  statusLabel?: string | null;
+  headerAccessory?: ReactNode;
+  notFoundMessage?: string;
 }
 
 interface BuildTextPreviewFileArgs {
@@ -171,6 +177,7 @@ function resolveSecondaryPanelFilePreviewState({
 
 export function SecondaryPanelFilePreview({
   activePath,
+  contentUpdatedAt,
   copyPath = null,
   error,
   filePreview,
@@ -183,7 +190,14 @@ export function SecondaryPanelFilePreview({
   onOpenInEditor,
   onRefresh,
   statusLabel = null,
+  headerAccessory = null,
+  notFoundMessage,
 }: SecondaryPanelFilePreviewProps) {
+  const requestCodeWorkers = useRequestPierreWorkerPool();
+  useEffect(() => {
+    void BbSourceCodeSplit.preload();
+    requestCodeWorkers();
+  }, [requestCodeWorkers]);
   const state = resolveSecondaryPanelFilePreviewState({
     activePath,
     error,
@@ -193,18 +207,35 @@ export function SecondaryPanelFilePreview({
     lineRange,
   });
   return (
-    <FilePreviewSurface
-      path={activePath}
-      copyPath={copyPath}
-      onSelectionAddToChat={onSelectionAddToChat}
-      onOpenInEditor={onOpenInEditor}
-      onRefresh={onRefresh}
-      isRefreshing={isRefreshing}
-      markdownLinkRouting={
-        state.kind === "ready" ? markdownLinkRouting : undefined
-      }
-      statusLabel={statusLabel}
-      state={state}
-    />
+    <MarkdownLocalImageRecheckContext.Provider value={contentUpdatedAt}>
+      <FilePreviewSurface
+        path={activePath}
+        download={
+          filePreview &&
+          state.kind !== "loading" &&
+          state.kind !== "not-found" &&
+          state.kind !== "error"
+            ? {
+                url: filePreview.url,
+                fileName:
+                  (filePreview.name ?? activePath).split(/[\\/]/).at(-1) ??
+                  activePath,
+              }
+            : null
+        }
+        copyPath={copyPath}
+        onSelectionAddToChat={onSelectionAddToChat}
+        onOpenInEditor={onOpenInEditor}
+        onRefresh={onRefresh}
+        isRefreshing={isRefreshing}
+        markdownLinkRouting={
+          state.kind === "ready" ? markdownLinkRouting : undefined
+        }
+        statusLabel={statusLabel}
+        headerAccessory={headerAccessory}
+        {...(notFoundMessage === undefined ? {} : { notFoundMessage })}
+        state={state}
+      />
+    </MarkdownLocalImageRecheckContext.Provider>
   );
 }

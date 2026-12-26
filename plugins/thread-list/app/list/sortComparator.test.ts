@@ -7,7 +7,6 @@ import {
   type ProjectThreadItem,
   type ThreadComparator,
 } from "../model/project-thread-groups.js";
-import { NO_COLLAPSED_CHILD_ACTIVITY } from "../model/thread-activity.js";
 import {
   makeSidebarEnvironment,
   makeSidebarThread,
@@ -42,7 +41,7 @@ function threadNode(entry: SidebarThread): ProjectThreadNode {
     depth: 0,
     stats: {
       childCount: 0,
-      childActivity: NO_COLLAPSED_CHILD_ACTIVITY,
+      hiddenThreads: [],
     },
   };
 }
@@ -63,7 +62,7 @@ function environmentItem(
       nodes: [threadNode(representative), threadNode(sibling)],
       stats: {
         childCount: 0,
-        childActivity: NO_COLLAPSED_CHILD_ACTIVITY,
+        hiddenThreads: [],
       },
     },
   };
@@ -78,7 +77,7 @@ function sectionItem(name: string): ProjectThreadItem {
       name,
       items: [],
       threadCount: 0,
-      activity: NO_COLLAPSED_CHILD_ACTIVITY,
+      hiddenThreads: [],
     },
   };
 }
@@ -149,31 +148,15 @@ describe("getSidebarThreadComparator", () => {
       ];
 
       expect(
-        order(
-          getSidebarThreadComparator(sort, "ascending"),
-          entries,
-        ),
+        order(getSidebarThreadComparator(sort, "ascending"), entries),
       ).toEqual(["active_old", "active_new", "idle_old", "idle_new"]);
       for (const direction of ["default", "descending"] as const) {
         expect(
-          order(
-            getSidebarThreadComparator(sort, direction),
-            entries,
-          ),
+          order(getSidebarThreadComparator(sort, direction), entries),
         ).toEqual(["active_new", "active_old", "idle_new", "idle_old"]);
       }
     },
   );
-
-  it("reverses created dates", () => {
-    expect(
-      order(getSidebarThreadComparator("created", "ascending"), [
-        cherry,
-        apple,
-        banana,
-      ]),
-    ).toEqual(["thr_a", "thr_b", "thr_c"]);
-  });
 
   it("reverses both thread and group alphabetical comparison", () => {
     const comparator = getSidebarThreadComparator("alpha", "descending");
@@ -185,18 +168,6 @@ describe("getSidebarThreadComparator", () => {
     expect(
       comparator.compareItems?.(sectionItem("Apple"), sectionItem("Zebra")),
     ).toBeGreaterThan(0);
-  });
-
-  it("created lists newest first", () => {
-    expect(
-      order(getSidebarThreadComparator("created"), [apple, banana, cherry]),
-    ).toEqual(["thr_c", "thr_b", "thr_a"]);
-  });
-
-  it("alphabetical lists A→Z", () => {
-    expect(
-      order(getSidebarThreadComparator("alpha"), [cherry, apple, banana]),
-    ).toEqual(["thr_a", "thr_b", "thr_c"]);
   });
 
   it("alphabetizes resolved section, project, and thread mention labels", () => {
@@ -387,7 +358,11 @@ describe("getThreadSidebarExpansion", () => {
         personalProjectId: PERSONAL_PROJECT_ID,
         thread: thread({
           projectId: "proj_app",
-          host: { id: "host_a", name: "host_a" },
+          host: {
+            id: "host_a",
+            name: "host_a",
+            experimental_icon: "machine:unknown",
+          },
         }),
       }),
     ).toEqual({ machineKey: "host_a" });

@@ -8,11 +8,12 @@ on:
       - ".github/workflows/deploy-ai-gateway.yml"
       - "apps/ai-gateway/**"
       - "packages/connect-db/src/**"
+      - "packages/connect-db-pg/src/**"
   workflow_dispatch:
 
 env:
   NODE_VERSION: "22.x"
-  PNPM_VERSION: "9.15.0"
+  PNPM_VERSION: "12.26.0"
 
 permissions:
   contents: read

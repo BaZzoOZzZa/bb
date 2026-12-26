@@ -21,6 +21,7 @@
       "used": "required",
       "size": "optional",
       "estimated": "required",
+      "cost": "optional",
       "attach": "required",
       "providerTurnId": "optional"
     },
@@ -121,7 +122,8 @@
       "summary": "optional",
       "details": "optional",
       "category": "optional",
-      "vouchedTurn": "optional"
+      "vouchedTurn": "optional",
+      "mcpSignIn": "optional"
     },
     "session.ended": {
       "kind": "required"
@@ -135,7 +137,8 @@
     },
     "thread.name": {
       "kind": "required",
-      "name": "required"
+      "name": "required",
+      "source": "optional"
     },
     "thread.started": {
       "kind": "required"
@@ -152,6 +155,10 @@
       "kind": "required",
       "diff": "required",
       "providerTurnId": "optional"
+    },
+    "turn.mainRun": {
+      "kind": "required",
+      "state": "required"
     },
     "turn.open": {
       "kind": "required",
@@ -172,6 +179,7 @@
       "total": "required",
       "last": "required",
       "modelContextWindow": "required",
+      "promptCacheTtlMs": "optional",
       "providerTurnId": "optional"
     }
   },
@@ -188,17 +196,21 @@
       "status": "required",
       "taskStatus": "required",
       "skipTranscript": "required",
+      "foreground": "optional",
       "workflowName": "optional",
       "workflow": "optional",
       "usage": "optional",
       "summary": "optional",
       "error": "optional",
-      "outputFile": "optional"
+      "outputFile": "optional",
+      "script": "optional",
+      "stoppable": "optional"
     },
     "command": {
       "type": "required",
       "command": "required",
       "cwd": "required",
+      "description": "optional",
       "aggregatedOutput": "optional",
       "exitCode": "optional",
       "durationMs": "optional"
@@ -298,7 +310,9 @@
     "approvalEnforcedBy": "default",
     "grammarVersions": "default",
     "steerMode": "default",
-    "skills": "default"
+    "skills": "default",
+    "commands": "default",
+    "mcpServers": "default"
   },
   "recoveryNotification": {
     "threadId": "optional",
@@ -307,6 +321,7 @@
     "retryable": "required"
   },
   "requestMethods": [
+    "commands/list",
     "initialize",
     "model/list",
     "provider/health",
@@ -315,6 +330,7 @@
     "provider/usage",
     "skills/configure",
     "thread/archive",
+    "thread/backgroundTask/stop",
     "thread/discard",
     "thread/fork",
     "thread/goal/clear",
@@ -328,6 +344,7 @@
   ],
   "notificationMethods": [
     "error",
+    "notifications/cancelled",
     "provider/raw",
     "provider/recovery",
     "session/replaced",

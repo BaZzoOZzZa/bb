@@ -1,11 +1,12 @@
+import { Hosts, Providers, System, Threads, type Client } from "@get-bb/plugin";
+import { Plugins } from "@get-bb/plugin/experimental";
+import { definePlugin, type ServerContext } from "@get-bb/plugin/server";
+import { UsageReports, type UsageRequest } from "./contract.js";
 import {
   normalizeUsageMeasurement,
   selectUsageResources,
 } from "./usage-normalization.js";
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
-import { z } from "zod/mini";
 import {
-  usageSnapshotSchema,
   type ProviderUsage,
   type UsageMachine,
   type UsageProvider,
@@ -13,11 +14,12 @@ import {
 } from "./usage-schema.js";
 
 import {
-  usageListMethod,
-  usageFetchMethod,
   type UsageResourceList,
   type UsageMeasurement,
-  usageSourceRpcContract,
+  usageFetchMethod,
+  usageListMethod,
+  usageMeasurementSchema,
+  usageResourceListSchema,
   type UsageResource as Resource,
 } from "./usage-source-contract.js";
 
@@ -31,19 +33,6 @@ interface SourceResult {
 const TINT_COLOR_PATTERN =
   /^(#[0-9a-f]{3,8}|(rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color)\([-+.%\w\s,/]*\)|[a-z]{3,20})$/iu;
 
-export const providerUsageRpcContract = defineRpcContract({
-  getUsage: {
-    input: z.strictObject({
-      force: z.boolean(),
-      machineIds: z.nullable(z.array(z.string().check(z.minLength(1)))),
-      providerIds: z.array(z.string().check(z.minLength(1))),
-      maxAgeMs: z.number().check(z.int(), z.nonnegative()),
-    }),
-    output: usageSnapshotSchema,
-  },
-});
-
-type UsageRequest = z.infer<typeof providerUsageRpcContract.getUsage.input>;
 function normalizedTint(
   tint: { light: string; dark: string } | undefined,
 ): { light: string; dark: string } | null {
@@ -88,15 +77,16 @@ function normalizedUsage(
   }
 }
 
-type Provider = Awaited<
-  ReturnType<BbPluginApi["sdk"]["providers"]["list"]>
->[number];
+type Provider = NonNullable<
+  Awaited<ReturnType<Client<typeof Providers>["catalog"]>>[number]["info"]
+>;
+type ProviderMetadata = Pick<
+  Provider,
+  "id" | "displayName" | "logoUrl" | "icon" | "strings"
+>;
 
 function normalizedProvider(
-  provider: Pick<
-    Provider,
-    "id" | "displayName" | "logoUrl" | "icon" | "strings"
-  >,
+  provider: ProviderMetadata,
   usage: Resource["usage"] | undefined,
 ): UsageProvider {
   return {
@@ -123,7 +113,7 @@ function resourceProvider(
   resource: UsageResourceList["resources"][number],
   measurement: UsageMeasurement | undefined,
   pluginId: string,
-  providers: Provider[],
+  providers: ProviderMetadata[],
 ): UsageProvider {
   const metadata = providers.find(
     (provider) => provider.id === resource.providerId,
@@ -153,13 +143,67 @@ function resourceProvider(
   };
 }
 
-export default function providerUsagePlugin(bb: BbPluginApi): void {
+interface UsageSource {
+  readonly pluginId: string;
+  readonly displayName: string;
+  list(signal: AbortSignal): Promise<UsageResourceList>;
+  read(
+    request: { resourceId: string; refresh: boolean },
+    signal: AbortSignal,
+  ): Promise<UsageMeasurement>;
+}
+
+async function discoverSources(
+  plugins: Client<typeof Plugins>,
+  signal: AbortSignal,
+): Promise<UsageSource[]> {
+  signal.throwIfAborted();
+  const published = await plugins.experimental_discoverRpc({
+    method: usageListMethod,
+    signal,
+  });
+  signal.throwIfAborted();
+  return published.map(({ pluginId, displayName }) => ({
+    pluginId,
+    displayName,
+    async list(signal) {
+      const resources = await plugins.callRpc({
+        pluginId,
+        method: usageListMethod,
+        input: {},
+        outputSchema: usageResourceListSchema,
+        signal,
+      });
+      signal.throwIfAborted();
+      return resources;
+    },
+    async read(request, signal) {
+      const measurement = await plugins.callRpc({
+        pluginId,
+        method: usageFetchMethod,
+        input: request,
+        outputSchema: usageMeasurementSchema,
+        signal,
+      });
+      signal.throwIfAborted();
+      return measurement;
+    },
+  }));
+}
+
+const inject = [Hosts, Plugins, Providers, System, Threads] as const;
+const provides = [UsageReports] as const;
+export default definePlugin({ inject, provides, apply: providerUsagePlugin });
+
+function providerUsagePlugin(
+  ctx: ServerContext<typeof inject, typeof provides>,
+): void {
   const inventories = new Map<string, SourceResult>();
   const measurements = new Map<
     string,
     { value: UsageMeasurement; loadedAt: number }
   >();
-  const failures = new Set<string>();
+  const failures = new Map<string, string>();
   const pending = new Map<
     string,
     { force: boolean; promise: Promise<UsageMeasurement> }
@@ -167,29 +211,32 @@ export default function providerUsagePlugin(bb: BbPluginApi): void {
   const keyOf = (pluginId: string, resourceId: string) =>
     JSON.stringify([pluginId, resourceId]);
   const fetchResource = async (
-    pluginId: string,
+    source: UsageSource,
     resourceId: string,
     force: boolean,
   ): Promise<UsageMeasurement> => {
+    const { pluginId } = source;
     const key = keyOf(pluginId, resourceId);
     const running = pending.get(key);
     if (running) {
       if (!force || running.force) return running.promise;
       await running.promise.catch(() => undefined);
-      return fetchResource(pluginId, resourceId, force);
+      return fetchResource(source, resourceId, force);
     }
-    const promise = bb.sdk.plugins
-      .callRpc({
-        pluginId,
-        method: usageFetchMethod,
-        input: { resourceId, refresh: force },
-        outputSchema: usageSourceRpcContract[usageFetchMethod].output,
-        signal: AbortSignal.timeout(45_000),
-      })
+    const promise = source
+      .read(
+        { resourceId, refresh: force },
+        AbortSignal.any([ctx.signal, AbortSignal.timeout(45_000)]),
+      )
       .then((raw) => {
         const value = normalizeUsageMeasurement(raw);
-        if (value.usage.status === "error")
-          throw new Error("Usage could not be refreshed.");
+        if (value.usage.status === "error") {
+          failures.set(
+            key,
+            value.usage.message || "Usage could not be refreshed.",
+          );
+          return value;
+        }
         measurements.set(key, { value, loadedAt: Date.now() });
         failures.delete(key);
         return value;
@@ -198,41 +245,45 @@ export default function providerUsagePlugin(bb: BbPluginApi): void {
     pending.set(key, { force, promise });
     return promise;
   };
-  const readUsage = async (request: UsageRequest): Promise<UsageSnapshot> => {
-    const hostId = request.machineIds?.find((id) => !id.startsWith("source:"));
-    const [hosts, sources, providers, config] = await Promise.all([
-      bb.sdk.hosts
-        .list()
+  const readUsage = async (
+    request: UsageRequest,
+    signal: AbortSignal,
+  ): Promise<UsageSnapshot> => {
+    const [hosts, sources, catalog, config] = await Promise.all([
+      ctx.hosts
+        .list({ signal })
         .then((hosts) => hosts.filter((host) => host.type !== "ephemeral")),
-      bb.sdk.plugins.experimental_discoverRpc({ method: usageListMethod }),
-      bb.sdk.providers
-        .list(
-          hostId === undefined
-            ? { capability: "usage" }
-            : { capability: "usage", hostId },
-        )
-        .catch(() => []),
-      bb.sdk.system.config().catch(() => null),
+      discoverSources(ctx.plugins, signal),
+      ctx.providers.catalog().catch(() => []),
+      ctx.system.config({ signal }).catch(() => null),
     ]);
+    const providers: ProviderMetadata[] = catalog.map(
+      (entry) =>
+        entry.info ?? {
+          id: entry.id,
+          displayName: entry.displayName,
+          logoUrl: entry.logoUrl,
+        },
+    );
     hosts.sort(
       (a, b) =>
         Number(b.id === config?.primaryHostId) -
         Number(a.id === config?.primaryHostId),
     );
+    const byId = new Map(sources.map((source) => [source.pluginId, source]));
     for (const id of inventories.keys())
-      if (!sources.some((source) => source.pluginId === id))
-        inventories.delete(id);
+      if (!byId.has(id)) inventories.delete(id);
     for (let offset = 0; offset < sources.length; offset += 3) {
       await Promise.all(
         sources.slice(offset, offset + 3).map(async (source) => {
           try {
-            const inventory = await bb.sdk.plugins.callRpc({
-              pluginId: source.pluginId,
-              method: usageListMethod,
-              input: {},
-              outputSchema: usageSourceRpcContract[usageListMethod].output,
-              signal: AbortSignal.timeout(45_000),
-            });
+            const inventory = await source.list(
+              AbortSignal.any([
+                ctx.signal,
+                signal,
+                AbortSignal.timeout(45_000),
+              ]),
+            );
             inventories.set(source.pluginId, {
               pluginId: source.pluginId,
               label: inventory.label ?? null,
@@ -240,6 +291,7 @@ export default function providerUsagePlugin(bb: BbPluginApi): void {
               error: null,
             });
           } catch {
+            signal.throwIfAborted();
             const previous = inventories.get(source.pluginId);
             inventories.set(source.pluginId, {
               pluginId: source.pluginId,
@@ -256,13 +308,15 @@ export default function providerUsagePlugin(bb: BbPluginApi): void {
         source.resources.map((resource) => keyOf(source.pluginId, resource.id)),
       ),
     );
-    for (const key of measurements.keys())
+    for (const key of [...measurements.keys(), ...failures.keys()])
       if (!keys.has(key)) {
         measurements.delete(key);
         failures.delete(key);
       }
-    const selected = [...inventories.values()].flatMap((source) =>
-      source.resources
+    const selected = [...inventories.values()].flatMap((inventory) => {
+      const source = byId.get(inventory.pluginId);
+      if (!source) return [];
+      return inventory.resources
         .filter((resource) => {
           const machineId =
             resource.scope.kind === "shared"
@@ -281,12 +335,13 @@ export default function providerUsagePlugin(bb: BbPluginApi): void {
               ))
           );
         })
-        .map((resource) => ({ source, resource })),
-    );
+        .map((resource) => ({ source, resource }));
+    });
     for (let offset = 0; offset < selected.length; offset += 3) {
       await Promise.all(
         selected.slice(offset, offset + 3).map(async ({ source, resource }) => {
           const key = keyOf(source.pluginId, resource.id);
+          signal.throwIfAborted();
           const cached = measurements.get(key);
           if (
             !request.force &&
@@ -295,9 +350,9 @@ export default function providerUsagePlugin(bb: BbPluginApi): void {
           )
             return;
           try {
-            await fetchResource(source.pluginId, resource.id, request.force);
+            await fetchResource(source, resource.id, request.force);
           } catch {
-            failures.add(key);
+            failures.set(key, "Usage could not be refreshed.");
           }
         }),
       );
@@ -323,8 +378,7 @@ export default function providerUsagePlugin(bb: BbPluginApi): void {
           id: `source:${source.pluginId}`,
           displayName:
             source.label ??
-            sources.find((item) => item.pluginId === source.pluginId)
-              ?.displayName ??
+            byId.get(source.pluginId)?.displayName ??
             source.pluginId,
           status: "connected",
           providers: [],
@@ -352,11 +406,19 @@ export default function providerUsagePlugin(bb: BbPluginApi): void {
       for (const { source, resource } of visible) {
         const key = keyOf(source.pluginId, resource.id);
         const cached = measurements.get(key);
-        machine.providers.push(
-          resourceProvider(resource, cached?.value, source.pluginId, providers),
+        const provider = resourceProvider(
+          resource,
+          cached?.value,
+          source.pluginId,
+          providers,
         );
-        if (source.error !== null || failures.has(key))
-          machine.error = "Some usage could not be refreshed.";
+        const error = failures.get(key) ?? source.error;
+        if (error !== null) {
+          if (provider.usage === null)
+            provider.usage = { status: "error", message: error };
+          else provider.refreshError = error;
+        }
+        machine.providers.push(provider);
       }
     }
     const providerOrder = new Map(
@@ -370,10 +432,12 @@ export default function providerUsagePlugin(bb: BbPluginApi): void {
       );
     return { machines };
   };
-  bb.rpc.register(providerUsageRpcContract, { getUsage: readUsage });
+  ctx.provide(UsageReports, {
+    getUsage: (request, call) => readUsage(request, call.signal),
+  });
   const markDirty = () => {
     for (const value of measurements.values()) value.loadedAt = 0;
   };
-  bb.events.on("thread.idle", markDirty);
-  bb.events.on("thread.failed", markDirty);
+  ctx.on("threads/idle", markDirty);
+  ctx.on("threads/failed", markDirty);
 }

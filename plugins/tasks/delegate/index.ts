@@ -1,4 +1,6 @@
-import type { BbPluginApi, PluginRpcHandlers } from "@get-bb/plugin-sdk";
+import type { Implementation } from "@get-bb/plugin";
+import { HttpError } from "@get-bb/plugin/server";
+import type { TasksServices, ThreadRecord } from "../services";
 import { z } from "zod";
 import type {
   Attachment,
@@ -10,19 +12,17 @@ import type {
   TaskThreadLiveStatus,
 } from "../db";
 import {
-  publishCommentsChanged,
-  publishTasksChanged,
+  invalidateComments,
+  invalidateThreads,
   type TasksApiStore,
 } from "../api";
 import {
   presetPermissionModeSchema,
   presetReasoningLevelSchema,
   presetServiceTierSchema,
-  type ThreadsChangedEvent,
+  type TasksUi,
 } from "../shared/contract";
-import { errorMessage } from "../shared/errors";
 import { truncateToWidth } from "../shared/text-measure";
-import { delegationRpcContract } from "./contract";
 
 const MAX_DELEGATED_THREAD_TITLE_WIDTH = 120;
 const SYSTEM_AUTHOR_NAME = "Tasks";
@@ -182,11 +182,11 @@ function collectAttachments(
 }
 
 type SpawnEnvironment = Parameters<
-  BbPluginApi["sdk"]["threads"]["spawn"]
+  TasksServices["threads"]["spawn"]
 >[0]["environment"];
 
 async function presetSpawnEnvironment(
-  bb: BbPluginApi,
+  services: TasksServices,
   preset: Preset,
 ): Promise<SpawnEnvironment> {
   if (preset.environmentKind === "project-default") {
@@ -194,7 +194,7 @@ async function presetSpawnEnvironment(
   }
 
   const hostId =
-    preset.machineId ?? (await bb.sdk.system.config()).primaryHostId;
+    preset.machineId ?? (await services.system.config()).primaryHostId;
   if (hostId === null) {
     throw new DelegationError(
       "spawn_target_invalid",
@@ -214,18 +214,6 @@ async function presetSpawnEnvironment(
   };
 }
 
-function isBbHttpError(
-  error: unknown,
-): error is Error & { code: string | null; status: number } {
-  return (
-    error instanceof Error &&
-    "code" in error &&
-    (typeof error.code === "string" || error.code === null) &&
-    "status" in error &&
-    typeof error.status === "number"
-  );
-}
-
 const SPAWN_TARGET_ERROR_CODES = new Set([
   "host_not_found",
   "host_unavailable",
@@ -238,7 +226,7 @@ const SPAWN_TARGET_ERROR_CODES = new Set([
 function mapSpawnTargetError(error: unknown, preset: Preset): never {
   if (
     preset.environmentKind === "new-worktree" &&
-    isBbHttpError(error) &&
+    error instanceof HttpError &&
     error.code !== null &&
     SPAWN_TARGET_ERROR_CODES.has(error.code)
   ) {
@@ -272,14 +260,7 @@ export function createSystemComment(
   });
 }
 
-export function publishThreadsChanged(bb: BbPluginApi, taskId: string): void {
-  const payload: ThreadsChangedEvent = { taskId };
-  bb.realtime.publish("threads:changed", payload);
-}
-
-type SdkThread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
-
-function taskThreadLiveStatus(thread: SdkThread): TaskThreadLiveStatus {
+function taskThreadLiveStatus(thread: ThreadRecord): TaskThreadLiveStatus {
   if (thread.deletedAt != null) return "completed";
   switch (thread.status) {
     case "pending":
@@ -295,10 +276,7 @@ function taskThreadLiveStatus(thread: SdkThread): TaskThreadLiveStatus {
   }
 }
 
-export function handlers(
-  bb: BbPluginApi,
-  store: TasksApiStore,
-): PluginRpcHandlers<typeof delegationRpcContract> {
+export function handlers(services: TasksServices, store: TasksApiStore) {
   return {
     async delegate(input) {
       const task = requireTask(store.tasks, input.taskId);
@@ -325,8 +303,8 @@ export function handlers(
         extraInstructions: input.extraInstructions,
       });
 
-      const environment = await presetSpawnEnvironment(bb, preset);
-      const thread = await bb.sdk.threads
+      const environment = await presetSpawnEnvironment(services, preset);
+      const thread = await services.threads
         .spawn({
           projectId: linkedBbProjectId,
           environment,
@@ -342,8 +320,8 @@ export function handlers(
         })
         .catch((error: unknown) => mapSpawnTargetError(error, preset));
 
-      const taskThread = store.transaction(() => {
-        const attached = store.tasks.upsertTaskThread({
+      store.transaction(() => {
+        store.tasks.upsertTaskThread({
           taskId: task.id,
           threadId: thread.id,
           presetName: preset.name,
@@ -367,32 +345,17 @@ export function handlers(
           threadId: thread.id,
           body: `Dispatched to ${preset.name}`,
         });
-        return attached;
       });
 
-      try {
-        const currentThread = await bb.sdk.threads.get({ threadId: thread.id });
-        const currentLiveStatus = taskThreadLiveStatus(currentThread);
-        if (currentLiveStatus !== taskThread.liveStatus) {
-          store.tasks.updateTaskThreadStatus(taskThread.id, currentLiveStatus);
-        }
-      } catch (error) {
-        bb.log.warn(
-          `Could not read delegated thread ${thread.id} after attach: ${errorMessage(
-            error,
-          )}`,
-        );
-      }
-
-      publishThreadsChanged(bb, task.id);
-      publishTasksChanged(bb, task.id, task.projectId);
-      publishCommentsChanged(bb, task.id);
+      invalidateThreads(services, task.id);
+      services.changed([task]);
+      invalidateComments(services, task.id);
       return { threadId: thread.id };
     },
 
     async taskThreadsAttach(input) {
       const task = requireTask(store.tasks, input.taskId);
-      const thread = await bb.sdk.threads.get({ threadId: input.threadId });
+      const thread = await services.threads.get(input.threadId);
       const title = truncateToWidth(
         thread.title ?? thread.titleFallback ?? delegatedThreadTitle(task),
         MAX_DELEGATED_THREAD_TITLE_WIDTH,
@@ -406,8 +369,8 @@ export function handlers(
         liveStatus: taskThreadLiveStatus(thread),
       });
 
-      publishThreadsChanged(bb, task.id);
-      publishTasksChanged(bb, task.id, task.projectId);
+      invalidateThreads(services, task.id);
+      services.changed([task]);
       return { threadId: thread.id };
     },
 
@@ -424,16 +387,12 @@ export function handlers(
       }
       store.tasks.deleteTaskThread(taskThread.id);
 
-      publishThreadsChanged(bb, task.id);
-      publishTasksChanged(bb, task.id, task.projectId);
+      invalidateThreads(services, task.id);
+      services.changed([task]);
       return { threadId: taskThread.threadId };
     },
-  };
-}
-
-export function registerDelegation(
-  bb: BbPluginApi,
-  store: TasksApiStore,
-): void {
-  bb.rpc.register(delegationRpcContract, handlers(bb, store));
+  } satisfies Pick<
+    Implementation<typeof TasksUi>,
+    "delegate" | "taskThreadsAttach" | "taskThreadsDetach"
+  >;
 }

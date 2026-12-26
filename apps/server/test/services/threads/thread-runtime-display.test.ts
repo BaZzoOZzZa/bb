@@ -1,10 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   appendStoredThreadEvent,
   closeSession,
-  createConnection,
   createEnvironment,
   createProject,
   createQueuedThreadMessage,
@@ -12,14 +11,16 @@ import {
   hostDaemonSessions,
   listQueuedThreadMessages,
   listThreadsWithPendingInteractionState,
-  migrate,
   noopNotifier,
   openSession,
   setQueuedThreadMessageFailureReason,
   upsertHost,
+  updateThread,
   type DbConnection,
   type ThreadWithPendingInteractionState,
+  getOwnerUserId,
 } from "@bb/db";
+import { createMigratedConnection } from "@bb/db/testing";
 import {
   formatClientTurnRequestIdSuffix,
   threadScope,
@@ -31,9 +32,12 @@ import type {
   Thread,
   ThreadRuntimeState,
 } from "@bb/domain";
+import { moveThreadStatus } from "../../helpers/thread-status.js";
 import { HOST_RECONNECT_GRACE_MS } from "../../../src/constants.js";
 import {
   resolveThreadRuntimeState,
+  buildThreadStatusChangeMetadata,
+  buildThreadStatusChangeMetadataByThreadId,
   toThreadListEntryResponses,
 } from "../../../src/services/threads/thread-runtime-display.js";
 import { NotificationHub } from "../../../src/ws/hub.js";
@@ -126,8 +130,7 @@ function turnRequestData({
 }
 
 function setup(): SetupResult {
-  const db = createConnection(":memory:");
-  migrate(db);
+  const db = createMigratedConnection();
   const hub = new NotificationHub();
   const host = upsertHost(db, noopNotifier, {
     id: "host-runtime-display",
@@ -214,6 +217,7 @@ function createThreadWithEnvironment(args: CreateThreadWithEnvironmentArgs) {
           },
   });
   const thread = createThread(args.db, noopNotifier, {
+    createdByUserId: getOwnerUserId(args.db),
     projectId: project.id,
     environmentId: environment.id,
     providerId: args.providerId ?? "codex",
@@ -228,23 +232,83 @@ function createThreadListEntry(
 ): ThreadWithPendingInteractionState {
   return {
     ...args.thread,
+    createdByUserId: "usr_owner",
     modelOverride: null,
     reasoningLevelOverride: null,
     storageDeletedAt: null,
+    failureKind: null,
+    statusChangedAt: args.thread.updatedAt,
     environmentBranchName: null,
     environmentPath: null,
+    environmentStatus: null,
+    environmentHostLifecycle: null,
     environmentProviderId: null,
     environmentIsWorktree: null,
     environmentHostId: args.environmentHostId,
     environmentName: null,
     hasPendingInteraction: false,
-    // Only a `pending` thread whose first message queued carries one, and
-    // these fixtures are all threads that already started.
     startupContext: null,
   };
 }
 
 describe("thread runtime display", () => {
+  it("preserves child completion activity in list and realtime payloads after reading and renaming", () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000);
+      const { db, hostId, hub } = setup();
+      const { thread: parent } = createThreadWithEnvironment({
+        db,
+        hostId,
+        status: "idle",
+      });
+      const child = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
+        projectId: parent.projectId,
+        environmentId: parent.environmentId,
+        parentThreadId: parent.id,
+        providerId: parent.providerId,
+        status: "active",
+      });
+      const deps = { db, hub, providerRegistry };
+      vi.setSystemTime(2_000);
+      expect(
+        moveThreadStatus(deps, { threadId: child.id, move: "run.succeeded" })
+          .applied,
+      ).toBe(true);
+      vi.setSystemTime(3_000);
+      const renamed = updateThread(db, noopNotifier, child.id, {
+        title: "Renamed",
+        lastReadAt: 3_000,
+      });
+      if (renamed === null) throw new Error("thread missing after rename");
+      const expected = {
+        statusChangedAt: 2_000,
+        latestAttentionAt: 1_000,
+        updatedAt: 3_000,
+      };
+      const entries = toThreadListEntryResponses(deps, {
+        threads: listThreadsWithPendingInteractionState(db, {
+          projectId: parent.projectId,
+        }),
+      });
+      expect(entries.find((entry) => entry.id === child.id)).toMatchObject(
+        expected,
+      );
+      expect(
+        buildThreadStatusChangeMetadata(deps, renamed).statusChange,
+      ).toMatchObject(expected);
+      expect(
+        buildThreadStatusChangeMetadataByThreadId(deps, {
+          environmentHostId: hostId,
+          threads: [renamed],
+        }).get(child.id)?.statusChange,
+      ).toMatchObject(expected);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps active threads active while the host daemon websocket is registered", () => {
     const { db, hostId, hub } = setup();
     const now = 1_000;
@@ -258,10 +322,11 @@ describe("thread runtime display", () => {
     expect(
       resolveThreadRuntimeState(
         { db, hub },
-        { environmentHostId: hostId, now, status: "active" },
+        { environmentHostId: hostId, failure: null, now, status: "active" },
       ),
     ).toEqual({
       displayStatus: "active",
+      failure: null,
     } satisfies ThreadRuntimeState);
   });
 
@@ -277,10 +342,11 @@ describe("thread runtime display", () => {
     expect(
       resolveThreadRuntimeState(
         { db, hub },
-        { environmentHostId: hostId, now, status: "active" },
+        { environmentHostId: hostId, failure: null, now, status: "active" },
       ),
     ).toEqual({
       displayStatus: "waiting-for-host",
+      failure: null,
     } satisfies ThreadRuntimeState);
   });
 
@@ -297,10 +363,11 @@ describe("thread runtime display", () => {
     expect(
       resolveThreadRuntimeState(
         { db, hub },
-        { environmentHostId: hostId, now, status: "active" },
+        { environmentHostId: hostId, failure: null, now, status: "active" },
       ),
     ).toEqual({
       displayStatus: "active",
+      failure: null,
     } satisfies ThreadRuntimeState);
   });
 
@@ -318,10 +385,11 @@ describe("thread runtime display", () => {
     expect(
       resolveThreadRuntimeState(
         { db, hub },
-        { environmentHostId: hostId, now, status: "active" },
+        { environmentHostId: hostId, failure: null, now, status: "active" },
       ),
     ).toEqual({
       displayStatus: "active",
+      failure: null,
     } satisfies ThreadRuntimeState);
   });
 
@@ -339,10 +407,11 @@ describe("thread runtime display", () => {
     expect(
       resolveThreadRuntimeState(
         { db, hub },
-        { environmentHostId: hostId, now, status: "active" },
+        { environmentHostId: hostId, failure: null, now, status: "active" },
       ),
     ).toEqual({
       displayStatus: "waiting-for-host",
+      failure: null,
     } satisfies ThreadRuntimeState);
   });
 
@@ -359,27 +428,11 @@ describe("thread runtime display", () => {
     expect(
       resolveThreadRuntimeState(
         { db, hub },
-        { environmentHostId: hostId, now, status: "active" },
+        { environmentHostId: hostId, failure: null, now, status: "active" },
       ),
     ).toEqual({
       displayStatus: "waiting-for-host",
-    } satisfies ThreadRuntimeState);
-  });
-
-  it("uses the thread status directly for non-active statuses", () => {
-    const { db, hostId, hub } = setup();
-
-    expect(
-      resolveThreadRuntimeState(
-        { db, hub },
-        {
-          environmentHostId: hostId,
-          now: 1_000,
-          status: "idle",
-        },
-      ),
-    ).toEqual({
-      displayStatus: "idle",
+      failure: null,
     } satisfies ThreadRuntimeState);
   });
 
@@ -391,46 +444,22 @@ describe("thread runtime display", () => {
         { db, hub },
         {
           environmentHostId: null,
+          failure: null,
           now: 1_000,
           status: "active",
         },
       ),
     ).toEqual({
       displayStatus: "active",
+      failure: null,
     } satisfies ThreadRuntimeState);
-  });
-
-  it("carries the producing environment provider into the list entry", () => {
-    const { db, hostId, hub } = setup();
-    const provided = createThreadWithEnvironment({
-      db,
-      hostId,
-      environmentProviderId: "git-worktree",
-    });
-    const checkout = createThreadWithEnvironment({ db, hostId });
-
-    const providerIdByThreadId = new Map(
-      [provided, checkout].flatMap(({ project }) =>
-        toThreadListEntryResponses(
-          { db, hub, providerRegistry },
-          {
-            now: 1_000,
-            threads: listThreadsWithPendingInteractionState(db, {
-              projectId: project.id,
-            }),
-          },
-        ).map((entry) => [entry.id, entry.environmentProviderId]),
-      ),
-    );
-
-    expect(providerIdByThreadId.get(provided.thread.id)).toBe("git-worktree");
-    expect(providerIdByThreadId.get(checkout.thread.id)).toBeNull();
   });
 
   it("reports the selected machine before a new thread has an environment", () => {
     const { db, hostId, hub } = setup();
     const { project } = createThreadWithEnvironment({ db, hostId });
     const thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       environmentId: null,
       providerId: "codex",
@@ -504,31 +533,45 @@ describe("thread runtime display", () => {
     expect(entries.map((entry) => entry.runtime)).toEqual([
       {
         displayStatus: "active",
+        failure: null,
       },
       {
         displayStatus: "active",
+        failure: null,
       },
       {
         displayStatus: "active",
+        failure: null,
       },
     ] satisfies ThreadRuntimeState[]);
   });
 
-  it("reports each thread's queued work, with a failure outranking a wait", () => {
+  it("reports each thread's queued work, with a failure outranking a wait and bb notices alone not counting as a wait", () => {
     const { db, hostId, hub } = setup();
     const empty = createThreadWithEnvironment({ db, hostId, status: "idle" });
     const waiting = createThreadWithEnvironment({ db, hostId, status: "idle" });
     const failed = createThreadWithEnvironment({ db, hostId, status: "idle" });
+    const noticesOnly = createThreadWithEnvironment({
+      db,
+      hostId,
+      status: "idle",
+    });
+    const noticeAndMessage = createThreadWithEnvironment({
+      db,
+      hostId,
+      status: "idle",
+    });
+    const notice = { kind: "child-completed" as const, subject: null };
 
-    // The failed thread holds BOTH a healthy row and a failed one, which is the
-    // case the precedence rule exists for: a thread that queued two messages
-    // and only the first one blew up must not read as merely waiting.
-    for (const { thread, count } of [
-      { thread: waiting.thread, count: 1 },
-      { thread: failed.thread, count: 2 },
+    for (const { thread, count, systemNotices } of [
+      { thread: waiting.thread, count: 1, systemNotices: 0 },
+      { thread: failed.thread, count: 2, systemNotices: 0 },
+      { thread: noticesOnly.thread, count: 2, systemNotices: 2 },
+      { thread: noticeAndMessage.thread, count: 2, systemNotices: 1 },
     ]) {
       for (let index = 0; index < count; index += 1) {
         createQueuedThreadMessage(db, noopNotifier, {
+          senderUserId: null,
           threadId: thread.id,
           content: [{ type: "text", text: `queued ${index}`, mentions: [] }],
           model: "gpt-5",
@@ -538,7 +581,7 @@ describe("thread runtime display", () => {
           waitingOn: { kind: "thread-busy" },
           sendAt: null,
           payload: { kind: "inline" },
-          systemNotice: null,
+          systemNotice: index < systemNotices ? notice : null,
         });
       }
     }
@@ -555,7 +598,13 @@ describe("thread runtime display", () => {
       { db, hub, providerRegistry },
       {
         now: 1_000,
-        threads: [empty.thread, waiting.thread, failed.thread].map((thread) =>
+        threads: [
+          empty.thread,
+          waiting.thread,
+          failed.thread,
+          noticesOnly.thread,
+          noticeAndMessage.thread,
+        ].map((thread) =>
           createThreadListEntry({
             environmentHostId: hostId,
             thread: { ...thread, pinSortKey: null },
@@ -568,6 +617,8 @@ describe("thread runtime display", () => {
       "none",
       "waiting",
       "failed",
+      "none",
+      "waiting",
     ]);
   });
 
@@ -594,7 +645,7 @@ describe("thread runtime display", () => {
     ).toHaveLength(32_767);
   });
 
-  it("marks list entries active when the prompt banner would show plan or goal state", () => {
+  it("marks list entries active for an open Plan turn but never for a Goal", () => {
     const { db, hostId, hub } = setup();
     const activePlan = createThreadWithEnvironment({ db, hostId });
     const completedPlan = createThreadWithEnvironment({ db, hostId });
@@ -784,27 +835,21 @@ describe("thread runtime display", () => {
 
     expect(activityByThreadId.get(activePlan.thread.id)).toMatchObject({
       activePlanModeCount: 1,
-      activeGoalCount: 0,
     });
     expect(activityByThreadId.get(completedPlan.thread.id)).toMatchObject({
       activePlanModeCount: 0,
-      activeGoalCount: 0,
     });
     expect(activityByThreadId.get(activeGoal.thread.id)).toMatchObject({
       activePlanModeCount: 0,
-      activeGoalCount: 1,
     });
     expect(activityByThreadId.get(clearedGoal.thread.id)).toMatchObject({
       activePlanModeCount: 0,
-      activeGoalCount: 0,
     });
     expect(activityByThreadId.get(concurrentPlanGoal.thread.id)).toMatchObject({
       activePlanModeCount: 1,
-      activeGoalCount: 1,
     });
     expect(activityByThreadId.get(claudePlan.thread.id)).toMatchObject({
       activePlanModeCount: 1,
-      activeGoalCount: 0,
     });
   });
 });

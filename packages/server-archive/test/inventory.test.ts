@@ -1,7 +1,7 @@
-import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
-import os from "node:os";
+import { mkdir, symlink } from "node:fs/promises";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { makeTempDir } from "@bb/test-helpers";
+import { describe, expect, it } from "vitest";
 import { listServerOwnedEntries } from "../src/index.js";
 import {
   fixtureBody,
@@ -9,22 +9,6 @@ import {
   SERVER_OWNED_FIXTURE_PATHS,
   writeFixtureFile,
 } from "./data-dir-fixtures.js";
-
-const tempDirs: string[] = [];
-
-async function makeTempDir(): Promise<string> {
-  const tempDir = await mkdtemp(path.join(os.tmpdir(), "bb-server-inventory-"));
-  tempDirs.push(tempDir);
-  return tempDir;
-}
-
-afterEach(async () => {
-  await Promise.all(
-    tempDirs
-      .splice(0)
-      .map((tempDir) => rm(tempDir, { force: true, recursive: true })),
-  );
-});
 
 describe("listServerOwnedEntries", () => {
   it("includes server-owned files and excludes host-owned, cache, and unknown entries", async () => {
@@ -56,6 +40,7 @@ describe("listServerOwnedEntries", () => {
       "plugins/docs/data.db",
       "plugins/docs/secrets",
       "plugins/npm",
+      "plugins/runtime",
       "plugins/snapshots",
       "skills",
       "telemetry-id",
@@ -118,6 +103,31 @@ describe("listServerOwnedEntries", () => {
       "plugins/dev-plugin",
       "skills",
     ]);
+  });
+
+  it("lists a tree's files depth first in name order with their sizes", async () => {
+    const dataDir = await makeTempDir();
+    const ordered = [
+      "attachments/a/b/c/deep.txt",
+      ...Array.from(
+        { length: 40 },
+        (_, index) =>
+          `attachments/a/b/file-${String(index).padStart(2, "0")}.txt`,
+      ),
+      "attachments/a/z.txt",
+      "attachments/a-b.txt",
+      "attachments/b.txt",
+    ];
+    for (const relativePath of [...ordered].reverse()) {
+      await writeFixtureFile(dataDir, relativePath);
+    }
+
+    const [attachments] = (await listServerOwnedEntries(dataDir)).entries;
+
+    expect(attachments?.files.map((file) => file.path)).toEqual(ordered);
+    expect(attachments?.files.map((file) => file.sizeBytes)).toEqual(
+      ordered.map((relativePath) => fixtureBody(relativePath).length),
+    );
   });
 
   it("returns an empty inventory for a daemon-only data directory", async () => {

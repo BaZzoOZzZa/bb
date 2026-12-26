@@ -1,6 +1,10 @@
-import { ensurePersonalProject, listEnvironments } from "@bb/db";
+import {
+  ensurePersonalProject,
+  listEnvironments,
+  getOwnerUserId,
+} from "@bb/db";
 import { PERSONAL_PROJECT_ID } from "@bb/domain";
-import type { PluginEnvironmentProviderValidateContext } from "@get-bb/plugin-sdk/environment-provider";
+import type { PluginEnvironmentProviderV1ValidateContext } from "@get-bb/plugin-sdk/internal/host-policy";
 import { describe, expect, it } from "vitest";
 import { createThreadFromRequest } from "../../src/services/threads/thread-create.js";
 import { DEFAULT_ENVIRONMENT_PROVIDER_ID } from "../../src/services/environments/environment-provider-ids.js";
@@ -42,6 +46,7 @@ describe("thread creation on a path another project already uses", () => {
       });
 
       const thread = await createThreadFromRequest(harness.deps, {
+        createdByUserId: getOwnerUserId(harness.db),
         environment: {
           type: "host",
           hostId: host.id,
@@ -73,7 +78,7 @@ describe("thread creation on a path another project already uses", () => {
 
   it("runs the checkout provider's validate for a branch checkout request", async () => {
     await withTestHarness(async (harness) => {
-      const validated: PluginEnvironmentProviderValidateContext[] = [];
+      const validated: PluginEnvironmentProviderV1ValidateContext[] = [];
       installFakeEnvironmentProvider({
         id: DEFAULT_ENVIRONMENT_PROVIDER_ID.projectCheckout,
         pluginId: "environment-project-checkout",
@@ -90,7 +95,7 @@ describe("thread creation on a path another project already uses", () => {
           return {
             action: "refuse",
             message:
-              "Cannot checkout branch while another thread is using this workspace",
+              "Cannot checkout branch while another thread is using this checkout",
           };
         },
         decide: () => ({ action: "wait", reason: "…" }),
@@ -122,6 +127,7 @@ describe("thread creation on a path another project already uses", () => {
 
       await expect(
         createThreadFromRequest(harness.deps, {
+          createdByUserId: getOwnerUserId(harness.db),
           environment: {
             type: "host",
             hostId: host.id,
@@ -180,6 +186,7 @@ describe("thread creation on a path another project already uses", () => {
 
       await expect(
         createThreadFromRequest(harness.deps, {
+          createdByUserId: getOwnerUserId(harness.db),
           environment: {
             type: "host",
             hostId: host.id,
@@ -191,7 +198,7 @@ describe("thread creation on a path another project already uses", () => {
           providerId: "codex",
           startedOnBehalfOf: null,
         }),
-      ).rejects.toThrow("bb-managed workspace owned by another project");
+      ).rejects.toThrow("bb-managed folder owned by another project");
 
       expect(
         listEnvironments(harness.deps.db, { projectId: project.id }),
@@ -225,6 +232,7 @@ describe("thread creation on a path another project already uses", () => {
 
       await expect(
         createThreadFromRequest(harness.deps, {
+          createdByUserId: getOwnerUserId(harness.db),
           environment: {
             type: "host",
             hostId: host.id,
@@ -272,6 +280,7 @@ describe("thread creation on a path another project already uses", () => {
       });
 
       const thread = await createThreadFromRequest(harness.deps, {
+        createdByUserId: getOwnerUserId(harness.db),
         environment: {
           type: "host",
           hostId: host.id,
@@ -332,6 +341,7 @@ describe("attaching to a path that already has an environment", () => {
           gitRemote: false,
           projectless: false,
         },
+        locate: () => ({ path: MANAGED_PATH, reuse: false }),
         decide: (context) => ({
           action: "ready",
           environment: {
@@ -344,6 +354,7 @@ describe("attaching to a path that already has an environment", () => {
       });
 
       const thread = await createThreadFromRequest(harness.deps, {
+        createdByUserId: getOwnerUserId(harness.db),
         environment: {
           type: "provider",
           environmentProviderId: DEFAULT_ENVIRONMENT_PROVIDER_ID.gitWorktree,

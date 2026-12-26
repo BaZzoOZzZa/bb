@@ -11,11 +11,34 @@ import {
 } from "../src/index.js";
 import {
   dropPluginEnabledFollowsDefaultColumn,
+  rewindPluginSourceInstalls,
   dropIdleLifecycleIndexes,
   rewindThreadPruningWork,
+  dropMarketplaceSourceGitSubdirectoryColumn,
+  dropThreadParentNotificationsColumn,
+  dropQueuedMessageDeliveryColumns,
+  dropPluginFailureLabelColumns,
+  dropAccessCredentialsTable,
+  dropUsersSchema,
+  dropPluginMarketplaceEnabledColumn,
+  rewindMachineTeardownRecoveryColumns,
+  dropEnvironmentHoldColumns,
+  dropForkHistoryCopyIndex,
+  dropQueuedMessageRecheckAtColumn,
+  dropProjectFolderSchema,
+  dropThreadSearchOrderIndex,
+  rewindThreadFailureKindColumn,
+  rewindHostOwnerThreadColumn,
+  rewindHostMachineKindColumns,
+  rewindThreadPurgeStartedColumn,
+  dropQueuedMessageSourcesAndCompactFirstColumns,
+  dropThreadRunStateTables,
+  dropServerAccessRouteTables,
+  dropThreadStatusChangedAtColumn,
   dropQueuedMessageEditHeldUntilColumn,
 } from "./helpers/rewind.js";
 
+import { getOwnerUserId } from "../src/data/users.js";
 const THREAD_DRAFTS_MIGRATION_TIMESTAMP = 1790322211064;
 const originalMigration = readFileSync(
   new URL("./fixtures/0132_thread_drafts_original.sql", import.meta.url),
@@ -33,11 +56,13 @@ it.each([false, true])(
     try {
       migrate(db);
       const draftThread = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: PERSONAL_PROJECT_ID,
         providerId: "test-provider",
         status: "pending",
       });
       const followUpThread = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: PERSONAL_PROJECT_ID,
         providerId: "test-provider",
         status: "idle",
@@ -48,6 +73,7 @@ it.each([false, true])(
         pluginId: string | null,
       ) =>
         createQueuedThreadMessage(db, noopNotifier, {
+          senderUserId: null,
           threadId,
           content,
           model: "test-model",
@@ -78,6 +104,7 @@ it.each([false, true])(
         `INSERT INTO plugins (id, source, provenance, source_kind, source_builtin_name, root_dir, version, installed_at, updated_at)
          VALUES ('drafts', 'builtin:drafts', 'builtin', 'builtin', 'drafts', '/tmp/drafts', '0.1.0', 1, 1)`,
       );
+      dropUsersSchema(db);
       db.$client
         .prepare("DELETE FROM __drizzle_migrations WHERE created_at >= ?")
         .run(THREAD_DRAFTS_MIGRATION_TIMESTAMP);
@@ -100,7 +127,9 @@ it.each([false, true])(
       }
 
       const queueBefore = db.$client
-        .prepare("SELECT * FROM queued_thread_messages ORDER BY id")
+        .prepare<[], Record<string, unknown>>(
+          "SELECT * FROM queued_thread_messages ORDER BY id",
+        )
         .all();
       const pluginsBefore = db.$client
         .prepare("SELECT * FROM plugins ORDER BY id")
@@ -112,16 +141,40 @@ it.each([false, true])(
 
       dropIdleLifecycleIndexes(db);
       rewindThreadPruningWork(db);
+      rewindPluginSourceInstalls(db);
       dropPluginEnabledFollowsDefaultColumn(db);
       dropQueuedMessageEditHeldUntilColumn(db);
+      dropMarketplaceSourceGitSubdirectoryColumn(db);
+      dropThreadParentNotificationsColumn(db);
+      dropQueuedMessageDeliveryColumns(db);
+      dropThreadStatusChangedAtColumn(db);
+      dropThreadRunStateTables(db);
+      dropServerAccessRouteTables(db);
+      dropPluginFailureLabelColumns(db);
+      rewindMachineTeardownRecoveryColumns(db);
+      dropAccessCredentialsTable(db);
+      dropPluginMarketplaceEnabledColumn(db);
+      dropQueuedMessageRecheckAtColumn(db);
+      dropProjectFolderSchema(db);
+      dropForkHistoryCopyIndex(db);
+      dropEnvironmentHoldColumns(db);
+      dropThreadSearchOrderIndex(db);
+      rewindThreadFailureKindColumn(db);
+      rewindHostOwnerThreadColumn(db);
+      rewindHostMachineKindColumns(db);
+      rewindThreadPurgeStartedColumn(db);
+      dropQueuedMessageSourcesAndCompactFirstColumns(db);
       migrate(db);
       migrate(db);
 
+      const ownerId = getOwnerUserId(db);
       expect(
         db.$client
           .prepare("SELECT * FROM queued_thread_messages ORDER BY id")
           .all(),
-      ).toEqual(queueBefore);
+      ).toEqual(
+        queueBefore.map((row) => ({ ...row, sender_user_id: ownerId })),
+      );
       expect(
         db.$client.prepare("SELECT * FROM plugins ORDER BY id").all(),
       ).toEqual(pluginsBefore);

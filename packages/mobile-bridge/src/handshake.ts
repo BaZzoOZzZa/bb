@@ -18,10 +18,24 @@ export const NATIVE_CAPABILITIES = [
   "open-external",
   "safe-area",
   "open-native",
+  "voice-recording",
 ] as const;
 
 export const nativeCapabilitySchema = z.enum(NATIVE_CAPABILITIES);
 export type NativeCapability = z.infer<typeof nativeCapabilitySchema>;
+
+function isNativeCapability(value: string): value is NativeCapability {
+  return NATIVE_CAPABILITIES.some((capability) => capability === value);
+}
+
+const nativeCapabilitiesSchema = z
+  .array(z.string().max(64))
+  .max(32)
+  .transform((values) => values.filter(isNativeCapability));
+
+export const NATIVE_DEVICE_ACCESS_MODES = ["sign-in", "adopt"] as const;
+export type NativeDeviceAccessMode =
+  (typeof NATIVE_DEVICE_ACCESS_MODES)[number];
 
 export const nativeShellHandshakeSchema = z
   .object({
@@ -32,7 +46,9 @@ export const nativeShellHandshakeSchema = z
     profileMode: z.enum(["direct", "connect"]),
     secureContext: z.boolean(),
     safeArea: safeAreaInsetsSchema,
-    capabilities: z.array(nativeCapabilitySchema).readonly(),
+    capabilities: nativeCapabilitiesSchema.readonly(),
+    nativeDownloads: z.literal(true).optional(),
+    deviceAccess: z.enum(NATIVE_DEVICE_ACCESS_MODES).optional(),
   })
   .strict();
 
@@ -42,5 +58,26 @@ export function parseNativeShellHandshake(
   value: unknown,
 ): NativeShellHandshake | null {
   const parsed = nativeShellHandshakeSchema.safeParse(value);
+  return parsed.success ? parsed.data : null;
+}
+
+export const bridgeServerSchema = z
+  .object({
+    id: z.string().min(1).max(256),
+    name: z.string().min(1),
+    origin: z.url(),
+    kind: z.enum(["local", "account", "custom"]),
+    active: z.boolean(),
+  })
+  .strict();
+
+export const bridgeServersSchema = z.array(bridgeServerSchema).readonly();
+
+export type BridgeServer = z.infer<typeof bridgeServerSchema>;
+
+export function parseBridgeServers(
+  value: unknown,
+): readonly BridgeServer[] | null {
+  const parsed = bridgeServersSchema.safeParse(value);
   return parsed.success ? parsed.data : null;
 }

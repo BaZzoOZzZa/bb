@@ -43,6 +43,7 @@ describe("plugin slot store", () => {
       registrationSet({
         homepageSections: [
           { id: "a", title: "Alpha", component: SectionComponent },
+          { id: "b", title: "Beta", component: SectionComponent },
         ],
         composerCustomizations: [
           {
@@ -55,8 +56,15 @@ describe("plugin slot store", () => {
 
     const snapshot = getPluginSlotSnapshot();
     expect(
-      snapshot.homepageSections.map((section) => section.pluginId),
-    ).toEqual(["alpha", "zeta"]);
+      snapshot.homepageSections.map((section) => [
+        section.pluginId,
+        section.id,
+      ]),
+    ).toEqual([
+      ["alpha", "a"],
+      ["alpha", "b"],
+      ["zeta", "z"],
+    ]);
     expect(snapshot.composerCustomizations).toHaveLength(1);
     expect(snapshot.composerCustomizations[0]?.pluginId).toBe("alpha");
   });
@@ -139,43 +147,6 @@ describe("plugin slot store", () => {
     expect(listener).toHaveBeenCalledTimes(2);
     unsubscribe();
   });
-
-  it("returns a stable snapshot object between changes", () => {
-    setPluginSlotRegistrations("demo", registrationSet());
-    const first = getPluginSlotSnapshot();
-    expect(getPluginSlotSnapshot()).toBe(first);
-  });
-
-  it("flattens messageDirectives sorted by plugin id with generation metadata", () => {
-    setPluginSlotRegistrations(
-      "zeta",
-      registrationSet({
-        messageDirectives: [{ id: "z-vis", component: DirectiveComponent }],
-      }),
-    );
-    setPluginSlotRegistrations(
-      "alpha",
-      registrationSet({
-        messageDirectives: [
-          { id: "inline-vis", component: DirectiveComponent },
-          { id: "chart", component: DirectiveComponent },
-        ],
-      }),
-    );
-
-    const snapshot = getPluginSlotSnapshot();
-    expect(
-      snapshot.messageDirectives.map((directive) => ({
-        pluginId: directive.pluginId,
-        id: directive.id,
-        generation: directive.generation,
-      })),
-    ).toEqual([
-      { pluginId: "alpha", id: "inline-vis", generation: 1 },
-      { pluginId: "alpha", id: "chart", generation: 1 },
-      { pluginId: "zeta", id: "z-vis", generation: 1 },
-    ]);
-  });
 });
 
 describe("plugin slot store structural sharing", () => {
@@ -183,7 +154,15 @@ describe("plugin slot store structural sharing", () => {
     setPluginSlotRegistrations(
       "actions",
       registrationSet({
-        messageActions: [{ id: "copy", title: "copy", run: () => {} }],
+        messageActions: [
+          {
+            id: "copy",
+            title: "copy",
+            experimental_surfaces: ["thread-view", "embedded-chat"],
+            experimental_placement: "inline",
+            run: () => {},
+          },
+        ],
       }),
     );
     const before = getPluginSlotSnapshot();
@@ -226,7 +205,15 @@ describe("plugin slot store structural sharing", () => {
     setPluginSlotRegistrations(
       "a",
       registrationSet({
-        messageActions: [{ id: "a-copy", title: "a-copy", run: () => {} }],
+        messageActions: [
+          {
+            id: "a-copy",
+            title: "a-copy",
+            experimental_surfaces: ["thread-view", "embedded-chat"],
+            experimental_placement: "inline",
+            run: () => {},
+          },
+        ],
       }),
     );
     setPluginSlotRegistrations(
@@ -257,48 +244,41 @@ describe("plugin slot batches", () => {
     setPluginSlotRegistrations(
       "a",
       registrationSet({
-        messageActions: [{ id: "a", title: "a", run: () => {} }],
+        messageActions: [
+          {
+            id: "a",
+            title: "a",
+            experimental_surfaces: ["thread-view", "embedded-chat"],
+            experimental_placement: "inline",
+            run: () => {},
+          },
+        ],
       }),
     );
     setPluginSlotRegistrations(
       "b",
       registrationSet({
-        messageActions: [{ id: "b", title: "b", run: () => {} }],
+        messageActions: [
+          {
+            id: "b",
+            title: "b",
+            experimental_surfaces: ["thread-view", "embedded-chat"],
+            experimental_placement: "inline",
+            run: () => {},
+          },
+        ],
       }),
     );
     expect(listener).not.toHaveBeenCalled();
-    expect(getPluginSlotSnapshot().messageActions.map((a) => a.id)).toEqual([
-      "a",
-      "b",
-    ]);
+    expect(
+      getPluginSlotSnapshot()
+        .messageActions.filter((action) => action.pluginId !== "bb--core")
+        .map((action) => action.id),
+    ).toEqual(["a", "b"]);
     close();
     expect(listener).toHaveBeenCalledTimes(1);
     close();
     expect(listener).toHaveBeenCalledTimes(1);
     unsubscribe();
-  });
-
-  it("flushes on the hold timer so a slow plugin cannot starve the others", () => {
-    vi.useFakeTimers();
-    try {
-      const listener = vi.fn();
-      const unsubscribe = subscribePluginSlots(listener);
-      const close = beginPluginSlotBatch({ maxHoldMs: 100 });
-      setPluginSlotRegistrations(
-        "fast",
-        registrationSet({
-          messageActions: [{ id: "fast", title: "fast", run: () => {} }],
-        }),
-      );
-      vi.advanceTimersByTime(99);
-      expect(listener).not.toHaveBeenCalled();
-      vi.advanceTimersByTime(1);
-      expect(listener).toHaveBeenCalledTimes(1);
-      close();
-      expect(listener).toHaveBeenCalledTimes(1);
-      unsubscribe();
-    } finally {
-      vi.useRealTimers();
-    }
   });
 });

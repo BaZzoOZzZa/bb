@@ -18,10 +18,6 @@ Every surface — the desktop app, web app, CLI, and HTTP API — is a first-cla
 way to drive bb. Work runs in threads you can follow live, steer at any point,
 or hand off to another agent.
 
-> [!NOTE]
-> bb is in active development. Core architecture is stable, but workflows
-> and surfaces are still evolving.
-
 <p align="center">
   <img alt="bb desktop app showing a code review thread, dispatch panel, and task board" src="assets/app-screenshot.png" width="800">
 </p>
@@ -55,6 +51,10 @@ npx bb-app@latest
 ```
 
 Then open `http://localhost:38886`.
+
+To control bb from outside bb with the `bb` CLI, open **Settings → General →
+Command line** and choose **Install**. See
+[The bb Command On PATH](./docs/configuration.md#the-bb-command-on-path).
 
 To run the newest automated build instead:
 
@@ -99,6 +99,16 @@ path, a private git or npm source, or a third-party marketplace report no name. 
 [`apps/server/src/services/system/telemetry.ts`](./apps/server/src/services/system/telemetry.ts).
 
 ## Development
+
+A source checkout needs Node.js 22.19 or newer and pnpm 12.26.0 on your `PATH`.
+The repository's scripts and Turbo call `pnpm` directly, so running
+`corepack pnpm` without `corepack enable` fails with Turbo's "Unable to find
+package manager binary" error. Install dependencies once per checkout:
+
+```bash
+corepack enable
+pnpm install
+```
 
 Use the development loop when working on bb itself:
 
@@ -228,14 +238,6 @@ pnpm reset:all            # clear both production and dev states
 ```
 
 These reset commands prompt for confirmation before deleting anything.
-
-## Repository Overview
-
-See [Repository overview](docs/repository-overview.md) for the monorepo package and app map.
-
-## System Overview
-
-See [System overview](docs/system-overview.md) for runtime architecture, data model, and component boundaries.
 
 ## Further Reading
 

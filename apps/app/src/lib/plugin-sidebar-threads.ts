@@ -1,10 +1,10 @@
 import type { ThreadListEntry } from "@bb/domain";
-import type { PluginSidebarThread } from "@get-bb/plugin-sdk";
-import {
-  getThreadListIndicatorLabel,
-  resolveThreadListIndicator,
-  threadListIndicatorStateForThread,
-} from "@bb/client-core";
+import type {
+  PluginSidebarThread,
+  PluginSidebarThreadActivity,
+  PluginThreadStatusThread,
+} from "@get-bb/plugin-sdk";
+import { experimental_resolveThreadStatus } from "@get-bb/plugin-sdk/internal/thread-status";
 import { isThreadRead } from "@bb/client-core";
 import {
   EMPTY_TITLE_MENTION_RESOURCES,
@@ -12,18 +12,53 @@ import {
   type ThreadTitleMentionResources,
 } from "@/components/thread/ThreadTitleMentions";
 import { getThreadDisplayTitle } from "./thread-title";
-import { getThreadRoutePath } from "./route-paths";
+import { getThreadLocationPath } from "./route-paths";
+import { persistentHostIconName } from "./host-display";
+
+export interface PluginSidebarThreadHostInfo {
+  name: string;
+  icon: string;
+}
+
+type PluginSidebarThreadActivityWithRetiredGoals =
+  PluginSidebarThreadActivity & { goals: 0 };
+
+export function toThreadStatusThread(
+  entry: ThreadListEntry,
+): PluginThreadStatusThread {
+  const activity: PluginSidebarThreadActivityWithRetiredGoals = {
+    workflows: entry.activity.activeWorkflowCount,
+    backgroundAgents: entry.activity.activeBackgroundAgentCount,
+    backgroundCommands: entry.activity.activeBackgroundCommandCount,
+    planMode: entry.activity.activePlanModeCount,
+    goals: 0,
+  };
+  return {
+    status: entry.status,
+    runtimeStatus: entry.runtime.displayStatus,
+    queuedWork: entry.queuedWork,
+    hasPendingInteraction: entry.hasPendingInteraction,
+    activity,
+    isUnread: !isThreadRead(entry),
+    parentThreadId: entry.parentThreadId,
+  };
+}
 
 export function toPluginSidebarThread(
   entry: ThreadListEntry,
-  hostNamesById: ReadonlyMap<string, string> = new Map(),
+  hostsById: ReadonlyMap<string, PluginSidebarThreadHostInfo> = new Map(),
   titleResources: ThreadTitleMentionResources = EMPTY_TITLE_MENTION_RESOURCES,
 ): PluginSidebarThread {
-  const indicator = resolveThreadListIndicator(
-    threadListIndicatorStateForThread(entry, false),
-  );
+  const statusThread = toThreadStatusThread(entry);
+  const { indicator, label } = experimental_resolveThreadStatus({
+    thread: statusThread,
+    hiddenThreads: [],
+    hasUnsubmittedDraft: false,
+    rowStatus: null,
+  });
 
   return {
+    ...statusThread,
     id: entry.id,
     projectId: entry.projectId,
     title: entry.title,
@@ -32,33 +67,24 @@ export function toPluginSidebarThread(
       getThreadDisplayTitle(entry),
       titleResources,
     ),
-    parentThreadId: entry.parentThreadId,
+    parentNotifications: entry.parentNotifications,
     lifecycleOwnerThreadId: entry.lifecycleOwnerThreadId,
     sourceThreadId: entry.sourceThreadId,
     sectionId: entry.sectionId,
     originKind: entry.originKind,
     originPluginId: entry.originPluginId,
     providerId: entry.providerId,
-    status: entry.status,
-    runtimeStatus: entry.runtime.displayStatus,
-    queuedWork: entry.queuedWork,
-    hasPendingInteraction: entry.hasPendingInteraction,
-    activity: {
-      workflows: entry.activity.activeWorkflowCount,
-      backgroundAgents: entry.activity.activeBackgroundAgentCount,
-      backgroundCommands: entry.activity.activeBackgroundCommandCount,
-      planMode: entry.activity.activePlanModeCount,
-      goals: entry.activity.activeGoalCount,
-    },
     indicator,
-    indicatorLabel: getThreadListIndicatorLabel(indicator),
-    isUnread: !isThreadRead(entry),
+    indicatorLabel: label,
     isPinned: entry.pinnedAt !== null,
     pinnedAt: entry.pinnedAt,
     pinSortKey: entry.pinSortKey,
     isArchived: entry.archivedAt !== null,
     archivedAt: entry.archivedAt,
-    href: getThreadRoutePath({ projectId: entry.projectId, threadId: entry.id }),
+    href: getThreadLocationPath({
+      projectId: entry.projectId,
+      threadId: entry.id,
+    }),
     isHidden: entry.visibility === "hidden",
     environment:
       entry.environmentId === null
@@ -72,18 +98,23 @@ export function toPluginSidebarThread(
             providerId: entry.environmentProviderId,
             workspaceDisplayKind: entry.environmentWorkspaceDisplayKind,
           },
+    experimental_workEnvironmentIds: entry.workEnvironmentIds,
     host:
       entry.environmentHostId === null
         ? null
         : {
             id: entry.environmentHostId,
             name:
-              hostNamesById.get(entry.environmentHostId) ??
+              hostsById.get(entry.environmentHostId)?.name ??
               entry.environmentHostId,
+            experimental_icon:
+              hostsById.get(entry.environmentHostId)?.icon ??
+              persistentHostIconName(null),
           },
     createdAt: entry.createdAt,
     updatedAt: entry.updatedAt,
     lastReadAt: entry.lastReadAt,
     latestAttentionAt: entry.latestAttentionAt,
+    experimental_statusChangedAt: entry.statusChangedAt,
   };
 }

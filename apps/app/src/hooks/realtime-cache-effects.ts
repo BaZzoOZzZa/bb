@@ -1,3 +1,4 @@
+import { invalidateTags, pluginTagScope } from "@bb/query-tags";
 import type { QueryClient } from "@tanstack/react-query";
 import { assertNever } from "@bb/core-ui";
 import {
@@ -11,10 +12,11 @@ import {
   type ThreadChangeMetadata,
   type ThreadChangeKind,
 } from "@bb/domain";
+import type { RealtimeSubscriptionTarget } from "@bb/server-contract";
 import {
+  createResumeRealtimeQueryRefetch,
   invalidateRealtimeQueriesAfterServerReconnect,
   invalidateRealtimeQueriesFetchedBeforeInitialConnect,
-  refetchActiveRealtimeQueriesOnResume,
   refetchErroredRealtimeQueriesOnInitialConnect,
 } from "./cache-owners/system-cache-effects";
 import { createBufferedEnvironmentInvalidator } from "./buffered-environment-invalidator";
@@ -23,10 +25,12 @@ import {
   subscribeToDocumentVisibility,
 } from "@/lib/document-visibility";
 import {
-  collectCachedThreadIdsForEnvironment,
+  applyRealtimeThreadPatches,
   createFlushOncePredicate,
   disposeTrailingActiveRefetches,
   executeRealtimeDirtyHandlers,
+  getCachedThreadEnvironmentId,
+  invalidateSidebarNavigation,
   REALTIME_ENVIRONMENT_CHANGE_REGISTRY,
   REALTIME_HOST_CHANGE_REGISTRY,
   REALTIME_PROJECT_CHANGE_REGISTRY,
@@ -34,19 +38,6 @@ import {
   REALTIME_THREAD_CHANGE_REGISTRY,
   partitionThreadChangesByFlushPriority,
 } from "./cache-owners/realtime-cache-registry";
-
-interface ThreadInvalidationDebounce {
-  debounceMs: number;
-  maxWaitMs: number;
-}
-
-export function resolveThreadInvalidationDebounce(
-  isCoarsePointer: boolean,
-): ThreadInvalidationDebounce {
-  return isCoarsePointer
-    ? { debounceMs: 150, maxWaitMs: 400 }
-    : { debounceMs: 50, maxWaitMs: 200 };
-}
 
 function detectCoarsePointer(): boolean {
   return (
@@ -56,22 +47,28 @@ function detectCoarsePointer(): boolean {
   );
 }
 
-const {
-  debounceMs: INVALIDATION_DEBOUNCE_MS,
-  maxWaitMs: INVALIDATION_MAX_WAIT_MS,
-} = resolveThreadInvalidationDebounce(detectCoarsePointer());
 const ENVIRONMENT_INVALIDATION_DEBOUNCE_MS = 250;
+const HIDDEN_SIDEBAR_REFRESH_DEBOUNCE_MS = 1_000;
+const HIDDEN_SIDEBAR_REFRESH_MAX_WAIT_MS = 5_000;
 const ENVIRONMENT_INVALIDATION_MAX_WAIT_MS = 500;
+const WATCHED_ENVIRONMENT_CHANGE_KINDS: EnvironmentChangeKind[] = [
+  "work-status-changed",
+];
 
 type RealtimeConnectedEvent =
   | { reconnected: false }
   | { reconnected: true; disconnectedAt: number };
 
+interface RealtimeResumedEvent {
+  releasedTargets: readonly RealtimeSubscriptionTarget[];
+  wakeEpisode: number;
+}
+
 interface RealtimeCacheEffects {
   dispose: () => void;
   handleChanged: (message: ChangedMessage) => void;
   handleConnected: (event: RealtimeConnectedEvent) => void;
-  handleResumed: () => void;
+  handleResumed: (event: RealtimeResumedEvent) => void;
 }
 
 export interface RealtimeCacheEffectsVisibility {
@@ -81,8 +78,11 @@ export interface RealtimeCacheEffectsVisibility {
 
 interface RealtimeCacheEffectsOptions {
   queryClient: QueryClient;
+  refreshSidebarWhileHidden?: boolean;
   visibility?: RealtimeCacheEffectsVisibility;
 }
+
+type TagsByScope = Map<string, Set<string> | null>;
 
 interface DeferredNonThreadChanges {
   environmentKindsById: Map<string, Set<EnvironmentChangeKind>>;
@@ -325,8 +325,6 @@ function invalidateRealtimeEnvironmentChange({
     executeRealtimeDirtyHandlers({
       context: {
         environmentId,
-        getCachedThreadIdsForEnvironment: () =>
-          collectCachedThreadIdsForEnvironment({ environmentId, queryClient }),
         queryClient,
       },
       handlers: REALTIME_ENVIRONMENT_CHANGE_REGISTRY[changeKind].dirty,
@@ -362,6 +360,20 @@ function mergeInto<K, V>(
   addAll(entry, values);
 }
 
+function mergeTags(
+  target: TagsByScope,
+  scope: string,
+  tags: Iterable<string> | null,
+): void {
+  const previous = target.get(scope);
+  target.set(
+    scope,
+    previous === null || tags === null
+      ? null
+      : new Set([...(previous ?? []), ...tags]),
+  );
+}
+
 function hasDeferredNonThreadChanges(
   deferred: DeferredNonThreadChanges,
 ): boolean {
@@ -380,14 +392,16 @@ const DEFAULT_VISIBILITY: RealtimeCacheEffectsVisibility = {
 
 export function createRealtimeCacheEffects({
   queryClient,
+  refreshSidebarWhileHidden = false,
   visibility = DEFAULT_VISIBILITY,
 }: RealtimeCacheEffectsOptions): RealtimeCacheEffects {
   const threadChangeState = createThreadChangeState();
   let hasDeferredThreadChanges = false;
   const deferredNonThreadChanges = createDeferredNonThreadChanges();
   const invalidationScheduler = createDebouncedCallbackScheduler({
-    debounceMs: INVALIDATION_DEBOUNCE_MS,
-    maxWaitMs: INVALIDATION_MAX_WAIT_MS,
+    ...(detectCoarsePointer()
+      ? { debounceMs: 150, maxWaitMs: 400 }
+      : { debounceMs: 50, maxWaitMs: 200 }),
     onFlush: () => {
       if (!visibility.isDocumentVisible()) {
         hasDeferredThreadChanges = true;
@@ -395,6 +409,16 @@ export function createRealtimeCacheEffects({
       }
       hasDeferredThreadChanges = false;
       flushThreadInvalidations(queryClient, threadChangeState);
+    },
+  });
+  const hiddenSidebarRefreshScheduler = createDebouncedCallbackScheduler({
+    debounceMs: HIDDEN_SIDEBAR_REFRESH_DEBOUNCE_MS,
+    maxWaitMs: HIDDEN_SIDEBAR_REFRESH_MAX_WAIT_MS,
+    onFlush: () => {
+      if (visibility.isDocumentVisible()) {
+        return;
+      }
+      invalidateSidebarNavigation(queryClient);
     },
   });
   const environmentInvalidator = createBufferedEnvironmentInvalidator({
@@ -457,8 +481,96 @@ export function createRealtimeCacheEffects({
       });
     }
   };
+  const applyOrDeferSystemChanges = (
+    changeKinds: readonly SystemChangeKind[],
+  ): void => {
+    if (!visibility.isDocumentVisible()) {
+      addAll(deferredNonThreadChanges.systemKinds, changeKinds);
+      return;
+    }
+    applySystemChanges(changeKinds);
+  };
 
+  const deferredTags: TagsByScope = new Map();
+  const wakeTags: TagsByScope = new Map();
+  let wakeTagsQueued = false;
+  const applyTags = (scope: string, tags: readonly string[] | null): void => {
+    if (visibility.isDocumentVisible()) {
+      void invalidateTags(queryClient, scope, tags);
+      return;
+    }
+    mergeTags(deferredTags, scope, tags);
+  };
+  const catchUpTags = (scope: string, tags: Iterable<string> | null): void => {
+    mergeTags(wakeTags, scope, tags);
+    if (wakeTagsQueued) {
+      return;
+    }
+    wakeTagsQueued = true;
+    queueMicrotask(() => {
+      wakeTagsQueued = false;
+      for (const [wakeScope, scopeTags] of wakeTags) {
+        void invalidateTags(
+          queryClient,
+          wakeScope,
+          scopeTags === null ? null : [...scopeTags],
+        );
+      }
+      wakeTags.clear();
+    });
+  };
+  const refetchActiveRealtimeQueriesOnResume = createResumeRealtimeQueryRefetch(
+    { queryClient },
+  );
+  const catchUpReleasedWatch = (target: RealtimeSubscriptionTarget): void => {
+    switch (target.kind) {
+      case "environment-detail":
+        environmentInvalidator.markChanged(
+          target.environmentId,
+          WATCHED_ENVIRONMENT_CHANGE_KINDS,
+        );
+        return;
+      case "thread-detail": {
+        mergeThreadChanges({
+          changes: ["storage-changed"],
+          state: threadChangeState,
+          threadId: target.threadId,
+        });
+        invalidationScheduler.schedule();
+        const environmentId = getCachedThreadEnvironmentId({
+          queryClient,
+          threadId: target.threadId,
+        });
+        if (environmentId) {
+          environmentInvalidator.markChanged(
+            environmentId,
+            WATCHED_ENVIRONMENT_CHANGE_KINDS,
+          );
+        }
+        return;
+      }
+      case "plugin-read":
+        catchUpTags(pluginTagScope(target.pluginId), null);
+        return;
+      case "thread-timeline":
+      case "thread-list":
+      case "project-list":
+      case "project-detail":
+      case "environment-list":
+      case "host-list":
+      case "host-detail":
+      case "system":
+      case "plugin":
+        return;
+      default:
+        assertNever(target);
+    }
+  };
   const flushDeferredChanges = (): void => {
+    for (const [scope, tags] of deferredTags) {
+      catchUpTags(scope, tags);
+    }
+    deferredTags.clear();
     if (hasDeferredNonThreadChanges(deferredNonThreadChanges)) {
       const { environmentKindsById, hostKinds, projectKindsById, systemKinds } =
         deferredNonThreadChanges;
@@ -492,7 +604,9 @@ export function createRealtimeCacheEffects({
   return {
     dispose: () => {
       unsubscribeVisibility();
+      wakeTags.clear();
       invalidationScheduler.dispose();
+      hiddenSidebarRefreshScheduler.dispose();
       environmentInvalidator.dispose();
       disposeTrailingActiveRefetches(queryClient);
       resetThreadChangeState(threadChangeState);
@@ -501,9 +615,20 @@ export function createRealtimeCacheEffects({
       const documentVisible = visibility.isDocumentVisible();
       switch (message.entity) {
         case "thread": {
+          if (message.id) {
+            applyRealtimeThreadPatches(message.changes, {
+              hasPendingInteraction: message.metadata?.hasPendingInteraction,
+              queryClient,
+              statusChange: message.metadata?.statusChange,
+              threadId: message.id,
+            });
+          }
           if (!documentVisible) {
             recordThreadChange(threadChangeState, message);
             hasDeferredThreadChanges = true;
+            if (refreshSidebarWhileHidden) {
+              hiddenSidebarRefreshScheduler.schedule();
+            }
             break;
           }
           if (message.metadata?.eventTypes?.includes("turn/completed")) {
@@ -562,12 +687,11 @@ export function createRealtimeCacheEffects({
           }
           applyProjectChanges(message.id, message.changes);
           break;
+        case "plugin":
+          applyTags(pluginTagScope(message.pluginId), message.tags);
+          break;
         case "system":
-          if (!documentVisible) {
-            addAll(deferredNonThreadChanges.systemKinds, message.changes);
-            break;
-          }
-          applySystemChanges(message.changes);
+          applyOrDeferSystemChanges(message.changes);
           break;
         default:
           assertNever(message);
@@ -576,6 +700,16 @@ export function createRealtimeCacheEffects({
     handleConnected: (event) => {
       applySystemChanges(["plugins-changed"]);
       if (event.reconnected) {
+        const pluginIds = new Set(
+          queryClient
+            .getQueryCache()
+            .findAll({ queryKey: ["plugin-rpc"] })
+            .map((query) => query.queryKey[1]),
+        );
+        for (const pluginId of pluginIds)
+          if (typeof pluginId === "string")
+            applyTags(pluginTagScope(pluginId), null);
+        applyOrDeferSystemChanges(["ui-preferences-changed"]);
         invalidateRealtimeQueriesAfterServerReconnect({
           disconnectedAt: event.disconnectedAt,
           queryClient,
@@ -588,11 +722,14 @@ export function createRealtimeCacheEffects({
         queryClient,
       });
     },
-    handleResumed: () => {
+    handleResumed: ({ releasedTargets, wakeEpisode }) => {
       if (!visibility.isDocumentVisible()) {
         return;
       }
-      refetchActiveRealtimeQueriesOnResume({ queryClient });
+      refetchActiveRealtimeQueriesOnResume(wakeEpisode);
+      for (const target of releasedTargets) {
+        catchUpReleasedWatch(target);
+      }
     },
   };
 }

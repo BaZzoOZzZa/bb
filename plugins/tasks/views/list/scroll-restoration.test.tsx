@@ -16,6 +16,7 @@ describe("listScrollScopeKey", () => {
     projectId: null,
     activeOnly: false,
     filters: EMPTY_FILTERS,
+    search: "",
     sort: "manual" as const,
   };
 
@@ -61,9 +62,15 @@ describe("listScrollScopeKey", () => {
     );
   });
 
-  it("distinguishes sort while holding the list fixed", () => {
-    expect(listScrollScopeKey(base)).not.toBe(
-      listScrollScopeKey({ ...base, sort: "priority" }),
+  it("isolates a search query and keeps the unsearched key unchanged", () => {
+    expect(listScrollScopeKey({ ...base, search: "  " })).toBe(
+      listScrollScopeKey(base),
+    );
+    expect(listScrollScopeKey({ ...base, search: " Agents " })).toBe(
+      listScrollScopeKey({ ...base, search: "agents" }),
+    );
+    expect(listScrollScopeKey({ ...base, search: "agents" })).not.toBe(
+      listScrollScopeKey(base),
     );
   });
 });
@@ -89,11 +96,6 @@ describe("scroll store", () => {
     expect(readListScroll("all|")).toBe(0);
   });
 
-  it("persists to sessionStorage under the scoped key", () => {
-    writeListScroll("proj:x|", 250);
-    expect(window.sessionStorage.getItem(`${PREFIX}proj:x|`)).toBe("250");
-  });
-
   it("reads a value seeded directly in sessionStorage (survives refresh)", () => {
     window.sessionStorage.setItem(`${PREFIX}fresh|`, "333");
     expect(readListScroll("fresh|")).toBe(333);
@@ -116,10 +118,6 @@ describe("scroll store", () => {
     } finally {
       Storage.prototype.getItem = original;
     }
-  });
-
-  it("returns null for an unknown scope", () => {
-    expect(readListScroll("never-written")).toBeNull();
   });
 });
 

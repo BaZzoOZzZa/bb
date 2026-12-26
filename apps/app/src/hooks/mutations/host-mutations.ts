@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import type { Host, PermissionMode } from "@bb/domain";
+import type { Host, MachineKind, PermissionMode } from "@bb/domain";
 import { apiClient } from "@/lib/api-server";
 import { request } from "@/lib/api";
 import { sdk } from "@/lib/sdk";
@@ -27,6 +27,28 @@ export function useRenameHost() {
   });
 }
 
+interface UpdateHostMachineSettingsRequest {
+  hostId: string;
+  kindOverride?: MachineKind | null;
+  notifyWhenOffline?: boolean | null;
+}
+
+export function useUpdateHostMachineSettings() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    meta: {
+      showErrorToast: false,
+    },
+    mutationFn: (request: UpdateHostMachineSettingsRequest) =>
+      sdk.hosts.update(request),
+    onSuccess: (host) => {
+      applyHostRenameResult({ host, queryClient });
+      invalidateHostListQueries({ queryClient });
+    },
+  });
+}
+
 export function useRemoveHost() {
   const queryClient = useQueryClient();
 
@@ -34,8 +56,14 @@ export function useRemoveHost() {
     meta: {
       showErrorToast: false,
     },
-    mutationFn: async (hostId: string) => {
-      await sdk.hosts.delete({ hostId });
+    mutationFn: async ({
+      hostId,
+      force,
+    }: {
+      hostId: string;
+      force: boolean;
+    }) => {
+      await sdk.hosts.delete({ hostId, force });
     },
     onSuccess: () => {
       invalidateHostListQueries({ queryClient });

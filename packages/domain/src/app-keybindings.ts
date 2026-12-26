@@ -24,6 +24,13 @@ export const QUESTION_SELECT_APP_COMMAND_IDS = [
   "question.select.9",
 ] as const;
 
+export const QUESTION_ACTION_APP_COMMAND_IDS = [
+  "question.submit",
+  "question.previous",
+  "question.next",
+  "question.cancel",
+] as const;
+
 export const PANE_DIRECTION_APP_COMMAND_IDS = [
   "pane.focus.left",
   "pane.focus.right",
@@ -48,6 +55,8 @@ export const APP_COMMAND_IDS = [
   "thread.search",
   "thread.rename",
   "thread.archive",
+  "thread.markRead",
+  "thread.pin",
   "thread.previous",
   "thread.next",
   "history.back",
@@ -62,9 +71,11 @@ export const APP_COMMAND_IDS = [
   "window.new",
   "window.find",
   "window.reload",
+  "window.forceReload",
   "app.back",
   "settings.open",
   "settings.openServers",
+  "settings.search",
   "sidebar.toggle",
   "panel.previousTab",
   "panel.nextTab",
@@ -76,8 +87,8 @@ export const APP_COMMAND_IDS = [
   "panel.toggle",
   "panel.fullScreen.toggle",
   "file.quickOpen",
-  "diff.toggle",
   "terminal.open",
+  "terminal.find",
   "composer.focus",
   "modelPicker.toggle",
   "modelPicker.cycleModel",
@@ -97,6 +108,7 @@ export const APP_COMMAND_IDS = [
   "plugins.exitSafeMode",
   "plugins.pruneCache",
   ...QUESTION_SELECT_APP_COMMAND_IDS,
+  ...QUESTION_ACTION_APP_COMMAND_IDS,
 ] as const;
 
 export const appCommandIdSchema = z.enum(APP_COMMAND_IDS);
@@ -132,7 +144,10 @@ const APP_COMMAND_CONTEXT_KEYS = [
   "browserFocus",
   "modelPickerOpen",
   "questionOpen",
+  "questionFocus",
   "promptAvailable",
+  "pluginPage",
+  "settingsPage",
   "splitActive",
   "webSurface",
   "macPlatform",
@@ -189,27 +204,75 @@ const SHIFTED_KEY_BASES: Readonly<Record<string, string>> = {
   "?": "/",
 };
 
+const PUNCTUATION_KEYS_BY_CODE: Readonly<Record<string, string>> = {
+  Backquote: "`",
+  Minus: "-",
+  Equal: "=",
+  BracketLeft: "[",
+  BracketRight: "]",
+  Backslash: "\\",
+  Semicolon: ";",
+  Quote: "'",
+  Comma: ",",
+  Period: ".",
+  Slash: "/",
+};
+
 function baseKeyFromCode(code: string): string | null {
   if (/^Key[A-Z]$/u.test(code)) return code.slice(3).toLowerCase();
   if (/^Digit[0-9]$/u.test(code)) return code.slice(5);
-  return null;
+  return PUNCTUATION_KEYS_BY_CODE[code] ?? null;
 }
 
 function isAsciiAlphanumeric(value: string): boolean {
   return /^[a-z0-9]$/iu.test(value);
 }
 
-export function normalizeAppShortcutInputKey(input: AppShortcutInput): string {
+function isNonLatinCharacter(value: string): boolean {
+  return /^(?![\p{Script=Latin}0-9])[\p{L}\p{N}]$/u.test(value);
+}
+
+type AppShortcutKeyInput = Pick<
+  AppShortcutInput,
+  "altKey" | "code" | "key" | "shiftKey"
+>;
+
+function layoutAppShortcutKey(input: AppShortcutKeyInput): string {
   if (input.key === " " || input.key === "Spacebar") {
     return "Space";
-  }
-  if (input.altKey && !isAsciiAlphanumeric(input.key)) {
-    const fromCode = baseKeyFromCode(input.code);
-    if (fromCode !== null) return fromCode;
   }
   return input.shiftKey
     ? (SHIFTED_KEY_BASES[input.key] ?? input.key)
     : input.key;
+}
+
+export function normalizeAppShortcutInputKey(
+  input: AppShortcutKeyInput,
+  isMac: boolean,
+): string {
+  if (/^Digit[0-9]$/u.test(input.code)) return input.code.slice(5);
+  // macOS Option remaps the typed character, sometimes to an unrelated ASCII
+  // letter (Russian - PC types "z" on KeyS), so Option chords match by position.
+  const usePhysicalKey = input.altKey
+    ? isMac || !isAsciiAlphanumeric(input.key)
+    : isNonLatinCharacter(input.key);
+  if (usePhysicalKey) {
+    const fromCode = baseKeyFromCode(input.code);
+    if (fromCode !== null) return fromCode;
+  }
+  return layoutAppShortcutKey(input);
+}
+
+export function matchesAppShortcutKey(
+  input: AppShortcutKeyInput,
+  key: string,
+  isMac: boolean,
+): boolean {
+  const expected = key.toLowerCase();
+  return (
+    normalizeAppShortcutInputKey(input, isMac).toLowerCase() === expected ||
+    (!input.altKey && layoutAppShortcutKey(input).toLowerCase() === expected)
+  );
 }
 
 export const keyboardPlatformSchema = z.enum(["mac", "windows", "linux"]);
@@ -249,13 +312,12 @@ export function isMacKeyboardPlatform(platform: string): boolean {
 export function matchesAppShortcut(
   input: AppShortcutInput,
   shortcut: AppShortcut,
-  useMetaForMod: boolean,
+  isMac: boolean,
 ): boolean {
-  const expectedMeta = shortcut.meta || (shortcut.mod && useMetaForMod);
-  const expectedControl = shortcut.control || (shortcut.mod && !useMetaForMod);
+  const expectedMeta = shortcut.meta || (shortcut.mod && isMac);
+  const expectedControl = shortcut.control || (shortcut.mod && !isMac);
   return (
-    normalizeAppShortcutInputKey(input).toLowerCase() ===
-      shortcut.key.toLowerCase() &&
+    matchesAppShortcutKey(input, shortcut.key, isMac) &&
     input.metaKey === expectedMeta &&
     input.ctrlKey === expectedControl &&
     input.altKey === shortcut.alt &&

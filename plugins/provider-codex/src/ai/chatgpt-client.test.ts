@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { JsonValue } from "@get-bb/plugin-sdk";
+import type { JsonValue } from "@get-bb/plugin/ui";
 import type { JsonObject } from "@get-bb/plugin-sdk/provider-bridge";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -241,12 +241,23 @@ describe("Codex ChatGPT client", () => {
     });
     const fetchMock = setupFetchMock();
     fetchMock.mockResolvedValueOnce(
-      sseResponse([
-        {
-          type: "response.output_text.delta",
-          delta: "Short title",
-        },
-      ]),
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            const encoder = new TextEncoder();
+            for (const part of [
+              'data: {"type":"response.output_text.delta",',
+              '"delta":"Short title"}',
+              "\n",
+              "\ndata: [DONE]\n\n",
+            ]) {
+              controller.enqueue(encoder.encode(part));
+            }
+            controller.close();
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      ),
     );
 
     const result = await completeCodexInference(
@@ -352,7 +363,7 @@ describe("Codex ChatGPT client", () => {
           {
             model: "gpt-5.6-luna",
             prompt: "Return a title",
-            timeoutMs: 100,
+            timeoutMs: 10_000,
           },
           new AbortController().signal,
         ),
@@ -379,7 +390,7 @@ describe("Codex ChatGPT client", () => {
           {
             model: "gpt-5.6-luna",
             prompt: "Return a title",
-            timeoutMs: 100,
+            timeoutMs: 10_000,
           },
           new AbortController().signal,
         ),
@@ -448,7 +459,7 @@ describe("Codex ChatGPT client", () => {
         {
           model: "gpt-5.6-luna",
           prompt: "Return a title",
-          timeoutMs: 100,
+          timeoutMs: 10_000,
         },
         new AbortController().signal,
       ),

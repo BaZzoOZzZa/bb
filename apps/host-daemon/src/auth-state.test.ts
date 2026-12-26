@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { makeTempDir } from "@bb/test-helpers";
+import { describe, expect, it } from "vitest";
 import { HOST_AUTH_FILE_NAME } from "@bb/host-daemon-contract";
 import {
   readHostAuthState,
@@ -9,39 +9,7 @@ import {
   writeHostAuthState,
 } from "./auth-state.js";
 
-const tempDirs: string[] = [];
-
-async function makeTempDir(prefix: string): Promise<string> {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
-}
-
-afterEach(async () => {
-  await Promise.all(
-    tempDirs
-      .splice(0)
-      .map((dir) => fs.rm(dir, { recursive: true, force: true })),
-  );
-});
-
 describe("auth state", () => {
-  it("returns the normalized provided server URL", () => {
-    expect(
-      resolveServerUrl({
-        providedServerUrl: "https://provided.example.test/",
-      }),
-    ).toBe("https://provided.example.test");
-  });
-
-  it("returns null when no server URL is configured", () => {
-    expect(
-      resolveServerUrl({
-        providedServerUrl: undefined,
-      }),
-    ).toBeNull();
-  });
-
   it("normalizes localhost server URLs", () => {
     expect(
       resolveServerUrl({

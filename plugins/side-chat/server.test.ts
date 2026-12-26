@@ -1,8 +1,10 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { HttpError } from "@get-bb/plugin/server";
 import {
   createFakePluginHost,
   makeThreadResponse,
-} from "@get-bb/plugin-sdk/testing";
+  startPlugin,
+} from "@get-bb/plugin/testing";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import plugin, {
   EMPTY_FORK_MAX_AGE_MS,
   EMPTY_FORK_SWEEP_PAGE_SIZE,
@@ -56,7 +58,7 @@ async function loadPlugin(sdkThreads: Record<string, unknown>) {
     },
   });
   hosts.push(host);
-  await plugin(host.bb);
+  await startPlugin(plugin, { bb: host.bb });
   return host;
 }
 
@@ -118,10 +120,12 @@ describe("createSideChat rpc", () => {
   });
 
   it("falls back to a tip fork when the anchor predates any provider session", async () => {
-    const sessionUnavailable = Object.assign(
-      new Error("HTTP 400: Cannot fork: source has no active session to clone"),
-      { code: "fork_source_session_unavailable" },
-    );
+    const sessionUnavailable = new HttpError({
+      status: 400,
+      code: "fork_source_session_unavailable",
+      message: "Cannot fork: source has no active session to clone",
+      body: null,
+    });
     const fork = vi
       .fn()
       .mockRejectedValueOnce(sessionUnavailable)
@@ -163,6 +167,26 @@ describe("createSideChat rpc", () => {
         anchorText: "x",
       }),
     ).rejects.toThrow("forbidden");
+    expect(fork).toHaveBeenCalledTimes(1);
+  });
+
+  it("surfaces an anchor inside a running turn instead of forking an older checkpoint", async () => {
+    const turnIncomplete = Object.assign(
+      new Error(
+        "HTTP 400: Cannot fork at sequence 3: the turn containing it has not completed",
+      ),
+      { code: "fork_source_turn_incomplete" },
+    );
+    const fork = vi.fn().mockRejectedValue(turnIncomplete);
+    const { harness } = await loadPlugin({ fork });
+
+    await expect(
+      harness.callRpc("createSideChat", {
+        sourceThreadId: "thr_src",
+        sourceSeqEnd: 3,
+        anchorText: "progress note",
+      }),
+    ).rejects.toThrow("has not completed");
     expect(fork).toHaveBeenCalledTimes(1);
   });
 
@@ -213,7 +237,9 @@ describe("empty-fork sweep", () => {
     const list = vi.fn(async () => []);
     const host = await loadPlugin({ list });
     await host.harness.runSchedule("empty-fork-cleanup");
-    const reloaded = await host.harness.lifecycle.reload(plugin);
+    const reloaded = await host.harness.lifecycle.reload(async (bb) => {
+      await startPlugin(plugin, { bb });
+    });
     hosts.push(reloaded);
     await reloaded.harness.runSchedule("empty-fork-cleanup");
     await reloaded.harness.runSchedule("empty-fork-cleanup");
@@ -292,8 +318,11 @@ describe("empty-fork sweep", () => {
       const fork = vi.fn(async () => thread);
       if (fallback)
         fork.mockRejectedValueOnce(
-          Object.assign(new Error("unavailable"), {
+          new HttpError({
+            status: 400,
             code: "fork_source_session_unavailable",
+            message: "unavailable",
+            body: null,
           }),
         );
       const list = vi.fn(
@@ -323,7 +352,10 @@ describe("empty-fork sweep", () => {
       vi.setSystemTime(createdAt + EMPTY_FORK_MAX_AGE_MS + 1);
       await harness.runSchedule("empty-fork-cleanup");
       await harness.runSchedule("empty-fork-cleanup");
-      expect(archive).toHaveBeenCalledExactlyOnceWith({ threadId: "thr_new" });
+      expect(archive).toHaveBeenCalledExactlyOnceWith({
+        threadId: "thr_new",
+        signal: expect.any(AbortSignal),
+      });
       expect(list).toHaveBeenCalledTimes(1);
     },
   );
@@ -410,6 +442,7 @@ describe("empty-fork sweep", () => {
         await harness.runSchedule("empty-fork-cleanup");
         expect(archive).toHaveBeenCalledExactlyOnceWith({
           threadId: thread.id,
+          signal: expect.any(AbortSignal),
         });
       }
     },
@@ -477,9 +510,10 @@ describe("empty-fork sweep", () => {
       archived: false,
       limit: EMPTY_FORK_SWEEP_PAGE_SIZE,
       offset: 0,
+      signal: expect.any(AbortSignal),
     });
     expect(archive.mock.calls.map(([args]) => args)).toEqual([
-      { threadId: "thr_empty_old" },
+      { threadId: "thr_empty_old", signal: expect.any(AbortSignal) },
     ]);
     expect(timeline.mock.calls.map(([args]) => args.threadId)).toEqual([
       "thr_empty_old",

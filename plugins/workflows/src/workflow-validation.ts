@@ -1,4 +1,8 @@
 import { inspectWorkflowSource, type LiteralAgentSelection } from "./parser.js";
+import {
+  resolveWorkflowReasoning,
+  type WorkflowReasoningModel,
+} from "./reasoning-selection.js";
 import type { ParsedWorkflow } from "./types.js";
 
 interface CatalogProvider {
@@ -6,10 +10,9 @@ interface CatalogProvider {
   available: boolean;
 }
 
-interface CatalogModel {
+interface CatalogModel extends WorkflowReasoningModel {
   id: string;
   model: string;
-  supportedReasoningEfforts: Array<{ reasoningEffort: string }>;
 }
 
 interface ModelCatalog {
@@ -20,7 +23,11 @@ interface ModelCatalog {
 
 export interface WorkflowCatalogDependencies {
   listProviders(environmentId: string): Promise<CatalogProvider[]>;
-  loadModels(environmentId: string, providerId: string): Promise<ModelCatalog>;
+  loadModels(
+    environmentId: string,
+    providerId: string,
+    selectedModel: string,
+  ): Promise<ModelCatalog>;
 }
 
 export interface WorkflowValidationSummary {
@@ -52,23 +59,28 @@ export async function validateWorkflowSource(
           `Unavailable provider for literal workflow selection ${tupleDescription(selection)}${selection.line === null ? "" : ` at line ${selection.line}`}`,
         );
       }
-      let models = catalogs.get(provider.id);
+      const catalogKey = JSON.stringify([provider.id, selection.model]);
+      let models = catalogs.get(catalogKey);
       if (models === undefined) {
         try {
-          models = await catalog.loadModels(environmentId, provider.id);
+          models = await catalog.loadModels(
+            environmentId,
+            provider.id,
+            selection.model,
+          );
         } catch (error) {
           throw new Error(
             `Model-load error for provider ${provider.id}: ${error instanceof Error ? error.message : String(error)}`,
           );
         }
-        catalogs.set(provider.id, models);
+        catalogs.set(catalogKey, models);
       }
       if (models.modelLoadError !== null) {
         throw new Error(
           `Model-load error for provider ${provider.id}: ${models.modelLoadError.code}`,
         );
       }
-      const model = models.models.find(
+      const model = [...models.models, ...models.selectedOnlyModels].find(
         (candidate) =>
           candidate.id === selection.model ||
           candidate.model === selection.model,
@@ -79,12 +91,13 @@ export async function validateWorkflowSource(
         );
       }
       if (
-        !model.supportedReasoningEfforts.some(
-          (effort) => effort.reasoningEffort === selection.reasoningLevel,
-        )
+        resolveWorkflowReasoning(model, selection.reasoningLevel, false) ===
+        null
       ) {
         throw new Error(
-          `Unsupported reasoning level for literal workflow selection ${tupleDescription(selection)}`,
+          model.reasoningDiscovery === "unknown"
+            ? `Could not verify reasoning level ${JSON.stringify(selection.reasoningLevel)} for literal workflow selection ${selection.provider}/${selection.model}`
+            : `Unsupported reasoning level for literal workflow selection ${tupleDescription(selection)}`,
         );
       }
     }

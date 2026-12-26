@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback } from "react";
 import { z } from "zod";
+import { useCopiedFeedback } from "@bb/shared-ui/copy-button";
 import { appToast } from "@/components/ui/app-toast";
 import { getBbDesktopInfo } from "@/lib/bb-desktop";
 import { getNativeShell } from "@/lib/native-shell/native-shell";
@@ -58,6 +59,7 @@ async function fetchClipboardImage(imageUrl: string): Promise<Blob> {
 export interface ClipboardContent {
   text: string;
   html?: string;
+  imageUrl?: string;
 }
 
 async function writeWithDesktopClipboard(
@@ -133,6 +135,9 @@ function writeWithCopyCommand({ text, html }: ClipboardContent): boolean {
 export async function copyToClipboard(
   content: ClipboardContent,
 ): Promise<boolean> {
+  if (content.imageUrl !== undefined) {
+    return copyTextAndImageToClipboard(content.text, content.imageUrl);
+  }
   return (
     (await writeWithDesktopClipboard(content)) ||
     (await writeWithClipboardApi(content)) ||
@@ -204,9 +209,9 @@ export async function copyToClipboardWithToast(
     imageUrl,
   }: CopyToClipboardOptions = {},
 ): Promise<boolean> {
-  const copied = imageUrl
-    ? await copyTextAndImageToClipboard(text, imageUrl)
-    : await copyToClipboard({ text });
+  const copied = await copyToClipboard(
+    imageUrl === undefined ? { text } : { text, imageUrl },
+  );
   if (copied) {
     if (successMessage) appToast.success(successMessage);
     return true;
@@ -229,13 +234,7 @@ export function useClipboardCopy({
   errorMessage = "Failed to copy",
   imageUrl,
 }: ClipboardCopyOptions) {
-  const [copied, setCopied] = useState(false);
-
-  useEffect(() => {
-    if (!copied) return;
-    const timeoutId = window.setTimeout(() => setCopied(false), 2000);
-    return () => window.clearTimeout(timeoutId);
-  }, [copied]);
+  const { copied, markCopied } = useCopiedFeedback();
 
   const copy = useCallback(async () => {
     if ((!text && !imageUrl) || copied) return;
@@ -244,8 +243,8 @@ export function useClipboardCopy({
       errorMessage,
       imageUrl,
     });
-    if (success) setCopied(true);
-  }, [text, imageUrl, copied, successMessage, errorMessage]);
+    if (success) markCopied();
+  }, [text, imageUrl, copied, successMessage, errorMessage, markCopied]);
 
   return { copied, copy };
 }

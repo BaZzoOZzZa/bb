@@ -1,104 +1,23 @@
 import { describe, expect, it } from "vitest";
 import {
-  createConnection,
   createEnvironment,
   createProject,
   createThreadSection,
   deleteThreadSection,
-  migrate,
   noopNotifier,
   upsertHost,
+  getOwnerUserId,
 } from "@bb/db";
-import { DEFAULT_MANAGED_BRANCH_PREFIX } from "@bb/domain";
+import { createMigratedConnection } from "@bb/db/testing";
 import { ApiError } from "../../src/errors.js";
-import {
-  buildSuggestedBranchName,
-  createThreadRecord,
-} from "../../src/services/threads/thread-create-helpers.js";
-import { sanitizeGeneratedBranchSlug } from "../../src/services/threads/title-generation.js";
-
-describe("sanitizeGeneratedBranchSlug", () => {
-  it("normalizes spaces, punctuation, and repeated separators", () => {
-    expect(sanitizeGeneratedBranchSlug("  Fix: login -- flow!!  ")).toBe(
-      "fix-login-flow",
-    );
-  });
-
-  it("rejects empty slugs", () => {
-    expect(sanitizeGeneratedBranchSlug("!!!")).toBeNull();
-  });
-
-  it("caps slugs before branch construction", () => {
-    expect(sanitizeGeneratedBranchSlug("a".repeat(80))).toHaveLength(48);
-  });
-});
-
-describe("buildSuggestedBranchName", () => {
-  it("falls back to the full thread ID", () => {
-    expect(
-      buildSuggestedBranchName({
-        branchPrefix: DEFAULT_MANAGED_BRANCH_PREFIX,
-        title: null,
-        threadId: "thr_abc123def456",
-      }),
-    ).toBe("bb/thr_abc123def456");
-  });
-
-  it("includes a sanitized slug before the full thread ID", () => {
-    expect(
-      buildSuggestedBranchName({
-        branchPrefix: DEFAULT_MANAGED_BRANCH_PREFIX,
-        title: "Fix login flow!",
-        threadId: "thr_abc123def456",
-      }),
-    ).toBe("bb/fix-login-flow-thr_abc123def456");
-  });
-
-  it("falls back to the full thread ID when the slug is empty after sanitizing", () => {
-    expect(
-      buildSuggestedBranchName({
-        branchPrefix: DEFAULT_MANAGED_BRANCH_PREFIX,
-        title: "!!!",
-        threadId: "thr_abc123def456",
-      }),
-    ).toBe("bb/thr_abc123def456");
-  });
-
-  it("applies a configured prefix to both branch name shapes", () => {
-    expect(
-      buildSuggestedBranchName({
-        branchPrefix: "sawyer/wt-",
-        title: "Fix login flow!",
-        threadId: "thr_abc123def456",
-      }),
-    ).toBe("sawyer/wt-fix-login-flow-thr_abc123def456");
-    expect(
-      buildSuggestedBranchName({
-        branchPrefix: "sawyer/wt-",
-        title: null,
-        threadId: "thr_abc123def456",
-      }),
-    ).toBe("sawyer/wt-thr_abc123def456");
-  });
-
-  it("omits the prefix when it is empty", () => {
-    expect(
-      buildSuggestedBranchName({
-        branchPrefix: "",
-        title: "Fix login flow!",
-        threadId: "thr_abc123def456",
-      }),
-    ).toBe("fix-login-flow-thr_abc123def456");
-  });
-});
+import { createThreadRecord } from "../../src/services/threads/thread-create-helpers.js";
 
 describe("createThreadRecord", () => {
   it.each([{}, { sendAt: Date.now() + 60_000 }])(
     "preserves placement at creation for %j",
     (mode) => {
-      const db = createConnection(":memory:");
+      const db = createMigratedConnection();
       try {
-        migrate(db);
         const host = upsertHost(db, noopNotifier, { name: "Test" });
         const { project } = createProject(db, noopNotifier, {
           name: "Test",
@@ -118,6 +37,7 @@ describe("createThreadRecord", () => {
             environmentId: null,
             request: {
               ...mode,
+              createdByUserId: getOwnerUserId(db),
               environment: { type: "reuse", environmentId: "env_unused" },
               sectionId: section.section.id,
               pinned: true,
@@ -129,6 +49,7 @@ describe("createThreadRecord", () => {
               startedOnBehalfOf: null,
               titleFallback: null,
               visibility: "visible",
+              parentNotifications: "auto",
             },
           },
         );
@@ -142,9 +63,8 @@ describe("createThreadRecord", () => {
   );
 
   it("returns section_not_found when the section is stale by create time", () => {
-    const db = createConnection(":memory:");
+    const db = createMigratedConnection();
     try {
-      migrate(db);
       const deps = { db, hub: noopNotifier };
       const host = upsertHost(db, noopNotifier, {
         name: "Test Host",
@@ -178,6 +98,7 @@ describe("createThreadRecord", () => {
         createThreadRecord(deps, {
           environmentId: environment.id,
           request: {
+            createdByUserId: getOwnerUserId(deps.db),
             environment: {
               environmentId: environment.id,
               type: "reuse",
@@ -191,6 +112,7 @@ describe("createThreadRecord", () => {
             startedOnBehalfOf: null,
             titleFallback: null,
             visibility: "visible",
+            parentNotifications: "auto",
           },
         });
         throw new Error("Expected createThreadRecord to throw");

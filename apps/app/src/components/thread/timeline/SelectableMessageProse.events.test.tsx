@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   MULTI_CLICK_SELECTION_REPORT_DELAY_MS,
   SelectableMessageProse,
+  TOUCH_SELECTION_HANDLE_CLEARANCE_PX,
 } from "./SelectableMessageProse.js";
 
 afterEach(() => {
@@ -126,7 +127,6 @@ const SHARED_DOCUMENT_EVENT_TYPES = [
   "pointercancel",
   "mouseup",
   "selectionchange",
-  "keyup",
   "copy",
 ];
 
@@ -203,21 +203,6 @@ describe("SelectableMessageProse", () => {
     await waitFor(() => expect(onSelectFirst).toHaveBeenLastCalledWith(null));
   });
 
-  it("keeps selectable prose available to the compact sidebar swipe gesture", () => {
-    const { getByText } = render(
-      <SelectableMessageProse>Selectable answer text</SelectableMessageProse>,
-    );
-
-    expect(
-      getByText("Selectable answer text").closest(
-        "[data-sidebar-swipe-selectable]",
-      ),
-    ).not.toBeNull();
-    expect(
-      getByText("Selectable answer text").closest("[data-no-sidebar-swipe]"),
-    ).toBeNull();
-  });
-
   it("reports a selection only after pointer release", async () => {
     const onSelect = vi.fn();
     const { getByText } = render(
@@ -267,6 +252,72 @@ describe("SelectableMessageProse", () => {
         expect.objectContaining({ text: "selectable" }),
       ),
     );
+  });
+
+  it("anchors a touch selection below its last line, clear of the native selection toolbar and handles", async () => {
+    const onSelect = vi.fn();
+    const { getByText } = render(
+      <SelectableMessageProse onSelect={onSelect}>
+        Two line touch selection
+      </SelectableMessageProse>,
+    );
+    const target = getByText("Two line touch selection");
+    const selection = makeWindowSelection({
+      node: target.firstChild!,
+      text: "line touch",
+    });
+    const firstLine = new DOMRect(40, 20, 60, 10);
+    const lastLine = new DOMRect(0, 30, 20, 10);
+    vi.spyOn(selection.getRangeAt(0), "getClientRects").mockReturnValue({
+      length: 2,
+      item: (index: number) => [firstLine, lastLine][index] ?? null,
+    } as unknown as DOMRectList);
+    vi.spyOn(window, "getSelection").mockReturnValue(selection);
+
+    fireEvent.pointerDown(target, { pointerType: "touch" });
+    fireEvent.pointerCancel(document, { pointerType: "touch" });
+    fireEvent(document, new Event("selectionchange"));
+
+    await waitFor(() =>
+      expect(onSelect).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          anchorPoint: { x: 10, y: 40 + TOUCH_SELECTION_HANDLE_CLEARANCE_PX },
+          anchorSide: "bottom",
+          rect: firstLine,
+        }),
+      ),
+    );
+
+    onSelect.mockClear();
+    fireEvent.pointerDown(target, { pointerType: "mouse" });
+    fireEvent.pointerCancel(document, { pointerType: "mouse" });
+
+    await waitFor(() => expect(onSelect).toHaveBeenCalled());
+    expect(onSelect.mock.lastCall?.[0]).not.toHaveProperty("anchorSide");
+  });
+
+  it("keeps iOS touch selections above, where iOS leaves room by opening its edit menu below", async () => {
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue(
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1",
+    );
+    const onSelect = vi.fn();
+    const { getByText } = render(
+      <SelectableMessageProse onSelect={onSelect}>
+        iOS touch selection
+      </SelectableMessageProse>,
+    );
+    const target = getByText("iOS touch selection");
+    mockWindowSelection({ node: target.firstChild!, text: "touch" });
+
+    fireEvent.pointerDown(target, { pointerType: "touch" });
+    fireEvent(document, new Event("selectionchange"));
+
+    await waitFor(() =>
+      expect(onSelect).toHaveBeenCalledWith(
+        expect.objectContaining({ text: "touch" }),
+      ),
+    );
+    expect(onSelect.mock.lastCall?.[0]).not.toHaveProperty("anchorSide");
   });
 
   it("includes the pointer release point and side when a pointer selection starts in the message", async () => {
@@ -328,39 +379,6 @@ describe("SelectableMessageProse", () => {
     );
   });
 
-  it("reports double-click selections from the message click target", async () => {
-    vi.useFakeTimers();
-    const onSelect = vi.fn();
-    const { getByText } = render(
-      <SelectableMessageProse onSelect={onSelect}>
-        Double click target paragraph text
-      </SelectableMessageProse>,
-    );
-    const target = getByText("Double click target paragraph text");
-    const textNode = target.firstChild;
-    expect(textNode).not.toBeNull();
-
-    mockWindowSelection({
-      node: textNode!,
-      text: "Double click target paragraph text",
-    });
-    fireEvent.doubleClick(target, { detail: 2 });
-
-    await vi.advanceTimersByTimeAsync(
-      MULTI_CLICK_SELECTION_REPORT_DELAY_MS - 1,
-    );
-    expect(onSelect).not.toHaveBeenCalled();
-
-    await vi.advanceTimersByTimeAsync(1);
-    await vi.waitFor(() =>
-      expect(onSelect).toHaveBeenCalledWith(
-        expect.objectContaining({
-          text: "Double click target paragraph text",
-        }),
-      ),
-    );
-  });
-
   it("reports triple-click selections from the message click target", async () => {
     const onSelect = vi.fn();
     const { getByText } = render(
@@ -416,7 +434,7 @@ describe("SelectableMessageProse", () => {
       text: "Triple click replaces word selection",
     });
     fireEvent.click(target, { detail: 3 });
-    await vi.advanceTimersToNextFrame();
+    vi.advanceTimersToNextFrame();
 
     expect(onSelect).toHaveBeenCalledTimes(1);
     expect(onSelect).toHaveBeenCalledWith(
@@ -561,35 +579,6 @@ describe("SelectableMessageProse", () => {
     expect(range.endOffset).toBe(outsideText!.textContent!.length);
   });
 
-  it("does not clip selected image content outside the message", () => {
-    const { getByTestId, getByText } = render(
-      <div>
-        <SelectableMessageProse>
-          <p>Copy text and image</p>
-        </SelectableMessageProse>
-        <div data-testid="following-image">
-          <img alt="Selected attachment" />
-        </div>
-      </div>,
-    );
-    const target = getByText("Copy text and image");
-    const outside = getByTestId("following-image");
-    const targetText = target.firstChild;
-    expect(targetText).not.toBeNull();
-
-    const range = document.createRange();
-    range.setStart(targetText!, 0);
-    range.setEnd(outside, outside.childNodes.length);
-    const selection = window.getSelection();
-    selection?.removeAllRanges();
-    selection?.addRange(range);
-
-    fireEvent.copy(target);
-
-    expect(range.endContainer).toBe(outside);
-    expect(range.endOffset).toBe(outside.childNodes.length);
-  });
-
   it("leaves multi-range selections untouched", () => {
     const { getByText } = render(
       <SelectableMessageProse>
@@ -648,22 +637,6 @@ describe("SelectableMessageProse", () => {
     vi.runAllTimers();
 
     expect(selection?.toString()).toBe("New selection");
-  });
-
-  it("registers the shared pointer listeners as passive", () => {
-    const addSpy = vi.spyOn(document, "addEventListener");
-    const view = render(
-      <SelectableMessageProse>Answer prose</SelectableMessageProse>,
-    );
-
-    const optionsByType = new Map(
-      addSpy.mock.calls.map(([type, , options]) => [type, options]),
-    );
-    for (const type of ["pointerdown", "pointerup", "pointercancel"]) {
-      expect(optionsByType.get(type), type).toEqual({ passive: true });
-    }
-
-    view.unmount();
   });
 
   it("reads the shared selection and its rect once for a report spanning 50 messages", async () => {

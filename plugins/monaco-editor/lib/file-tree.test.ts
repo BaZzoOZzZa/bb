@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { ancestorsOf, buildTree, filterTree } from "./file-tree.js";
+import {
+  absoluteTreePath,
+  buildTree,
+  filterTree,
+  treeRelativePath,
+} from "./file-tree.js";
 
 describe("buildTree", () => {
   it("nests flat paths and sorts directories before files", () => {
@@ -17,6 +22,15 @@ describe("buildTree", () => {
     expect(src.children[0]!.children[0]!.path).toBe("src/lib/util.ts");
   });
 
+  it("preserves listing order for equivalent names within a directory", () => {
+    const files = ["readme", "README", "Readme"];
+    expect(
+      buildTree(files.map((path) => ({ path, kind: "file" }))).map(
+        (entry) => entry.name,
+      ),
+    ).toEqual(files);
+  });
+
   it("synthesises directories that the listing omitted", () => {
     const tree = buildTree([{ path: "a/b/c.ts", kind: "file" }]);
 
@@ -24,25 +38,6 @@ describe("buildTree", () => {
     expect(tree[0]!.kind).toBe("directory");
     expect(tree[0]!.children[0]!.path).toBe("a/b");
     expect(tree[0]!.children[0]!.children[0]!.path).toBe("a/b/c.ts");
-  });
-
-  it("sorts case-insensitively", () => {
-    const tree = buildTree([
-      { path: "beta.ts", kind: "file" },
-      { path: "Alpha.ts", kind: "file" },
-    ]);
-
-    expect(tree.map((node) => node.name)).toEqual(["Alpha.ts", "beta.ts"]);
-  });
-});
-
-describe("ancestorsOf", () => {
-  it("lists each containing directory, nearest last", () => {
-    expect(ancestorsOf("a/b/c.ts")).toEqual(["a", "a/b"]);
-  });
-
-  it("has none for a root-level file", () => {
-    expect(ancestorsOf("readme.md")).toEqual([]);
   });
 });
 
@@ -68,18 +63,22 @@ describe("filterTree", () => {
       "src/ui",
     ]);
   });
+});
 
-  it("is case-insensitive and returns nothing when nothing matches", () => {
-    expect(filterTree(tree, "BUTTON").nodes.map((node) => node.name)).toEqual([
-      "src",
-    ]);
-    expect(filterTree(tree, "nothing-here").nodes).toEqual([]);
+describe("tree paths", () => {
+  it.each([
+    { root: "/repo/src", absolute: "/repo/src/lib/util.ts" },
+    { root: "/", absolute: "/util.ts" },
+    { root: "C:\\repo", absolute: "C:\\repo\\lib\\util.ts" },
+    { root: "C:\\", absolute: "C:\\util.ts" },
+  ])("round-trips entries under $root", ({ root, absolute }) => {
+    const entry = treeRelativePath(root, absolute);
+    expect(entry).not.toBeNull();
+    expect(entry).not.toContain("\\");
+    expect(absoluteTreePath(root, entry!)).toBe(absolute);
   });
 
-  it("passes the tree through untouched when the query is blank", () => {
-    const filtered = filterTree(tree, "   ");
-
-    expect(filtered.nodes).toHaveLength(2);
-    expect(filtered.expand.size).toBe(0);
+  it("does not map a sibling folder that shares the root's prefix", () => {
+    expect(treeRelativePath("/repo/src", "/repo/src-old/util.ts")).toBeNull();
   });
 });

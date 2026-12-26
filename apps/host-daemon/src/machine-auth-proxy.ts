@@ -6,18 +6,68 @@ import http, {
 import https from "node:https";
 import type { AddressInfo, Socket } from "node:net";
 import type { Duplex } from "node:stream";
+import { TLSSocket } from "node:tls";
+import { isLoopbackHostname } from "@bb/config/loopback";
 
 const LOOPBACK_HOST = "127.0.0.1";
 
+export interface MachineAuthProxyTarget {
+  url: string;
+  headers: Record<string, string>;
+}
+
 interface StartMachineAuthProxyOptions {
-  serverHeaders: Record<string, string>;
-  serverUrl: string;
+  target: () => MachineAuthProxyTarget;
   port?: number;
+}
+
+interface ResolvedProxyTarget {
+  url: URL;
+  headers: Record<string, string>;
+}
+
+function resolveProxyTarget(
+  target: MachineAuthProxyTarget,
+): ResolvedProxyTarget | null {
+  const url = new URL(target.url);
+  return url.protocol === "http:" || url.protocol === "https:"
+    ? { url, headers: target.headers }
+    : null;
 }
 
 export interface MachineAuthProxy {
   serverUrl: string;
   close(): Promise<void>;
+}
+
+const UPSTREAM_READY_TIMEOUT_MS = 10_000;
+const UPSTREAM_READY_ATTEMPTS = 3;
+
+class UpstreamNotReadyError extends Error {
+  constructor() {
+    super(
+      `Upstream connection did not finish connecting within ${UPSTREAM_READY_TIMEOUT_MS} ms`,
+    );
+    this.name = "UpstreamNotReadyError";
+  }
+}
+
+export function signedMachineProxyTarget(args: {
+  hostKey: string;
+  target: MachineAuthProxyTarget;
+  sharesServerDataDir: boolean;
+}): MachineAuthProxyTarget {
+  if (
+    Object.keys(args.target.headers).length === 0 &&
+    args.sharesServerDataDir &&
+    isLoopbackHostname(new URL(args.target.url).hostname)
+  ) {
+    return args.target;
+  }
+  return {
+    url: args.target.url,
+    headers: { authorization: `Bearer ${args.hostKey}`, ...args.target.headers },
+  };
 }
 
 const BROWSER_REQUEST_HEADERS = ["origin", "sec-fetch-site"] as const;
@@ -108,120 +158,178 @@ function rejectedProxyStatus(
 
 function openUpstreamRequest(
   request: IncomingMessage,
-  target: URL,
-  serverHeaders: Record<string, string>,
+  target: ResolvedProxyTarget,
 ): http.ClientRequest {
-  const requestFn = target.protocol === "https:" ? https.request : http.request;
+  const requestFn =
+    target.url.protocol === "https:" ? https.request : http.request;
   return requestFn({
-    protocol: target.protocol,
-    hostname: target.hostname,
-    port: target.port,
+    protocol: target.url.protocol,
+    hostname: target.url.hostname,
+    port: target.url.port,
     method: request.method,
     path: request.url,
     headers: {
       ...request.headers,
-      host: target.host,
-      ...serverHeaders,
+      host: target.url.host,
+      ...target.headers,
     },
   });
 }
 
+function whenUpstreamReady(
+  upstream: http.ClientRequest,
+  target: ResolvedProxyTarget,
+  onReady: () => void,
+): void {
+  upstream.once("socket", (socket) => {
+    if (
+      upstream.reusedSocket ||
+      (socket instanceof TLSSocket && socket.authorized)
+    ) {
+      onReady();
+      return;
+    }
+    const timer = setTimeout(
+      () => upstream.destroy(new UpstreamNotReadyError()),
+      UPSTREAM_READY_TIMEOUT_MS,
+    );
+    upstream.once("close", () => clearTimeout(timer));
+    socket.once(
+      target.url.protocol === "https:" ? "secureConnect" : "connect",
+      () => {
+        clearTimeout(timer);
+        onReady();
+      },
+    );
+  });
+}
+
+function shouldRetryUpstream(error: Error, attempt: number): boolean {
+  return (
+    error instanceof UpstreamNotReadyError && attempt < UPSTREAM_READY_ATTEMPTS
+  );
+}
+
 function proxyRequest(args: {
   boundPort: number | null;
-  serverHeaders: Record<string, string>;
   request: IncomingMessage;
   response: ServerResponse;
-  target: URL;
+  target: ResolvedProxyTarget | null;
 }): void {
   const rejectedStatus = rejectedProxyStatus(args.request, args.boundPort);
   if (rejectedStatus !== null) {
     args.response.writeHead(rejectedStatus).end();
     return;
   }
-
-  const upstream = openUpstreamRequest(
-    args.request,
-    args.target,
-    args.serverHeaders,
-  );
-  upstream.once("response", (upstreamResponse) => {
-    args.response.writeHead(
-      upstreamResponse.statusCode ?? 502,
-      upstreamResponse.statusMessage,
-      upstreamResponse.headers,
-    );
-    upstreamResponse.on("error", () => args.response.destroy());
-    upstreamResponse.on("close", () => {
-      if (!upstreamResponse.complete) args.response.destroy();
-    });
-    upstreamResponse.pipe(args.response);
-  });
-  upstream.on("error", () => {
-    if (args.response.headersSent) {
-      args.response.destroy();
-      return;
-    }
+  if (args.target === null) {
     args.response.writeHead(502).end();
+    return;
+  }
+
+  const target = args.target;
+  let upstream: http.ClientRequest | null = null;
+  args.response.once("close", () => {
+    if (!args.response.writableFinished) upstream?.destroy();
   });
-  args.request.pipe(upstream);
+  const forward = (attempt: number): void => {
+    const current = openUpstreamRequest(args.request, target);
+    upstream = current;
+    current.once("response", (upstreamResponse) => {
+      args.response.writeHead(
+        upstreamResponse.statusCode ?? 502,
+        upstreamResponse.statusMessage,
+        upstreamResponse.headers,
+      );
+      args.response.flushHeaders();
+      upstreamResponse.on("error", () => args.response.destroy());
+      upstreamResponse.on("close", () => {
+        if (!upstreamResponse.complete) args.response.destroy();
+      });
+      upstreamResponse.pipe(args.response);
+    });
+    current.on("error", (error) => {
+      if (args.response.destroyed) return;
+      if (shouldRetryUpstream(error, attempt)) {
+        forward(attempt + 1);
+        return;
+      }
+      if (args.response.headersSent) {
+        args.response.destroy();
+        return;
+      }
+      args.response
+        .writeHead(error instanceof UpstreamNotReadyError ? 504 : 502)
+        .end();
+    });
+    whenUpstreamReady(current, target, () => args.request.pipe(current));
+  };
+  forward(1);
 }
 
 function proxyUpgrade(args: {
   boundPort: number | null;
   clientSocket: Duplex;
   head: Buffer;
-  serverHeaders: Record<string, string>;
   request: IncomingMessage;
-  target: URL;
+  target: ResolvedProxyTarget | null;
 }): void {
   const rejectedStatus = rejectedProxyStatus(args.request, args.boundPort);
   if (rejectedStatus !== null) {
     writeRejectedSocket(args.clientSocket, rejectedStatus);
     return;
   }
+  if (args.target === null) {
+    writeRejectedSocket(args.clientSocket, 400);
+    return;
+  }
 
-  const upstreamRequest = openUpstreamRequest(
-    args.request,
-    args.target,
-    args.serverHeaders,
-  );
-  upstreamRequest.on("upgrade", (response, upstreamSocket, upstreamHead) => {
-    upstreamSocket.on("error", () => upstreamSocket.destroy());
-    upstreamSocket.on("close", () => args.clientSocket.destroy());
-    args.clientSocket.on("close", () => upstreamSocket.destroy());
-    if (args.clientSocket.destroyed) {
-      upstreamSocket.destroy();
-      return;
-    }
-    const statusLine = `HTTP/${response.httpVersion} ${response.statusCode ?? 101} ${response.statusMessage ?? "Switching Protocols"}\r\n`;
-    const headerLines = response.rawHeaders
-      .reduce<string[]>((lines, value, index) => {
-        if (index % 2 === 0)
-          lines.push(`${value}: ${response.rawHeaders[index + 1] ?? ""}\r\n`);
-        return lines;
-      }, [])
-      .join("");
-    args.clientSocket.write(`${statusLine}${headerLines}\r\n`);
-    if (upstreamHead.length > 0) args.clientSocket.write(upstreamHead);
-    if (args.head.length > 0) upstreamSocket.write(args.head);
-    upstreamSocket.pipe(args.clientSocket).pipe(upstreamSocket);
-  });
-  upstreamRequest.on("response", () =>
-    writeRejectedSocket(args.clientSocket, 400),
-  );
-  upstreamRequest.on("error", () => args.clientSocket.destroy());
+  const target = args.target;
+  let upstreamRequest: http.ClientRequest | null = null;
+  const forward = (attempt: number): void => {
+    const current = openUpstreamRequest(args.request, target);
+    upstreamRequest = current;
+    current.on("upgrade", (response, upstreamSocket, upstreamHead) => {
+      upstreamSocket.on("error", () => upstreamSocket.destroy());
+      upstreamSocket.on("close", () => args.clientSocket.destroy());
+      args.clientSocket.on("close", () => upstreamSocket.destroy());
+      if (args.clientSocket.destroyed) {
+        upstreamSocket.destroy();
+        return;
+      }
+      const statusLine = `HTTP/${response.httpVersion} ${response.statusCode ?? 101} ${response.statusMessage ?? "Switching Protocols"}\r\n`;
+      const headerLines = response.rawHeaders
+        .reduce<string[]>((lines, value, index) => {
+          if (index % 2 === 0)
+            lines.push(`${value}: ${response.rawHeaders[index + 1] ?? ""}\r\n`);
+          return lines;
+        }, [])
+        .join("");
+      args.clientSocket.write(`${statusLine}${headerLines}\r\n`);
+      if (upstreamHead.length > 0) args.clientSocket.write(upstreamHead);
+      if (args.head.length > 0) upstreamSocket.write(args.head);
+      upstreamSocket.pipe(args.clientSocket).pipe(upstreamSocket);
+    });
+    current.on("response", () => writeRejectedSocket(args.clientSocket, 400));
+    current.on("error", (error) => {
+      if (!args.clientSocket.destroyed && shouldRetryUpstream(error, attempt)) {
+        forward(attempt + 1);
+        return;
+      }
+      args.clientSocket.destroy();
+    });
+    whenUpstreamReady(current, target, () => current.end());
+  };
   args.clientSocket.on("error", () => args.clientSocket.destroy());
-  args.clientSocket.on("close", () => upstreamRequest.destroy());
-  upstreamRequest.end();
+  args.clientSocket.on("close", () => upstreamRequest?.destroy());
+  forward(1);
 }
 
 export async function startMachineAuthProxy(
   options: StartMachineAuthProxyOptions,
 ): Promise<MachineAuthProxy> {
-  const target = new URL(options.serverUrl);
-  if (target.protocol !== "http:" && target.protocol !== "https:") {
+  if (resolveProxyTarget(options.target()) === null) {
     throw new Error(
-      `Unsupported machine proxy server protocol: ${target.protocol}`,
+      `Unsupported machine proxy server protocol: ${new URL(options.target().url).protocol}`,
     );
   }
   const sockets = new Set<Socket>();
@@ -229,10 +337,9 @@ export async function startMachineAuthProxy(
   const server = http.createServer((request, response) =>
     proxyRequest({
       boundPort,
-      serverHeaders: options.serverHeaders,
       request,
       response,
-      target,
+      target: resolveProxyTarget(options.target()),
     }),
   );
   server.on("connect", (_request, socket) => writeRejectedSocket(socket, 405));
@@ -241,9 +348,8 @@ export async function startMachineAuthProxy(
       boundPort,
       clientSocket: socket,
       head,
-      serverHeaders: options.serverHeaders,
       request,
-      target,
+      target: resolveProxyTarget(options.target()),
     }),
   );
   server.on("connection", (socket) => {

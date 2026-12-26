@@ -1,7 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import type { Label, Task } from "../../shared/contract.js";
 import { errorMessage } from "../../shared/errors.js";
-import { useProjects, useTasksRpc } from "../../shell/data.js";
+import { useProjects, useTasksUi } from "../../shell/data.js";
 import { useTasksNavigation } from "../../shell/routes.js";
 import { NewTaskDialog } from "../manage/new-task-dialog.js";
 import { DetailToasts, useDetailToasts } from "../detail/toast.js";
@@ -10,7 +17,14 @@ import { Button } from "@/components/ui/button";
 import { DelayedLoading } from "@/components/ui/delayed-loading";
 import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useLabels, useListTasks, useTaskListMeta } from "./data.js";
+import {
+  useLabels,
+  useListTaskEdit,
+  useListTasks,
+  widestKeysByPrefix,
+  useTaskListMeta,
+  type TaskEdit,
+} from "./data.js";
 import {
   EMPTY_FILTERS,
   hasActiveFilters,
@@ -31,14 +45,19 @@ import {
   useListScrollRestoration,
 } from "./scroll-restoration.js";
 import {
+  childrenByParent,
+  childrenForList,
+  displayRows,
   groupTasksByStatus,
   labelFilterOptions,
+  parentIsOpen,
   selectedLabelIds,
   STATUS_LABELS,
+  taskMatches,
+  listTaskCount,
+  type TaskMatchCriteria,
 } from "./lib.js";
-import { editedTasks, matchesFilters } from "./optimistic.js";
-import { useListTaskEdits } from "./use-task-edits.js";
-import { TaskRow } from "./row.js";
+import { KeyColumnScope, TaskRow } from "./row.js";
 import { rowWindows, useRowWindowViewport } from "./row-window.js";
 
 const NO_LABELS: readonly Label[] = [];
@@ -71,7 +90,7 @@ function LoadingRows() {
 
 export function ListView({ projectId, activeOnly = false }: ListViewProps) {
   const navigation = useTasksNavigation();
-  const rpc = useTasksRpc();
+  const api = useTasksUi();
   const openTask = useCallback(
     (taskKey: string) => navigation.go({ kind: "task", taskKey }),
     [navigation],
@@ -87,21 +106,33 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
   }, [preferenceScope]);
   const filters = preference.filters;
   const sort = preference.sort;
-  const setFilters = (next: ListFilterState) => {
-    setPreference((current) => {
-      const updated: ListPreference = { filters: next, sort: current.sort };
-      storeListPreference(preferenceScope, updated);
-      return updated;
-    });
-  };
-  const setSort = (next: TaskSort) => {
-    setPreference((current) => {
-      const updated: ListPreference = { filters: current.filters, sort: next };
-      storeListPreference(preferenceScope, updated);
-      return updated;
-    });
-  };
+  const expanded = preference.expandedTaskIds;
+  const updatePreference = useCallback(
+    (update: (current: ListPreference) => ListPreference) => {
+      setPreference((current) => {
+        const updated = update(current);
+        storeListPreference(preferenceScope, updated);
+        return updated;
+      });
+    },
+    [preferenceScope],
+  );
+  const setFilters = (next: ListFilterState) =>
+    updatePreference((current) => ({ ...current, filters: next }));
+  const setSort = (next: TaskSort) =>
+    updatePreference((current) => ({ ...current, sort: next }));
+  const toggleSubTasks = useCallback(
+    (taskId: string) =>
+      updatePreference((current) => ({
+        ...current,
+        expandedTaskIds: current.expandedTaskIds.includes(taskId)
+          ? current.expandedTaskIds.filter((id) => id !== taskId)
+          : [...current.expandedTaskIds, taskId],
+      })),
+    [updatePreference],
+  );
   const [newTaskOpen, setNewTaskOpen] = useState(false);
+  const [search, setSearch] = useState("");
 
   const labelProjectIds = useMemo(
     () =>
@@ -121,13 +152,36 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
     return selectedLabelIds(labelOptions, filters.labelNames);
   }, [filters.labelNames, labelOptions, labels.data]);
 
-  const tasksQuery = useListTasks(projectId, activeOnly, {
-    statuses: filters.statuses,
-    priorities: filters.priorities,
-    labelIds,
-  });
+  const tasksQuery = useListTasks(projectId, activeOnly);
+  const topLevelTasks = useMemo(
+    () => tasksQuery.data?.filter((task) => task.parentTaskId === null),
+    [tasksQuery.data],
+  );
+  const allChildrenByParent = useMemo(
+    () => childrenByParent(tasksQuery.data ?? []),
+    [tasksQuery.data],
+  );
   const meta = useTaskListMeta(projectId);
-  const edits = useListTaskEdits(tasksQuery.data, (message) => push(message));
+  const taskEdit = useListTaskEdit(tasksQuery.reads);
+  const { run: mutateTask } = taskEdit;
+  const refreshTasks = tasksQuery.refresh;
+  const editTask = useCallback(
+    (task: Task, patch: TaskEdit) => {
+      mutateTask({ taskId: task.id, ...patch }).then(
+        (result) => {
+          if (result.ok) return;
+          push(result.error.message);
+          refreshTasks();
+        },
+        (error: unknown) => push(errorMessage(error)),
+      );
+    },
+    [mutateTask, push, refreshTasks],
+  );
+  const pendingTaskIds = useMemo(
+    () => new Set(taskEdit.pending.map(([input]) => input.taskId)),
+    [taskEdit.pending],
+  );
 
   const labelsById = useMemo(
     () => new Map((labels.data ?? []).map((label) => [label.id, label])),
@@ -144,8 +198,8 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
   }, [labels.data]);
   const moveToProject = useCallback(
     (task: Task, targetProjectId: string) => {
-      rpc
-        .call("moveTaskToProject", {
+      api
+        .moveTaskToProject({
           taskId: task.id,
           projectId: targetProjectId,
         })
@@ -156,7 +210,7 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
           (error: unknown) => push(errorMessage(error)),
         );
     },
-    [rpc, push],
+    [api, push],
   );
   const projectsById = useMemo(
     () =>
@@ -164,49 +218,69 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
     [projects.data],
   );
 
-  const displayTasks = useMemo(() => {
-    if (tasksQuery.data === undefined) return undefined;
-    return editedTasks(tasksQuery.data, edits.entries).filter((task) =>
-      matchesFilters(
-        task,
-        filters.statuses,
-        filters.priorities,
-        labelIds ?? [],
-      ),
-    );
-  }, [
-    tasksQuery.data,
-    edits.entries,
-    filters.statuses,
-    filters.priorities,
-    labelIds,
-  ]);
+  const activeIds = tasksQuery.activeIds;
+  const matchCriteria = useMemo(
+    (): TaskMatchCriteria => ({
+      statuses: filters.statuses,
+      priorities: filters.priorities,
+      labelIds,
+      search,
+      activeIds,
+    }),
+    [filters.statuses, filters.priorities, labelIds, search, activeIds],
+  );
+  const { visible: visibleChildren, totals: childTotals } = useMemo(
+    () => childrenForList(allChildrenByParent, matchCriteria, sort),
+    [allChildrenByParent, matchCriteria, sort],
+  );
+  const displayTasks = useMemo(
+    () =>
+      topLevelTasks === undefined
+        ? undefined
+        : displayRows(topLevelTasks, matchCriteria, visibleChildren),
+    [topLevelTasks, matchCriteria, visibleChildren],
+  );
+  const taskCount = useMemo(
+    () =>
+      displayTasks === undefined
+        ? undefined
+        : listTaskCount(displayTasks, matchCriteria, visibleChildren),
+    [displayTasks, matchCriteria, visibleChildren],
+  );
+  const widestKeys = useMemo(
+    () => widestKeysByPrefix(tasksQuery.data ?? []),
+    [tasksQuery.data],
+  );
   const groups = useMemo(
-    () => groupTasksByStatus(sortTasks(displayTasks ?? [], sort)),
-    [displayTasks, sort],
+    () =>
+      groupTasksByStatus(sortTasks(displayTasks ?? [], sort)).map((group) => {
+        let windowCount = group.tasks.length;
+        for (const task of group.tasks) {
+          if (!parentIsOpen(task.id, expanded, matchCriteria, visibleChildren))
+            continue;
+          windowCount += visibleChildren.get(task.id)?.length ?? 0;
+        }
+        return { ...group, count: group.tasks.length, windowCount };
+      }),
+    [displayTasks, sort, expanded, matchCriteria, visibleChildren],
   );
 
   const showProject = projectId === null;
-  const filtered = hasActiveFilters(filters);
+  const filtered = hasActiveFilters(filters) || search.trim() !== "";
 
   const scrollRef = useRef<HTMLDivElement>(null);
-  const scopeKey = listScrollScopeKey({ projectId, activeOnly, filters, sort });
+  const scopeKey = listScrollScopeKey({
+    projectId,
+    activeOnly,
+    filters,
+    search,
+    sort,
+  });
   const settledScope = useRef(scopeKey);
   const scopeChanged = settledScope.current !== scopeKey;
   useEffect(() => {
     if (!tasksQuery.isLoading) settledScope.current = scopeKey;
   }, [scopeKey, tasksQuery.isLoading, tasksQuery.data]);
-  const routeScope = `${projectId ?? "-"}/${activeOnly}`;
-  const [settledRouteScope, setSettledRouteScope] = useState(routeScope);
-  const routeScopeChanged = settledRouteScope !== routeScope;
-  const previousRouteScope = useRef(routeScope);
-  useEffect(() => {
-    const routeScopeJustChanged = previousRouteScope.current !== routeScope;
-    previousRouteScope.current = routeScope;
-    if (!routeScopeJustChanged && !tasksQuery.isLoading) {
-      setSettledRouteScope(routeScope);
-    }
-  }, [routeScope, tasksQuery.isLoading, tasksQuery.data]);
   useListScrollRestoration(scrollRef, scopeKey, {
     contentReady: tasksQuery.data !== undefined && tasksQuery.data.length > 0,
     loading: tasksQuery.isLoading || scopeChanged,
@@ -215,21 +289,17 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
 
   const viewport = useRowWindowViewport(scrollRef, groups);
   const ranges = rowWindows({
-    counts: groups.map((group) => group.tasks.length),
+    counts: groups.map((group) => group.windowCount),
     headerHeight: viewport.headerHeight,
     rowHeight: viewport.rowHeight,
     scrollTop: viewport.scrollTop,
     viewportHeight: viewport.height,
   });
 
-  let body: React.ReactNode;
-  if (
-    routeScopeChanged ||
-    tasksQuery.data === undefined ||
-    displayTasks === undefined
-  ) {
+  let body: ReactNode;
+  if (displayTasks === undefined) {
     body =
-      !routeScopeChanged && tasksQuery.error !== null ? (
+      tasksQuery.error !== null ? (
         <EmptyState
           icon="AlertCircle"
           title="Couldn't load tasks"
@@ -248,7 +318,10 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
             <Button
               variant="outline"
               size="sm"
-              onClick={() => setFilters(EMPTY_FILTERS)}
+              onClick={() => {
+                setFilters(EMPTY_FILTERS);
+                setSearch("");
+              }}
             >
               Clear filters
             </Button>
@@ -279,10 +352,54 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
       );
     }
   } else {
+    const rowProps = (task: Task) => ({
+      task,
+      meta: meta.data?.get(task.id),
+      project: projectsById.get(task.projectId),
+      showProject,
+      labelsById,
+      projectLabels: labelsByProject.get(task.projectId) ?? NO_LABELS,
+      projects: projects.data ?? [],
+      onMoveToProject: moveToProject,
+      onEdit: editTask,
+      onOpen: openTask,
+      pending: pendingTaskIds.has(task.id),
+      muted: !taskMatches(task, matchCriteria),
+    });
     body = groups.map((group, groupIndex) => {
-      const [start, end] = ranges[groupIndex] ?? [0, group.tasks.length];
+      const [start, end] = ranges[groupIndex] ?? [0, group.windowCount];
       const hiddenAbove = start * viewport.rowHeight;
-      const hiddenBelow = (group.tasks.length - end) * viewport.rowHeight;
+      const hiddenBelow = (group.windowCount - end) * viewport.rowHeight;
+      const rows: ReactNode[] = [];
+      let index = 0;
+      for (const task of group.tasks) {
+        const open = parentIsOpen(
+          task.id,
+          expanded,
+          matchCriteria,
+          visibleChildren,
+        );
+        if (index >= start && index < end) {
+          rows.push(
+            <TaskRow
+              key={task.id}
+              {...rowProps(task)}
+              subTasks={childTotals.get(task.id)}
+              subTasksOpen={open}
+              subTasksLocked={open && !expanded.includes(task.id)}
+              onToggleSubTasks={toggleSubTasks}
+            />,
+          );
+        }
+        index += 1;
+        if (!open) continue;
+        for (const child of visibleChildren.get(task.id) ?? []) {
+          if (index >= start && index < end) {
+            rows.push(<TaskRow key={child.id} {...rowProps(child)} child />);
+          }
+          index += 1;
+        }
+      }
       return (
         <section key={group.status}>
           <div
@@ -292,28 +409,13 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
             <StatusIcon status={group.status} />
             {STATUS_LABELS[group.status]}
             <span className="text-xs font-normal tabular-nums text-subtle-foreground">
-              {group.tasks.length}
+              {group.count}
             </span>
           </div>
           {hiddenAbove > 0 ? (
             <div aria-hidden style={{ height: hiddenAbove }} />
           ) : null}
-          {group.tasks.slice(start, end).map((task) => (
-            <TaskRow
-              key={task.id}
-              task={task}
-              meta={meta.data?.get(task.id)}
-              project={projectsById.get(task.projectId)}
-              showProject={showProject}
-              labelsById={labelsById}
-              projectLabels={labelsByProject.get(task.projectId) ?? NO_LABELS}
-              projects={projects.data ?? []}
-              onMoveToProject={moveToProject}
-              onEdit={edits.edit}
-              onOpen={openTask}
-              pending={edits.pending.has(task.id)}
-            />
-          ))}
+          {rows}
           {hiddenBelow > 0 ? (
             <div aria-hidden style={{ height: hiddenBelow }} />
           ) : null}
@@ -327,16 +429,20 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
       <ListFilterBar
         filters={filters}
         onChange={setFilters}
+        search={search}
+        onSearchChange={setSearch}
         sort={sort}
         onSortChange={setSort}
         labelOptions={labelOptions}
-        taskCount={displayTasks?.length}
+        taskCount={taskCount}
       />
-      <div
-        ref={scrollRef}
-        className="min-h-0 flex-1 overflow-y-auto @container"
-      >
-        {body}
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto">
+        <KeyColumnScope
+          keys={widestKeys}
+          className="@container flex min-h-full flex-col"
+        >
+          {body}
+        </KeyColumnScope>
       </div>
       <NewTaskDialog
         open={newTaskOpen}

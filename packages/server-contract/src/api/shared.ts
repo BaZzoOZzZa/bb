@@ -2,12 +2,13 @@ import { z } from "zod";
 import {
   canonicalizeHostPath,
   contextSnapshotSchema,
-  BRANCH_LIST_QUERY_MAX_LENGTH,
   changedMessageLenientSchema,
   changedMessageSchema,
+  threadUsageCostSchema,
+  jsonValueSchema,
+  BRANCH_LIST_QUERY_MAX_LENGTH,
   gitBranchNameSchema,
   gitBranchSelectionSchema,
-  jsonValueSchema,
 } from "@bb/domain";
 
 export {
@@ -35,6 +36,15 @@ export const threadContextWindowUsageSchema = z.object({
   usedTokens: z.number(),
   modelContextWindow: z.number(),
   estimated: z.boolean(),
+  cost: threadUsageCostSchema.optional(),
+  /**
+   * When the composer starts offering to compact before the next send: the
+   * provider's prompt cache for this context expires then, so the next turn
+   * would re-read it uncached. Present only while the `compactExpiredCache`
+   * experiment is on, the provider reported a cache lifetime and supports
+   * manual compaction, and the context holds at least 100k tokens.
+   */
+  compactionOfferAt: z.iso.datetime().optional(),
 });
 export type ThreadContextWindowUsage = z.infer<
   typeof threadContextWindowUsageSchema
@@ -146,12 +156,21 @@ export type ProviderReadyEnvironmentInput = z.input<
   typeof providerReadyEnvironmentSchema
 >;
 
-export const createThreadEnvironmentArgsSchema = z.discriminatedUnion("type", [
-  reuseEnvironmentSchema,
-  hostEnvironmentSchema,
-  projectDefaultEnvironmentSchema,
-  providerEnvironmentSchema,
-]);
+export const createThreadEnvironmentArgsSchema = z.discriminatedUnion(
+  "type",
+  [
+    reuseEnvironmentSchema,
+    hostEnvironmentSchema,
+    projectDefaultEnvironmentSchema,
+    providerEnvironmentSchema,
+  ],
+  {
+    error: (issue) =>
+      issue.input === undefined
+        ? 'environment is required: pass { type: "project-default" } to let bb choose where the thread works'
+        : undefined,
+  },
+);
 export type CreateThreadEnvironmentArgs = z.infer<
   typeof createThreadEnvironmentArgsSchema
 >;
@@ -203,6 +222,26 @@ export const workspacePathEntrySchema = z.object({
   positions: z.array(z.number().int().nonnegative()),
 });
 export type WorkspacePathEntry = z.infer<typeof workspacePathEntrySchema>;
+
+export const workspacePathSearchFoldersSchema = z.enum(["main", "extra"]);
+export type WorkspacePathSearchFolders = z.infer<
+  typeof workspacePathSearchFoldersSchema
+>;
+
+export const workspaceSearchPathEntrySchema = workspacePathEntrySchema.extend({
+  folderPath: z.string().nullable(),
+});
+export type WorkspaceSearchPathEntry = z.infer<
+  typeof workspaceSearchPathEntrySchema
+>;
+
+export const workspaceSearchPathListResponseSchema = z.object({
+  paths: z.array(workspaceSearchPathEntrySchema),
+  truncated: z.boolean(),
+});
+export type WorkspaceSearchPathListResponse = z.infer<
+  typeof workspaceSearchPathListResponseSchema
+>;
 
 export const workspaceFileListResponseSchema = z.object({
   files: z.array(workspaceFileSchema),

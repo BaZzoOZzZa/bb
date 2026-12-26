@@ -1,6 +1,5 @@
 import {
   getLatestThreadSequence,
-  findProjectEnvironmentByHostPath,
   getAppSettings,
   getEnvironment,
   getNonDestroyedHostByLaunchKey,
@@ -8,50 +7,58 @@ import {
   projectSourceOwnsPath,
   recordEnvironmentCurrentBranch,
   type DbConnection,
+  getPreparingEnvironment,
+  reserveEnvironment,
+  updatePreparingEnvironment,
+  getProjectSourceByHost,
+  type EnvironmentRow,
 } from "@bb/db";
 import {
   type Environment,
   type ProjectSource,
   type ProvisioningTranscriptEntry,
   type Thread,
+  jsonValueSchema,
+  PERSONAL_PROJECT_ID,
+  isLocalPathProjectSource,
+  type EnvironmentMachineSelection,
+  type JsonValue,
+  type GitBranchSelection,
 } from "@bb/domain";
-import { type ThreadProvisionContext } from "./thread-startup-store.js";
+import {
+  type ThreadProvisionContext,
+  getThreadProvisionContext,
+  saveThreadProvisionContext,
+  type ThreadProvisionEnvironmentIntent,
+} from "./thread-startup-store.js";
 import { type ThreadProvisioningDeps } from "./thread-provisioning-environment.js";
-import { buildSuggestedBranchName } from "./thread-create-helpers.js";
+import {
+  buildSuggestedBranchName,
+  requireSourceForHost,
+} from "./thread-create-helpers.js";
 import { toThreadResponseFromThread } from "./thread-runtime-display.js";
 import { toEnvironmentResponse } from "../environments/environment-response.js";
 import {
   advanceEnvironmentProvisioning,
   cancelProviderEnvironmentCreation,
   type ProviderOperationContext,
+  type ThreadProviderOperationContext,
 } from "../environments/environment-engine.js";
-import {
-  getPreparingEnvironment,
-  reserveEnvironment,
-  updatePreparingEnvironment,
-} from "@bb/db";
 import { appendThreadProvisioningEvent } from "./thread-events.js";
-import { scheduleEnvironmentProvisioning } from "./thread-environment-providers.js";
+import { threadTitleSettled } from "./thread-metadata-inference.js";
+import { once } from "../lib/once.js";
+import { teardownNeedsRecovery } from "../lib/persisted-retry.js";
+import { locateEnvironment } from "../environments/environment-creation.js";
 import {
-  getThreadProvisionContext,
-  saveThreadProvisionContext,
-} from "./thread-startup-store.js";
+  assertEnvironmentPathAvailable,
+  assertNoOtherLiveThreadUsesPath,
+} from "../environments/path-admission.js";
+import { scheduleEnvironmentProvisioning } from "./thread-environment-providers.js";
 import { runtimeErrorLogFields } from "../lib/error-log-fields.js";
 import { COMMAND_TIMEOUT_MS } from "../../constants.js";
 import { callHostRetryableOnlineRpc } from "../hosts/online-rpc.js";
-import { getProjectSourceByHost, type EnvironmentRow } from "@bb/db";
 import { z } from "zod";
 import { DEFAULT_ENVIRONMENT_PROVIDER_ID } from "../environments/environment-provider-ids.js";
-import {
-  canonicalizeHostPath,
-  isAbsoluteHostPath,
-  jsonValueSchema,
-  PERSONAL_PROJECT_ID,
-  isLocalPathProjectSource,
-  type EnvironmentMachineSelection,
-  type GitBranchSelection,
-  type JsonValue,
-} from "@bb/domain";
 import type {
   EnvironmentArgs,
   ProviderEnvironmentArgs,
@@ -76,7 +83,6 @@ import {
   prepareMachineProviderSelection,
 } from "../machines/provider-orchestration.js";
 import { ensureProjectSourceOnHost } from "../projects/project-source-setup.js";
-import { requireSourceForHost } from "./thread-create-helpers.js";
 import {
   foreignProjectOwnedPathRefusal,
   suppliedWorkspacePathRefusal,
@@ -90,11 +96,12 @@ import {
 import { decideWithinBox } from "./dispatch-hooks.js";
 import { throwEnvironmentNotReady } from "../lib/lifecycle-api-errors.js";
 import {
-  resolveGitCheckoutAvailability,
+  createGitCheckoutInspector,
+  gitCheckoutAvailability,
   resolvePluginEnvironmentProviderAvailability,
+  type GitCheckoutInspector,
 } from "../environments/provider-availability.js";
 import { resolveStableThreadRequestEnvironment } from "./thread-request-eligibility.js";
-import type { ThreadProvisionEnvironmentIntent } from "./thread-startup-store.js";
 
 type PlacementDeps = LoggedPendingInteractionWorkSessionDeps;
 
@@ -119,10 +126,6 @@ type ProviderSelection = Pick<
   "machine" | "inputs"
 >;
 
-interface ResolvedProviderSelection extends ProviderSelection {
-  selectionResolved: boolean;
-}
-
 function refuseProviderSelection(
   environmentProviderId: string,
   detail: string,
@@ -134,14 +137,14 @@ function refuseProviderSelection(
   );
 }
 
-function toProviderProjectCheckout(
+export function toProviderProjectCheckout(
   db: DbConnection,
   args: { checkout: ProjectSource | null; hostId: string; projectId: string },
 ): ProviderOperationContext["projectCheckout"] {
   return args.checkout !== null && isLocalPathProjectSource(args.checkout)
     ? {
         path: args.checkout.path,
-        experimental_ownsPath: projectSourceOwnsPath(
+        ownsPath: projectSourceOwnsPath(
           db,
           args.projectId,
           args.hostId,
@@ -224,6 +227,7 @@ export async function completeProviderSelection(
   record: PluginEnvironmentProviderRecord,
   projectId: string,
   selection: ProviderSelection,
+  inspectGitCheckout: GitCheckoutInspector,
 ): Promise<ProviderSelection> {
   const environmentProviderId = record.provider.id;
   const requires = record.provider.requires;
@@ -259,28 +263,10 @@ export async function completeProviderSelection(
       hostId: machine.hostId,
       inputs,
       projectId,
+      inspectGitCheckout,
     });
   }
   return { machine, inputs };
-}
-
-async function resolveCompleteProviderSelection(
-  deps: PlacementDeps,
-  projectId: string,
-  environmentProviderId: string,
-  selection: ProviderSelection,
-): Promise<ResolvedProviderSelection> {
-  const record = getEnvironmentProvider(environmentProviderId);
-  if (record === undefined) {
-    return { ...selection, selectionResolved: false };
-  }
-  const completed = await completeProviderSelection(
-    deps,
-    record,
-    projectId,
-    selection,
-  );
-  return { ...completed, selectionResolved: true };
 }
 
 const VALIDATE_DECISION_SHAPE =
@@ -299,7 +285,12 @@ const validateDecisionSchema = z.discriminatedUnion("action", [
 export async function validateProviderSelection(
   deps: PlacementDeps,
   record: PluginEnvironmentProviderRecord,
-  args: { hostId: string; inputs: JsonValue | null; projectId: string },
+  args: {
+    hostId: string;
+    inputs: JsonValue | null;
+    projectId: string;
+    inspectGitCheckout: GitCheckoutInspector;
+  },
 ): Promise<void> {
   const environmentProviderId = record.provider.id;
   const requires = record.provider.requires;
@@ -329,10 +320,9 @@ export async function validateProviderSelection(
     );
   }
   if (requires.gitCheckout && projectCheckout !== null) {
-    const availability = await resolveGitCheckoutAvailability(deps, {
-      hostId: host.id,
-      path: projectCheckout.path,
-    });
+    const availability = await gitCheckoutAvailability(
+      args.inspectGitCheckout({ hostId: host.id, path: projectCheckout.path }),
+    );
     if (availability.status !== "available") {
       throw new ApiError(
         409,
@@ -373,25 +363,35 @@ export async function validateProviderSelection(
       },
     );
   }
-  const validate = record.provider.validate;
-  if (validate === null) {
+  const provider = record.provider;
+  if (provider.validate === null) {
     return;
   }
+  const facts = {
+    project,
+    host,
+    gitRemote: requires.gitRemote ? project.gitRemoteUrl : null,
+    inputs: args.inputs,
+  };
+  const validate = () =>
+    provider.apiVersion === 2
+      ? provider.validate?.({ ...facts, projectCheckout })
+      : provider.validate?.({
+          ...facts,
+          projectCheckout:
+            projectCheckout === null
+              ? null
+              : {
+                  path: projectCheckout.path,
+                  experimental_ownsPath: projectCheckout.ownsPath,
+                },
+        });
   const invocation = await invokeEnvironmentProvider(
     record,
     `"${environmentProviderId}" environment provider validate`,
     () =>
       decideWithinBox(
-        () =>
-          Promise.resolve(
-            validate({
-              project,
-              host,
-              projectCheckout,
-              gitRemote: requires.gitRemote ? project.gitRemoteUrl : null,
-              inputs: args.inputs,
-            }),
-          ),
+        () => Promise.resolve(validate()),
         environmentProviderDecisionTimeoutMs(),
       ),
   );
@@ -433,15 +433,16 @@ export async function validateProviderSelection(
 }
 
 export interface ResolveThreadEnvironmentPlacementArgs {
-  allowUnmanagedPersonalProjectReuseEnvironmentId?: string;
   projectId: string;
   requestedEnvironment: EnvironmentArgs | ProviderEnvironmentArgs;
+  inspectGitCheckout: GitCheckoutInspector;
 }
 
 function reuseEnvironmentPlacement(
   deps: PlacementDeps,
   environment: EnvironmentRow,
 ): ThreadEnvironmentPlacement {
+  refusePluginHeldEnvironment(environment);
   if (
     environment.teardownStatus !== null ||
     (environment.status !== "ready" && environment.status !== "provisioning")
@@ -458,6 +459,16 @@ function reuseEnvironmentPlacement(
     environmentId: environment.id,
     environmentIntent: { type: "reuse", environmentId: environment.id },
   };
+}
+
+function refusePluginHeldEnvironment(environment: EnvironmentRow): void {
+  if (environment.heldBy === null || !environment.heldBy.startsWith("plugin:"))
+    return;
+  throw new ApiError(
+    409,
+    "environment_held",
+    `Environment ${environment.id} is held by ${environment.heldBy.slice("plugin:".length)}`,
+  );
 }
 
 export async function resolveThreadEnvironmentPlacement(
@@ -511,18 +522,12 @@ export async function resolveThreadEnvironmentPlacement(
           "requires a project with a Git remote",
         );
     }
-    return providerPlacement(deps, args.projectId, environmentProviderId, {
+    return providerPlacement(deps, args, environmentProviderId, {
       machine,
       inputs: requested.inputs,
     });
   }
   const resolvedEnvironment = resolveStableThreadRequestEnvironment(deps, {
-    ...(args.allowUnmanagedPersonalProjectReuseEnvironmentId !== undefined
-      ? {
-          allowUnmanagedPersonalProjectReuseEnvironmentId:
-            args.allowUnmanagedPersonalProjectReuseEnvironmentId,
-        }
-      : {}),
     environment: args.requestedEnvironment,
     projectId: args.projectId,
   });
@@ -534,7 +539,7 @@ export async function resolveThreadEnvironmentPlacement(
       if (workspace.type !== "unmanaged") {
         return providerPlacement(
           deps,
-          args.projectId,
+          args,
           DEFAULT_ENVIRONMENT_PROVIDER_ID.gitWorktree,
           {
             machine: {
@@ -547,7 +552,7 @@ export async function resolveThreadEnvironmentPlacement(
       }
       if (resolvedEnvironment.unmanagedPath === null) {
         throw new Error(
-          "Validated unmanaged host request is missing a workspace path",
+          "Validated unmanaged host request is missing a folder path",
         );
       }
       const dataDir = (
@@ -566,7 +571,7 @@ export async function resolveThreadEnvironmentPlacement(
       }
       return providerPlacement(
         deps,
-        args.projectId,
+        args,
         DEFAULT_ENVIRONMENT_PROVIDER_ID.projectCheckout,
         {
           machine: {
@@ -583,7 +588,7 @@ export async function resolveThreadEnvironmentPlacement(
     case "personal": {
       return providerPlacement(
         deps,
-        args.projectId,
+        args,
         DEFAULT_ENVIRONMENT_PROVIDER_ID.personalWorkspace,
         {
           machine: {
@@ -604,16 +609,19 @@ export async function resolveProviderOperationContext(
     { type: "provider" }
   >,
   record: NonNullable<ReturnType<typeof getEnvironmentProvider>>,
-): Promise<ProviderOperationContext | null> {
+): Promise<ThreadProviderOperationContext | null> {
   const project = requirePublicProject(deps.db, thread.projectId);
   let selection;
   try {
     selection = intent.selectionResolved
       ? { machine: intent.machine, inputs: intent.inputs }
-      : await completeProviderSelection(deps, record, thread.projectId, {
-          machine: intent.machine,
-          inputs: intent.inputs,
-        });
+      : await completeProviderSelection(
+          deps,
+          record,
+          thread.projectId,
+          { machine: intent.machine, inputs: intent.inputs },
+          createGitCheckoutInspector(deps),
+        );
   } catch (error) {
     throw providerFailure(
       intent.environmentProviderId,
@@ -738,7 +746,7 @@ function buildProviderOperationContext(
     ProviderOperationContext,
     "host" | "inputs" | "machine" | "project" | "projectCheckout"
   > & { record: PluginEnvironmentProviderRecord; thread: Thread },
-): ProviderOperationContext {
+): ThreadProviderOperationContext {
   return {
     thread: toThreadResponseFromThread(deps, { thread: args.thread }),
     project: args.project,
@@ -749,12 +757,16 @@ function buildProviderOperationContext(
       ? args.project.gitRemoteUrl
       : null,
     inputs: args.inputs,
-    suggestedBranchName: buildSuggestedBranchName({
-      branchPrefix: getAppSettings(deps.db).managedBranchPrefix,
-      title: args.thread.title ?? args.thread.titleFallback,
-      threadId: args.thread.id,
+    branchName: once(async () => {
+      await threadTitleSettled(deps, args.thread.id);
+      const thread = getThread(deps.db, args.thread.id) ?? args.thread;
+      return buildSuggestedBranchName({
+        branchPrefix: getAppSettings(deps.db).managedBranchPrefix,
+        title: thread.title ?? thread.titleFallback,
+        id: thread.id,
+      });
     }),
-    environment: threadProvisionContextEnvironment(
+    previous: threadProvisionContextEnvironment(
       deps,
       args.thread.environmentId,
     ),
@@ -889,23 +901,16 @@ export async function refreshAttachedEnvironmentBranch(
   args: { environmentId: string; hostId: string; path: string },
 ): Promise<void> {
   try {
-    const inspection = await callHostRetryableOnlineRpc(deps, {
+    const { checkout } = await callHostRetryableOnlineRpc(deps, {
       hostId: args.hostId,
       timeoutMs: COMMAND_TIMEOUT_MS,
-      command: {
-        type: "host.inspect_git_source",
-        path: args.path,
-        remoteRefresh: "background",
-      },
+      command: { type: "host.inspect_git_checkout", path: args.path },
     });
-    const checkout = inspection.checkout;
-    const branchName =
-      checkout.kind === "branch" || checkout.kind === "unborn"
-        ? checkout.branchName
-        : null;
     recordEnvironmentCurrentBranch(deps.db, deps.hub, args.environmentId, {
-      branchName,
-      defaultBranch: inspection.defaultBranch ?? branchName,
+      branchName:
+        checkout.kind === "branch" || checkout.kind === "unborn"
+          ? checkout.branchName
+          : null,
     });
   } catch (error) {
     deps.logger.warn(
@@ -935,6 +940,7 @@ async function reserveEnvironmentBeforeMachine(
         args.record,
         args.thread.projectId,
         args.intent,
+        createGitCheckoutInspector(deps),
       );
   if (selection.machine.type !== "new")
     throw new Error("Expected a new machine selection");
@@ -1076,7 +1082,35 @@ export async function resolveEnvironmentProvider(
     threadId: thread.id,
     context,
   });
-  const decision = prepareProviderEnvironment(deps, record, operation);
+  let claimPath: string | null = null;
+  const preparing = getPreparingEnvironment(deps.db, thread.id);
+  if (preparing === null || preparing.teardownStatus === "removed") {
+    const located = await locateEnvironment(deps, record, {
+      projectId: operation.project.id,
+      host: operation.host,
+      projectCheckout: operation.projectCheckout,
+      inputs: operation.inputs,
+    });
+    if (located?.reuse && located.environment !== null)
+      return { kind: "resolved", environment: located.environment };
+    if (located !== null) {
+      assertEnvironmentPathAvailable(deps, {
+        hostId: operation.host.id,
+        path: located.path,
+        threadId: thread.id,
+      });
+      if (located.environment !== null)
+        assertNoOtherLiveThreadUsesPath(deps, {
+          hostId: operation.host.id,
+          path: located.path,
+          threadId: thread.id,
+        });
+      claimPath = located.path;
+    }
+  }
+  const decision = prepareProviderEnvironment(deps, record, operation, {
+    claimPath,
+  });
   if (decision.action === "reject")
     throw new ApiError(409, "environment_provider_rejected", decision.message, {
       details: { environmentProviderId: intent.environmentProviderId },
@@ -1113,21 +1147,23 @@ export type ProviderEnvironmentCreationDecision =
 export function prepareProviderEnvironment(
   deps: ThreadProvisioningDeps,
   record: PluginEnvironmentProviderRecord,
-  context: ProviderOperationContext,
+  context: ThreadProviderOperationContext,
   options: {
     advance?: boolean;
     contextReady?: boolean;
     statusMessage?: string;
+    claimPath?: string | null;
   } = {},
 ): ProviderEnvironmentCreationDecision {
   requireEnvironmentPlacementHost(deps, context.host.id);
   const now = Date.now();
   const policy = record.provider.policy;
   const previous =
-    context.environment === null
+    context.previous === null
       ? null
-      : getEnvironment(deps.db, context.environment.id);
-  let row = getPreparingEnvironment(deps.db, context.thread.id);
+      : getEnvironment(deps.db, context.previous.id);
+  const threadId = context.thread.id;
+  let row = getPreparingEnvironment(deps.db, threadId);
   if (
     (row !== null &&
       row.attempt > 0 &&
@@ -1142,6 +1178,11 @@ export function prepareProviderEnvironment(
         "The environment provider belongs to a different plugin or has no recorded owner.",
     };
   }
+  if (previous !== null && teardownNeedsRecovery(previous))
+    return {
+      action: "reject",
+      message: `Environment ${previous.id}: ${previous.teardownMessage ?? "Cleanup needs recovery before this folder can be prepared."}`,
+    };
   if (
     previous?.teardownStatus === "running" ||
     previous?.teardownStatus === "failed"
@@ -1195,10 +1236,9 @@ export function prepareProviderEnvironment(
   const start = row === null || row.teardownStatus === "removed";
   if (start) {
     const attempt = (row?.attempt ?? previous?.attempt ?? 0) + 1;
-    const pathKey =
-      policy.pathKeys === "per-attempt" || context.environment !== null
-        ? `${context.thread.id}-${attempt}`
-        : context.thread.id;
+    const perAttempt =
+      policy.pathKeys === "per-attempt" || context.previous !== null;
+    const pathKey = () => (perAttempt ? `${threadId}-${attempt}` : threadId);
     row = reserveEnvironment(deps.db, {
       projectId: context.project.id,
       ownerThreadId: context.thread.id,
@@ -1206,11 +1246,13 @@ export function prepareProviderEnvironment(
       environmentProviderPluginId: record.pluginId,
       attempt: attempt,
       status: "creating",
+      createPending: true,
+      claimPath: options.claimPath ?? null,
       environmentProviderInstanceKey: pathKey,
       hostId: context.host.id,
       statusMessage:
         options.statusMessage ??
-        `${context.environment === null ? "Preparing" : "Restoring"} ${record.provider.displayName}…`,
+        `${context.previous === null ? "Preparing" : "Restoring"} ${record.provider.displayName}…`,
       environmentProviderSelection: selected,
     });
     deps.hub.notifyEnvironment(row.id, ["environment-created"]);
@@ -1269,61 +1311,49 @@ export function prepareProviderEnvironment(
 
 async function providerPlacement(
   deps: PlacementDeps,
-  projectId: string,
+  args: { projectId: string; inspectGitCheckout: GitCheckoutInspector },
   environmentProviderId: string,
   requested: ProviderSelection,
 ): Promise<ThreadEnvironmentPlacement> {
-  const selection = await resolveCompleteProviderSelection(
-    deps,
-    projectId,
-    environmentProviderId,
-    requested,
-  );
+  const projectId = args.projectId;
   const record = getEnvironmentProvider(environmentProviderId);
-  if (
-    selection.selectionResolved &&
-    selection.machine.type === "existing" &&
-    record?.provider.experimental_existingPath
-  ) {
-    const selectPath = record.provider.experimental_existingPath;
-    const invocation = await invokeEnvironmentProvider(
-      record,
-      "environment existing path",
-      async () => selectPath(selection.inputs),
+  if (record === undefined)
+    refuseProviderSelection(
+      environmentProviderId,
+      "is not registered. Enable its plugin before starting a thread.",
     );
-    if (!invocation.ok) {
-      throw new ApiError(502, "environment_provider_failed", invocation.error);
-    }
-    const parsed = z
-      .string()
-      .min(1)
-      .refine(isAbsoluteHostPath)
-      .refine((path) => !path.includes("\0"))
-      .nullable()
-      .safeParse(invocation.value);
-    if (!parsed.success) {
-      throw new ApiError(
-        502,
-        "environment_provider_failed",
-        "The environment provider returned an invalid existing path",
-      );
-    }
-    if (parsed.data !== null) {
-      const path = canonicalizeHostPath(parsed.data);
-      const hostId = selection.machine.hostId;
+  const selection = await completeProviderSelection(
+    deps,
+    record,
+    projectId,
+    requested,
+    args.inspectGitCheckout,
+  );
+  if (selection.machine.type === "existing") {
+    const hostId = selection.machine.hostId;
+    const host = getNonDestroyedHostWithStatus(deps, hostId);
+    const located =
+      host === null
+        ? null
+        : await locateEnvironment(deps, record, {
+            projectId,
+            host,
+            projectCheckout: toProviderProjectCheckout(deps.db, {
+              checkout: getProjectSourceByHost(deps.db, projectId, hostId),
+              hostId,
+              projectId,
+            }),
+            inputs: selection.inputs,
+          });
+    if (located !== null) {
       const refusal = foreignProjectOwnedPathRefusal(deps.db, {
         projectId,
         hostId,
-        path,
+        path: located.path,
       });
       if (refusal !== null) throw new ApiError(409, "invalid_request", refusal);
-      const existing = findProjectEnvironmentByHostPath(
-        deps.db,
-        projectId,
-        hostId,
-        path,
-      );
-      if (existing !== null) return reuseEnvironmentPlacement(deps, existing);
+      if (located.reuse && located.environment !== null)
+        return reuseEnvironmentPlacement(deps, located.environment);
     }
   }
   return {
@@ -1332,6 +1362,7 @@ async function providerPlacement(
       type: "provider",
       environmentProviderId,
       ...selection,
+      selectionResolved: true,
     },
   };
 }

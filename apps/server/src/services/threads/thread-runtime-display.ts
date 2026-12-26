@@ -1,21 +1,21 @@
 import {
   getEnvironment,
   getSessionById,
+  getThreadFailureKind,
   listActiveBackgroundTaskCountsByThreadIds,
   listLatestClosedSessionsForHosts,
   listLatestThreadStateEventRowsByThreadIds,
-  listOpenTurnInputAcceptedRowsByThreadIds,
-  listStoredClientTurnRequestRowsByKeys,
+  listWorkEnvironmentIdsByThreadIds,
   type DbConnection,
   type HostDaemonSessionRow,
   type StoredEventRow,
-  type ThreadClientTurnRequestKey,
   type ThreadWithPendingInteractionState,
 } from "@bb/db";
 import { LEGACY_CODEX_GOAL_EXTENSION_KIND } from "@bb/domain";
 import type {
   Thread,
   ThreadActivityState,
+  ThreadFailureKind,
   ThreadChangeMetadata,
   ThreadListEntry,
   ThreadQueuedWork,
@@ -25,7 +25,6 @@ import type {
 } from "@bb/domain";
 import {
   extractThreadTimelineActivePlanTurn,
-  extractThreadTimelineGoal,
   type ThreadEventWithMeta,
 } from "@bb/thread-view";
 import type { ThreadResponse } from "@bb/server-contract";
@@ -37,8 +36,14 @@ import { listQueuedThreadMessageCountsByThreadIds } from "@bb/db";
 import { resolveEnvironmentWorkspaceDisplayKind } from "../environments/environment-response.js";
 import { canThreadSpawnChild } from "./thread-parent.js";
 import { canRestoreThreadEnvironment } from "./thread-environment-restore.js";
+import {
+  canThreadEditMessages,
+  type ThreadMessageEditPolicyDeps,
+} from "./thread-message-edit-policy.js";
+import { listOpenTurnRequestRows } from "./thread-head-state.js";
 import { toThreadEventWithMeta } from "./timeline.js";
 import { intendedThreadHostId } from "./dispatch-attempt.js";
+import { loadThreadFailedTurn } from "./turn-retry.js";
 
 type ThreadRuntimeDisplayHub = Pick<
   NotificationHub,
@@ -56,12 +61,14 @@ interface ThreadPromptBannerDeps extends ThreadRuntimeDisplayDeps {
 
 interface ResolveThreadRuntimeStateArgs {
   environmentHostId: string | null;
+  failure: ThreadFailureKind | null;
   now?: number;
   status: ThreadStatus;
 }
 
 interface ResolveThreadRuntimeStateFromLatestSessionArgs {
   environmentHostId: string | null;
+  failure: ThreadFailureKind | null;
   hostConnected: boolean;
   latestClosedSession: HostDaemonSessionRow | null;
   now?: number;
@@ -89,22 +96,28 @@ interface ToThreadListEntryResponseFromLatestSessionArgs {
   now?: number;
   queuedWork: ThreadQueuedWork;
   thread: ThreadWithPendingInteractionState;
+  workEnvironmentIds: string[];
 }
+
+type ThreadWithStatusChangedAt = Thread &
+  Pick<ThreadListEntry, "statusChangedAt"> & {
+    failureKind: ThreadFailureKind | null;
+  };
 
 interface BuildThreadStatusChangeMetadataByThreadIdArgs {
   environmentHostId: string;
-  threads: readonly Thread[];
+  threads: readonly ThreadWithStatusChangedAt[];
 }
 
 interface ToThreadStatusChangeMetadataArgs {
   activity: ThreadActivityState;
   runtime: ThreadRuntimeState;
-  thread: Thread;
+  thread: ThreadWithStatusChangedAt;
 }
 
 interface PromptBannerActivityState extends Pick<
   ThreadActivityState,
-  "activeGoalCount" | "activePlanModeCount"
+  "activePlanModeCount"
 > {
   activePlanTurnId: string | null;
 }
@@ -112,12 +125,14 @@ interface PromptBannerActivityState extends Pick<
 const EMPTY_THREAD_ACTIVITY: ThreadActivityState = {
   activeBackgroundAgentCount: 0,
   activeBackgroundCommandCount: 0,
-  activeGoalCount: 0,
   activePlanModeCount: 0,
   activeWorkflowCount: 0,
 };
 
-function threadStatusRuntimeState(status: ThreadStatus): ThreadRuntimeState {
+function threadStatusRuntimeState(
+  status: ThreadStatus,
+  failure: ThreadFailureKind | null,
+): ThreadRuntimeState {
   switch (status) {
     case "pending":
     case "starting":
@@ -125,7 +140,7 @@ function threadStatusRuntimeState(status: ThreadStatus): ThreadRuntimeState {
     case "active":
     case "stopping":
     case "error":
-      return { displayStatus: status };
+      return { displayStatus: status, failure };
   }
 }
 
@@ -157,6 +172,7 @@ function toPublicThread(thread: Thread): Thread {
     originKind: thread.originKind,
     originPluginId: thread.originPluginId,
     visibility: thread.visibility,
+    parentNotifications: thread.parentNotifications,
     archivedAt: thread.archivedAt,
     pinnedAt: thread.pinnedAt,
     deletedAt: thread.deletedAt,
@@ -174,6 +190,7 @@ export function resolveThreadRuntimeState(
   if (args.status !== "active" || args.environmentHostId === null) {
     return resolveThreadRuntimeStateFromLatestSession({
       environmentHostId: args.environmentHostId,
+      failure: args.failure,
       hostConnected: false,
       latestClosedSession: null,
       now: args.now,
@@ -187,6 +204,7 @@ export function resolveThreadRuntimeState(
   );
   return resolveThreadRuntimeStateFromLatestSession({
     environmentHostId: args.environmentHostId,
+    failure: args.failure,
     hostConnected,
     latestClosedSession: getLatestClosedSessionForHost(deps, {
       hostConnected,
@@ -206,16 +224,16 @@ function resolveThreadRuntimeStateFromLatestSession(
   // derived from live dispatch holds — the holds are gone and `pending` is the
   // status, so the derivation and its second vocabulary went with them.
   if (args.status !== "active" || args.environmentHostId === null) {
-    return threadStatusRuntimeState(args.status);
+    return threadStatusRuntimeState(args.status, args.failure);
   }
 
   if (
     args.hostConnected ||
     isHostDisconnectHidden(args.latestClosedSession, args.now ?? Date.now())
   ) {
-    return threadStatusRuntimeState("active");
+    return threadStatusRuntimeState("active", args.failure);
   }
-  return { displayStatus: "waiting-for-host" };
+  return { displayStatus: "waiting-for-host", failure: args.failure };
 }
 
 function getLatestClosedSessionForHost(
@@ -243,7 +261,7 @@ function resolveThreadEnvironmentHostId(
 
 export function buildThreadStatusChangeMetadata(
   deps: ThreadPromptBannerDeps,
-  thread: Thread,
+  thread: ThreadWithStatusChangedAt,
 ): ThreadChangeMetadata {
   return toThreadStatusChangeMetadata({
     activity:
@@ -251,6 +269,7 @@ export function buildThreadStatusChangeMetadata(
       EMPTY_THREAD_ACTIVITY,
     runtime: resolveThreadRuntimeState(deps, {
       environmentHostId: resolveThreadEnvironmentHostId(deps, thread),
+      failure: thread.failureKind,
       status: thread.status,
     }),
     thread,
@@ -283,6 +302,7 @@ export function buildThreadStatusChangeMetadataByThreadId(
         activity: activityByThreadId.get(thread.id) ?? EMPTY_THREAD_ACTIVITY,
         runtime: resolveThreadRuntimeStateFromLatestSession({
           environmentHostId: args.environmentHostId,
+          failure: thread.failureKind,
           hostConnected,
           latestClosedSession,
           status: thread.status,
@@ -303,6 +323,7 @@ function toThreadStatusChangeMetadata(
       runtime: args.runtime,
       activity: args.activity,
       latestAttentionAt: args.thread.latestAttentionAt,
+      statusChangedAt: args.thread.statusChangedAt,
       updatedAt: args.thread.updatedAt,
     },
   };
@@ -317,6 +338,7 @@ function toThreadResponseWithHost(
     ...thread,
     runtime: resolveThreadRuntimeState(deps, {
       environmentHostId: args.environmentHostId,
+      failure: getThreadFailureKind(deps.db, thread.id),
       now: args.now,
       status: thread.status,
     }),
@@ -324,7 +346,7 @@ function toThreadResponseWithHost(
 }
 
 export function toThreadResponseFromThread(
-  deps: ThreadRuntimeDisplayDeps,
+  deps: ThreadRuntimeDisplayDeps & ThreadMessageEditPolicyDeps,
   args: ToThreadResponseFromThreadArgs,
 ): ThreadResponse {
   const threadWithRuntime = toThreadResponseWithHost(deps, {
@@ -340,11 +362,17 @@ export function toThreadResponseFromThread(
     canRestoreEnvironment: canRestoreThreadEnvironment(deps, {
       thread: args.thread,
     }),
+    canEditMessages: canThreadEditMessages(deps, args.thread),
     canSpawnChild: canThreadSpawnChild(deps, { thread: args.thread }),
+    failedTurn: loadThreadFailedTurn(deps, args.thread),
     queuedMessageCount:
       listQueuedThreadMessageCountsByThreadIds(deps.db, {
         threadIds: [args.thread.id],
       })[0]?.queuedMessageCount ?? 0,
+    workEnvironmentIds:
+      listWorkEnvironmentIdsByThreadIds(deps.db, {
+        threadIds: [args.thread.id],
+      }).get(args.thread.id) ?? [],
   };
 }
 
@@ -362,10 +390,7 @@ function getThreadPromptBannerActivityState(
     providerId: thread.providerId,
     threadStatus: thread.status,
   });
-  const goal = extractThreadTimelineGoal(events);
-
   return {
-    activeGoalCount: goal?.status === "active" ? 1 : 0,
     activePlanModeCount: activePlanTurn === null ? 0 : 1,
     activePlanTurnId: activePlanTurn?.turnId ?? null,
   };
@@ -386,30 +411,11 @@ function listPromptBannerActivityCandidateRows(
   deps: ThreadPromptBannerDeps,
   threads: readonly Thread[],
 ): StoredEventRow[] {
-  const latestGoalRows = listLatestThreadStateEventRowsByThreadIds(deps.db, {
-    threadIds: threads.map((thread) => thread.id),
-    kind: LEGACY_CODEX_GOAL_EXTENSION_KIND,
-  });
-  const openAcceptedRows = listOpenTurnInputAcceptedRowsByThreadIds(deps.db, {
-    threadIds: threads
+  return listOpenTurnRequestRows(
+    deps.db,
+    threads
       .filter((thread) => canThreadShowActivePlanMode(deps, thread))
       .map((thread) => thread.id),
-  });
-  const openAcceptedEvents = openAcceptedRows.map(toThreadEventWithMeta);
-  const requestKeys: ThreadClientTurnRequestKey[] = openAcceptedEvents.flatMap(
-    ({ event }) =>
-      event.type === "turn/input/accepted"
-        ? [{ requestId: event.clientRequestId, threadId: event.threadId }]
-        : [],
-  );
-  const requestRows = listStoredClientTurnRequestRowsByKeys(deps.db, {
-    keys: requestKeys,
-  });
-
-  return [...latestGoalRows, ...openAcceptedRows, ...requestRows].sort(
-    (left, right) =>
-      left.threadId.localeCompare(right.threadId) ||
-      left.sequence - right.sequence,
   );
 }
 
@@ -436,11 +442,28 @@ function buildThreadPromptBannerActivityByThreadId(
       thread,
       eventsByThreadId.get(thread.id) ?? [],
     );
-    if (activity.activeGoalCount > 0 || activity.activePlanModeCount > 0) {
+    if (activity.activePlanModeCount > 0) {
       result.set(thread.id, activity);
     }
   }
   return result;
+}
+
+export function threadHasGoal(
+  deps: ThreadPromptBannerDeps,
+  thread: Thread,
+): boolean {
+  return listLatestThreadStateEventRowsByThreadIds(deps.db, {
+    threadIds: [thread.id],
+    kind: LEGACY_CODEX_GOAL_EXTENSION_KIND,
+  })
+    .map(toThreadEventWithMeta)
+    .some(
+      ({ event }) =>
+        event.type === "thread/extensionState/updated" &&
+        event.kind === LEGACY_CODEX_GOAL_EXTENSION_KIND &&
+        event.payload !== null,
+    );
 }
 
 export function getThreadPromptBannerActivity(
@@ -451,7 +474,6 @@ export function getThreadPromptBannerActivity(
     buildThreadPromptBannerActivityByThreadId(deps, [thread]).get(
       thread.id,
     ) ?? {
-      activeGoalCount: 0,
       activePlanModeCount: 0,
       activePlanTurnId: null,
     }
@@ -483,9 +505,6 @@ function buildThreadActivityStateByThreadId(
       activeBackgroundCommandCount:
         backgroundActivity?.activeBackgroundCommandCount ??
         EMPTY_THREAD_ACTIVITY.activeBackgroundCommandCount,
-      activeGoalCount:
-        promptBannerActivity?.activeGoalCount ??
-        EMPTY_THREAD_ACTIVITY.activeGoalCount,
       activePlanModeCount:
         promptBannerActivity?.activePlanModeCount ??
         EMPTY_THREAD_ACTIVITY.activePlanModeCount,
@@ -512,11 +531,11 @@ function buildThreadQueuedWorkByThreadId(
   for (const counts of listQueuedThreadMessageCountsByThreadIds(deps.db, {
     threadIds: threads.map((thread) => thread.id),
   })) {
-    if (counts.queuedMessageCount === 0) continue;
-    result.set(
-      counts.threadId,
-      counts.failedQueuedMessageCount > 0 ? "failed" : "waiting",
-    );
+    if (counts.failedQueuedMessageCount > 0) {
+      result.set(counts.threadId, "failed");
+    } else if (counts.userQueuedMessageCount > 0) {
+      result.set(counts.threadId, "waiting");
+    }
   }
   return result;
 }
@@ -552,10 +571,15 @@ export function toThreadListEntryResponses(
     deps,
     args.threads,
   );
+  const workEnvironmentIdsByThreadId = listWorkEnvironmentIdsByThreadIds(
+    deps.db,
+    { threadIds: args.threads.map((thread) => thread.id) },
+  );
   return args.threads.map((thread) => {
     const entry = toThreadListEntryResponseFromLatestSession({
       activity: activityByThreadId.get(thread.id) ?? EMPTY_THREAD_ACTIVITY,
       queuedWork: queuedWorkByThreadId.get(thread.id) ?? "none",
+      workEnvironmentIds: workEnvironmentIdsByThreadId.get(thread.id) ?? [],
       hostConnected:
         thread.environmentHostId !== null &&
         connectedActiveHostIds.has(thread.environmentHostId),
@@ -585,10 +609,13 @@ function toThreadListEntryResponseFromLatestSession(
     activity: args.activity,
     queuedWork: args.queuedWork,
     pinSortKey: args.thread.pinSortKey,
+    statusChangedAt: args.thread.statusChangedAt,
     environmentBranchName: args.thread.environmentBranchName,
     environmentHostId: args.thread.environmentHostId,
     environmentName: args.thread.environmentName,
     environmentPath: args.thread.environmentPath,
+    environmentStatus: args.thread.environmentStatus,
+    environmentHostLifecycle: args.thread.environmentHostLifecycle,
     environmentProviderId: args.thread.environmentProviderId,
     environmentIsWorktree: args.thread.environmentIsWorktree,
     environmentWorkspaceDisplayKind: resolveEnvironmentWorkspaceDisplayKind({
@@ -596,8 +623,10 @@ function toThreadListEntryResponseFromLatestSession(
       isWorktree: args.thread.environmentIsWorktree,
     }),
     hasPendingInteraction: args.thread.hasPendingInteraction,
+    workEnvironmentIds: args.workEnvironmentIds,
     runtime: resolveThreadRuntimeStateFromLatestSession({
       environmentHostId: args.thread.environmentHostId,
+      failure: args.thread.failureKind,
       hostConnected: args.hostConnected,
       latestClosedSession: args.latestClosedSession,
       now: args.now,

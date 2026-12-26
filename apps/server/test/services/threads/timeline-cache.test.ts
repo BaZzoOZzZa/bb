@@ -1,11 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ThreadTimelineResponse } from "@bb/server-contract";
-import type { ThreadTimelinePageRequest } from "../../../src/services/threads/timeline-pagination.js";
-import {
-  buildThreadTimelineCacheKey,
-  createThreadTimelineCache,
-  type ThreadTimelineCacheKeyArgs,
-} from "../../../src/services/threads/timeline-cache.js";
+import { createThreadTimelineWindowCache } from "../../../src/services/threads/timeline-cache.js";
+import { timelineWindowJsonLength } from "../../../src/services/threads/timeline-window-tag.js";
 
 function makeResponse(rowCount: number): ThreadTimelineResponse {
   return {
@@ -29,136 +25,48 @@ function makeResponse(rowCount: number): ThreadTimelineResponse {
     activeThinking: null,
     activeWorkflows: [],
     activeBackgroundCommands: [],
+    pendingSteers: [],
     pendingTodos: null,
-    goal: null,
+    extensionStates: {},
+    providerCommands: null,
+    sessionOptions: null,
     modelFallback: null,
     maxSeq: 0,
+    tag: "tag",
     timelinePage: {
-      kind: "latest",
-      segmentLimit: 20,
       returnedSegmentCount: 0,
-      hasOlderRows: false,
       olderCursor: null,
+      historySnapshot: "",
+      olderRowsSourceSeqEnd: null,
     },
   };
 }
 
-const latestPage: ThreadTimelinePageRequest = {
-  kind: "latest",
-  segmentLimit: 20,
-};
+function built(rowCount: number) {
+  return { expiresAt: null, value: makeResponse(rowCount) };
+}
 
-const baseKeyArgs: ThreadTimelineCacheKeyArgs = {
-  threadId: "thr_x",
-  maxSeq: 10,
-  status: "idle",
-  environmentId: null,
-  page: latestPage,
-  includeNestedRows: false,
-  deferContent: false,
-  summaryOnly: false,
-  includeClearedContextHistory: false,
-  includeDiagnosticOperations: false,
-  completedTurnDisplay: "collapse",
-};
+function windowBytes(rowCount: number): number {
+  return timelineWindowJsonLength(makeResponse(rowCount));
+}
 
-describe("createThreadTimelineCache", () => {
-  it("builds once for the same key and serves cached on repeat", () => {
-    const cache = createThreadTimelineCache();
-    const build = vi.fn(() => makeResponse(3));
+describe("createThreadTimelineWindowCache", () => {
+  it("caches a multi-megabyte window", () => {
+    const cache = createThreadTimelineWindowCache();
+    const rowCount = Math.ceil(
+      (3 * 1024 * 1024) / (windowBytes(2) - windowBytes(1)),
+    );
+    const read = {
+      threadId: "thr_x",
+      slot: "k",
+      revision: "r10",
+      build: vi.fn(() => built(rowCount)),
+    };
 
-    const first = cache.getOrBuild("thr_x", "k", build);
-    const second = cache.getOrBuild("thr_x", "k", build);
+    const first = cache.getOrBuild(read);
 
-    expect(build).toHaveBeenCalledTimes(1);
-    expect(second).toBe(first);
-    expect(cache.size).toBe(1);
-  });
-
-  it("does not cache responses above the row cap (streaming expanded turns)", () => {
-    const cache = createThreadTimelineCache({ maxCacheableRows: 5 });
-    const build = vi.fn(() => makeResponse(50));
-
-    cache.getOrBuild("thr_x", "k", build);
-    cache.getOrBuild("thr_x", "k", build);
-
-    expect(build).toHaveBeenCalledTimes(2);
-    expect(cache.size).toBe(0);
-  });
-
-  it("evicts least-recently-used entries beyond maxEntries", () => {
-    const cache = createThreadTimelineCache({ maxEntries: 2 });
-    const build = vi.fn(() => makeResponse(1));
-
-    cache.getOrBuild("thr_x", "a", build);
-    cache.getOrBuild("thr_x", "b", build);
-    cache.getOrBuild("thr_x", "a", build);
-    cache.getOrBuild("thr_x", "c", build);
-
-    expect(cache.size).toBe(2);
-    const buildAgain = vi.fn(() => makeResponse(1));
-    cache.getOrBuild("thr_x", "a", buildAgain);
-    cache.getOrBuild("thr_x", "b", buildAgain);
-    expect(buildAgain).toHaveBeenCalledTimes(1);
-  });
-
-  it("invalidates only entries for the rewritten thread", () => {
-    const cache = createThreadTimelineCache();
-    const build = vi.fn(() => makeResponse(1));
-    cache.getOrBuild("thr_x", "x", build);
-    cache.getOrBuild("thr_y", "y", build);
-
-    cache.invalidateThread("thr_x");
-
-    cache.getOrBuild("thr_x", "x", build);
-    cache.getOrBuild("thr_y", "y", build);
-    expect(build).toHaveBeenCalledTimes(3);
-    expect(cache.size).toBe(2);
-  });
-});
-
-describe("buildThreadTimelineCacheKey", () => {
-  it("differs when any projection input differs", () => {
-    const base = buildThreadTimelineCacheKey(baseKeyArgs);
-    const variants: ThreadTimelineCacheKeyArgs[] = [
-      { ...baseKeyArgs, maxSeq: 11 },
-      { ...baseKeyArgs, status: "active" },
-      { ...baseKeyArgs, environmentId: "env_1" },
-      { ...baseKeyArgs, includeNestedRows: true },
-      { ...baseKeyArgs, summaryOnly: true },
-      { ...baseKeyArgs, includeDiagnosticOperations: true },
-      { ...baseKeyArgs, completedTurnDisplay: "flat" },
-      {
-        ...baseKeyArgs,
-        page: {
-          kind: "older",
-          segmentLimit: 20,
-          beforeCursor: { anchorSeq: 5, anchorId: "a5" },
-        },
-      },
-    ];
-    for (const variant of variants) {
-      expect(buildThreadTimelineCacheKey(variant)).not.toBe(base);
-    }
-  });
-
-  it("distinguishes older-page cursors", () => {
-    const cursorA = buildThreadTimelineCacheKey({
-      ...baseKeyArgs,
-      page: {
-        kind: "older",
-        segmentLimit: 20,
-        beforeCursor: { anchorSeq: 5, anchorId: "a5" },
-      },
-    });
-    const cursorB = buildThreadTimelineCacheKey({
-      ...baseKeyArgs,
-      page: {
-        kind: "older",
-        segmentLimit: 20,
-        beforeCursor: { anchorSeq: 6, anchorId: "a6" },
-      },
-    });
-    expect(cursorA).not.toBe(cursorB);
+    expect(timelineWindowJsonLength(first)).toBeGreaterThan(3 * 1024 * 1024);
+    expect(cache.getOrBuild(read)).toBe(first);
+    expect(read.build).toHaveBeenCalledTimes(1);
   });
 });

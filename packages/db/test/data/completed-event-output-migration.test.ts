@@ -27,8 +27,9 @@ import {
   retainedEventOutputs,
   threadPruningWork,
 } from "../../src/schema.js";
-import { createMigratedConnection } from "../helpers/migrated-connection.js";
+import { createMigratedConnection } from "../../src/testing.js";
 
+import { getOwnerUserId } from "../../src/data/users.js";
 function setup() {
   const db = createMigratedConnection();
   const host = upsertHost(db, noopNotifier, {
@@ -43,6 +44,7 @@ function setup() {
     },
   });
   const thread = createThread(db, noopNotifier, {
+    createdByUserId: getOwnerUserId(db),
     projectId: project.id,
     providerId: "codex",
   });
@@ -595,37 +597,6 @@ describe("completed event output migration", () => {
     expect(JSON.parse(oversized?.data ?? "").item.aggregatedOutput).toBe(
       oversizedOutput,
     );
-    db.$client.close();
-  });
-
-  it("does not reuse the superseded bulk truncation cursor", () => {
-    const migratedAt = 1_800_000_000_000;
-    const { db, thread } = setup();
-    db.insert(maintenanceScanCursors)
-      .values({
-        id: "completed_event_output_truncation:v1:commandExecution:aggregatedOutput",
-        itemKind: "commandExecution",
-        lastCreatedAt: migratedAt,
-        lastEventId: "z",
-        outputPath: "aggregatedOutput",
-        policy: "completed_event_output_truncation",
-        updatedAt: migratedAt,
-        version: 1,
-      })
-      .run();
-    insertLegacyOutput({
-      createdAt: migratedAt - 1,
-      db,
-      eventId: "evt_new_cursor",
-      itemKind: "commandExecution",
-      output: "c".repeat(40_000),
-      outputPath: "aggregatedOutput",
-      sequence: 1,
-      threadId: thread.id,
-    });
-
-    expect(migrateCommandOutput(db, migratedAt).eventId).toBe("evt_new_cursor");
-    expect(db.select().from(maintenanceScanCursors).all()).toHaveLength(2);
     db.$client.close();
   });
 

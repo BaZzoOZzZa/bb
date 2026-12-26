@@ -9,7 +9,7 @@ on:
 
 env:
   PRIMARY_NODE_VERSION: "22.x"
-  PNPM_VERSION: "9.15.0"
+  PNPM_VERSION: "12.26.0"
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || 'latest' }}
@@ -24,7 +24,9 @@ jobs:
       contents: read
     outputs:
       selection: ${{ steps.select.outputs.selection }}
+      query-functions: ${{ github.event_name == 'pull_request' && fromJSON(steps.select.outputs.selection).queryFunctions }}
       base: ${{ steps.comparison.outputs.base }}
+      dependencies: ${{ steps.dependencies.outputs.required }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -44,9 +46,11 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           selection=$(node scripts/plan-ci.mjs --full)
-          if [[ -n "$PR_HEAD_SHA" && -n "$BASE_SHA" ]]; then
+          if [[ -n "$BASE_SHA" ]]; then
             if git fetch --no-tags --depth=1 origin "$BASE_SHA" && npx --yes turbo@2.10.12 query affected --base "$BASE_SHA" --head HEAD > "$RUNNER_TEMP/ci-affected.json"; then
-              selection=$(node scripts/plan-ci.mjs --base "$BASE_SHA" --affected "$RUNNER_TEMP/ci-affected.json")
+              args=()
+              if [[ -z "$PR_HEAD_SHA" ]]; then args+=(--full); fi
+              selection=$(node scripts/plan-ci.mjs "${args[@]}" --base "$BASE_SHA" --affected "$RUNNER_TEMP/ci-affected.json")
             else
               echo "::warning::Change detection failed; running full CI."
             fi
@@ -61,24 +65,86 @@ jobs:
           BASE_SHA: ${{ steps.comparison.outputs.base }}
         run: echo "required=$(node scripts/ci-dependencies-changed.mjs "$BASE_SHA")" >> "$GITHUB_OUTPUT"
 
-      - name: Setup dependency validation tools
-        if: steps.dependencies.outputs.required == 'true'
-        uses: ./.github/actions/setup-workspace-tools
-        with:
-          node-version: ${{ env.PRIMARY_NODE_VERSION }}
-          pnpm-version: ${{ env.PNPM_VERSION }}
-
-      - name: Validate frozen dependency installation
-        if: steps.dependencies.outputs.required == 'true'
-        timeout-minutes: 5
-        run: bash .github/actions/setup-workspace/install-dependencies.sh --ignore-scripts
-
       - name: Check provider-literal ratchet
         env:
           BASE_BRANCH: ${{ github.base_ref || github.event.repository.default_branch }}
         run: |
           git fetch --no-tags --depth=1 origin "$BASE_BRANCH" || true
           node scripts/check-provider-literal-ratchet.mjs --base "origin/$BASE_BRANCH"
+
+      - name: Check repo rules
+        env:
+          BASE_BRANCH: ${{ github.base_ref || github.event.repository.default_branch }}
+        run: node scripts/check-repo-rules.mjs --base "origin/$BASE_BRANCH"
+
+      - name: Check tests observe processes by handle
+        run: node scripts/check-test-process-identity.mjs
+
+      - name: Check branch ref owner
+        run: node scripts/check-branch-ref-owner.mjs
+
+  dependencies:
+    name: Validate dependencies
+    needs: plan
+    if: ${{ needs.plan.outputs.dependencies == 'true' }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-workspace-tools
+        with:
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+          pnpm-version: ${{ env.PNPM_VERSION }}
+      - name: Validate frozen dependency installation
+        timeout-minutes: 5
+        run: bash .github/actions/setup-workspace/install-dependencies.sh --ignore-scripts
+
+  windows-dependency-cache:
+    name: Warm Windows dependencies
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: blacksmith-4vcpu-windows-2025
+    timeout-minutes: 15
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+          package-manager-cache: false
+      - name: Prepare missing dependency image
+        id: dependencies
+        timeout-minutes: 1
+        uses: ./.github/actions/windows-dependency-cache
+        with:
+          seed: "true"
+      # pnpm 11+'s npm package links its native binary (and the Windows shims) from its own
+      # install script, so these pnpm installs keep scripts on.
+      - name: Install pinned pnpm on the dependency disk
+        if: steps.dependencies.outputs.active == 'true'
+        run: |
+          npm install --global --prefix 'P:\pnpm-cli' "pnpm@$env:PNPM_VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          'P:\pnpm-cli' >> $env:GITHUB_PATH
+      - name: Populate dependency image
+        if: steps.dependencies.outputs.active == 'true'
+        timeout-minutes: 10
+        shell: bash
+        run: bash .github/actions/setup-workspace/install-dependencies.sh --ignore-scripts --filter '!@bb/mobile'
+      - name: Detach populated dependency image
+        if: steps.dependencies.outputs.active == 'true'
+        timeout-minutes: 1
+        run: ./.github/actions/windows-dependency-cache/disk.ps1 detach
+      - name: Save dependency image before builds modify it
+        if: steps.dependencies.outputs.active == 'true'
+        timeout-minutes: 1
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/bb-dependencies.vhdx
+          key: ${{ steps.dependencies.outputs.key }}
 
   windows-foundation:
     needs: plan
@@ -99,8 +165,15 @@ jobs:
           node-version: ${{ env.PRIMARY_NODE_VERSION }}
           package-manager-cache: false
 
-      - name: Setup pnpm
-        run: npm install --global pnpm@${{ env.PNPM_VERSION }} --ignore-scripts
+      - name: Restore Windows dependency disk
+        id: dependencies
+        timeout-minutes: 2
+        continue-on-error: true
+        uses: ./.github/actions/windows-dependency-cache
+
+      - name: Install pnpm when the dependency disk is unavailable
+        if: steps.dependencies.outputs.active != 'true'
+        run: npm install --global pnpm@${{ env.PNPM_VERSION }}
 
       - name: Restore workspace caches
         id: cache
@@ -120,9 +193,28 @@ jobs:
           TURBO_CACHE_RESTORE_OUTCOME: ${{ steps.cache.outcome }}
         run: bash .github/actions/setup-workspace/install-dependencies.sh --ignore-scripts --filter bb --filter "@bb/process-utils..." --filter "@bb/host-workspace..." --filter "@bb/host-watcher..." --filter "@bb/agent-runtime..." --filter "@bb/provider-bridge-protocol..." --filter "@bb/provider-bridge-acp..." --filter "@bb/host-daemon-contract..." --filter "@bb/config..." --filter "@bb/db..." --filter "bb-plugin-provider-acp..." --filter "bb-plugin-provider-codex..." --filter "bb-plugin-provider-claude-code..." --filter "bb-plugin-echo-provider..." --filter "@bb/app..."
 
-      - name: Typecheck and test foundation packages
+      - name: Restore native prebuilds
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: ./.github/actions/cache-native-prebuilds
+
+      - name: Lint and test foundation packages
         shell: bash
-        run: pnpm exec turbo run lint typecheck test --filter=@bb/process-utils --filter=@bb/host-workspace --filter=@bb/host-watcher --filter=@bb/agent-runtime --filter=@bb/provider-bridge-protocol --filter=@bb/provider-bridge-acp --filter=@bb/host-daemon-contract --filter=@bb/config --filter=@bb/db --cache-dir="${TURBO_CACHE_DIR:-.turbo/cache}" --continue --concurrency=2 --output-logs=new-only --summarize
+        env:
+          BB_TEST_DURATIONS_DIR: ${{ github.workspace }}/.test-durations
+        run: pnpm exec turbo run lint test --filter=@bb/process-utils --filter=@bb/host-workspace --filter=@bb/host-watcher --filter=@bb/agent-runtime --filter=@bb/provider-bridge-protocol --filter=@bb/provider-bridge-acp --filter=@bb/host-daemon-contract --filter=@bb/config --filter=@bb/db --cache-dir="${TURBO_CACHE_DIR:-.turbo/cache}" --continue --concurrency=2 --output-logs=new-only --summarize
+
+      - name: Upload test timings
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: test-timings-windows-foundation-${{ github.run_attempt }}
+          path: .test-durations/*.jsonl
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Bound saved Turbo cache
         run: node scripts/prune-turbo-cache.mjs --dir .turbo/cache --max-size-mb 256 --keep-run-summaries .turbo/runs
@@ -146,8 +238,20 @@ jobs:
           node-version: ${{ env.PRIMARY_NODE_VERSION }}
           package-manager-cache: false
 
-      - name: Setup pnpm
-        run: npm install --global pnpm@${{ env.PNPM_VERSION }} --ignore-scripts
+      - name: Restore Windows dependency disk
+        id: dependencies
+        timeout-minutes: 2
+        continue-on-error: true
+        uses: ./.github/actions/windows-dependency-cache
+
+      - name: Install pnpm when the dependency disk is unavailable
+        if: steps.dependencies.outputs.active != 'true'
+        run: npm install --global pnpm@${{ env.PNPM_VERSION }}
+
+      - name: Restore React Compiler cache
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: ./.github/actions/cache-react-compiler
 
       - name: Restore workspace caches
         id: cache
@@ -175,12 +279,31 @@ jobs:
           PNPM_CACHE_RESTORE_OUTCOME: ${{ steps.pnpm-cache.outcome }}
         run: bash .github/actions/setup-workspace/install-dependencies.sh --ignore-scripts --filter '!@bb/mobile'
 
-      - name: Build bb-app and boot it
-        shell: bash
-        run: pnpm exec turbo run smoke:boot --filter=bb-app --cache-dir="${TURBO_CACHE_DIR:-.turbo/cache}" --output-logs=new-only
+      - name: Restore native prebuilds
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: ./.github/actions/cache-native-prebuilds
 
-      - name: Smoke test the bb-app tarball
-        run: pnpm exec turbo run smoke:tarball --filter=bb-app --output-logs=new-only
+      - name: Restore npm package downloads
+        id: npm-downloads
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: ./.github/actions/cache-npm-downloads
+
+      - name: Build bb-app and smoke its workspace and tarball
+        shell: bash
+        run: pnpm exec turbo run smoke:boot smoke:tarball --filter=bb-app --cache-dir="${TURBO_CACHE_DIR:-.turbo/cache}" --output-logs=new-only --continue=dependencies-successful
+
+      - name: Save newly populated npm downloads
+        if: steps.npm-downloads.outcome == 'success' && steps.npm-downloads.outputs.cache-hit != 'true'
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ${{ steps.npm-downloads.outputs.path }}/_cacache
+            ${{ steps.npm-downloads.outputs.path }}/_prebuilds
+          key: ${{ steps.npm-downloads.outputs.key }}
 
       - name: Bound saved Turbo cache
         run: node scripts/prune-turbo-cache.mjs --dir .turbo/cache --max-size-mb 256
@@ -204,8 +327,20 @@ jobs:
           node-version: ${{ env.PRIMARY_NODE_VERSION }}
           package-manager-cache: false
 
-      - name: Setup pnpm
-        run: npm install --global pnpm@${{ env.PNPM_VERSION }} --ignore-scripts
+      - name: Restore Windows dependency disk
+        id: dependencies
+        timeout-minutes: 2
+        continue-on-error: true
+        uses: ./.github/actions/windows-dependency-cache
+
+      - name: Install pnpm when the dependency disk is unavailable
+        if: steps.dependencies.outputs.active != 'true'
+        run: npm install --global pnpm@${{ env.PNPM_VERSION }}
+
+      - name: Restore React Compiler cache
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: ./.github/actions/cache-react-compiler
 
       - name: Restore workspace caches
         id: cache
@@ -250,7 +385,7 @@ jobs:
     name: Windows tests (${{ matrix.shard }}, Node 22.x)
     needs: plan
     if: ${{ fromJSON(needs.plan.outputs.selection)['windows-tests'].include[0] != null }}
-    runs-on: blacksmith-4vcpu-windows-2025
+    runs-on: ${{ (startsWith(matrix.shard, 'app-') || matrix.shard == 'plugins-2' || matrix.shard == 'packages-other') && 'blacksmith-8vcpu-windows-2025' || 'blacksmith-4vcpu-windows-2025' }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -269,8 +404,21 @@ jobs:
           node-version: ${{ env.PRIMARY_NODE_VERSION }}
           package-manager-cache: false
 
-      - name: Setup pnpm
-        run: npm install --global pnpm@${{ env.PNPM_VERSION }} --ignore-scripts
+      - name: Restore Windows dependency disk
+        id: dependencies
+        timeout-minutes: 2
+        continue-on-error: true
+        uses: ./.github/actions/windows-dependency-cache
+
+      - name: Install pnpm when the dependency disk is unavailable
+        if: steps.dependencies.outputs.active != 'true'
+        run: npm install --global pnpm@${{ env.PNPM_VERSION }}
+
+      - name: Restore React Compiler cache
+        if: ${{ contains(matrix.filter, '--filter=@bb/demo-server') }}
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: ./.github/actions/cache-react-compiler
 
       - name: Restore workspace caches
         id: cache
@@ -298,33 +446,70 @@ jobs:
           PNPM_CACHE_RESTORE_OUTCOME: ${{ steps.pnpm-cache.outcome }}
           APP_SHARD: ${{ startsWith(matrix.shard, 'app-') }}
           SERVER_SHARD: ${{ startsWith(matrix.shard, 'server-') }}
-          NON_MOBILE_SHARD: ${{ startsWith(matrix.shard, 'plugins-') || matrix.shard == 'packages-host' || matrix.shard == 'packages-build' || matrix.shard == 'integration' }}
+          PLUGIN_SHARD: ${{ matrix.shard == 'plugins-2' }}
+          OTHER_PACKAGES_SHARD: ${{ matrix.shard == 'packages-other' }}
+          TEST_FILTERS: ${{ matrix.filter }}
+          MOBILE_TESTS: ${{ matrix.mobile }}
         run: |
           filters=()
           if [[ "$APP_SHARD" == "true" ]]; then
             filters=(--filter bb --filter '@bb/app...' --filter '@bb/db...')
           elif [[ "$SERVER_SHARD" == "true" ]]; then
             filters=(--filter bb --filter '@bb/server...' --filter '@bb/host-daemon...' --filter '@bb/app...' --filter 'bb-plugin-*...')
-          elif [[ "$NON_MOBILE_SHARD" == "true" ]]; then
+          elif [[ "$PLUGIN_SHARD" == "true" || "$OTHER_PACKAGES_SHARD" == "true" ]]; then
+            read -r -a selected_filters <<< "$TEST_FILTERS"
+            selection=$(pnpm list "${selected_filters[@]}" --depth -1 --json)
+            packages=$(node -e '
+              const fs = require("node:fs");
+              for (const pkg of JSON.parse(process.argv[1])) {
+                if (process.env.OTHER_PACKAGES_SHARD === "true" && !JSON.parse(fs.readFileSync(`${pkg.path}/package.json`, "utf8")).scripts?.test) continue;
+                console.log(pkg.name);
+              }
+            ' "$selection")
+            filters=(--filter bb --filter '@bb/app...' --filter '@bb/db...')
+            if [[ "$OTHER_PACKAGES_SHARD" == "true" ]]; then
+              filters+=(--filter '@bb/server...' --filter '@bb/cli...' --filter 'bb-plugin-*...')
+            fi
+            while IFS= read -r package; do
+              [[ -z "$package" ]] && continue
+              filters+=(--filter "$package...")
+            done <<< "$packages"
+          elif [[ "$MOBILE_TESTS" != "true" ]]; then
             filters=(--filter '!@bb/mobile')
           fi
           bash .github/actions/setup-workspace/install-dependencies.sh --ignore-scripts "${filters[@]}"
 
+      - name: Restore native prebuilds
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: ./.github/actions/cache-native-prebuilds
+
       - name: Setup Bun
         if: ${{ matrix.shard == 'plugins-1' }}
-        uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76
+        timeout-minutes: 4
+        uses: ./.github/actions/setup-bun
         with:
-          bun-version: "1.3.14"
-          no-cache: true
+          version: "1.3.14"
+
+      - name: Prepare plugin SDK runtime
+        if: ${{ matrix.shard == 'plugins-2' && contains(matrix.filter, '--filter=bb-plugin-*') }}
+        shell: cmd
+        run: |
+          if not defined TURBO_CACHE_DIR set TURBO_CACHE_DIR=.turbo/cache
+          pnpm exec turbo run build --filter=@get-bb/plugin-sdk --cache-dir="%TURBO_CACHE_DIR%" --output-logs=new-only --summarize --concurrency=2
 
       - name: Test on Windows
         shell: cmd
         env:
+          VITEST_MAX_WORKERS: ${{ startsWith(matrix.shard, 'app-') && '8' || '' }}
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
+          BB_CI_TEST_SHARD: ${{ matrix.vitestShard }}
+          BB_TEST_TIMEOUT_SCALE: "2"
+          BB_TEST_DURATIONS_DIR: ${{ github.workspace }}/.test-durations
         run: |
           if not defined TURBO_CACHE_DIR set TURBO_CACHE_DIR=.turbo/cache
-          pnpm exec turbo run test ${{ matrix.filter }} --cache-dir="%TURBO_CACHE_DIR%" --continue --output-logs=new-only --summarize --concurrency=${{ matrix.concurrency }} ${{ matrix.args }}
+          pnpm exec turbo run test ${{ matrix.filter }} --cache-dir="%TURBO_CACHE_DIR%" --continue --output-logs=new-only --summarize --concurrency=${{ matrix.concurrency }}
 
       - name: Upload test timings
         if: ${{ !cancelled() }}
@@ -333,7 +518,9 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: test-timings-windows-${{ matrix.shard }}-${{ github.run_attempt }}
-          path: .turbo/runs/*.json
+          path: |
+            .turbo/runs/*.json
+            .test-durations/*.jsonl
           include-hidden-files: true
           retention-days: 7
           if-no-files-found: ignore
@@ -371,7 +558,7 @@ jobs:
           turbo-cache: "true"
 
       - name: Restore pnpm cache
-        if: runner.os == 'macOS'
+        if: runner.os != 'Windows'
         id: pnpm-cache
         timeout-minutes: 1
         continue-on-error: true
@@ -384,15 +571,18 @@ jobs:
           PNPM_CACHE_RESTORE_OUTCOME: ${{ steps.pnpm-cache.outcome }}
         run: bash .github/actions/setup-workspace/install-dependencies.sh
 
+      - name: Check formatting
+        run: node scripts/check-format.mjs
+
       - name: Lint and typecheck
-        run: pnpm exec turbo run lint typecheck ${{ fromJSON(needs.plan.outputs.selection).staticFilters }} --cache-dir="${TURBO_CACHE_DIR:-.turbo/cache}" --output-logs=new-only --summarize --concurrency=4
+        run: pnpm exec turbo run lint lint:type-aware typecheck ${{ fromJSON(needs.plan.outputs.selection).staticFilters }} --cache-dir="${TURBO_CACHE_DIR:-.turbo/cache}" --output-logs=new-only --summarize --concurrency=4
 
       - name: Bound saved Turbo cache
         run: node scripts/prune-turbo-cache.mjs --dir .turbo/cache --max-size-mb 1024 --keep-run-summaries .turbo/runs
 
   checks:
     needs: plan
-    if: ${{ fromJSON(needs.plan.outputs.selection).buildNeeded }}
+    if: ${{ fromJSON(needs.plan.outputs.selection).buildNeeded || fromJSON(needs.plan.outputs.selection).pluginRegression }}
     name: Checks (ubuntu-latest, Node 22.x)
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
@@ -414,6 +604,11 @@ jobs:
           node-version: ${{ env.PRIMARY_NODE_VERSION }}
           pnpm-version: ${{ env.PNPM_VERSION }}
 
+      - name: Restore React Compiler cache
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: ./.github/actions/cache-react-compiler
+
       - name: Restore workspace caches
         id: cache
         timeout-minutes: 1
@@ -425,7 +620,7 @@ jobs:
           turbo-cache: "true"
 
       - name: Restore pnpm cache
-        if: runner.os == 'macOS'
+        if: runner.os != 'Windows'
         id: pnpm-cache
         timeout-minutes: 1
         continue-on-error: true
@@ -442,8 +637,8 @@ jobs:
       # so turbo's default of ten concurrent tasks only adds contention here.
       # Measured pinned to 4 CPUs, two rounds each: 96 s / 110 s at the
       # default vs 90 s / 58 s at four.
-      - name: Build plugin SDK for version validation
-        if: ${{ fromJSON(needs.plan.outputs.selection).sdkBuild }}
+      - name: Build plugin SDK for version validation and regression checks
+        if: ${{ fromJSON(needs.plan.outputs.selection).sdkBuild || fromJSON(needs.plan.outputs.selection).pluginRegression }}
         run: pnpm exec turbo run build --filter=@get-bb/plugin-sdk --cache-dir="${TURBO_CACHE_DIR:-.turbo/cache}" --output-logs=new-only --concurrency=4
 
       # A published version whose packed files or consumer-facing manifest
@@ -455,16 +650,40 @@ jobs:
           # +e so the exit code can be inspected: GitHub's default shell runs
           # with -e, which would abort the step before the exit-2 check.
           set +e
-          node packages/plugin-sdk/scripts/check-npm-version-guard.mjs
-          guard_exit=$?
-          set -e
-          if [[ "$guard_exit" -eq 2 ]]; then
-            echo "::warning::Skipping the plugin SDK npm version guard: the npm registry was unreachable."
-            exit 0
-          fi
-          exit "$guard_exit"
+          failed=0
+          for args in "" "--api"; do
+            node packages/plugin-sdk/scripts/check-npm-version-guard.mjs $args
+            guard_exit=$?
+            if [[ "$guard_exit" -eq 2 ]]; then
+              echo "::warning::Skipping an npm version guard: the npm registry was unreachable."
+            elif [[ "$guard_exit" -ne 0 ]]; then
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+      - name: Run archived plugin bundles against the current SDK
+        if: ${{ fromJSON(needs.plan.outputs.selection).pluginRegression }}
+        run: node packages/plugin-sdk/scripts/regression/archives.mjs
+
+      - name: Compare plugin behavior with the base revision
+        if: ${{ fromJSON(needs.plan.outputs.selection).pluginRegression && needs.plan.outputs.base != '' }}
+        env:
+          BASE_SHA: ${{ needs.plan.outputs.base }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          node packages/plugin-sdk/scripts/regression/compare.mjs --base "$BASE_SHA"
+
+      - name: Check SDK migration and runtime budgets
+        if: ${{ fromJSON(needs.plan.outputs.selection).pluginRegression }}
+        env:
+          BASE_SHA: ${{ needs.plan.outputs.base }}
+        run: |
+          pnpm exec turbo run build:types --filter=@get-bb/plugin-sdk --cache-dir="${TURBO_CACHE_DIR:-.turbo/cache}" --output-logs=new-only --concurrency=4
+          node packages/plugin-sdk/scripts/regression/budgets.mjs --base "$BASE_SHA"
 
       - name: Build
+        if: ${{ fromJSON(needs.plan.outputs.selection).buildNeeded }}
         run: pnpm exec turbo run build ${{ fromJSON(needs.plan.outputs.selection).buildFilters }} --cache-dir="${TURBO_CACHE_DIR:-.turbo/cache}" --output-logs=new-only --summarize --concurrency=4
 
       # Guards the JavaScript that blocks first paint in the web app, and the
@@ -510,6 +729,12 @@ jobs:
           node-version: ${{ env.PRIMARY_NODE_VERSION }}
           pnpm-version: ${{ env.PNPM_VERSION }}
 
+      - name: Restore React Compiler cache
+        if: ${{ contains(matrix.filter, '--filter=@bb/demo-server') }}
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: ./.github/actions/cache-react-compiler
+
       - name: Restore workspace caches
         id: cache
         timeout-minutes: 1
@@ -521,7 +746,7 @@ jobs:
           turbo-cache: "true"
 
       - name: Restore pnpm cache
-        if: runner.os == 'macOS'
+        if: runner.os != 'Windows'
         id: pnpm-cache
         timeout-minutes: 1
         continue-on-error: true
@@ -534,21 +759,30 @@ jobs:
           PNPM_CACHE_RESTORE_OUTCOME: ${{ steps.pnpm-cache.outcome }}
           APP_SHARD: ${{ startsWith(matrix.shard, 'app-') }}
           DEMO_ONLY: ${{ matrix.filter == '--filter=@bb/demo-server' }}
+          MOBILE_TESTS: ${{ matrix.mobile }}
         run: |
           filters=()
           if [[ "$APP_SHARD" == "true" ]]; then
             filters=(--ignore-scripts --filter bb --filter '@bb/app...' --filter '@bb/db...')
           elif [[ "$DEMO_ONLY" == "true" ]]; then
             filters=(--ignore-scripts --filter bb --filter '@bb/demo-server...' --filter '@bb/db...')
+          elif [[ "$MOBILE_TESTS" != "true" ]]; then
+            filters=(--filter '!@bb/mobile')
           fi
           bash .github/actions/setup-workspace/install-dependencies.sh "${filters[@]}"
 
+      - name: Restore native prebuilds
+        if: ${{ startsWith(matrix.shard, 'app-') }}
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: ./.github/actions/cache-native-prebuilds
+
       - name: Setup Bun
-        if: ${{ startsWith(matrix.shard, 'packages-') || matrix.shard == 'plugins' }}
-        uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76
+        if: ${{ startsWith(matrix.shard, 'packages-') || startsWith(matrix.shard, 'plugins-') }}
+        timeout-minutes: 4
+        uses: ./.github/actions/setup-bun
         with:
-          bun-version: "1.3.14"
-          no-cache: true
+          version: "1.3.14"
 
       - name: Install Electron runtime libraries
         if: ${{ contains(matrix.filter, '--filter=@bb/desktop') }}
@@ -557,7 +791,36 @@ jobs:
           ELECTRON_RUN_AS_NODE=1 pnpm --filter @bb/desktop exec electron --version
 
       - name: Test
-        run: ${{ contains(matrix.filter, '--filter=@bb/desktop') && 'xvfb-run -a' || '' }} pnpm exec turbo run test ${{ matrix.filter }} --cache-dir="${TURBO_CACHE_DIR:-.turbo/cache}" --output-logs=new-only --summarize --concurrency=4 -- --maxWorkers=2 ${{ matrix.args }}
+        env:
+          BB_CI_TEST_SHARD: ${{ matrix.vitestShard }}
+          BB_QUERY_PLAN_EXECUTED: .query-plan/executed.jsonl
+          BB_TEST_DURATIONS_DIR: ${{ github.workspace }}/.test-durations
+          VITEST_MAX_WORKERS: ${{ (startsWith(matrix.shard, 'server-') || matrix.shard == 'integration') && '4' || '2' }}
+        run: ${{ contains(matrix.filter, '--filter=@bb/desktop') && 'xvfb-run -a' || '' }} pnpm exec turbo run test ${{ matrix.filter }} --cache-dir="${TURBO_CACHE_DIR:-.turbo/cache}" --output-logs=new-only --summarize --concurrency=4
+
+      - name: Test native browser address interactions
+        if: ${{ contains(matrix.filter, '--filter=@bb/desktop') }}
+        run: xvfb-run -a pnpm exec turbo run smoke:browser-address --filter=@bb/desktop --output-logs=new-only
+
+      - name: List query functions
+        if: ${{ needs.plan.outputs.query-functions == 'true' && contains(matrix.filter, '--filter=@bb/db') }}
+        run: |
+          mkdir -p packages/db/.query-plan
+          pnpm --filter @bb/db --silent list:query-functions > packages/db/.query-plan/query-functions.json
+
+      - name: Upload executed query functions
+        if: ${{ !cancelled() && needs.plan.outputs.query-functions == 'true' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: query-functions-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: |
+            packages/db/.query-plan/
+            apps/server/.query-plan/
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Upload test timings
         if: ${{ !cancelled() }}
@@ -566,13 +829,110 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: test-timings-${{ matrix.shard }}-${{ github.run_attempt }}
-          path: .turbo/runs/*.json
+          path: |
+            .turbo/runs/*.json
+            .test-durations/*.jsonl
           include-hidden-files: true
           retention-days: 7
           if-no-files-found: ignore
 
       - name: Bound saved Turbo cache
         run: node scripts/prune-turbo-cache.mjs --dir .turbo/cache --max-size-mb 1024
+
+  render-invariants:
+    name: Render invariants (ubuntu-latest, Node 22.x)
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.selection).renderInvariants }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 20
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup workspace tools
+        uses: ./.github/actions/setup-workspace-tools
+        with:
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+          pnpm-version: ${{ env.PNPM_VERSION }}
+
+      - name: Restore React Compiler cache
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: ./.github/actions/cache-react-compiler
+
+      - name: Restore workspace caches
+        id: cache
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: ./.github/actions/cache-workspace
+        with:
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+          cache-prefix: render-invariants
+          turbo-cache: "true"
+
+      - name: Restore pnpm cache
+        id: pnpm-cache
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: ./.github/actions/cache-pnpm
+
+      - name: Install dependencies
+        timeout-minutes: 5
+        env:
+          TURBO_CACHE_RESTORE_OUTCOME: ${{ steps.cache.outcome }}
+          PNPM_CACHE_RESTORE_OUTCOME: ${{ steps.pnpm-cache.outcome }}
+        run: bash .github/actions/setup-workspace/install-dependencies.sh --filter '!@bb/mobile'
+
+      - name: Restore Chromium
+        id: chromium-cache
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/render-invariants/package.json') }}
+
+      # Without --with-deps: the runner image already has Chromium's libraries, and the
+      # apt-get update it triggers can spend the whole timeout on a stalled Ubuntu mirror.
+      - name: Install Chromium
+        timeout-minutes: 5
+        run: pnpm --filter @bb/render-invariants exec playwright-core install --only-shell chromium
+
+      - name: Check render invariants
+        run: pnpm exec turbo run test:render-invariants --filter=@bb/render-invariants --cache-dir="${TURBO_CACHE_DIR:-.turbo/cache}" --output-logs=new-only --summarize --concurrency=4
+
+      - name: Bound saved Turbo cache
+        run: node scripts/prune-turbo-cache.mjs --dir .turbo/cache --max-size-mb 1024
+
+  query-functions:
+    name: Query functions run in tests
+    needs: [plan, tests]
+    if: ${{ needs.plan.outputs.query-functions == 'true' && needs.tests.result == 'success' }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Fetch comparison base
+        env:
+          BASE_SHA: ${{ needs.plan.outputs.base }}
+        run: git fetch --no-tags --depth=1 origin "$BASE_SHA"
+
+      - name: Download executed query functions
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: query-functions-*
+          path: ${{ runner.temp }}/query-functions
+
+      - name: Check query functions in changed files
+        env:
+          BASE_SHA: ${{ needs.plan.outputs.base }}
+        run: node scripts/check-pr-query-functions.mjs --base "$BASE_SHA" --artifacts "$RUNNER_TEMP/query-functions"
 
   # Every other suite mocks the Agent SDK, so an upstream CLI release that
   # breaks the model probe passes CI silently. This runs it against a real,
@@ -582,13 +942,13 @@ jobs:
     needs: plan
     if: ${{ fromJSON(needs.plan.outputs.selection).forks }}
     name: Plugin Fork Check (${{ matrix.shard }}, ubuntu-latest, Node 22.x)
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 20
 
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2]
 
     steps:
       - name: Checkout repository
@@ -604,7 +964,7 @@ jobs:
           if [[ -n "$BASE_SHA" ]]; then
             git fetch --no-tags --depth=1 origin "$BASE_SHA" || true
           fi
-          selection=$(node scripts/check-plugin-forks.mjs --changed-from="$BASE_SHA" --shard=${{ matrix.shard }}/3 --list)
+          selection=$(node scripts/check-plugin-forks.mjs --changed-from="$BASE_SHA" --shard=${{ matrix.shard }}/2 --list)
           echo "count=$(node -e 'console.log(JSON.parse(process.argv[1]).length)' "$selection")" >> "$GITHUB_OUTPUT"
           echo "Forkable plugins: $selection" >> "$GITHUB_STEP_SUMMARY"
 
@@ -627,7 +987,7 @@ jobs:
           turbo-cache: "true"
 
       - name: Restore pnpm cache
-        if: runner.os == 'macOS'
+        if: runner.os != 'Windows'
         id: pnpm-cache
         timeout-minutes: 1
         continue-on-error: true
@@ -643,20 +1003,72 @@ jobs:
 
       - name: Setup Bun
         if: steps.selection.outputs.count != '0'
-        uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76
+        timeout-minutes: 4
+        uses: ./.github/actions/setup-bun
         with:
-          bun-version: "1.3.14"
-          no-cache: true
+          version: "1.3.14"
 
       - name: Build, typecheck, and test forkable plugins outside the workspace
         if: steps.selection.outputs.count != '0'
         env:
+          VITEST_MAX_WORKERS: "2"
           BASE_SHA: ${{ github.event_name == 'pull_request' && needs.plan.outputs.base || '' }}
-        run: node scripts/check-plugin-forks.mjs --changed-from="$BASE_SHA" --shard=${{ matrix.shard }}/3
+        run: node scripts/check-plugin-forks.mjs --changed-from="$BASE_SHA" --shard=${{ matrix.shard }}/2 --concurrency=8
+
+      - name: Upload fork dependency evidence
+        if: ${{ !cancelled() && steps.selection.outputs.count != '0' }}
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: plugin-fork-evidence-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/plugin-fork-evidence
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Bound saved Turbo cache
         if: steps.selection.outputs.count != '0'
         run: node scripts/prune-turbo-cache.mjs --dir .turbo/cache --max-size-mb 1024
+
+  mcp-gateway-conformance:
+    name: MCP gateway conformance${{ matrix.suffix }}
+    needs: plan
+    if: ${{ fromJSON(needs.plan.outputs.selection).mcpGateway }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.timeout }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: blacksmith-4vcpu-ubuntu-2404
+            suffix: ""
+            timeout: 10
+          - os: blacksmith-6vcpu-macos-15
+            suffix: " (macOS)"
+            timeout: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: ./.github/actions/setup-workspace-tools
+        with:
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+          pnpm-version: ${{ env.PNPM_VERSION }}
+      - name: Restore pnpm cache
+        id: pnpm-cache
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: ./.github/actions/cache-pnpm
+      - name: Install dependencies
+        timeout-minutes: 5
+        env:
+          PNPM_CACHE_RESTORE_OUTCOME: ${{ steps.pnpm-cache.outcome }}
+        run: bash .github/actions/setup-workspace/install-dependencies.sh --filter '!@bb/mobile'
+      - name: Run server and client conformance
+        run: pnpm --filter bb-plugin-bb--mcp-gateway conformance
+      - name: Run the gateway plugin's tests on macOS
+        if: runner.os == 'macOS'
+        run: pnpm exec turbo run test --filter=bb-plugin-bb--mcp-gateway --output-logs=new-only
 
   provider-model-listing:
     needs: plan
@@ -689,7 +1101,7 @@ jobs:
           turbo-cache: "true"
 
       - name: Restore pnpm cache
-        if: runner.os == 'macOS'
+        if: runner.os != 'Windows'
         id: pnpm-cache
         timeout-minutes: 1
         continue-on-error: true
@@ -758,6 +1170,11 @@ jobs:
           node-version: ${{ matrix.node-version }}
           pnpm-version: ${{ env.PNPM_VERSION }}
 
+      - name: Restore React Compiler cache
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: ./.github/actions/cache-react-compiler
+
       - name: Restore workspace caches
         id: cache
         timeout-minutes: 1
@@ -769,7 +1186,7 @@ jobs:
           turbo-cache-max-size-mb: ${{ runner.os == 'macOS' && '256' || '1024' }}
 
       - name: Restore pnpm cache
-        if: runner.os == 'macOS'
+        if: runner.os != 'Windows'
         id: pnpm-cache
         timeout-minutes: 1
         continue-on-error: true
@@ -783,18 +1200,12 @@ jobs:
         run: bash .github/actions/setup-workspace/install-dependencies.sh --filter '!@bb/mobile'
 
       - name: Smoke bb-app tarball
+        if: ${{ runner.os != 'Linux' }}
         run: pnpm exec turbo run smoke:tarball --filter=bb-app --cache-dir="${TURBO_CACHE_DIR:-.turbo/cache}" --output-logs=new-only --summarize --concurrency=4
 
-      - name: Install AppImage FUSE runtime
+      - name: Package Linux artifacts and smoke bb-app tarball
         if: ${{ runner.os == 'Linux' }}
-        uses: ./.github/actions/install-appimage-fuse
-        timeout-minutes: 5
-        with:
-          package: libfuse2t64
-
-      - name: Package Linux AppImage
-        if: ${{ runner.os == 'Linux' }}
-        run: pnpm exec turbo run desktop:build:linux --filter=@bb/desktop --cache-dir="${TURBO_CACHE_DIR:-.turbo/cache}" --output-logs=new-only --summarize
+        run: pnpm exec turbo run 'bb-app#smoke:tarball' '@bb/desktop#desktop:build:linux' --cache-dir="${TURBO_CACHE_DIR:-.turbo/cache}" --output-logs=new-only --summarize --concurrency=4 --continue=dependencies-successful
 
       - name: Smoke Linux AppImage mount lifecycle
         if: ${{ runner.os == 'Linux' }}
@@ -831,6 +1242,11 @@ jobs:
           node-version: ${{ matrix.node-version }}
           pnpm-version: ${{ env.PNPM_VERSION }}
 
+      - name: Restore React Compiler cache
+        timeout-minutes: 1
+        continue-on-error: true
+        uses: ./.github/actions/cache-react-compiler
+
       - name: Restore workspace caches
         id: cache
         timeout-minutes: 1
@@ -842,7 +1258,7 @@ jobs:
           turbo-cache-max-size-mb: ${{ runner.os == 'macOS' && '256' || '1024' }}
 
       - name: Restore pnpm cache
-        if: runner.os == 'macOS'
+        if: runner.os != 'Windows'
         id: pnpm-cache
         timeout-minutes: 1
         continue-on-error: true

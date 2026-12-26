@@ -1,10 +1,9 @@
 import { toast } from "sonner";
-import {
-  definePluginApp,
-  type ComposerSendMenuItem,
-} from "@get-bb/plugin-sdk/app";
+import { Composer } from "@get-bb/plugin";
+import { definePlugin } from "@get-bb/plugin/app";
+import type { ComposerMenuItem } from "@get-bb/plugin/ui";
 
-const saveDraft: ComposerSendMenuItem = {
+const saveDraft: ComposerMenuItem = {
   id: "drafts",
   label: "Save draft…",
   icon: "EditFile",
@@ -18,7 +17,10 @@ const saveDraft: ComposerSendMenuItem = {
       return;
     }
     try {
-      await composer.submit({ experimental_data: { kind: "draft" } });
+      await composer.submit({
+        experimental_mode: "queue-if-active",
+        experimental_data: { kind: "draft" },
+      });
       toast.success("Draft saved");
     } catch (error: unknown) {
       toast.error(error instanceof Error ? error.message : String(error));
@@ -26,10 +28,13 @@ const saveDraft: ComposerSendMenuItem = {
   },
 };
 
-export default definePluginApp((app) => {
-  app.composer.customize({
-    id: "drafts",
-    scopes: ["thread", "new-thread"],
-    sendMenu: [saveDraft],
-  });
+export default definePlugin({
+  inject: [Composer],
+  apply(ctx) {
+    ctx.composer.customization.add({
+      id: "drafts",
+      scopes: ["thread", "new-thread", "threads"],
+      sendMenu: [saveDraft],
+    });
+  },
 });

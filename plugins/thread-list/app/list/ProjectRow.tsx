@@ -21,7 +21,7 @@ import {
   SIDEBAR_CONTROL_BUTTON_CLASS,
   SIDEBAR_CONTROL_PAIR_SIZE_CLASS,
   SIDEBAR_GROUP_TEXT_CLASS,
-} from "../rows/sidebarRowClasses.js";
+} from "@/components/ui/sidebar-row-classes";
 import {
   Fragment,
   memo,
@@ -43,11 +43,13 @@ import { createPortal } from "react-dom";
 import type { SidebarThread } from "../model/sidebar-thread.js";
 import { toast } from "sonner";
 import {
-  experimental_useSidebarThreadActions,
-  useBbNavigate,
-  useEnvironmentProviders,
-  useSdk,
-} from "@get-bb/plugin-sdk/app";
+  ThreadStatusGlyph,
+  useArchiveEnvironmentThreads,
+} from "@get-bb/plugin/experimental-ui";
+import { useEnvironmentProviders, useSdk } from "@get-bb/plugin/ui";
+import { Composer } from "@get-bb/plugin";
+import { useService } from "@get-bb/plugin/app";
+import { NO_HIDDEN_THREADS, useHiddenThreadsStatus } from "./groupRollups.js";
 import {
   findEnvironmentDisplayProvider,
   getEnvironmentLabelIconName,
@@ -58,7 +60,7 @@ import type { SidebarProject } from "../model/use-sidebar-data.js";
 import {
   ConfirmDeleteDialog,
   ConfirmDeleteDialogContent,
-} from "../ui/ConfirmDeleteDialog.js";
+} from "@/components/ui/confirm-delete-dialog";
 import { getMutationErrorMessage } from "../ui/mutation-errors.js";
 import {
   useSidebarRename,
@@ -72,7 +74,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Icon } from "@/components/ui/icon";
-import { ThreadListEmptyState } from "../ui/ThreadListEmptyState.js";
+import { ThreadListEmptyState } from "@/components/ui/thread-list-empty-state";
 import {
   SidebarMenuSkeleton,
   SidebarStickyGroup,
@@ -93,19 +95,13 @@ import {
   SIDEBAR_HOVER_ACTIONS_FADE_CLASS,
   SIDEBAR_HOVER_ACTIONS_MOBILE_ALWAYS_VALUE,
   SIDEBAR_HOVER_ACTIONS_ROW_CLASS,
-} from "../ui/sidebar-hover-actions.js";
+} from "@/components/ui/sidebar-hover-actions";
 import type {
   CollapsibleSidebarSectionId,
   SidebarSectionId,
 } from "../model/sidebar-section-id.js";
-import {
-  getCollapsedChildActivity,
-  NO_COLLAPSED_CHILD_ACTIVITY,
-  type CollapsedChildActivity,
-} from "../model/thread-activity.js";
 import { cn } from "@/lib/utils";
 import {
-  CollapsedThreadStatusGlyph,
   REORDER_PLACEMENT_CLASS,
   ThreadRow,
   type ThreadRowOptions,
@@ -115,11 +111,14 @@ import {
   buildProjectThreadGroups,
   CHRONOLOGICAL_CONTAINER_ID,
   collectProjectThreadItemNavigationEntries,
+  collectProjectThreadItemSelectionThreadIds,
   countProjectThreadItemRows,
+  environmentComposeTarget,
   getProjectThreadItemDescendants,
   getSidebarDndItemId,
   isSidebarProjectThread,
   projectThreadItemContainsThread,
+  selectedThreadIdWithin,
   type EnvironmentThreadGroup,
   type ProjectThreadItem,
   type ProjectThreadItemRowCountContext,
@@ -138,19 +137,24 @@ import {
 } from "../preferences/atoms.js";
 import {
   SIDEBAR_ROW_BASE_CLASS,
+  SIDEBAR_ROW_SELECTED_STATE_CLASS,
   getSidebarThreadGroupLineLeft,
   getSidebarThreadRowPaddingLeft,
-} from "../rows/sidebarRowClasses.js";
+} from "@/components/ui/sidebar-row-classes";
+import {
+  SIDEBAR_SELECTION_THREAD_IDS_ATTRIBUTE,
+  useAreThreadsSelected,
+  useThreadSelectionStore,
+} from "../selection/threadSelection.js";
 import {
   resolveSectionDropTargetState,
   SectionDropTargetOverlay,
 } from "../dnd/useSectionDropTargetState.js";
 import {
-  SIDEBAR_DRAG_OVERLAY_DROP_ANIMATION,
   useSidebarSortable,
   type SidebarSortableDragBindings,
-} from "../rows/sortableMotion.js";
-import type { ConsumeDragClickSuppression } from "../ui/use-drag-click-suppression.js";
+} from "@/components/ui/sortable-motion";
+import type { ConsumeDragClickSuppression } from "@/components/ui/use-drag-click-suppression";
 import type { NeighborReorderRequest } from "../model/neighbor-reorder.js";
 import { SidebarChildToggleChevron } from "../rows/SidebarChildToggleChevron.js";
 import { SidebarSectionOrderList } from "./SidebarSectionOrderList.js";
@@ -164,7 +168,6 @@ import {
 } from "../rows/sidebarThreadRowDroppable.js";
 import { getSidebarItemKey } from "../rows/sidebarItemKeys.js";
 import { useNestDropPreview } from "../dnd/useNestDropPreview.js";
-import { NO_THREAD_IDS, useThreadsHaveDraft } from "./sidebarDraftPresence.js";
 import { useChronologicalSectionThreadDnd } from "../dnd/SectionThreadDndContext.js";
 import {
   renderBuiltInSidebarSection,
@@ -176,6 +179,7 @@ import {
   useSidebarThreadDragOverlayModifiers,
   SidebarThreadDragChip,
 } from "../dnd/sidebarThreadDragChip.js";
+import { useSortableItemIds } from "../dnd/useStableItemIds.js";
 
 const SIDEBAR_STICKY_PARENT_DEPTH_CAP = 4;
 
@@ -202,7 +206,7 @@ export interface ProjectRowProps {
   collapsedThreadIds: Set<string>;
   collapsedEnvironmentIds: Set<string>;
   onProjectSelect?: () => void;
-  onCreateProjectThread?: (projectId: string) => void;
+  onCreateProjectThread?: (projectId: string, split: boolean) => void;
   onToggleProjectCollapsed: (projectId: string) => void;
   onToggleThreadCollapsed: (threadId: string) => void;
   onToggleEnvironmentCollapsed: (environmentId: string) => void;
@@ -234,7 +238,7 @@ interface SectionThreadTreeProps {
   collapsedThreadIds: Set<string>;
   collapsedEnvironmentIds: Set<string>;
   onProjectSelect?: () => void;
-  onCreateThreadInSection?: (sectionId: string) => void;
+  onCreateThreadInSection?: (sectionId: string, split: boolean) => void;
   onRemoveSection?: (section: SidebarSectionDefinition) => void;
   onToggleThreadCollapsed: (threadId: string) => void;
   onToggleEnvironmentCollapsed: (environmentId: string) => void;
@@ -249,7 +253,7 @@ interface ChronologicalBuiltInSidebarSections {
 
 interface ChronologicalSectionThreadSectionsProps extends SectionThreadTreeProps {
   builtInSections: ChronologicalBuiltInSidebarSections;
-  onCreateThread?: () => void;
+  onCreateThread?: (split: boolean) => void;
   topLevelSectionOrder: readonly SidebarSectionId[];
   fullSectionOrder: readonly SidebarSectionId[];
   onTopLevelSectionOrderChange: (order: SidebarSectionId[]) => void;
@@ -302,7 +306,7 @@ interface ThreadTreeItemRowProps {
   collapsedThreadIds: Set<string>;
   collapsedEnvironmentIds: Set<string>;
   onProjectSelect?: () => void;
-  onCreateThreadInSection?: (sectionId: string) => void;
+  onCreateThreadInSection?: (sectionId: string, split: boolean) => void;
   onRemoveSection?: (section: SidebarSectionDefinition) => void;
   onToggleThreadCollapsed: (threadId: string) => void;
   onToggleEnvironmentCollapsed: (environmentId: string) => void;
@@ -321,7 +325,7 @@ interface SectionTreeItemRowProps {
   collapsedThreadIds: Set<string>;
   collapsedEnvironmentIds: Set<string>;
   onProjectSelect?: () => void;
-  onCreateThreadInSection?: (sectionId: string) => void;
+  onCreateThreadInSection?: (sectionId: string, split: boolean) => void;
   onRemoveSection?: (section: SidebarSectionDefinition) => void;
   onToggleThreadCollapsed: (threadId: string) => void;
   onToggleEnvironmentCollapsed: (environmentId: string) => void;
@@ -338,7 +342,7 @@ function getItemProjectId(item: ProjectThreadItem): string | null {
     case "thread":
       return item.node.thread.projectId;
     case "environment":
-      return item.group.nodes[0].thread.projectId;
+      return environmentComposeTarget(item.group).projectId;
     case "section": {
       const [firstItem] = item.group.items;
       return firstItem === undefined ? null : getItemProjectId(firstItem);
@@ -351,7 +355,7 @@ interface EnvironmentThreadGroupRowProps {
   dragBindings?: SidebarSortableDragBindings;
   sortableRef?: (element: HTMLDivElement | null) => void;
   sortableStyle?: CSSProperties;
-  projectId: string;
+  displayProjectId: string;
   environmentThreadGroup: EnvironmentThreadGroup;
   depthOffset: number;
   selectedThreadId?: string;
@@ -384,18 +388,19 @@ interface EnvironmentThreadGroupHeaderProps {
   rowDepth: number;
   stickyLevel?: number;
   parentLineDepth?: number;
-  childActivity: CollapsedChildActivity;
+  hiddenThreads: readonly SidebarThread[];
+  selectionThreadIds: readonly string[];
   isCollapsed: boolean;
   archiveThreadsPending: boolean;
   onArchiveThreads: () => void;
-  onCreateNewThread: () => void;
+  onCreateNewThread: (split: boolean) => void;
   onToggleCollapsed: (environmentId: string) => void;
 }
 
 interface EnvironmentThreadGroupHeaderActionsProps {
   archiveThreadsPending: boolean;
   onArchiveThreads: () => void;
-  onCreateNewThread: () => void;
+  onCreateNewThread: (split: boolean) => void;
   onRenameEnvironment: () => void;
   onOpenChange: (open: boolean) => void;
   onCloseAutoFocus?: (event: Event) => void;
@@ -418,7 +423,7 @@ function getThreadRowDepth({
 }
 
 function getThreadRowOptions({
-  childActivity,
+  hiddenThreads,
   childCount,
   consumeClickSuppression,
   dragBindings,
@@ -452,14 +457,14 @@ function getThreadRowOptions({
     kind: "parent",
     isCollapsed,
     childCount,
-    childActivity,
+    hiddenThreads,
     ...(stickyLevel !== undefined ? { stickyLevel } : {}),
     onToggleCollapsed: onToggleThreadCollapsed,
   };
 }
 
 interface GetThreadRowOptionsArgs {
-  childActivity: CollapsedChildActivity;
+  hiddenThreads: readonly SidebarThread[];
   childCount: number;
   consumeClickSuppression?: ConsumeDragClickSuppression;
   dragBindings?: SidebarSortableDragBindings;
@@ -532,15 +537,14 @@ function SectionDndSortableList({
   sectionDnd?: SectionThreadDndState | null;
   parentKey: string;
 }) {
+  const itemIds = sectionDnd?.itemIdsByParentKey.get(parentKey);
+  const items = useMemo(() => [...(itemIds ?? [])], [itemIds]);
   if (!sectionDnd) {
     return <>{children}</>;
   }
 
   return (
-    <SortableContext
-      items={[...(sectionDnd.itemIdsByParentKey.get(parentKey) ?? [])]}
-      strategy={verticalListSortingStrategy}
-    >
+    <SortableContext items={items} strategy={verticalListSortingStrategy}>
       {children}
     </SortableContext>
   );
@@ -589,7 +593,9 @@ const DraggableSectionThreadItemRow = memo(
       disabled: false,
       displace: false,
     });
-    const isActive = sectionDnd.activeItemId === itemId;
+    const isActive =
+      sectionDnd.activeItemId === itemId ||
+      (sectionDnd.draggedThreadIds?.has(itemId) ?? false);
 
     return (
       <ThreadTreeItemRow
@@ -644,15 +650,14 @@ const DroppableSectionItemRow = memo(function DroppableSectionItemRow({
 function useArchiveEnvironmentThreadGroupAction({
   environmentId,
 }: UseArchiveEnvironmentThreadGroupActionArgs): UseArchiveEnvironmentThreadGroupActionResult {
-  const actions = experimental_useSidebarThreadActions();
+  const archiveEnvironmentThreads = useArchiveEnvironmentThreads();
   const [archiveThreadsPending, setArchiveThreadsPending] = useState(false);
   const onArchiveThreads = useCallback(() => {
     setArchiveThreadsPending(true);
-    void actions
-      .experimental_archiveEnvironmentThreads(environmentId)
+    void archiveEnvironmentThreads(environmentId)
       .catch(() => {})
       .finally(() => setArchiveThreadsPending(false));
-  }, [actions, environmentId]);
+  }, [archiveEnvironmentThreads, environmentId]);
 
   return { archiveThreadsPending, onArchiveThreads };
 }
@@ -671,7 +676,7 @@ function EnvironmentThreadGroupHeaderActions({
         <SidebarControlButton
           label="New thread in environment"
           icon="MessageSquarePlus"
-          onClick={onCreateNewThread}
+          onClick={(event) => onCreateNewThread(event.metaKey || event.ctrlKey)}
         />
       }
     >
@@ -733,7 +738,8 @@ function EnvironmentThreadGroupHeader({
   rowDepth,
   stickyLevel,
   parentLineDepth,
-  childActivity,
+  hiddenThreads,
+  selectionThreadIds,
   isCollapsed,
   archiveThreadsPending,
   onArchiveThreads,
@@ -741,6 +747,8 @@ function EnvironmentThreadGroupHeader({
   onToggleCollapsed,
 }: EnvironmentThreadGroupHeaderProps) {
   const [isActionsOpen, setIsActionsOpen] = useState(false);
+  const selectionStore = useThreadSelectionStore();
+  const isSelected = useAreThreadsSelected(selectionThreadIds);
   const environmentProviders = useEnvironmentProviders();
   const providerLookup = findEnvironmentDisplayProvider(
     environmentProviders.status === "ready"
@@ -786,23 +794,50 @@ function EnvironmentThreadGroupHeader({
         ? () => updateEnvironment(null)
         : undefined,
   });
-  const iconName = getEnvironmentLabelIconName(providerLookup);
-  const hiddenThreadsHaveDraft = useThreadsHaveDraft(
-    isCollapsed ? childActivity.threadIds : NO_THREAD_IDS,
+  const iconName = getEnvironmentLabelIconName(
+    providerLookup,
+    representativeThread.host?.experimental_icon ?? null,
   );
-  const showRollupGlyph =
-    isCollapsed &&
-    (childActivity.pending ||
-      childActivity.working ||
-      hiddenThreadsHaveDraft ||
-      childActivity.unread ||
-      childActivity.unreadError);
+  const rollup = useHiddenThreadsStatus(
+    isCollapsed ? hiddenThreads : NO_HIDDEN_THREADS,
+    null,
+  );
+  const showRollupGlyph = isCollapsed && rollup.indicator !== "none";
   const className = cn(
     SIDEBAR_HOVER_ACTIONS_ROW_CLASS,
     stickyLevel === undefined && "relative",
     SIDEBAR_ROW_BASE_CLASS,
     COARSE_POINTER_COMPACT_ROW_HEIGHT_CLASS,
+    "select-none",
+    isSelected && SIDEBAR_ROW_SELECTED_STATE_CLASS,
   );
+  const handleClick: MouseEventHandler<HTMLDivElement> = (event) => {
+    if (rename.isEditing) return;
+    if (
+      event.target instanceof Element &&
+      event.target.closest("a, button, input, [role='menu']") !== null
+    ) {
+      return;
+    }
+    if (
+      selectionStore.handleGroupClick(
+        selectionThreadIds,
+        event,
+        event.currentTarget,
+      )
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  };
+  const selectionProps = {
+    "data-sidebar-environment-selected": isSelected ? "" : undefined,
+    [SIDEBAR_SELECTION_THREAD_IDS_ATTRIBUTE]:
+      isCollapsed && selectionThreadIds.length > 0
+        ? selectionThreadIds.join(" ")
+        : undefined,
+    onClick: handleClick,
+  };
   const style = {
     paddingLeft: getSidebarThreadRowPaddingLeft(rowDepth),
   };
@@ -868,7 +903,7 @@ function EnvironmentThreadGroupHeader({
               "pointer-events-none absolute right-0 flex items-center justify-center text-subtle-foreground [@media(hover:none)]:static [@media(hover:none)]:shrink-0",
             )}
           >
-            <CollapsedThreadStatusGlyph activity={childActivity} />
+            <ThreadStatusGlyph indicator={rollup.indicator} />
           </span>
         ) : null}
         <div
@@ -905,6 +940,7 @@ function EnvironmentThreadGroupHeader({
         ref={dragBindings?.setActivatorNodeRef}
         tier="parent"
         data-sidebar-rename-row=""
+        {...selectionProps}
         level={stickyLevel}
         className={className}
         style={style}
@@ -920,6 +956,7 @@ function EnvironmentThreadGroupHeader({
       {...dragBindings?.listeners}
       ref={dragBindings?.setActivatorNodeRef}
       data-sidebar-rename-row=""
+      {...selectionProps}
       className={className}
       style={style}
     >
@@ -933,7 +970,7 @@ const EnvironmentThreadGroupRow = memo(function EnvironmentThreadGroupRow({
   dragBindings,
   sortableRef,
   sortableStyle,
-  projectId,
+  displayProjectId,
   environmentThreadGroup,
   depthOffset,
   selectedThreadId,
@@ -960,7 +997,7 @@ const EnvironmentThreadGroupRow = memo(function EnvironmentThreadGroupRow({
           nodeDepth: nodeDepth - 1,
         })
       : undefined;
-  const sidebarActions = experimental_useSidebarThreadActions();
+  const composer = useService(Composer);
   const sectionWhenUnpinned = nodes.every(
     (node) => node.thread.sectionId === representativeThread.sectionId,
   )
@@ -969,33 +1006,41 @@ const EnvironmentThreadGroupRow = memo(function EnvironmentThreadGroupRow({
   const { sectionId, pinned } = useThreadCreationPlacement(sectionWhenUnpinned);
   const { archiveThreadsPending, onArchiveThreads } =
     useArchiveEnvironmentThreadGroupAction({ environmentId });
-  const handleCreateNewThread = useCallback(() => {
-    onProjectSelect?.();
-    sidebarActions.openNewThread({
-      projectId,
-      environmentId,
-      experimental_placement: { sectionId, pinned },
-      focusPrompt: true,
-    });
-  }, [
-    environmentId,
-    onProjectSelect,
-    projectId,
-    sectionId,
-    pinned,
-    sidebarActions,
-  ]);
+  const handleCreateNewThread = useCallback(
+    (split: boolean) => {
+      onProjectSelect?.();
+      composer.open({
+        ...environmentComposeTarget(environmentThreadGroup),
+        placement: { sectionId, pinned },
+        focusPrompt: true,
+        ...(split ? { split: true } : {}),
+      });
+    },
+    [environmentThreadGroup, composer, onProjectSelect, sectionId, pinned],
+  );
   const nodeItems = useMemo<ProjectThreadItem[]>(
     () => nodes.map((node) => ({ kind: "thread", node })),
     [nodes],
   );
-  const { itemKeys, estimateRows, getNavigationEntries, alwaysMountedKeys } =
-    useWindowedThreadItems({
-      items: nodeItems,
-      collapsedThreadIds,
-      collapsedEnvironmentIds,
-      selectedThreadId,
-    });
+  const {
+    itemKeys,
+    estimateRows,
+    getNavigationEntries,
+    getSelectionThreadIds,
+    alwaysMountedKeys,
+  } = useWindowedThreadItems({
+    items: nodeItems,
+    collapsedThreadIds,
+    collapsedEnvironmentIds,
+    selectedThreadId,
+  });
+  const selectionThreadIds = useMemo(
+    () =>
+      isCollapsed
+        ? stats.hiddenThreads.map((thread) => thread.id)
+        : nodeItems.flatMap((_, index) => getSelectionThreadIds(index)),
+    [getSelectionThreadIds, isCollapsed, nodeItems, stats.hiddenThreads],
+  );
 
   return (
     <>
@@ -1015,7 +1060,8 @@ const EnvironmentThreadGroupRow = memo(function EnvironmentThreadGroupRow({
             node: representativeNode,
           })}
           parentLineDepth={parentLineDepth}
-          childActivity={stats.childActivity}
+          hiddenThreads={stats.hiddenThreads}
+          selectionThreadIds={selectionThreadIds}
           isCollapsed={isCollapsed}
           archiveThreadsPending={archiveThreadsPending}
           onArchiveThreads={onArchiveThreads}
@@ -1029,6 +1075,7 @@ const EnvironmentThreadGroupRow = memo(function EnvironmentThreadGroupRow({
               itemKeys={itemKeys}
               estimateRows={estimateRows}
               getNavigationEntries={getNavigationEntries}
+              getSelectionThreadIds={getSelectionThreadIds}
               alwaysMountedKeys={alwaysMountedKeys}
               renderItem={(index) => {
                 const node = nodes[index];
@@ -1038,12 +1085,15 @@ const EnvironmentThreadGroupRow = memo(function EnvironmentThreadGroupRow({
                 return (
                   <SectionDndItemRow
                     key={node.thread.id}
-                    projectId={projectId}
+                    projectId={displayProjectId}
                     item={nodeItems[index]}
                     sectionDnd={sectionDnd}
                     depthOffset={depthOffset + 1}
                     isEnvGrouped
-                    selectedThreadId={selectedThreadId}
+                    selectedThreadId={selectedThreadIdWithin(
+                      nodeItems[index],
+                      selectedThreadId,
+                    )}
                     collapsedThreadIds={collapsedThreadIds}
                     collapsedEnvironmentIds={collapsedEnvironmentIds}
                     onProjectSelect={onProjectSelect}
@@ -1089,7 +1139,7 @@ export const PinnedEnvironmentThreadGroupRow = memo(
     });
     return (
       <EnvironmentThreadGroupRow
-        projectId={group.nodes[0].thread.projectId}
+        displayProjectId={environmentComposeTarget(group).projectId}
         environmentThreadGroup={group}
         sectionDnd={sectionDnd ?? undefined}
         dragBindings={dragBindings}
@@ -1179,7 +1229,9 @@ const ThreadTreeItemRow = memo(function ThreadTreeItemRow({
 
   return (
     <EnvironmentThreadGroupRow
-      projectId={projectId ?? item.group.nodes[0].thread.projectId}
+      displayProjectId={
+        projectId ?? environmentComposeTarget(item.group).projectId
+      }
       environmentThreadGroup={item.group}
       sectionDnd={sectionDnd}
       dragBindings={dragBindings}
@@ -1239,7 +1291,7 @@ export function SectionThreadDragOverlayPortal({
   return createPortal(
     <DragOverlay
       className="cursor-grabbing"
-      dropAnimation={activeThread ? SIDEBAR_DRAG_OVERLAY_DROP_ANIMATION : null}
+      dropAnimation={null}
       modifiers={modifiers}
     >
       {activeThread ? <SectionThreadDragOverlay thread={activeThread} /> : null}
@@ -1309,13 +1361,18 @@ const SectionTreeItemRow = memo(function SectionTreeItemRow({
     () => getProjectThreadItemDescendants(section.items),
     [section.items],
   );
-  const { itemKeys, estimateRows, getNavigationEntries, alwaysMountedKeys } =
-    useWindowedThreadItems({
-      items: section.items,
-      collapsedThreadIds,
-      collapsedEnvironmentIds,
-      selectedThreadId,
-    });
+  const {
+    itemKeys,
+    estimateRows,
+    getNavigationEntries,
+    getSelectionThreadIds,
+    alwaysMountedKeys,
+  } = useWindowedThreadItems({
+    items: section.items,
+    collapsedThreadIds,
+    collapsedEnvironmentIds,
+    selectedThreadId,
+  });
 
   const childrenArea = showChildren ? (
     <div className="relative space-y-px">
@@ -1328,6 +1385,7 @@ const SectionTreeItemRow = memo(function SectionTreeItemRow({
             itemKeys={itemKeys}
             estimateRows={estimateRows}
             getNavigationEntries={getNavigationEntries}
+            getSelectionThreadIds={getSelectionThreadIds}
             alwaysMountedKeys={alwaysMountedKeys}
             renderItem={(index) => {
               const item = section.items[index];
@@ -1341,7 +1399,10 @@ const SectionTreeItemRow = memo(function SectionTreeItemRow({
                     projectId={getItemProjectId(item)}
                     item={item}
                     depthOffset={depthOffset === 0 ? 0 : depthOffset + 1}
-                    selectedThreadId={selectedThreadId}
+                    selectedThreadId={selectedThreadIdWithin(
+                      item,
+                      selectedThreadId,
+                    )}
                     collapsedThreadIds={collapsedThreadIds}
                     collapsedEnvironmentIds={collapsedEnvironmentIds}
                     onProjectSelect={onProjectSelect}
@@ -1367,7 +1428,7 @@ const SectionTreeItemRow = memo(function SectionTreeItemRow({
         sectionId={buildSidebarEntitySectionId("section", section.id)}
         onNewThread={
           onCreateThreadInSection
-            ? () => onCreateThreadInSection(section.id)
+            ? (split: boolean) => onCreateThreadInSection(section.id, split)
             : undefined
         }
         onOpenChange={setIsTopLevelActionsOpen}
@@ -1394,7 +1455,6 @@ const SectionTreeItemRow = memo(function SectionTreeItemRow({
           isCollapsed,
           onToggleCollapsed: handleToggleCollapsed,
         }}
-        collapsedActivity={section.activity}
         collapsedThreads={sectionThreads}
         consumeClickSuppression={consumeClickSuppression}
         dragBindings={rename.isEditing ? undefined : dragBindings}
@@ -1429,14 +1489,13 @@ const SectionTreeItemRow = memo(function SectionTreeItemRow({
         onRenameFromMenu={rename.startEditingFromMenu}
         depth={headerDepth}
         onCloseAutoFocus={rename.onCloseAutoFocus}
-        activity={section.activity}
         collapsedThreads={sectionThreads}
         consumeClickSuppression={consumeClickSuppression}
         dragBindings={rename.isEditing ? undefined : dragBindings}
         isCollapsed={isCollapsed}
         onCreateThread={
           onCreateThreadInSection
-            ? () => onCreateThreadInSection(section.id)
+            ? (split: boolean) => onCreateThreadInSection(section.id, split)
             : undefined
         }
         onRemove={onRemoveSection ? () => onRemoveSection(section) : undefined}
@@ -1521,7 +1580,7 @@ export const ThreadTreeNodeRow = memo(function ThreadTreeNodeRow({
   const options = useMemo<ThreadRowOptions>(
     () =>
       getThreadRowOptions({
-        childActivity: node.stats.childActivity,
+        hiddenThreads: node.stats.hiddenThreads,
         childCount: node.stats.childCount,
         consumeClickSuppression,
         dragBindings,
@@ -1551,13 +1610,18 @@ export const ThreadTreeNodeRow = memo(function ThreadTreeNodeRow({
   );
   const rowProjectId = node.thread.projectId;
   const crossProjectId = rowProjectId !== projectId ? rowProjectId : null;
-  const { itemKeys, estimateRows, getNavigationEntries, alwaysMountedKeys } =
-    useWindowedThreadItems({
-      items: node.children,
-      collapsedThreadIds,
-      collapsedEnvironmentIds,
-      selectedThreadId,
-    });
+  const {
+    itemKeys,
+    estimateRows,
+    getNavigationEntries,
+    getSelectionThreadIds,
+    alwaysMountedKeys,
+  } = useWindowedThreadItems({
+    items: node.children,
+    collapsedThreadIds,
+    collapsedEnvironmentIds,
+    selectedThreadId,
+  });
   const row = (
     <ThreadRow
       thread={node.thread}
@@ -1589,6 +1653,7 @@ export const ThreadTreeNodeRow = memo(function ThreadTreeNodeRow({
               itemKeys={itemKeys}
               estimateRows={estimateRows}
               getNavigationEntries={getNavigationEntries}
+              getSelectionThreadIds={getSelectionThreadIds}
               alwaysMountedKeys={alwaysMountedKeys}
               renderItem={(index) => {
                 const item = node.children[index];
@@ -1609,7 +1674,10 @@ export const ThreadTreeNodeRow = memo(function ThreadTreeNodeRow({
                       projectId={rowProjectId}
                       item={item}
                       depthOffset={depthOffset}
-                      selectedThreadId={selectedThreadId}
+                      selectedThreadId={selectedThreadIdWithin(
+                        item,
+                        selectedThreadId,
+                      )}
                       collapsedThreadIds={collapsedThreadIds}
                       collapsedEnvironmentIds={collapsedEnvironmentIds}
                       onProjectSelect={onProjectSelect}
@@ -1656,7 +1724,7 @@ interface SectionThreadTreeItemsProps {
   onProjectSelect?: () => void;
   onToggleThreadCollapsed: (threadId: string) => void;
   onToggleEnvironmentCollapsed: (environmentId: string) => void;
-  onCreateThreadInSection?: (sectionId: string) => void;
+  onCreateThreadInSection?: (sectionId: string, split: boolean) => void;
   onRemoveSection?: (section: SidebarSectionDefinition) => void;
 }
 
@@ -1726,6 +1794,15 @@ function useWindowedThreadItems({
     },
     [items, rowCountContext],
   );
+  const getSelectionThreadIds = useCallback(
+    (index: number) => {
+      const item = items[index];
+      return item
+        ? collectProjectThreadItemSelectionThreadIds(item, rowCountContext)
+        : [];
+    },
+    [items, rowCountContext],
+  );
   const alwaysMountedKeys = useMemo(() => {
     const keys = new Set<string>();
     for (const item of items) {
@@ -1739,7 +1816,13 @@ function useWindowedThreadItems({
     }
     return keys.size > 0 ? keys : undefined;
   }, [items, selectedThreadId, rename]);
-  return { itemKeys, estimateRows, getNavigationEntries, alwaysMountedKeys };
+  return {
+    itemKeys,
+    estimateRows,
+    getNavigationEntries,
+    getSelectionThreadIds,
+    alwaysMountedKeys,
+  };
 }
 
 function SectionThreadTreeItems({
@@ -1757,18 +1840,24 @@ function SectionThreadTreeItems({
   onCreateThreadInSection,
   onRemoveSection,
 }: SectionThreadTreeItemsProps) {
-  const { itemKeys, estimateRows, getNavigationEntries, alwaysMountedKeys } =
-    useWindowedThreadItems({
-      items,
-      collapsedThreadIds,
-      collapsedEnvironmentIds,
-      selectedThreadId,
-    });
+  const {
+    itemKeys,
+    estimateRows,
+    getNavigationEntries,
+    getSelectionThreadIds,
+    alwaysMountedKeys,
+  } = useWindowedThreadItems({
+    items,
+    collapsedThreadIds,
+    collapsedEnvironmentIds,
+    selectedThreadId,
+  });
   const rows = (
     <SidebarWindowedItems
       itemKeys={itemKeys}
       estimateRows={estimateRows}
       getNavigationEntries={getNavigationEntries}
+      getSelectionThreadIds={getSelectionThreadIds}
       alwaysMountedKeys={alwaysMountedKeys}
       renderItem={(index) => {
         const item = items[index];
@@ -1782,7 +1871,7 @@ function SectionThreadTreeItems({
               projectId={projectId ?? getItemProjectId(item)}
               item={item}
               depthOffset={depthOffset}
-              selectedThreadId={selectedThreadId}
+              selectedThreadId={selectedThreadIdWithin(item, selectedThreadId)}
               collapsedThreadIds={collapsedThreadIds}
               collapsedEnvironmentIds={collapsedEnvironmentIds}
               onProjectSelect={onProjectSelect}
@@ -1954,7 +2043,14 @@ export const ChronologicalSectionThreadSections = memo(
       threads,
     });
     const sectionItems = rootItems.filter((item) => item.kind === "section");
-    const looseItems = rootItems.filter((item) => item.kind !== "section");
+    const looseItems = useMemo(
+      () => rootItems.filter((item) => item.kind !== "section"),
+      [rootItems],
+    );
+    const looseItemIds = useSortableItemIds(
+      useMemo(() => looseItems.map(getSidebarDndItemId), [looseItems]),
+      renderedSectionDnd?.isDragging === true,
+    );
     const looseThreads = getProjectThreadItemDescendants(looseItems);
 
     const renderItems = (items: readonly ProjectThreadItem[]) => (
@@ -1987,7 +2083,7 @@ export const ChronologicalSectionThreadSections = memo(
         <ThreadTreeLoadingSkeleton />
       ) : looseItems.length > 0 ? (
         <SortableContext
-          items={looseItems.map(getSidebarDndItemId)}
+          items={looseItemIds}
           strategy={verticalListSortingStrategy}
         >
           {renderItems(looseItems)}
@@ -2017,7 +2113,6 @@ export const ChronologicalSectionThreadSections = memo(
       pinned: builtInSections.pinned,
       threads: {
         ...builtInSections.threads,
-        activity: getCollapsedChildActivity(looseThreads),
         collapsedThreads: looseThreads,
         content: threadsContent,
       },
@@ -2055,7 +2150,7 @@ export const ChronologicalSectionThreadSections = memo(
         title: item.group.name,
         threads: getProjectThreadItemDescendants(item.group.items),
         onNewThread: onCreateThreadInSection
-          ? () => onCreateThreadInSection(item.group.id)
+          ? (split: boolean) => onCreateThreadInSection(item.group.id, split)
           : undefined,
         renderContent: (close: () => void) => (
           <ProjectThreadTree
@@ -2178,9 +2273,12 @@ function ProjectRowComponent({
   const handleProjectRowToggle = useCallback(() => {
     onToggleProjectCollapsed(project.id);
   }, [onToggleProjectCollapsed, project.id]);
-  const handleCreateThread = useCallback(() => {
-    onCreateProjectThread?.(project.id);
-  }, [onCreateProjectThread, project.id]);
+  const handleCreateThread = useCallback(
+    (split: boolean) => {
+      onCreateProjectThread?.(project.id, split);
+    },
+    [onCreateProjectThread, project.id],
+  );
   const requestRemove = useCallback(() => setIsRemoveDialogOpen(true), []);
   const confirmRemove = useCallback(() => {
     setIsRemovePending(true);
@@ -2197,12 +2295,6 @@ function ProjectRowComponent({
       })
       .finally(() => setIsRemovePending(false));
   }, [project.id, sdk]);
-  const projectActivity = useMemo<CollapsedChildActivity>(() => {
-    if (!isCollapsed || threadListState.status !== "ready") {
-      return NO_COLLAPSED_CHILD_ACTIVITY;
-    }
-    return getCollapsedChildActivity(projectThreads);
-  }, [isCollapsed, projectThreads, threadListState.status]);
   const projectActions = (
     <SidebarHeaderControls
       label={project.name}
@@ -2252,7 +2344,6 @@ function ProjectRowComponent({
               isCollapsed,
               onToggleCollapsed: handleProjectRowToggle,
             }}
-            collapsedActivity={projectActivity}
             collapsedThreads={projectThreads}
             consumeClickSuppression={consumeProjectClickSuppression}
             dragBindings={rename.isEditing ? undefined : projectDragBindings}

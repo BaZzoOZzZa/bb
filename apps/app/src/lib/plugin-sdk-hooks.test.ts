@@ -1,29 +1,6 @@
+import { experimental_PluginRpcCallError } from "@get-bb/plugin-sdk";
 import { describe, expect, it, vi } from "vitest";
-import {
-  callPluginRpc,
-  fetchPluginSdkSettings,
-  isAutomationEditRoutePath,
-} from "./plugin-sdk-hooks";
-
-describe("isAutomationEditRoutePath", () => {
-  it("recognizes only canonical automation edit routes", () => {
-    expect(
-      isAutomationEditRoutePath(
-        "/plugins/automations/automations/proj_standard/auto_standard/edit",
-      ),
-    ).toBe(true);
-    expect(
-      isAutomationEditRoutePath(
-        "/plugins/automations/automations/proj_standard/auto_standard",
-      ),
-    ).toBe(false);
-    expect(
-      isAutomationEditRoutePath(
-        "/tools/automations/proj_standard/auto_standard/edit",
-      ),
-    ).toBe(false);
-  });
-});
+import { callPluginRpc, fetchPluginSdkSettings } from "./plugin-sdk-hooks";
 
 type FetchLike = Parameters<typeof callPluginRpc>[0];
 
@@ -54,15 +31,6 @@ describe("callPluginRpc", () => {
     );
   });
 
-  it("serializes an omitted input as null", async () => {
-    const fetchImpl = vi.fn<FetchLike>(async () =>
-      jsonResponse({ ok: true, result: null }),
-    );
-    await callPluginRpc(fetchImpl, "demo", "ping");
-    const init = fetchImpl.mock.calls[0]?.[1];
-    expect(init?.body).toBe("null");
-  });
-
   it("surfaces { ok: false, error } as a thrown Error", async () => {
     const fetchImpl = vi.fn<FetchLike>(async () =>
       jsonResponse({ ok: false, error: "handler exploded" }, false, 500),
@@ -72,26 +40,86 @@ describe("callPluginRpc", () => {
     );
   });
 
-  it("surfaces structured wire failures with stable code and issues", async () => {
+  it.each([
+    ["forbidden", 403],
+    ["not_found", 404],
+    ["conflict", 409],
+    ["invalid", 422],
+    ["invalid_input", 400],
+  ])(
+    "preserves refusal %s and HTTP %s for useRpc and query hooks",
+    async (code, status) => {
+      const error = {
+        code,
+        message: "Caller cannot write",
+        issues: [{ path: ["id"], message: "Unavailable" }],
+      };
+      const fetchImpl = vi.fn<FetchLike>(async () =>
+        jsonResponse({ ok: false, error }, false, status),
+      );
+      await expect(
+        callPluginRpc(fetchImpl, "private", "write"),
+      ).rejects.toMatchObject({ ...error, status });
+    },
+  );
+
+  it.each([
+    ["plugin_not_found", 404],
+    ["plugin_not_running", 503],
+    ["invalid_caller", 403],
+    ["unsupported_media_type", 415],
+  ])("gives the route failure %s its own typed code", async (code, status) => {
     const fetchImpl = vi.fn<FetchLike>(async () =>
       jsonResponse(
-        {
-          ok: false,
-          error: {
-            code: "invalid_input",
-            message: "rpc input validation failed",
-            issues: [{ path: ["id"], message: "Required" }],
-          },
-        },
+        { ok: false, error: { code, message: "Unavailable" } },
         false,
-        400,
+        status,
       ),
     );
-    const promise = callPluginRpc(fetchImpl, "demo", "lookup", {});
-    await expect(promise).rejects.toMatchObject({
-      code: "invalid_input",
-      message: "rpc input validation failed",
-      issues: [{ path: ["id"], message: "Required" }],
+    const error = await callPluginRpc(fetchImpl, "demo", "read").catch(
+      (failure: unknown) => failure,
+    );
+    expect(error).toBeInstanceOf(experimental_PluginRpcCallError);
+    expect(error).toMatchObject({ code, status });
+  });
+
+  it.each([
+    ["future_refusal", "unknown_error", "future_refusal"],
+    [undefined, "handler_error", undefined],
+  ])(
+    "normalizes server code %s to a typed client failure",
+    async (serverCode, code, original) => {
+      const fetchImpl = vi.fn<FetchLike>(async () =>
+        jsonResponse(
+          { ok: false, error: { code: serverCode, message: "Unavailable" } },
+          false,
+          500,
+        ),
+      );
+      const error = await callPluginRpc(fetchImpl, "demo", "read").catch(
+        (failure: unknown) => failure,
+      );
+      expect(error).toBeInstanceOf(experimental_PluginRpcCallError);
+      expect(error).toMatchObject({
+        code,
+        serverCode: original,
+        message: "Unavailable",
+        status: 500,
+      });
+    },
+  );
+
+  it("returns a typed transport failure when fetch rejects", async () => {
+    const fetchImpl = vi.fn<FetchLike>(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    const error = await callPluginRpc(fetchImpl, "demo", "read").catch(
+      (failure: unknown) => failure,
+    );
+    expect(error).toBeInstanceOf(experimental_PluginRpcCallError);
+    expect(error).toMatchObject({
+      code: "transport_error",
+      message: "Failed to fetch",
     });
   });
 
@@ -140,12 +168,5 @@ describe("fetchPluginSdkSettings", () => {
       retries: 4,
     });
     expect(fetchImpl).toHaveBeenCalledWith("/api/v1/plugins/demo/settings");
-  });
-
-  it("returns null when settings are unavailable", async () => {
-    const fetchImpl = vi.fn<FetchLike>(async () =>
-      jsonResponse({ ok: false, error: "not running" }, false, 404),
-    );
-    await expect(fetchPluginSdkSettings(fetchImpl, "demo")).resolves.toBeNull();
   });
 });

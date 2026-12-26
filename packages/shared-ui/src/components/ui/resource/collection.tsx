@@ -1,3 +1,4 @@
+import { ExpandableText } from "../expandable-text";
 import type { ReactNode, Ref } from "react";
 import { Button, type ButtonProps } from "../button";
 import { ScrollArea } from "../scroll-area";
@@ -9,7 +10,7 @@ import { ResourceTabDescription } from "./toolbar";
 export interface ResourceCollectionMode<Mode extends string> {
   id: Mode;
   label: ReactNode;
-  count?: number;
+  count?: number | "pending";
   accessibleLabel?: string;
 }
 
@@ -51,7 +52,7 @@ export function ResourceCollectionPage<Mode extends string>({
         </div>
       </div>
       {hasModes || actions !== undefined ? (
-        <div className="md:pr-3">
+        <div className="@container/resource-collection-modes md:pr-3">
           <div
             className={cn(
               "flex flex-wrap items-center justify-between gap-2",
@@ -106,7 +107,14 @@ export function ResourceCollectionPage<Mode extends string>({
                     }}
                   >
                     {mode.label}
-                    {mode.count !== undefined ? (
+                    {mode.count === "pending" ? (
+                      <span
+                        className="invisible text-2xs text-subtle-foreground"
+                        aria-hidden
+                      >
+                        0
+                      </span>
+                    ) : mode.count !== undefined ? (
                       <span className="text-2xs text-subtle-foreground">
                         {mode.count}
                       </span>
@@ -300,13 +308,16 @@ type ResourceBrowseCardProps = {
   leading?: ReactNode;
   leadingClassName?: string;
   title: ReactNode;
+  titleDetail?: ReactNode;
   description?: ReactNode;
-  descriptionLines?: 2 | 3;
+  descriptionLines?: 2 | 3 | "expandable";
+  descriptionAlign?: "center" | "start";
   byline?: ReactNode;
   headerAction?: ReactNode;
   footerMeta?: ReactNode;
   footer?: ReactNode;
   pointerOnlyOpen?: boolean;
+  disabled?: boolean;
 } & (
   | { openLabel: string; onOpen: (trigger: HTMLButtonElement) => void }
   | { openLabel?: undefined; onOpen?: undefined }
@@ -317,23 +328,32 @@ export function ResourceBrowseCard({
   leading,
   leadingClassName,
   title,
+  titleDetail,
   description,
   descriptionLines = 2,
+  descriptionAlign = "center",
   byline,
   headerAction,
   footerMeta,
   footer,
   pointerOnlyOpen = false,
+  disabled = false,
   openLabel,
   onOpen,
 }: ResourceBrowseCardProps) {
   const hasLeading =
     leading !== undefined && leading !== null && leading !== false;
+  const titleNode = (
+    <span className="block truncate text-sm font-medium text-foreground">
+      {title}
+    </span>
+  );
   return (
     <div
       className={cn(
         "group relative grid min-h-28 w-full grid-cols-[minmax(0,1fr)_auto] grid-rows-[auto_1fr_auto] gap-2 rounded-lg border border-border bg-card p-3 text-left",
         onOpen &&
+          !disabled &&
           "transition-[border-color,box-shadow,background-color] duration-150 hover:border-foreground/30 hover:bg-[color-mix(in_oklab,var(--ink)_2.5%,transparent)] hover:shadow-sm",
         className,
       )}
@@ -341,16 +361,17 @@ export function ResourceBrowseCard({
       {onOpen ? (
         <button
           type="button"
+          disabled={disabled}
           aria-label={pointerOnlyOpen ? undefined : openLabel}
           aria-hidden={pointerOnlyOpen || undefined}
           tabIndex={pointerOnlyOpen ? -1 : undefined}
           data-resource-card-pointer-action={pointerOnlyOpen ? "" : undefined}
           onClick={(event) => onOpen(event.currentTarget)}
-          className="absolute inset-0 cursor-pointer rounded-md focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="absolute inset-0 cursor-pointer rounded-md focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-default"
         />
       ) : null}
       {hasLeading ? (
-        <span className="pointer-events-none relative col-start-1 row-start-1 flex min-w-0 items-center">
+        <span className="pointer-events-none relative col-start-1 row-start-1 grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center">
           <span
             className={cn(
               "flex size-6 shrink-0 items-center justify-center",
@@ -359,11 +380,17 @@ export function ResourceBrowseCard({
           >
             {leading}
           </span>
-          <span className="ml-3 min-w-0 flex-1">{renderTitle()}</span>
+          <span className="ml-3 min-w-0">{titleNode}</span>
+          {titleDetail ? (
+            <span className="col-start-2 ml-3 mt-1 min-w-0">{titleDetail}</span>
+          ) : null}
         </span>
       ) : (
         <span className="pointer-events-none relative col-start-1 row-start-1 min-w-0 self-center">
-          {renderTitle()}
+          {titleNode}
+          {titleDetail ? (
+            <span className="mt-1 block min-w-0">{titleDetail}</span>
+          ) : null}
         </span>
       )}
       {headerAction ? (
@@ -377,11 +404,20 @@ export function ResourceBrowseCard({
       {description ? (
         <span
           className={cn(
-            "pointer-events-none relative col-span-2 row-start-2 self-center text-left text-xs leading-snug text-muted-foreground",
-            descriptionLines === 3 ? "line-clamp-3" : "line-clamp-2",
+            "pointer-events-none relative col-span-2 row-start-2 text-left text-xs leading-snug text-muted-foreground",
+            descriptionAlign === "start" ? "self-start" : "self-center",
+            descriptionLines === "expandable"
+              ? "break-words"
+              : descriptionLines === 3
+                ? "line-clamp-3"
+                : "line-clamp-2",
           )}
         >
-          {description}
+          {descriptionLines === "expandable" ? (
+            <ExpandableText>{description}</ExpandableText>
+          ) : (
+            description
+          )}
         </span>
       ) : null}
       {byline ? (
@@ -401,14 +437,6 @@ export function ResourceBrowseCard({
       ) : null}
     </div>
   );
-
-  function renderTitle() {
-    return (
-      <span className="block truncate text-sm font-medium text-foreground">
-        {title}
-      </span>
-    );
-  }
 }
 
 export function ResourceTemplateBrowseCard({

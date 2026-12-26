@@ -1,24 +1,33 @@
 import { memo, useMemo } from "react";
 import { useIntersectionObserver } from "usehooks-ts";
 import { cn } from "@bb/shared-ui/lib/utils";
-import type { DiffPresentation } from "@/components/code/code-rendering";
-import { GitDiffCardBody, useGitDiffCardBody } from "./GitDiffCardBody";
+import { CoreGitDiffRendererProvider } from "./CoreGitDiffRendererProvider";
+import type { DiffPresentation } from "@bb/shared-ui/git-diff/renderers";
+import {
+  GitDiffCardBody,
+  useGitDiffCardBody,
+} from "@bb/shared-ui/git-diff/card-body";
 import {
   GitDiffCardHeader,
   gitDiffCardHeaderWrapperClass,
   type GitDiffCardHeaderModel,
-} from "./GitDiffCardHeader";
+} from "@bb/shared-ui/git-diff/card-header";
 import {
   formatGitDiffFileLabel,
   getGitDiffFileChangeKind,
   getOpenableGitDiffPath,
   normalizeGitDiffPath,
-  summarizeGitDiffFile,
   type ParsedGitDiffFile,
-} from "./git-diff-parsing";
+} from "@bb/shared-ui/git-diff/parsing";
+
+interface GitDiffCardLineCounts {
+  insertions: number;
+  deletions: number;
+}
 
 interface GitDiffCardProps {
   fileDiff: ParsedGitDiffFile;
+  lineCounts: GitDiffCardLineCounts;
   presentation: DiffPresentation;
   patchText?: string;
   filePathRoot?: string | null;
@@ -29,20 +38,21 @@ interface GitDiffCardProps {
 
 function buildGitDiffCardHeaderModel(
   fileDiff: ParsedGitDiffFile,
+  lineCounts: GitDiffCardLineCounts,
 ): GitDiffCardHeaderModel {
-  const stats = summarizeGitDiffFile(fileDiff);
   return {
     label: formatGitDiffFileLabel(fileDiff),
     path: normalizeGitDiffPath(fileDiff.name) ?? fileDiff.name,
     openablePath: getOpenableGitDiffPath(fileDiff),
     changeKind: getGitDiffFileChangeKind(fileDiff),
-    insertions: stats.insertions,
-    deletions: stats.deletions,
+    insertions: lineCounts.insertions,
+    deletions: lineCounts.deletions,
   };
 }
 
 export const GitDiffCard = memo(function GitDiffCard({
   fileDiff,
+  lineCounts,
   presentation,
   patchText,
   filePathRoot,
@@ -50,9 +60,10 @@ export const GitDiffCard = memo(function GitDiffCard({
   cardClassName,
   showStuckHeaderEdge = true,
 }: GitDiffCardProps) {
+  const { insertions, deletions } = lineCounts;
   const headerModel = useMemo(
-    () => buildGitDiffCardHeaderModel(fileDiff),
-    [fileDiff],
+    () => buildGitDiffCardHeaderModel(fileDiff, { insertions, deletions }),
+    [fileDiff, insertions, deletions],
   );
   const previousPath = normalizeGitDiffPath(fileDiff.prevName) ?? null;
   const bodyState = useGitDiffCardBody({
@@ -69,36 +80,39 @@ export const GitDiffCard = memo(function GitDiffCard({
   const isHeaderStuck = stickyHeader && !isIntersecting;
 
   return (
-    <div
-      className={cn(
-        "rounded-lg border border-border bg-background",
-        cardClassName,
-      )}
-    >
-      {stickyHeader ? <div ref={stickySentinelRef} className="h-0" /> : null}
+    <CoreGitDiffRendererProvider>
       <div
-        className={gitDiffCardHeaderWrapperClass({
-          stickyHeader,
-          isBodyHidden: !hasChanges,
-          isStuck: isHeaderStuck,
-          showStuckHeaderEdge,
-        })}
+        className={cn(
+          "rounded-lg border border-border bg-background",
+          cardClassName,
+        )}
       >
-        <GitDiffCardHeader
-          model={headerModel}
-          previousPath={previousPath}
-          filePathRoot={filePathRoot}
-          hasChanges={hasChanges}
-        />
+        {stickyHeader ? <div ref={stickySentinelRef} className="h-0" /> : null}
+        <div
+          className={gitDiffCardHeaderWrapperClass({
+            stickyHeader,
+            isBodyHidden: !hasChanges,
+            isStuck: isHeaderStuck,
+            showStuckHeaderEdge,
+          })}
+        >
+          <GitDiffCardHeader
+            model={headerModel}
+            previousPath={previousPath}
+            filePathRoot={filePathRoot}
+            hasChanges={hasChanges}
+          />
+        </div>
+        {hasChanges ? (
+          <GitDiffCardBody
+            state={bodyState}
+            presentation={presentation}
+            svgDisplayMode="preview"
+            reservesCollapseGutter={false}
+            defersOffscreenRendering
+          />
+        ) : null}
       </div>
-      {hasChanges ? (
-        <GitDiffCardBody
-          state={bodyState}
-          presentation={presentation}
-          svgDisplayMode="preview"
-          reservesCollapseGutter={false}
-        />
-      ) : null}
-    </div>
+    </CoreGitDiffRendererProvider>
   );
 });

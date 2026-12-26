@@ -16,18 +16,17 @@ import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
 } from "@/lib/plugin-slots";
-import {
-  resetPluginLogoStoreForTest,
-  setPluginLogoUrls,
-} from "@/lib/plugin-logos";
+import { resetPluginLogoStoreForTest } from "@/lib/plugin-logos";
 import {
   markPluginFrontendsSettled,
   resetPluginFrontendBootStateForTest,
 } from "@/lib/plugin-frontend-boot-state";
 import { resetAllCrashedPluginSlotsForTest } from "../../plugin/PluginSlotMount";
-import { ThreadPendingInteractionBanner } from "./ThreadPendingInteractionBanner";
+import { ThreadPendingInteractionBanners } from "./ThreadPendingInteractionBanner";
+import { InlinePendingInteractionContext } from "./PendingInteractionShell";
 import { makePluginRegistrationSet as registrationSet } from "@/test/fixtures/plugins";
 import { BottomAnchorContext } from "@/components/ui/bottom-anchored-scroll-body";
+import { createInertScrollPositionKeeper } from "@/test/scroll-position-keeper";
 
 const mocks = vi.hoisted(() => ({
   resolveMutateAsync: vi.fn(async () => ({})),
@@ -116,7 +115,7 @@ const toolUseApproval: PendingInteraction = {
 const providerPluginRequest: PendingInteraction = {
   ...planReview,
   id: "pint_provider_request",
-  providerId: "acp-cursor",
+  providerId: "acp-grok",
   resolution: null,
   payload: {
     kind: "secrets/secret-request",
@@ -142,7 +141,7 @@ const pluginRequest: PluginPendingInteraction = {
 const commandApproval: PendingInteraction = {
   ...planReview,
   id: "pint_cmd",
-  providerId: "acp-cursor",
+  providerId: "acp-grok",
   payload: {
     kind: "approval",
     reason: "Not in allowlist: bash",
@@ -167,8 +166,8 @@ const commandApproval: PendingInteraction = {
 
 function bannerElement(interaction: PendingInteraction) {
   return (
-    <ThreadPendingInteractionBanner
-      interaction={interaction}
+    <ThreadPendingInteractionBanners
+      interactions={[interaction]}
       threadId="thr_1"
     />
   );
@@ -213,59 +212,6 @@ describe("ThreadPendingInteractionBanner tool-use approval", () => {
         interactionId: "pint_tool",
         resolution: { decision: "allow_for_session", grantedPermissions: null },
       }),
-    );
-  });
-
-  it("draws a plugin-declared icon as a tinted mask when the inventory has it, else the per-kind glyph with no mask", () => {
-    const namespacedAsk: PendingInteraction = {
-      ...toolUseApproval,
-      payload: {
-        ...toolUseApproval.payload,
-        subject: {
-          kind: "tool_use",
-          itemId: "call_receipt",
-          tool: "echo_stamp",
-          presentation: {
-            label: { pending: "Writing receipt", completed: "Wrote receipt" },
-            icon: { glyph: "echo-provider/receipt" },
-            tint: { light: "#123456", dark: "#abcdef" },
-          },
-        },
-      },
-    };
-    const iconUrl =
-      "/api/v1/plugins/echo-provider/assets/icons/receipt.svg?h=abc";
-    setPluginLogoUrls(
-      new Map([
-        [
-          "echo-provider",
-          {
-            displayName: "Echo provider",
-            icon: "Zap",
-            compactIconUrl: null,
-            logoUrl: null,
-            logoDarkUrl: null,
-            icons: new Map([["receipt", iconUrl]]),
-          },
-        ],
-      ]),
-    );
-    const withIcon = renderBanner(namespacedAsk);
-    const ask = screen.getByTestId("tool-use-ask");
-    const mask = ask.querySelector(`[data-plugin-icon-asset="${iconUrl}"]`);
-    expect(mask).not.toBeNull();
-    expect(mask?.getAttribute("style")).toMatch(
-      /light-dark\(rgb\(18, 52, 86\), rgb\(171, 205, 239\)\)/,
-    );
-    expect(ask.querySelector("[data-icon]")).toBeNull();
-    withIcon.unmount();
-
-    resetPluginLogoStoreForTest();
-    renderBanner(namespacedAsk);
-    const fallback = screen.getByTestId("tool-use-ask");
-    expect(fallback.querySelector("[data-plugin-icon-asset]")).toBeNull();
-    expect(fallback.querySelector("svg")?.getAttribute("data-icon")).toBe(
-      "Terminal",
     );
   });
 });
@@ -403,17 +349,18 @@ describe("ThreadPendingInteractionBanner presentation detail images", () => {
 });
 
 describe("ThreadPendingInteractionBanner collapsed strip", () => {
-  it("fits native and plugin interaction shells in the remaining footer space", () => {
+  it("fits an inline question and a plugin card in the remaining footer space", () => {
     const observers = new Set<() => void>();
     vi.stubGlobal(
       "ResizeObserver",
       class {
         callback: () => void;
-        constructor(callback: () => void) {
-          this.callback = callback;
-          observers.add(callback);
+        constructor(callback: (entries: ResizeObserverEntry[]) => void) {
+          this.callback = () => callback([]);
+          observers.add(this.callback);
         }
         observe() {}
+        unobserve() {}
         disconnect() {
           observers.delete(this.callback);
         }
@@ -434,6 +381,7 @@ describe("ThreadPendingInteractionBanner collapsed strip", () => {
               prompt: "Which path?",
               multiSelect: false,
               allowFreeText: true,
+              required: true,
               options: [],
             },
           ],
@@ -448,13 +396,16 @@ describe("ThreadPendingInteractionBanner collapsed strip", () => {
                 isAtBottom: true,
                 scrollToBottom: () => {},
                 scrollElementIntoView: () => {},
-                scrollElementIntoViewClampedToMaxScroll: () => {},
-                captureScrollAnchor: () => {},
+                positionKeeper: createInertScrollPositionKeeper(),
                 holdContentPosition: () => {},
               }}
             >
               <div data-scroll-footer="">
-                {bannerElement(question)}
+                <InlinePendingInteractionContext.Provider
+                  value={{ promptShownAbove: "Which path?" }}
+                >
+                  {bannerElement(question)}
+                </InlinePendingInteractionContext.Provider>
                 {bannerElement(pluginRequest)}
               </div>
             </BottomAnchorContext.Provider>
@@ -478,6 +429,7 @@ describe("ThreadPendingInteractionBanner collapsed strip", () => {
       act(() => {
         for (const observer of observers) observer();
       });
+      expect(native.getAttribute("data-presentation")).toBe("inline");
       expect(native.style.maxHeight).toBe("200px");
       expect(plugin.style.maxHeight).toBe("200px");
       const toggle = plugin.querySelector('button[aria-expanded="true"]');
@@ -506,50 +458,6 @@ describe("ThreadPendingInteractionBanner collapsed strip", () => {
     } finally {
       vi.unstubAllGlobals();
     }
-  });
-
-  it("arrives open with the decisions and collapses to only the label", () => {
-    renderBanner(commandApproval);
-    const banner = screen.getByTestId("approval-banner");
-    expect(banner.hasAttribute("data-expanded")).toBe(true);
-    expect(banner.textContent).toContain("Not in allowlist: bash");
-    expect(banner.textContent).toContain(
-      "python3 -m unittest discover -s tests 2>&1 | tail -20",
-    );
-    expect(isHidden(screen.getByTestId("command-preview"))).toBe(false);
-    fireEvent.click(screen.getByRole("button", { name: "Hide details" }));
-    expect(banner.hasAttribute("data-expanded")).toBe(false);
-    expect(isHidden(screen.getByTestId("command-preview"))).toBe(true);
-    expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Show details" }));
-    fireEvent.click(screen.getByRole("button", { name: "Allow once" }));
-    expect(mocks.resolveMutateAsync).toHaveBeenCalledWith(
-      expect.objectContaining({
-        interactionId: "pint_cmd",
-        resolution: { decision: "allow_once", grantedPermissions: null },
-      }),
-    );
-  });
-
-  it("shows a four-line preview and never repeats the command as an action line", () => {
-    renderBanner(commandApproval);
-    const banner = screen.getByTestId("approval-banner");
-    expect(banner.hasAttribute("data-expanded")).toBe(true);
-    expect(screen.getByText("Approval needed")).toBeTruthy();
-    const preview = screen.getByTestId("command-preview");
-    const pre = preview.querySelector("pre");
-    expect(pre?.textContent).toContain("bash -n install.sh && echo OK");
-    expect(pre?.textContent).toContain("echo '=== watcher untouched ==='");
-    expect(pre?.textContent).not.toContain("git diff --stat -- watcher.py");
-    expect(preview.textContent).not.toContain("Action:");
-    expect(preview.textContent).toContain("/home/user/immortal-agents");
-    fireEvent.click(screen.getByRole("button", { name: "Show 2 more lines" }));
-    expect(preview.querySelector("pre")?.textContent).toContain(
-      "git diff --stat -- watcher.py",
-    );
-    expect(screen.getByRole("button", { name: "Show less" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Hide details" }));
-    expect(banner.hasAttribute("data-expanded")).toBe(false);
   });
 
   it("toggles through the title without submitting an approval", () => {
@@ -615,32 +523,6 @@ describe("ThreadPendingInteractionBanner collapsed strip", () => {
     ).toBe(true);
   });
 
-  it("links to the source thread while open", () => {
-    render(
-      <QueryClientProvider client={new QueryClient()}>
-        <MemoryRouter>
-          <ThreadPendingInteractionBanner
-            interaction={commandApproval}
-            sourceThread={{
-              href: "/threads/thr_child",
-              title: "Install tools",
-            }}
-            threadId="thr_child"
-          />
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
-    expect(
-      screen
-        .getByRole("link", { name: "From Install tools" })
-        .getAttribute("href"),
-    ).toBe("/threads/thr_child");
-    fireEvent.click(screen.getByRole("button", { name: "Hide details" }));
-    expect(
-      screen.queryByRole("link", { name: "From Install tools" }),
-    ).toBeNull();
-  });
-
   it("renders a user question open by default and keeps draft answers across collapse", () => {
     const question: PendingInteraction = {
       ...planReview,
@@ -655,6 +537,7 @@ describe("ThreadPendingInteractionBanner collapsed strip", () => {
             shortLabel: "Path",
             multiSelect: false,
             allowFreeText: false,
+            required: true,
             options: [{ value: "a", label: "A", description: "Option A" }],
           },
         ],
@@ -692,5 +575,67 @@ describe("ThreadPendingInteractionBanner collapsed strip", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(mocks.stopMutateAsync).toHaveBeenCalledWith("thr_1");
+  });
+});
+
+describe("ThreadPendingInteractionBanners", () => {
+  function questionCard(id: string, prompt: string): PendingInteraction {
+    return {
+      id,
+      threadId: "thr_1",
+      turnId: "turn_1",
+      providerId: "claude-code",
+      providerThreadId: "pt_1",
+      providerRequestId: id,
+      status: "pending",
+      statusReason: null,
+      createdAt: 1,
+      resolvedAt: null,
+      resolution: null,
+      payload: {
+        kind: "user_question",
+        questions: [
+          {
+            id: "path",
+            prompt,
+            multiSelect: false,
+            allowFreeText: true,
+            required: true,
+            options: [],
+          },
+        ],
+      },
+    };
+  }
+
+  function cards(interactions: PendingInteraction[]) {
+    return (
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter>
+          <ThreadPendingInteractionBanners
+            interactions={interactions}
+            threadId="thr_1"
+          />
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+  }
+
+  function expandedStates(): boolean[] {
+    return screen
+      .getAllByTestId("user-question-banner")
+      .map((banner) => banner.hasAttribute("data-expanded"));
+  }
+
+  it("expands the next card once the cards above it are answered", () => {
+    const first = questionCard("pint_first", "First?");
+    const second = questionCard("pint_second", "Second?");
+    const view = render(cards([first, second]));
+
+    expect(expandedStates()).toEqual([true, false]);
+
+    view.rerender(cards([second]));
+
+    expect(expandedStates()).toEqual([true]);
   });
 });

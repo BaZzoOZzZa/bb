@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { JsonValue } from "@get-bb/plugin-sdk";
+import type { JsonValue } from "@get-bb/plugin/ui";
 import {
   jsonValueSchema,
   type JsonObject,
@@ -18,6 +18,7 @@ export interface CodexChatGptAuthCredentials {
   accessToken: string;
   accountId: string;
   accountEmail: string | null;
+  planType: string | null;
   expired: boolean;
   isFedrampAccount: boolean;
 }
@@ -48,11 +49,8 @@ type ClassifiedAuthJson =
   | { state: "unusable"; reason: CodexAuthUnusableReason }
   | { state: "ok"; credentials: CodexAuthCredentials };
 
-function codexAuthPath(): string {
-  return path.join(
-    resolveCodexHome(os.homedir(), process.env),
-    CODEX_AUTH_FILE_NAME,
-  );
+function codexAuthPath(env: NodeJS.ProcessEnv): string {
+  return path.join(resolveCodexHome(os.homedir(), env), CODEX_AUTH_FILE_NAME);
 }
 
 export function toJsonObject(value: JsonValue | undefined): JsonObject | null {
@@ -156,6 +154,9 @@ function classifyAuthJson(value: JsonValue): ClassifiedAuthJson {
       accountEmail:
         accountEmail(accessToken) ??
         (idToken === null ? null : accountEmail(idToken)),
+      planType:
+        nonEmptyString(claims?.chatgpt_plan_type) ??
+        nonEmptyString(idTokenClaims?.chatgpt_plan_type),
       expired: tokenExpired(accessToken),
       isFedrampAccount:
         claims?.chatgpt_account_is_fedramp === true ||
@@ -164,8 +165,10 @@ function classifyAuthJson(value: JsonValue): ClassifiedAuthJson {
   };
 }
 
-export async function readCodexAuthFile(): Promise<CodexAuthFile> {
-  const authPath = codexAuthPath();
+export async function readCodexAuthFile(
+  env: NodeJS.ProcessEnv,
+): Promise<CodexAuthFile> {
+  const authPath = codexAuthPath(env);
   let raw: string;
   try {
     raw = await fs.readFile(authPath, "utf8");
@@ -197,8 +200,10 @@ const UNUSABLE_AUTH_MESSAGES: Record<
     "Codex auth tokens do not include a ChatGPT account id. Run codex login on this host.",
 };
 
-export async function readCodexAuthCredentials(): Promise<CodexAuthCredentials> {
-  const auth = await readCodexAuthFile();
+export async function readCodexAuthCredentials(
+  env: NodeJS.ProcessEnv,
+): Promise<CodexAuthCredentials> {
+  const auth = await readCodexAuthFile(env);
   switch (auth.state) {
     case "ok":
       return auth.credentials;

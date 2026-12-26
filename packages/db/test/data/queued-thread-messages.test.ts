@@ -7,10 +7,12 @@ import {
   claimQueuedThreadMessageGroup,
   clearQueuedThreadMessageWaitingOn,
   createQueuedThreadMessage,
+  QueuedMessageThreadUnavailableError,
   deleteClaimedQueuedThreadMessageBatchInTransaction,
   deleteQueuedThreadMessage,
   getQueuedThreadMessage,
   holdQueuedThreadMessageForEdit,
+  listDueScheduledQueuedThreadMessages,
   listIdleThreadsWithQueuedMessages,
   listQueuedThreadMessages,
   releaseQueuedMessageClaim,
@@ -18,14 +20,20 @@ import {
   releaseStaleQueuedMessageClaims,
   reorderQueuedThreadMessage,
   requeueClaimedQueuedThreadMessages,
+  setQueuedThreadMessageFailureReason,
   setQueuedThreadMessageGroupBoundary,
   updateQueuedThreadMessage,
 } from "../../src/data/queued-thread-messages.js";
 import { createProject } from "../../src/data/projects.js";
-import { createThread } from "../../src/data/threads.js";
+import {
+  archiveThread,
+  createThread,
+  deleteThread,
+} from "../../src/data/threads.js";
 import { upsertHost } from "../../src/data/hosts.js";
-import { createMigratedConnection } from "../helpers/migrated-connection.js";
+import { createMigratedConnection } from "../../src/testing.js";
 
+import { getOwnerUserId } from "../../src/data/users.js";
 function textInput(text: string): PromptInput[] {
   return [{ type: "text", text, mentions: [] }];
 }
@@ -46,6 +54,7 @@ function queueTurnEndMessage(
   },
 ) {
   return createQueuedThreadMessage(db, noopNotifier, {
+    senderUserId: null,
     threadId,
     content,
     model: "gpt-5",
@@ -69,6 +78,7 @@ function setup() {
     source: { type: "local_path", hostId: host.id, path: "/tmp/test" },
   });
   const thread = createThread(db, noopNotifier, {
+    createdByUserId: getOwnerUserId(db),
     projectId: project.id,
     providerId: "codex",
   });
@@ -76,14 +86,56 @@ function setup() {
 }
 
 describe("queued thread messages", () => {
+  it.each([
+    ["archived", archiveThread],
+    ["deleted", deleteThread],
+  ] as const)(
+    "refuses to queue onto a thread that is %s and leaves no row",
+    (reason, retire) => {
+      const { db, thread } = setup();
+      retire(db, noopNotifier, thread.id);
+      const notifyThread = vi.fn();
+
+      expect(() =>
+        createQueuedThreadMessage(
+          db,
+          { ...noopNotifier, notifyThread },
+          {
+            senderUserId: null,
+            threadId: thread.id,
+            content: defaultInput,
+            model: "gpt-5",
+            reasoningLevel: "medium",
+            permissionMode: "full",
+            serviceTier: "default",
+            waitingOn: null,
+            sendAt: null,
+            payload: { kind: "inline" },
+            systemNotice: null,
+          },
+        ),
+      ).toThrow(
+        expect.objectContaining({
+          name: QueuedMessageThreadUnavailableError.name,
+          threadId: thread.id,
+          reason,
+        }),
+      );
+      expect(listQueuedThreadMessages(db, thread.id)).toEqual([]);
+      expect(notifyThread).not.toHaveBeenCalled();
+    },
+  );
+
   it("lists an idle thread waiting for its turn to start", () => {
     const { db, project } = setup();
     const thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       providerId: "codex",
       status: "idle",
     });
     createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -104,6 +156,7 @@ describe("queued thread messages", () => {
   it("updates queued message content without changing its identity or position", () => {
     const { db, thread } = setup();
     const first = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -116,6 +169,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const second = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: altInput,
       model: "gpt-5",
@@ -137,6 +191,8 @@ describe("queued thread messages", () => {
     const before = getQueuedThreadMessage(db, first.id);
 
     const result = updateQueuedThreadMessage(db, noopNotifier, {
+      execution: null,
+      reschedule: null,
       content: textInput("edited in place"),
       expectedUpdatedAt: before?.updatedAt ?? -1,
       id: first.id,
@@ -163,6 +219,7 @@ describe("queued thread messages", () => {
   it("rejects a second update based on the same queued message version", () => {
     const { db, thread } = setup();
     const queuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -177,6 +234,8 @@ describe("queued thread messages", () => {
 
     expect(
       updateQueuedThreadMessage(db, noopNotifier, {
+        execution: null,
+        reschedule: null,
         content: textInput("first edit"),
         expectedUpdatedAt: queuedMessage.updatedAt,
         id: queuedMessage.id,
@@ -185,6 +244,8 @@ describe("queued thread messages", () => {
     ).toBe("updated");
     expect(
       updateQueuedThreadMessage(db, noopNotifier, {
+        execution: null,
+        reschedule: null,
         content: textInput("stale edit"),
         expectedUpdatedAt: queuedMessage.updatedAt,
         id: queuedMessage.id,
@@ -202,6 +263,7 @@ describe("queued thread messages", () => {
     try {
       const { db, thread } = setup();
       const queuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+        senderUserId: null,
         threadId: thread.id,
         content: defaultInput,
         model: "gpt-5",
@@ -215,6 +277,8 @@ describe("queued thread messages", () => {
       });
 
       const result = updateQueuedThreadMessage(db, noopNotifier, {
+        execution: null,
+        reschedule: null,
         content: altInput,
         expectedUpdatedAt: queuedMessage.updatedAt,
         id: queuedMessage.id,
@@ -233,6 +297,7 @@ describe("queued thread messages", () => {
   it("does not update a queued message that is already claimed for sending", () => {
     const { db, thread } = setup();
     const queuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -250,6 +315,8 @@ describe("queued thread messages", () => {
 
     expect(
       updateQueuedThreadMessage(db, noopNotifier, {
+        execution: null,
+        reschedule: null,
         content: altInput,
         expectedUpdatedAt: queuedMessage.updatedAt,
         id: queuedMessage.id,
@@ -264,6 +331,7 @@ describe("queued thread messages", () => {
   it("deletes a queued message", () => {
     const { db, thread } = setup();
     const queuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -288,6 +356,7 @@ describe("queued thread messages", () => {
   it("claims a queued message and hides it from the queue until the claim is released", () => {
     const { db, thread } = setup();
     const queuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -325,6 +394,7 @@ describe("queued thread messages", () => {
   it("does not release or consume a queued message claimed by another owner", () => {
     const { db, thread } = setup();
     const queuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -410,6 +480,7 @@ describe("queued thread messages", () => {
     try {
       nowSpy.mockReturnValue(1_000);
       const queuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+        senderUserId: null,
         threadId: thread.id,
         content: defaultInput,
         model: "gpt-5",
@@ -458,6 +529,7 @@ describe("queued thread messages", () => {
         db,
         noopNotifier,
         {
+          senderUserId: null,
           threadId: thread.id,
           content: defaultInput,
           model: "gpt-5",
@@ -474,6 +546,7 @@ describe("queued thread messages", () => {
         db,
         noopNotifier,
         {
+          senderUserId: null,
           threadId: thread.id,
           content: altInput,
           model: "gpt-5",
@@ -530,6 +603,7 @@ describe("queued thread messages", () => {
     try {
       nowSpy.mockReturnValueOnce(1_000);
       const firstQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+        senderUserId: null,
         threadId: thread.id,
         content: defaultInput,
         model: "gpt-5",
@@ -543,6 +617,7 @@ describe("queued thread messages", () => {
       });
       nowSpy.mockReturnValueOnce(2_000);
       const secondQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+        senderUserId: null,
         threadId: thread.id,
         content: altInput,
         model: "gpt-5",
@@ -575,6 +650,7 @@ describe("queued thread messages", () => {
   it("persists the contiguous lead group boundary", () => {
     const { db, thread } = setup();
     const firstQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -587,6 +663,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const secondQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: altInput,
       model: "gpt-5",
@@ -599,6 +676,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const thirdQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: textInput("third"),
       model: "gpt-5",
@@ -638,6 +716,7 @@ describe("queued thread messages", () => {
   it("rejects a group boundary when the expected prefix is stale", () => {
     const { db, thread } = setup();
     const firstQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -650,6 +729,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const secondQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: altInput,
       model: "gpt-5",
@@ -662,6 +742,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const thirdQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: textInput("third"),
       model: "gpt-5",
@@ -711,6 +792,7 @@ describe("queued thread messages", () => {
   it("claims the contiguous lead group together", () => {
     const { db, thread } = setup();
     const firstQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -723,6 +805,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const secondQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: altInput,
       model: "gpt-5",
@@ -735,6 +818,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const thirdQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: textInput("third"),
       model: "gpt-5",
@@ -777,11 +861,13 @@ describe("queued thread messages", () => {
   it("pauses ordinary turn-end rows without pausing system notices", () => {
     const { db, project } = setup();
     const thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       providerId: "codex",
       status: "idle",
     });
     const ordinary = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -794,6 +880,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const notice = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: altInput,
       model: "gpt-5",
@@ -851,11 +938,13 @@ describe("queued thread messages", () => {
   it("lets a row the user asked for during the stop out of the manual-stop pause", () => {
     const { db, project } = setup();
     const thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       providerId: "codex",
       status: "idle",
     });
     const heldBack = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -868,6 +957,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const askedForDuringStop = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: altInput,
       model: "gpt-5",
@@ -918,11 +1008,13 @@ describe("queued thread messages", () => {
   it("keeps a paused thread off the idle drain when every row is an ordinary turn-end wait", () => {
     const { db, project } = setup();
     const thread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: project.id,
       providerId: "codex",
       status: "idle",
     });
     createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -955,6 +1047,7 @@ describe("queued thread messages", () => {
   it("does not split a requeued group: the tail waits with its blocked lead", () => {
     const { db, thread } = setup();
     const lead = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -967,6 +1060,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const tail = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: altInput,
       model: "gpt-5",
@@ -996,10 +1090,12 @@ describe("queued thread messages", () => {
       tail.id,
     ]);
     requeueClaimedQueuedThreadMessages(db, noopNotifier, {
-      claims: claimed!.map(({ id, claimToken }) => ({ id, claimToken })),
+            compactFirstDone: false,
+claims: claimed!.map(({ id, claimToken }) => ({ id, claimToken })),
       threadId: thread.id,
       waitingOn: { kind: "plugin", pluginId: "limits", reason: "At capacity" },
-      sendAt: null,
+      preserveSchedule: false,
+      recheckAt: null,
     });
 
     // The requeue wrote the wait on the lead only; the tail must not be
@@ -1015,6 +1111,7 @@ describe("queued thread messages", () => {
 
     // An independent row behind the blocked group still drains past it.
     const independent = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: textInput("independent"),
       model: "gpt-5",
@@ -1039,6 +1136,7 @@ describe("queued thread messages", () => {
   it("claiming a cleared lead takes its still-grouped tail with it", () => {
     const { db, thread } = setup();
     const lead = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -1051,6 +1149,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const tail = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: altInput,
       model: "gpt-5",
@@ -1076,10 +1175,12 @@ describe("queued thread messages", () => {
       () => true,
     );
     requeueClaimedQueuedThreadMessages(db, noopNotifier, {
-      claims: claimed!.map(({ id, claimToken }) => ({ id, claimToken })),
+            compactFirstDone: false,
+claims: claimed!.map(({ id, claimToken }) => ({ id, claimToken })),
       threadId: thread.id,
       waitingOn: { kind: "plugin", pluginId: "limits", reason: "At capacity" },
-      sendAt: null,
+      preserveSchedule: false,
+      recheckAt: null,
     });
     clearQueuedThreadMessageWaitingOn(db, noopNotifier, {
       id: lead.id,
@@ -1098,6 +1199,7 @@ describe("queued thread messages", () => {
   it("claims only the selected message when sending outside the lead group", () => {
     const { db, thread } = setup();
     const firstQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -1110,6 +1212,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const secondQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: altInput,
       model: "gpt-5",
@@ -1122,6 +1225,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const thirdQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: textInput("third"),
       model: "gpt-5",
@@ -1164,6 +1268,7 @@ describe("queued thread messages", () => {
   it("clears the previous group edge when deleting a grouped follower", () => {
     const { db, thread } = setup();
     const firstQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -1176,6 +1281,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const secondQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: altInput,
       model: "gpt-5",
@@ -1188,6 +1294,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const thirdQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: textInput("third"),
       model: "gpt-5",
@@ -1236,6 +1343,7 @@ describe("queued thread messages", () => {
   it("clears the previous group edge when claiming a grouped follower", () => {
     const { db, thread } = setup();
     const firstQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -1248,6 +1356,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const secondQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: altInput,
       model: "gpt-5",
@@ -1260,6 +1369,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const thirdQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: textInput("third"),
       model: "gpt-5",
@@ -1302,6 +1412,7 @@ describe("queued thread messages", () => {
   it("clears the claimed follower group edge when releasing a failed direct send", () => {
     const { db, thread } = setup();
     const firstQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -1314,6 +1425,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const secondQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: altInput,
       model: "gpt-5",
@@ -1326,6 +1438,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const thirdQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: textInput("third"),
       model: "gpt-5",
@@ -1381,6 +1494,7 @@ describe("queued thread messages", () => {
   it("rejects grouped prefixes that mix sender attribution", () => {
     const { db, thread } = setup();
     const firstQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -1393,6 +1507,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const secondQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: altInput,
       senderThreadId: "thr_sender",
@@ -1432,6 +1547,7 @@ describe("queued thread messages", () => {
   it("rejects grouped prefixes that mix execution options", () => {
     const { db, thread } = setup();
     const firstQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -1444,6 +1560,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const secondQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: altInput,
       model: "gpt-5.5",
@@ -1482,6 +1599,7 @@ describe("queued thread messages", () => {
   it("does not consume any grouped claim when batch deletion is stale", () => {
     const { db, thread } = setup();
     const firstQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -1494,6 +1612,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const secondQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: altInput,
       model: "gpt-5",
@@ -1548,6 +1667,7 @@ describe("queued thread messages", () => {
   it("reorders queued messages to the front, middle, and end", () => {
     const { db, thread } = setup();
     const firstQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -1560,6 +1680,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const secondQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: altInput,
       model: "gpt-5",
@@ -1572,6 +1693,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const thirdQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: textInput("third"),
       model: "gpt-5",
@@ -1639,6 +1761,7 @@ describe("queued thread messages", () => {
   it("claims the reordered first queued message", () => {
     const { db, thread } = setup();
     const firstQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -1651,6 +1774,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const secondQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: altInput,
       model: "gpt-5",
@@ -1689,6 +1813,7 @@ describe("queued thread messages", () => {
   it("rolls back a reorder when the requested group boundary is invalid", () => {
     const { db, thread } = setup();
     const firstQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -1701,6 +1826,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const secondQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: altInput,
       senderThreadId: "thr_sender",
@@ -1714,6 +1840,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const thirdQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: textInput("third"),
       model: "gpt-5",
@@ -1753,6 +1880,7 @@ describe("queued thread messages", () => {
   it("clears grouping when reorder-only would regroup different messages", () => {
     const { db, thread } = setup();
     const firstQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -1765,6 +1893,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const secondQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: altInput,
       model: "gpt-5",
@@ -1777,6 +1906,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const thirdQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: textInput("third"),
       model: "gpt-5",
@@ -1833,10 +1963,12 @@ describe("queued thread messages", () => {
   it("rejects reordering claimed, missing, cross-thread, and inverted neighbors", () => {
     const { db, thread } = setup();
     const otherThread = createThread(db, noopNotifier, {
+      createdByUserId: getOwnerUserId(db),
       projectId: thread.projectId,
       providerId: "codex",
     });
     const firstQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -1849,6 +1981,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const secondQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: altInput,
       model: "gpt-5",
@@ -1861,6 +1994,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const thirdQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: textInput("third"),
       model: "gpt-5",
@@ -1873,6 +2007,7 @@ describe("queued thread messages", () => {
       systemNotice: null,
     });
     const otherQueuedMessage = createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: otherThread.id,
       content: defaultInput,
       model: "gpt-5",
@@ -1947,6 +2082,321 @@ describe("queued thread messages", () => {
     ).toBe("stale_neighbor");
   });
 
+  describe("execution option changes", () => {
+    const opus = {
+      model: "claude-opus",
+      reasoningLevel: "high",
+      permissionMode: "accept-edits" as const,
+      serviceTier: "fast",
+    };
+
+    it("changes a row's execution options without touching its text or edit hold", () => {
+      const { db, thread } = setup();
+      const heldUntil = Date.now() + 60_000;
+      const queued = queueTurnEndMessage(db, thread.id, defaultInput);
+      holdQueuedThreadMessageForEdit(db, {
+        heldUntil,
+        id: queued.id,
+        threadId: thread.id,
+      });
+
+      const result = updateQueuedThreadMessage(db, noopNotifier, {
+        content: null,
+        execution: opus,
+        reschedule: null,
+        expectedUpdatedAt: queued.updatedAt,
+        id: queued.id,
+        threadId: thread.id,
+      });
+
+      expect(result).toMatchObject({
+        kind: "updated",
+        releasedEditHold: false,
+        rescheduled: false,
+      });
+      expect(getQueuedThreadMessage(db, queued.id)).toMatchObject({
+        ...opus,
+        content: JSON.stringify(defaultInput),
+        editHeldUntil: heldUntil,
+        state: "waiting",
+      });
+    });
+
+    it("refuses options that would split a grouped row from its group", () => {
+      const { db, thread } = setup();
+      const first = queueTurnEndMessage(db, thread.id, defaultInput);
+      const second = queueTurnEndMessage(db, thread.id, altInput);
+      const loose = queueTurnEndMessage(db, thread.id, textInput("loose"));
+      setQueuedThreadMessageGroupBoundary({
+        db,
+        expectedGroupedPrefixQueuedMessageIds: [first.id, second.id],
+        groupBoundaryQueuedMessageId: second.id,
+        notifier: noopNotifier,
+        threadId: thread.id,
+      });
+      const update = (row: { id: string }) =>
+        updateQueuedThreadMessage(db, noopNotifier, {
+          content: null,
+          execution: opus,
+          reschedule: null,
+          expectedUpdatedAt: getQueuedThreadMessage(db, row.id)?.updatedAt ?? -1,
+          id: row.id,
+          threadId: thread.id,
+        });
+
+      expect(update(first)).toEqual({ kind: "invalid_execution_options" });
+      expect(update(second)).toEqual({ kind: "invalid_execution_options" });
+      expect(getQueuedThreadMessage(db, second.id)?.model).toBe("gpt-5");
+      expect(update(loose)).toMatchObject({ kind: "updated" });
+      expect(getQueuedThreadMessage(db, loose.id)?.model).toBe(opus.model);
+    });
+  });
+
+  describe("send time changes", () => {
+    it("moves a scheduled row without touching its text or its edit hold", () => {
+      const { db, thread } = setup();
+      const now = Date.now();
+      const heldUntil = now + 60_000;
+      const queued = queueTurnEndMessage(db, thread.id, defaultInput, {
+        sendAt: now + 3_600_000,
+        waitingOn: { kind: "time" },
+      });
+      holdQueuedThreadMessageForEdit(db, {
+        heldUntil,
+        id: queued.id,
+        threadId: thread.id,
+      });
+
+      const result = updateQueuedThreadMessage(db, noopNotifier, {
+        execution: null,
+        content: null,
+        reschedule: { sendAt: now + 60_000 },
+        expectedUpdatedAt: queued.updatedAt,
+        id: queued.id,
+        threadId: thread.id,
+      });
+
+      expect(result).toMatchObject({
+        kind: "updated",
+        releasedEditHold: false,
+        rescheduled: true,
+      });
+      expect(getQueuedThreadMessage(db, queued.id)).toMatchObject({
+        content: JSON.stringify(defaultInput),
+        editHeldUntil: heldUntil,
+        sendAt: now + 60_000,
+        state: "scheduled",
+        waitingOn: JSON.stringify({ kind: "time" }),
+      });
+      expect(
+        claimQueuedThreadMessageGroup(db, noopNotifier, queued.id, {
+          kind: "automatic",
+          isGroupEligible: () => true,
+          retryingFailure: false,
+        }),
+      ).toBeNull();
+    });
+
+    it("makes a row moved earlier due at its new time", () => {
+      const { db, thread } = setup();
+      const now = Date.now();
+      const queued = queueTurnEndMessage(db, thread.id, defaultInput, {
+        sendAt: now + 3_600_000,
+        waitingOn: { kind: "time" },
+      });
+      const dueIds = () =>
+        listDueScheduledQueuedThreadMessages(db, now + 120_000).map(
+          (row) => row.id,
+        );
+      expect(dueIds()).toEqual([]);
+
+      updateQueuedThreadMessage(db, noopNotifier, {
+        execution: null,
+        content: null,
+        reschedule: { sendAt: now + 60_000 },
+        expectedUpdatedAt: queued.updatedAt,
+        id: queued.id,
+        threadId: thread.id,
+      });
+
+      expect(dueIds()).toEqual([queued.id]);
+    });
+
+    it("puts a row waiting for the turn to end on the clock", () => {
+      const { db, thread } = setup();
+      const sendAt = Date.now() + 60_000;
+      const queued = queueTurnEndMessage(db, thread.id, defaultInput);
+
+      updateQueuedThreadMessage(db, noopNotifier, {
+        execution: null,
+        content: null,
+        reschedule: { sendAt },
+        expectedUpdatedAt: queued.updatedAt,
+        id: queued.id,
+        threadId: thread.id,
+      });
+
+      expect(getQueuedThreadMessage(db, queued.id)).toMatchObject({
+        sendAt,
+        state: "scheduled",
+        waitingOn: JSON.stringify({ kind: "time" }),
+      });
+    });
+
+    it("clears the time wait when the send time is removed", () => {
+      const { db, thread } = setup();
+      const queued = queueTurnEndMessage(db, thread.id, defaultInput, {
+        sendAt: Date.now() + 3_600_000,
+        waitingOn: { kind: "time" },
+      });
+
+      const result = updateQueuedThreadMessage(db, noopNotifier, {
+        execution: null,
+        content: null,
+        reschedule: { sendAt: null },
+        expectedUpdatedAt: queued.updatedAt,
+        id: queued.id,
+        threadId: thread.id,
+      });
+
+      expect(result).toMatchObject({ kind: "updated", rescheduled: true });
+      expect(getQueuedThreadMessage(db, queued.id)).toMatchObject({
+        sendAt: null,
+        state: "queued",
+        waitingOn: null,
+      });
+    });
+
+    it("leaves an unscheduled row's wait alone when the send time is removed", () => {
+      const { db, thread } = setup();
+      const queued = queueTurnEndMessage(db, thread.id, defaultInput);
+
+      const result = updateQueuedThreadMessage(db, noopNotifier, {
+        execution: null,
+        content: null,
+        reschedule: { sendAt: null },
+        expectedUpdatedAt: queued.updatedAt,
+        id: queued.id,
+        threadId: thread.id,
+      });
+
+      expect(result).toMatchObject({ kind: "updated", rescheduled: false });
+      expect(getQueuedThreadMessage(db, queued.id)).toMatchObject({
+        state: "waiting",
+        waitingOn: JSON.stringify({ kind: "thread-busy" }),
+      });
+    });
+
+    it("changes the text and the send time in one write", () => {
+      const { db, thread } = setup();
+      const sendAt = Date.now() + 60_000;
+      const queued = queueTurnEndMessage(db, thread.id, defaultInput);
+      holdQueuedThreadMessageForEdit(db, {
+        heldUntil: Date.now() + 60_000,
+        id: queued.id,
+        threadId: thread.id,
+      });
+
+      const result = updateQueuedThreadMessage(db, noopNotifier, {
+        execution: null,
+        content: altInput,
+        reschedule: { sendAt },
+        expectedUpdatedAt: queued.updatedAt,
+        id: queued.id,
+        threadId: thread.id,
+      });
+
+      expect(result).toMatchObject({
+        kind: "updated",
+        releasedEditHold: true,
+        rescheduled: true,
+      });
+      expect(getQueuedThreadMessage(db, queued.id)).toMatchObject({
+        content: JSON.stringify(altInput),
+        editHeldUntil: null,
+        sendAt,
+        state: "scheduled",
+      });
+    });
+
+    it("gives a failed row a fresh attempt at its new send time", () => {
+      const { db, thread } = setup();
+      const sendAt = Date.now() + 60_000;
+      const queued = queueTurnEndMessage(db, thread.id, defaultInput);
+      const failed = setQueuedThreadMessageFailureReason(db, noopNotifier, {
+        failureReason: "Provider unavailable",
+        id: queued.id,
+        now: Date.now(),
+        retryDelaysMs: [],
+        threadId: thread.id,
+      });
+      expect(failed?.state).toBe("failed_exhausted");
+
+      updateQueuedThreadMessage(db, noopNotifier, {
+        execution: null,
+        content: null,
+        reschedule: { sendAt },
+        expectedUpdatedAt: failed?.updatedAt ?? -1,
+        id: queued.id,
+        threadId: thread.id,
+      });
+
+      expect(getQueuedThreadMessage(db, queued.id)).toMatchObject({
+        failureCount: 0,
+        failureReason: null,
+        sendAt,
+        state: "scheduled",
+      });
+    });
+
+    it("refuses to move a claimed or changed row", () => {
+      const { db, thread } = setup();
+      const sendAt = Date.now() + 3_600_000;
+      const claimed = queueTurnEndMessage(db, thread.id, defaultInput, {
+        sendAt,
+        waitingOn: { kind: "time" },
+      });
+      const changed = queueTurnEndMessage(db, thread.id, altInput, {
+        sendAt,
+        waitingOn: { kind: "time" },
+      });
+      claimQueuedThreadMessageGroup(db, noopNotifier, claimed.id, {
+        kind: "explicit-send",
+      });
+      updateQueuedThreadMessage(db, noopNotifier, {
+        execution: null,
+        content: null,
+        reschedule: { sendAt: sendAt + 1 },
+        expectedUpdatedAt: changed.updatedAt,
+        id: changed.id,
+        threadId: thread.id,
+      });
+
+      expect(
+        updateQueuedThreadMessage(db, noopNotifier, {
+          execution: null,
+          content: null,
+          reschedule: { sendAt: sendAt - 1 },
+          expectedUpdatedAt: claimed.updatedAt,
+          id: claimed.id,
+          threadId: thread.id,
+        }),
+      ).toEqual({ kind: "claimed" });
+      expect(
+        updateQueuedThreadMessage(db, noopNotifier, {
+          execution: null,
+          content: null,
+          reschedule: { sendAt: sendAt - 1 },
+          expectedUpdatedAt: changed.updatedAt,
+          id: changed.id,
+          threadId: thread.id,
+        }),
+      ).toEqual({ kind: "stale" });
+      expect(getQueuedThreadMessage(db, claimed.id)?.sendAt).toBe(sendAt);
+      expect(getQueuedThreadMessage(db, changed.id)?.sendAt).toBe(sendAt + 1);
+    });
+  });
+
   describe("edit holds", () => {
     it("keeps an edited row and the rows behind it from automatic dispatch until the save", () => {
       const { db, thread } = setup();
@@ -1981,6 +2431,8 @@ describe("queued thread messages", () => {
       );
 
       const saved = updateQueuedThreadMessage(db, noopNotifier, {
+        execution: null,
+        reschedule: null,
         content: textInput("SAVED EDIT"),
         expectedUpdatedAt: edited.updatedAt,
         id: edited.id,
@@ -2030,14 +2482,19 @@ describe("queued thread messages", () => {
         }),
       ).toBe(false);
 
-      expect(
-        claimNextQueuedThreadMessageGroup(
-          db,
-          noopNotifier,
-          thread.id,
-          () => true,
-        )?.map((row) => row.id),
-      ).toEqual([released.id]);
+      const claimed = claimNextQueuedThreadMessageGroup(
+        db,
+        noopNotifier,
+        thread.id,
+        () => true,
+      );
+      expect(claimed?.map((row) => row.id)).toEqual([released.id]);
+      if (!claimed) throw new Error("Expected the released row to be claimed");
+      db.transaction((tx) =>
+        deleteClaimedQueuedThreadMessageBatchInTransaction(tx, {
+          queuedMessages: claimed,
+        }),
+      );
       expect(
         claimNextQueuedThreadMessageGroup(
           db,
@@ -2074,6 +2531,7 @@ describe("queued thread messages", () => {
     it("refuses to hold a row a dispatch already claimed or another thread owns", () => {
       const { db, project, thread } = setup();
       const otherThread = createThread(db, noopNotifier, {
+        createdByUserId: getOwnerUserId(db),
         projectId: project.id,
         providerId: "codex",
       });

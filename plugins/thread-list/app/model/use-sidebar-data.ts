@@ -1,13 +1,21 @@
-import { useMemo } from "react";
+import { createContext, useContext, useMemo } from "react";
 import { useAtomValue } from "jotai";
-import { sidebarThreadLifecyclesAtom } from "../preferences/atoms.js";
 import {
-  experimental_useSidebarThreads,
-  type PluginSidebarProject,
-  type PluginSidebarSection,
-  type PluginSidebarThread,
-  type PluginSidebarThreadsState,
-} from "@get-bb/plugin-sdk/app";
+  sidebarThreadLifecyclesAtom,
+  sidebarOrganizationModeAtom,
+  sidebarGroupThreadsByEnvironmentAtom,
+  sidebarGroupByReadStatusAtom,
+  sidebarChronologicalSortAtom,
+  sidebarSortDirectionAtom,
+} from "../preferences/atoms.js";
+import { usePreferencesReady } from "../preferences/PreferencesSync.js";
+import { useSidebarThreads } from "@get-bb/plugin/experimental-ui";
+import type {
+  SidebarProject as PluginSidebarProject,
+  SidebarSection,
+  SidebarThread as PluginSidebarThread,
+  SidebarThreadsState,
+} from "@get-bb/plugin/ui";
 import type { SidebarThread } from "./sidebar-thread.js";
 
 export interface SidebarProject {
@@ -25,11 +33,12 @@ export interface SidebarHost {
 }
 
 export interface SidebarData {
-  status: PluginSidebarThreadsState["status"];
-  sections: readonly PluginSidebarSection[];
+  status: SidebarThreadsState["status"];
+  sections: readonly SidebarSection[];
   projects: SidebarProject[];
   personalProject: SidebarProject | null;
   hostsById: ReadonlyMap<string, SidebarHost>;
+  projectNamesById: ReadonlyMap<string, string>;
 }
 
 function sameElements<T>(left: readonly T[], right: readonly T[]): boolean {
@@ -52,6 +61,17 @@ function sameHosts(
   return true;
 }
 
+function sameProjectNames(
+  left: ReadonlyMap<string, string>,
+  right: ReadonlyMap<string, string>,
+): boolean {
+  if (left.size !== right.size) return false;
+  for (const [id, name] of left) {
+    if (right.get(id) !== name) return false;
+  }
+  return true;
+}
+
 function sameProjectShape(
   previous: SidebarProject,
   project: PluginSidebarProject,
@@ -69,10 +89,10 @@ const EMPTY_THREADS: SidebarThread[] = [];
 const EMPTY_HOSTS: readonly SidebarHost[] = [];
 
 export function buildSidebarData(
-  status: PluginSidebarThreadsState["status"],
+  status: SidebarThreadsState["status"],
   threads: readonly PluginSidebarThread[],
   projects: readonly PluginSidebarProject[],
-  sections: readonly PluginSidebarSection[],
+  sections: readonly SidebarSection[],
   hosts: readonly SidebarHost[] = [],
   previous: SidebarData | null = null,
 ): SidebarData {
@@ -118,6 +138,9 @@ export function buildSidebarData(
     previous !== null && sameElements(previous.projects, groupedProjects)
       ? previous.projects
       : groupedProjects;
+  const projectNamesById = new Map(
+    projects.map((project) => [project.id, project.name]),
+  );
   return {
     status,
     sections,
@@ -128,21 +151,26 @@ export function buildSidebarData(
       previous !== null && sameHosts(previous.hostsById, hostsById)
         ? previous.hostsById
         : hostsById,
+    projectNamesById:
+      previous !== null &&
+      sameProjectNames(previous.projectNamesById, projectNamesById)
+        ? previous.projectNamesById
+        : projectNamesById,
   };
 }
 
 interface SidebarDataCacheEntry {
-  status: PluginSidebarThreadsState["status"];
+  status: SidebarThreadsState["status"];
   threads: readonly PluginSidebarThread[];
   projects: readonly PluginSidebarProject[];
-  sections: readonly PluginSidebarSection[];
+  sections: readonly SidebarSection[];
   hosts: readonly SidebarHost[];
   data: SidebarData;
 }
 
 let sidebarDataCache: SidebarDataCacheEntry | null = null;
 
-export function getSidebarData(state: PluginSidebarThreadsState): SidebarData {
+export function getSidebarData(state: SidebarThreadsState): SidebarData {
   const cached = sidebarDataCache;
   const hosts = state.experimental_hosts ?? EMPTY_HOSTS;
   if (
@@ -178,22 +206,44 @@ export function resetSidebarDataCacheForTest(): void {
   sidebarDataCache = null;
 }
 
+export const SidebarProjectNamesContext = createContext<
+  ReadonlyMap<string, string>
+>(new Map());
+
 export function useSidebarProjectName(
   projectId: string | null,
 ): string | undefined {
-  const { projects } = experimental_useSidebarThreads();
-  return projectId === null
-    ? undefined
-    : projects.find((project) => project.id === projectId)?.name;
+  const projectNamesById = useContext(SidebarProjectNamesContext);
+  return projectId === null ? undefined : projectNamesById.get(projectId);
 }
 
 export function useSidebarData() {
   const lifecycles = useAtomValue(sidebarThreadLifecyclesAtom);
-  const state = experimental_useSidebarThreads({
+  const preferencesReady = usePreferencesReady();
+  const mode = useAtomValue(sidebarOrganizationModeAtom);
+  const groupEnvironments = useAtomValue(sidebarGroupThreadsByEnvironmentAtom);
+  const groupUnread = useAtomValue(sidebarGroupByReadStatusAtom);
+  const sort = useAtomValue(sidebarChronologicalSortAtom);
+  const direction = useAtomValue(sidebarSortDirectionAtom);
+  const paginate =
+    mode === "chronological" &&
+    (sort === "updated" || sort === "none") &&
+    direction !== "ascending" &&
+    !groupEnvironments &&
+    !groupUnread &&
+    lifecycles.length === 1 &&
+    lifecycles[0] === "active";
+  const state = useSidebarThreads({
     experimental_lifecycles: lifecycles,
+    experimental_enabled: preferencesReady,
+    experimental_paginateActive: paginate,
   });
   return useMemo(
-    () => ({ ...getSidebarData(state), archived: state.experimental_archived }),
+    () => ({
+      ...getSidebarData(state),
+      archived: state.experimental_archived,
+      page: state.experimental_page,
+    }),
     [state],
   );
 }

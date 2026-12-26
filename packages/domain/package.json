@@ -9,6 +9,16 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./machine-icon": {
+      "source": "./src/machine-icon.ts",
+      "types": "./src/machine-icon.ts",
+      "default": "./src/machine-icon.ts"
+    },
+    "./thread-run-state": {
+      "source": "./src/thread-run-state.ts",
+      "types": "./src/thread-run-state.ts",
+      "default": "./src/thread-run-state.ts"
+    },
     "./thread-status": {
       "source": "./src/thread-status.ts",
       "types": "./src/thread-status.ts",
@@ -29,6 +39,21 @@
       "types": "./src/thread-origin-kind.ts",
       "default": "./src/thread-origin-kind.ts"
     },
+    "./thread-failure-kind": {
+      "source": "./src/thread-failure-kind.ts",
+      "types": "./src/thread-failure-kind.ts",
+      "default": "./src/thread-failure-kind.ts"
+    },
+    "./queued-message-lifecycle": {
+      "source": "./src/queued-message-lifecycle.ts",
+      "types": "./src/queued-message-lifecycle.ts",
+      "default": "./src/queued-message-lifecycle.ts"
+    },
+    "./thread-parent-notifications": {
+      "source": "./src/thread-parent-notifications.ts",
+      "types": "./src/thread-parent-notifications.ts",
+      "default": "./src/thread-parent-notifications.ts"
+    },
     "./thread-visibility": {
       "source": "./src/thread-visibility.ts",
       "types": "./src/thread-visibility.ts",
@@ -39,10 +64,20 @@
       "types": "./src/update-state.ts",
       "default": "./src/update-state.ts"
     },
+    "./mobile-app": {
+      "source": "./src/mobile-app.ts",
+      "types": "./src/mobile-app.ts",
+      "default": "./src/mobile-app.ts"
+    },
     "./plugin-cli": {
       "source": "./src/plugin-cli.ts",
       "types": "./src/plugin-cli.ts",
       "default": "./src/plugin-cli.ts"
+    },
+    "./plugin-display-name": {
+      "source": "./src/plugin-display-name.ts",
+      "types": "./src/plugin-display-name.ts",
+      "default": "./src/plugin-display-name.ts"
     },
     "./plugin-icon": {
       "source": "./src/plugin-icon.ts",
@@ -59,6 +94,11 @@
       "types": "./src/provider-fork.ts",
       "default": "./src/provider-fork.ts"
     },
+    "./active-turn-display": {
+      "source": "./src/active-turn-display.ts",
+      "types": "./src/active-turn-display.ts",
+      "default": "./src/active-turn-display.ts"
+    },
     "./completed-turn-display": {
       "source": "./src/completed-turn-display.ts",
       "types": "./src/completed-turn-display.ts",
@@ -73,21 +113,33 @@
       "source": "./src/prompt-attachment-limits.ts",
       "types": "./src/prompt-attachment-limits.ts",
       "default": "./src/prompt-attachment-limits.ts"
+    },
+    "./application-url": {
+      "source": "./src/application-url.ts",
+      "types": "./src/application-url.ts",
+      "default": "./src/application-url.ts"
+    },
+    "./application-link-approvals": {
+      "source": "./src/application-link-approvals.ts",
+      "types": "./src/application-link-approvals.ts",
+      "default": "./src/application-link-approvals.ts"
     }
   },
   "types": "./src/index.ts",
   "scripts": {
     "clean": "rimraf dist tsconfig.tsbuildinfo",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsrs --noEmit",
+    "lint:type-aware": "oxlint -c ../../.oxlintrc.type-aware.json",
     "test": "vitest run --config vitest.config.ts"
   },
   "dependencies": {
-    "zod": "^4.3.6"
+    "@bb/text-utils": "workspace:*",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@bb/tsconfig": "workspace:*",
-    "@types/node": "^22.0.0",
-    "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "typescript-7": "npm:typescript@^7.0.2"
+    "@types/node": "^22.20.5",
+    "tsrs": "0.18.0-ts7.1.0-dev.20260929",
+    "typescript": "npm:@typescript/typescript6@^6.0.2"
   }
 }

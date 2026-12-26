@@ -1,3 +1,5 @@
+import type { ContractTagDeclarations } from "./internal/rpc-tags.js";
+
 /** A JSON-safe path segment reported by a Standard Schema validation issue. */
 export type PluginRpcIssuePathSegment = string | number;
 
@@ -7,20 +9,135 @@ export interface PluginRpcValidationIssue {
   path?: PluginRpcIssuePathSegment[];
 }
 
-/** Stable wire error categories for plugin RPC. */
-export type PluginRpcErrorCode =
-  | "invalid_json"
-  | "invalid_input"
-  | "handler_error"
-  | "invalid_output"
-  | "non_json_result"
-  | "unknown_method";
+const rpcErrorCodes = [
+  "forbidden",
+  "not_found",
+  "conflict",
+  "invalid",
+  "invalid_json",
+  "invalid_input",
+  "handler_error",
+  "invalid_output",
+  "non_json_result",
+  "unknown_method",
+  "plugin_not_found",
+  "plugin_not_running",
+  "invalid_caller",
+  "forbidden_origin",
+  "unsupported_media_type",
+  "transport_error",
+  "invalid_response",
+  "unknown_error",
+] as const;
+
+/** RPC categories may grow. Handle unknown_error as a fallback for newer server codes. */
+export type PluginRpcErrorCode = (typeof rpcErrorCodes)[number];
+
+function isRecord(value: unknown): value is Record<PropertyKey, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+const callErrorBrand = Symbol.for("@get-bb/plugin-sdk/rpc-call-error");
+
+/** A client RPC failure. Unknown server codes become unknown_error and remain in serverCode. */
+export class experimental_PluginRpcCallError extends Error {
+  /** Recognizes errors across the packed SDK's separately bundled entries. */
+  static [Symbol.hasInstance](value: unknown): boolean {
+    return (
+      isRecord(value) &&
+      value[callErrorBrand] === true &&
+      rpcErrorCodes.some((code) => code === value.code) &&
+      typeof value.message === "string"
+    );
+  }
+  readonly code: PluginRpcErrorCode;
+  readonly issues?: PluginRpcValidationIssue[];
+  readonly status?: number;
+  readonly serverCode?: string;
+
+  constructor(args: PluginRpcError & { status?: number; serverCode?: string }) {
+    super(args.message);
+    this.name = "experimental_PluginRpcCallError";
+    Object.defineProperty(this, callErrorBrand, { value: true });
+    this.code = args.code;
+    this.issues = args.issues;
+    this.status = args.status;
+    this.serverCode = args.serverCode;
+  }
+
+  /** Normalize failures at the RPC boundary; preserves an existing client error. */
+  static from(
+    error: unknown,
+    fallback: PluginRpcErrorCode = "transport_error",
+  ): experimental_PluginRpcCallError {
+    if (error instanceof experimental_PluginRpcCallError) return error;
+    const record = isRecord(error) ? error : {};
+    const rawCode = record.code;
+    const code = rpcErrorCodes.find((value) => value === rawCode);
+    const message = record.message;
+    const status = record.status;
+    const rawIssues = record.issues;
+    const issues: PluginRpcValidationIssue[] = [];
+    if (Array.isArray(rawIssues))
+      for (const issue of rawIssues) {
+        if (!isRecord(issue) || typeof issue.message !== "string") continue;
+        const path = issue.path;
+        if (
+          path !== undefined &&
+          (!Array.isArray(path) ||
+            !path.every(
+              (part) =>
+                typeof part === "string" ||
+                (typeof part === "number" && Number.isFinite(part)),
+            ))
+        )
+          continue;
+        issues.push({
+          message: issue.message,
+          ...(path === undefined ? {} : { path }),
+        });
+      }
+    return new experimental_PluginRpcCallError({
+      code: code ?? (typeof rawCode === "string" ? "unknown_error" : fallback),
+      message:
+        typeof message === "string"
+          ? message
+          : typeof error === "string"
+            ? error
+            : "Plugin RPC request failed",
+      issues: issues.length ? issues : undefined,
+      status: typeof status === "number" ? status : undefined,
+      serverCode:
+        typeof rawCode === "string" && code === undefined ? rawCode : undefined,
+    });
+  }
+}
 
 /** Structured RPC failure returned as `{ ok: false, error }`. */
 export interface PluginRpcError {
   code: PluginRpcErrorCode;
   message: string;
   issues?: PluginRpcValidationIssue[];
+}
+
+const refusalBrand = Symbol.for("@get-bb/plugin-sdk/rpc-refusal");
+
+/** Expected handler refusal; reaches callers without recording a plugin crash. */
+export class experimental_PluginRpcRefusal extends Error {
+  readonly [refusalBrand] = true;
+  readonly code: "forbidden" | "not_found" | "conflict" | "invalid";
+  readonly issues?: PluginRpcValidationIssue[];
+
+  constructor(args: {
+    code: experimental_PluginRpcRefusal["code"];
+    message: string;
+    issues?: PluginRpcValidationIssue[];
+  }) {
+    super(args.message);
+    this.name = "experimental_PluginRpcRefusal";
+    this.code = args.code;
+    this.issues = args.issues;
+  }
 }
 
 /**
@@ -41,10 +158,12 @@ export interface StandardSchemaV1<Input = unknown, Output = Input> {
       readonly input: (options: { target: string }) => Record<string, unknown>;
       readonly output: (options: { target: string }) => Record<string, unknown>;
     };
-    readonly types?: {
-      readonly input: Input;
-      readonly output: Output;
-    };
+    readonly types?:
+      | {
+          readonly input: Input;
+          readonly output: Output;
+        }
+      | undefined;
   };
 }
 
@@ -56,7 +175,8 @@ export interface StandardSchemaV1Issue {
   readonly message: string;
   readonly path?:
     | PropertyKey
-    | readonly (PropertyKey | { readonly key: PropertyKey })[];
+    | readonly (PropertyKey | { readonly key: PropertyKey })[]
+    | undefined;
 }
 
 export type StandardSchemaV1InferInput<Schema extends StandardSchemaV1> =
@@ -68,8 +188,21 @@ export type StandardSchemaV1InferOutput<Schema extends StandardSchemaV1> =
 export interface PluginRpcMethodContract<
   InputSchema extends StandardSchemaV1 = StandardSchemaV1,
   OutputSchema extends StandardSchemaV1 = StandardSchemaV1,
+> extends Omit<
+  ContractTagDeclarations<
+    StandardSchemaV1InferOutput<InputSchema>,
+    StandardSchemaV1InferOutput<OutputSchema>
+  >,
+  "invalidates"
 > {
   readonly experimental_description?: string;
+  /**
+   * Host contracts only. When true and the daemon's response has not arrived
+   * within half of the call's transport timeout, bb cancels the call and sends
+   * it once more, the retry core uses for its own read-only daemon commands.
+   * Declare it only for reads that are safe to run twice.
+   */
+  readonly experimental_retryable?: boolean;
   readonly input: InputSchema;
   readonly output: OutputSchema;
 }
@@ -78,10 +211,71 @@ export type PluginRpcContract = Readonly<
   Record<string, PluginRpcMethodContract>
 >;
 
-/** Define a shared RPC contract while preserving exact method/schema types. */
-export function defineRpcContract<const Contract extends PluginRpcContract>(
-  contract: Contract,
-): Contract {
+/** Methods callable with only keys and returning one value per string key. */
+export type ExperimentalRpcKeyedMethod<Contract extends PluginRpcContract> = {
+  [Method in keyof Contract & string]: {
+    keys: string[];
+  } extends StandardSchemaV1InferInput<Contract[Method]["input"]>
+    ? StandardSchemaV1InferOutput<Contract[Method]["input"]> extends {
+        keys: string[];
+      }
+      ? string extends keyof PluginRpcResult<Contract[Method]>
+        ? Method
+        : never
+      : never
+    : never;
+}[keyof Contract & string];
+
+/** One keyed method's inferred row value. */
+export type ExperimentalRpcKeyedValue<Method extends PluginRpcMethodContract> =
+  PluginRpcResult<Method> extends Record<string, infer Value> ? Value : never;
+
+type KeyedContractShape<
+  Inputs extends Record<string, StandardSchemaV1>,
+  Outputs extends Record<string, StandardSchemaV1>,
+> = {
+  readonly [Method in keyof Inputs]: StandardSchemaV1InferOutput<
+    Inputs[Method]
+  > extends { keys: string[] }
+    ? string extends keyof StandardSchemaV1InferOutput<
+        Outputs[Method & keyof Outputs]
+      >
+      ? unknown
+      : { keyTags?: never }
+    : { keyTags?: never };
+};
+
+type PluginRpcContractDefinition<
+  Inputs extends Record<string, StandardSchemaV1>,
+  Outputs extends Record<string, StandardSchemaV1>,
+> = {
+  readonly [Method in keyof Outputs]: { readonly output: Outputs[Method] };
+} & {
+  readonly [Method in keyof Inputs]: PluginRpcMethodContract<
+    Inputs[Method],
+    Outputs[Method & keyof Outputs]
+  >;
+} & NoInfer<KeyedContractShape<Inputs, Outputs>>;
+
+/**
+ * Define a shared RPC contract while preserving exact method/schema types.
+ * `tags` and `keyTags` receive each method's parsed input and output types.
+ * A method declaring keyTags must accept parsed keys: string[] and return a
+ * string-indexed record. Writes do not declare what they change: the server
+ * calls `bb.rpc.experimental_invalidate` where the data changes, so RPC, CLI,
+ * agent-tool and background writes each refresh matching reads once.
+ */
+export function defineRpcContract<
+  const Inputs extends Record<string, StandardSchemaV1>,
+  const Outputs extends Record<string, StandardSchemaV1>,
+>(
+  contract: PluginRpcContractDefinition<Inputs, Outputs>,
+): {
+  readonly [Method in keyof Inputs]: PluginRpcMethodContract<
+    Inputs[Method],
+    Outputs[Method & keyof Outputs]
+  >;
+} & KeyedContractShape<Inputs, Outputs> {
   return contract;
 }
 
@@ -95,9 +289,28 @@ export type ExperimentalPluginRpcCaller =
   | { readonly kind: "plugin"; readonly pluginId: string }
   | { readonly kind: "client" };
 
+/**
+ * The bb user an rpc call acts for: the person behind the signed-in device,
+ * the person who started the calling agent's thread, and otherwise this bb's
+ * owner. Plugins calling through `bb.sdk.plugins.callRpc` and bb's own calls
+ * act for the owner. A personal bb has one user, so `id` is the same on every
+ * call there.
+ */
+export interface ExperimentalPluginRpcUser {
+  readonly id: string;
+}
+
 /** Second argument of every rpc handler. */
 export interface ExperimentalPluginRpcHandlerContext {
   readonly experimental_caller: ExperimentalPluginRpcCaller;
+  readonly experimental_user: ExperimentalPluginRpcUser;
+  /**
+   * Aborts when the caller stops waiting (its HTTP request disconnects) or
+   * when this plugin instance is reloaded, disabled or removed. A disposing
+   * instance's callers still waiting when the dispose drain ends are
+   * released with an error, so work finished after that reaches nobody.
+   */
+  readonly experimental_signal: AbortSignal;
 }
 
 export type PluginRpcHandlers<Contract extends PluginRpcContract> = {

@@ -1,13 +1,4 @@
 #!/usr/bin/env bash
-# Installs the pinned pnpm release binary straight from GitHub Releases.
-#
-# pnpm/action-setup bootstraps pnpm with `npm ci` against the npm registry and
-# then runs `pnpm self-update`, so every job paid two registry round trips
-# before doing any work: 30 s on a good day, and 7 minutes on the runs where
-# the registry stalled (the same stall hit every job of the run at once). A
-# GitHub release asset is a single download from the CDN the runner already
-# talks to for checkout, and the pinned sha256 gives the same integrity the
-# action's committed lockfile did.
 set -euo pipefail
 
 version="${PNPM_VERSION:?PNPM_VERSION is required}"
@@ -25,13 +16,15 @@ if [[ ! -f "${checksums}" ]]; then
   exit 1
 fi
 
+# pnpm 11+ ships each platform as an archive holding the pnpm executable and the
+# dist/ directory it loads at runtime.
 case "$(uname -s)-$(uname -m)" in
-  Linux-x86_64) asset="pnpm-linux-x64" ;;
-  Linux-aarch64 | Linux-arm64) asset="pnpm-linux-arm64" ;;
-  Darwin-arm64) asset="pnpm-macos-arm64" ;;
-  Darwin-x86_64) asset="pnpm-macos-x64" ;;
+  Linux-x86_64) asset="pnpm-linux-x64.tar.gz" ;;
+  Linux-aarch64 | Linux-arm64) asset="pnpm-linux-arm64.tar.gz" ;;
+  Darwin-arm64) asset="pnpm-darwin-arm64.tar.gz" ;;
+  Darwin-x86_64) asset="pnpm-darwin-x64.tar.gz" ;;
   *)
-    echo "::error::Unsupported runner platform $(uname -s)-$(uname -m) for the pnpm release binary."
+    echo "::error::Unsupported runner platform $(uname -s)-$(uname -m) for the pnpm release archive."
     exit 1
     ;;
 esac
@@ -43,27 +36,44 @@ if [[ -z "${expected}" ]]; then
 fi
 
 install_dir="${RUNNER_TEMP:-/tmp}/pnpm-${version}"
-mkdir -p "${install_dir}/bin"
-binary="${install_dir}/bin/pnpm"
+archive="${install_dir}/archive/${asset}"
+bin_dir="${install_dir}/bin"
+mkdir -p "${install_dir}/archive"
+
+checksum() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{ print $1 }'
+  else
+    shasum -a 256 "$1" | awk '{ print $1 }'
+  fi
+}
 
 url="https://github.com/pnpm/pnpm/releases/download/v${version}/${asset}"
-curl --fail --silent --show-error --location \
-  --retry 2 --retry-all-errors --retry-delay 2 --retry-max-time 120 \
-  --connect-timeout 10 --max-time 60 \
-  --output "${binary}" "${url}"
-
-if command -v sha256sum >/dev/null 2>&1; then
-  actual="$(sha256sum "${binary}" | awk '{ print $1 }')"
+if [[ -f "${archive}" && "$(checksum "${archive}")" == "${expected}" ]]; then
+  echo "Reusing checksum-verified pnpm ${version}."
 else
-  actual="$(shasum -a 256 "${binary}" | awk '{ print $1 }')"
-fi
-if [[ "${actual}" != "${expected}" ]]; then
-  echo "::error::sha256 mismatch for ${asset}: expected ${expected}, got ${actual}."
-  exit 1
+  rm -f "${archive}"
+  download="${archive}.download"
+  trap 'rm -f "${download}"' EXIT
+  curl --fail --silent --show-error --location \
+    --retry 2 --retry-all-errors --retry-delay 2 --retry-max-time 120 \
+    --connect-timeout 10 --max-time 60 \
+    --output "${download}" "${url}"
+  actual="$(checksum "${download}")"
+  if [[ "${actual}" != "${expected}" ]]; then
+    echo "::error::sha256 mismatch for ${asset}: expected ${expected}, got ${actual}."
+    exit 1
+  fi
+  mv "${download}" "${archive}"
 fi
 
+# Unpack from the verified archive every time, so a damaged bin directory is never reused.
+rm -rf "${bin_dir}"
+mkdir -p "${bin_dir}"
+tar -xzf "${archive}" -C "${bin_dir}"
+binary="${bin_dir}/pnpm"
 chmod +x "${binary}"
-ln -sf pnpm "${install_dir}/bin/pnpx"
-echo "${install_dir}/bin" >> "${GITHUB_PATH}"
-echo "PNPM_HOME=${install_dir}/bin" >> "${GITHUB_ENV}"
+ln -sf pnpm "${bin_dir}/pnpx"
+echo "${bin_dir}" >> "${GITHUB_PATH}"
+echo "PNPM_HOME=${bin_dir}" >> "${GITHUB_ENV}"
 echo "Installed pnpm $("${binary}" --version) from ${url}"

@@ -6,9 +6,12 @@ import {
   type Environment,
   type PendingInteractionApprovalDecision,
   type ProviderPendingInteraction,
+  type ResolvedThreadExecutionOptions,
   type Thread,
 } from "@bb/domain";
 import type {
+  ThreadHeadStateResponse,
+  ThreadResponse,
   ThreadTimelineResponse,
   TimelineRow,
   TimelineRowBase,
@@ -57,8 +60,24 @@ export function makeTimelineBase(args: TimelineBaseArgs): TimelineRowBase {
   };
 }
 
-export function makeEmptyTimelineGetMock() {
-  return vi.fn(async () => makeTimelineResponse([]));
+export function makeEmptyHeadStateGetMock() {
+  return vi.fn(async (): Promise<ThreadHeadStateResponse> => ({
+    activePromptMode: null,
+    contextWindowUsage: null,
+    extensionStates: {},
+    modelFallback: null,
+    pendingTodos: null,
+    providerCommands: null,
+    sessionOptions: null,
+  }));
+}
+
+export function makeDefaultExecutionOptionsGetMock(
+  options: ResolvedThreadExecutionOptions | null = null,
+) {
+  return vi.fn(
+    async (): Promise<ResolvedThreadExecutionOptions | null> => options,
+  );
 }
 
 export function makeTimelineResponse(
@@ -72,16 +91,19 @@ export function makeTimelineResponse(
     activeThinking: null,
     activeWorkflows: [],
     activeBackgroundCommands: [],
+    pendingSteers: [],
     pendingTodos: null,
-    goal: null,
+    extensionStates: {},
+    providerCommands: null,
+    sessionOptions: null,
     modelFallback: null,
     maxSeq: 0,
+    tag: "timeline-0",
     timelinePage: {
-      kind: "latest",
-      segmentLimit: 20,
       returnedSegmentCount: rows.length > 0 ? 1 : 0,
-      hasOlderRows: false,
       olderCursor: null,
+      historySnapshot: "snapshot-1",
+      olderRowsSourceSeqEnd: null,
     },
   };
 }
@@ -119,6 +141,7 @@ export function makeThread(overrides: MakeThreadArgs): Thread {
     originKind: null,
     originPluginId: null,
     visibility: "visible",
+    parentNotifications: "auto",
     archivedAt: null,
     pinnedAt: null,
     deletedAt: null,
@@ -130,10 +153,35 @@ export function makeThread(overrides: MakeThreadArgs): Thread {
   };
 }
 
+interface MakeThreadResponseArgs extends Partial<ThreadResponse> {
+  id: string;
+  projectId: string;
+  providerId: string;
+}
+
+export function makeThreadResponse(
+  overrides: MakeThreadResponseArgs,
+): ThreadResponse {
+  const thread = makeThread(overrides);
+  return {
+    ...thread,
+    runtime: { displayStatus: thread.status, failure: null },
+    activeBackgroundAgentCount: 0,
+    canRestoreEnvironment: false,
+    canEditMessages: true,
+    canSpawnChild: true,
+    failedTurn: null,
+    queuedMessageCount: 0,
+    workEnvironmentIds: [],
+    ...overrides,
+  };
+}
+
 export function makeEnvironment(overrides: MakeEnvironmentArgs): Environment {
   return {
     name: null,
     path: "/tmp/environment",
+    additionalPaths: [],
     isGitRepo: true,
     isWorktree: false,
     branchName: "bb/thread",
@@ -146,6 +194,8 @@ export function makeEnvironment(overrides: MakeEnvironmentArgs): Environment {
     lifecycle: { phase: "active", retireAt: null, teardown: null },
     hostLifecycle: "active",
     managed: false,
+    heldBy: null,
+    statusMessage: null,
     workspaceProvisionType: null,
     status: "ready",
     createdAt: Date.now(),
@@ -267,6 +317,7 @@ export function makeUserQuestionPayload(): ProviderPendingInteraction["payload"]
           { value: "production", label: "Production" },
         ],
         allowFreeText: true,
+        required: true,
       },
     ],
   };
@@ -286,6 +337,7 @@ export function makeMultiUserQuestionPayload(): ProviderPendingInteraction["payl
           { value: "production", label: "Production" },
         ],
         allowFreeText: false,
+        required: true,
       },
       {
         id: "question-2",
@@ -293,6 +345,7 @@ export function makeMultiUserQuestionPayload(): ProviderPendingInteraction["payl
         shortLabel: "Notes",
         multiSelect: false,
         allowFreeText: true,
+        required: false,
       },
     ],
   };

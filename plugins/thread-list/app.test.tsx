@@ -1,19 +1,20 @@
 // @vitest-environment jsdom
 
 import {
+  loadPluginApp,
+  type RenderSlotOptions,
+  renderSlot,
+} from "@get-bb/plugin/testing/app";
+import {
+  act,
+  waitFor,
   cleanup,
   fireEvent,
   screen,
-  waitFor,
   within,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PluginThreadListProps } from "@get-bb/plugin-sdk/app";
-import {
-  loadPluginApp,
-  renderSlot,
-  type RenderSlotOptions,
-} from "@get-bb/plugin-sdk/testing/app";
 import { makePluginProject, makeSidebarThread } from "./app/model/fixtures.js";
 import {
   resetPreferencesSyncForTest,
@@ -24,7 +25,15 @@ import {
   type PreferenceValues,
 } from "./shared/preferences.js";
 
-const app = await loadPluginApp(() => import("./app"));
+let values = defaultPreferences();
+const call = vi.fn(async (_pluginId: string, method: string) => {
+  if (method !== "svc.thread-list.layout.current") throw Error(method);
+  return { preferences: values };
+});
+const app = await loadPluginApp(() => import("./app"), {
+  pluginId: "thread-list",
+  remote: { signal: new AbortController().signal, call },
+});
 const registration = app.threadLists[0];
 if (!registration) throw new Error("thread-list slot not registered");
 
@@ -82,7 +91,11 @@ const THREADS = [
     createdAt: 6,
     updatedAt: 6,
     latestAttentionAt: 6,
-    host: { id: "host_laptop", name: "Laptop" },
+    host: {
+      id: "host_laptop",
+      name: "Laptop",
+      experimental_icon: "machine:unknown",
+    },
     environment: {
       id: "env_web",
       name: null,
@@ -103,13 +116,15 @@ const THREADS = [
   }),
 ];
 
+const scrollElement = document.createElement("div");
+
 function props(): PluginThreadListProps {
   return {
     activeThreadId: null,
     activeProjectId: null,
     isCompactViewport: false,
+    experimental_scrollElement: scrollElement,
     onNavigate: vi.fn(),
-    searchQuery: "",
   };
 }
 
@@ -117,17 +132,12 @@ function renderList(
   preferences: Partial<PreferenceValues>,
   options: RenderSlotOptions = {},
 ) {
+  values = { ...defaultPreferences(), ...preferences };
   return renderSlot(registration, props(), {
     sidebarThreads: {
       projects: PROJECTS,
       sections: SECTIONS,
       threads: THREADS,
-    },
-    rpc: {
-      listPreferences: () => ({
-        preferences: { ...defaultPreferences(), ...preferences },
-      }),
-      setPreference: (input: unknown) => input,
     },
     ...options,
   });
@@ -149,31 +159,92 @@ function threadIds(): string[] {
 
 afterEach(() => {
   cleanup();
+  call.mockClear();
   resetPreferencesSyncForTest();
   setPreferencesMirrorStorageForTest(undefined);
 });
 
 describe("thread-list plugin", () => {
-  it("shows the navigation skeleton until preferences load", () => {
-    setPreferencesMirrorStorageForTest(null);
-    renderSlot(registration, props(), {
-      sidebarThreads: {
-        projects: PROJECTS,
-        sections: SECTIONS,
-        threads: THREADS,
-      },
-      rpc: { listPreferences: () => new Promise(() => undefined) },
-    });
-    expect(screen.getByLabelText("Loading sidebar navigation")).not.toBeNull();
-    expect(threadIds()).toEqual([]);
-  });
+  it.each([false, true])(
+    "offers Load more in Custom without replacing pinned rows (mobile: %s)",
+    async (mobile) => {
+      const fetchNextPage = vi.fn(async () => {});
+      values = defaultPreferences();
+      const input = props();
+      renderSlot(
+        registration,
+        { ...input, isCompactViewport: mobile },
+        {
+          sidebarThreads: {
+            projects: PROJECTS,
+            sections: SECTIONS,
+            threads: THREADS,
+            experimental_page: {
+              hasNextPage: true,
+              isFetchingNextPage: false,
+              isFetchNextPageError: false,
+              fetchNextPage,
+            },
+          },
+        },
+      );
+      const button = await screen.findByRole("button", {
+        name: "Load more threads",
+      });
+      expect(screen.getByText("Pinned thread")).toBeTruthy();
+      expect(fetchNextPage).not.toHaveBeenCalled();
+      fireEvent.click(button);
+      expect(fetchNextPage).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    ["empty", true],
+    ["empty", false],
+    ["hidden", false],
+    ["pinned", false],
+  ] as const)(
+    "with only %s threads, shows the project group when showEmptyProjects is %s",
+    async (kind, showEmptyProjects) => {
+      setPreferencesMirrorStorageForTest(null);
+      renderList(
+        { organizationMode: "project", showEmptyProjects },
+        {
+          sidebarThreads: {
+            projects: PROJECTS,
+            sections: [],
+            threads: [
+              ...THREADS.filter((thread) => thread.projectId === "proj_app"),
+              ...(kind === "empty"
+                ? []
+                : [
+                    makeSidebarThread({
+                      id: "thr_web_only",
+                      projectId: "proj_web",
+                      title: "Web only",
+                      isHidden: kind === "hidden",
+                      isPinned: kind === "pinned",
+                      pinnedAt: kind === "pinned" ? 10 : null,
+                    }),
+                  ]),
+            ],
+          },
+        },
+      );
+      await screen.findByText("Parent thread");
+      expect(sectionHeaders()).toContain("App");
+      expect(sectionHeaders().includes("Web")).toBe(showEmptyProjects);
+    },
+  );
 
   it("renders pinned, custom sections, and loose threads in chronological mode", async () => {
     setPreferencesMirrorStorageForTest(null);
-    const { rpcCalls } = renderList({ organizationMode: "chronological" });
+    renderList({ organizationMode: "chronological" });
 
     await screen.findByText("Pinned thread");
-    expect(rpcCalls.map((call) => call.method)).toEqual(["listPreferences"]);
+    expect(call.mock.calls.map(([id, method]) => [id, method])).toEqual([
+      ["thread-list", "svc.thread-list.layout.current"],
+    ]);
     expect(sectionHeaders()).toEqual(["Pinned", "Later", "Review", "Threads"]);
     expect(threadIds()).toEqual([
       "thr_pinned",
@@ -271,12 +342,12 @@ describe("thread-list plugin", () => {
       await screen.findByRole("button", { name: "New thread in Laptop" }),
     );
 
-    expect(inspection.sidebarActionCalls).toContainEqual({
-      method: "openNewThread",
+    expect(inspection.navigateCalls).toContainEqual({
+      method: "toCompose",
       options: {
         projectId: PERSONAL_PROJECT_ID,
         hostId: "host_laptop",
-        experimental_placement: { sectionId: null, pinned: false },
+        placement: { sectionId: null, pinned: false },
         focusPrompt: true,
       },
     });
@@ -369,29 +440,4 @@ describe("thread-list plugin", () => {
       );
     },
   );
-
-  it("calls onNavigate when a thread row is opened", async () => {
-    setPreferencesMirrorStorageForTest(null);
-    const listProps = props();
-    renderSlot(registration, listProps, {
-      sidebarThreads: {
-        projects: PROJECTS,
-        sections: SECTIONS,
-        threads: THREADS,
-      },
-      rpc: {
-        listPreferences: () => ({
-          preferences: {
-            ...defaultPreferences(),
-            organizationMode: "chronological",
-          },
-        }),
-      },
-    });
-    const link = await screen.findByRole("link", {
-      name: "Open Personal thread",
-    });
-    link.click();
-    await waitFor(() => expect(listProps.onNavigate).toHaveBeenCalledOnce());
-  });
 });

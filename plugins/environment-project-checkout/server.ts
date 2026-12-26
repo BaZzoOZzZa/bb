@@ -1,5 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { Environments, Threads } from "@get-bb/plugin";
+import { EnvironmentProviders } from "@get-bb/plugin/experimental";
+import { definePlugin, type ServerContext } from "@get-bb/plugin/server";
 import type {
   PluginEnvironmentProviderCreateContext,
   PluginEnvironmentProviderCreateResult,
@@ -9,14 +11,14 @@ import { reportHostProgress } from "bb-environment-provider-host/progress";
 import { z } from "zod";
 import {
   checkoutBranchSelectionSchema,
-  checkoutHostContract,
-  checkoutHostSignals,
+  ProjectCheckout,
   type CheckoutBranch,
   type CheckoutBranchSelection,
 } from "./contract.js";
 import { PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID } from "./provider-id.js";
 
 const ATTACH_TIMEOUT_MS = 15 * 60 * 1000;
+const LIST_PAGE_SIZE = 500;
 const LIVE_THREAD_STATUSES = new Set([
   "starting",
   "active",
@@ -24,7 +26,7 @@ const LIVE_THREAD_STATUSES = new Set([
   "stopping",
 ]);
 const LIVE_THREAD_MESSAGE =
-  "Cannot checkout branch while another thread is using this workspace";
+  "Cannot checkout branch while another thread is using this checkout";
 const DETACHED_MESSAGE = "Checkout blocked while HEAD is detached";
 const UNBORN_MESSAGE = "Checkout blocked before the first commit";
 const CONFLICTS_MESSAGE = "Checkout blocked by unresolved conflicts";
@@ -36,55 +38,64 @@ export const checkoutInputsSchema = z.object({
 });
 
 type CheckoutOperation = Pick<
-  PluginEnvironmentProviderCreateContext<{ projectCheckout: true }>,
-  | "attempt"
-  | "experimental_claimPath"
-  | "host"
-  | "pathKey"
-  | "projectCheckout"
-  | "report"
-  | "signal"
-  | "thread"
+  PluginEnvironmentProviderCreateContext<{ projectCheckout: true }, undefined>,
+  "attempt" | "host" | "pathKey" | "projectCheckout" | "report" | "signal"
 >;
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export default async function checkoutPlugin(bb: BbPluginApi): Promise<void> {
-  const host = bb.hosts.experimental_client({
-    contract: checkoutHostContract,
-    experimental_signals: checkoutHostSignals,
-  });
+const inject = [
+  EnvironmentProviders,
+  Environments,
+  ProjectCheckout,
+  Threads,
+] as const;
+export default definePlugin({ inject, apply: checkoutPlugin });
+
+function checkoutPlugin(ctx: ServerContext<typeof inject>) {
+  const checkouts = ctx.environmentProjectCheckoutCheckout;
   const reports = new Map<string, PluginEnvironmentProviderProgress>();
 
-  host.experimental_onSignal("progress", (event) => {
-    const report = reports.get(event.payload.operationId);
-    if (report !== undefined) reportHostProgress(report, event.payload);
+  ctx.on("environment-project-checkout/checkout/progress", (progress) => {
+    const report = reports.get(progress.operationId);
+    if (report !== undefined) reportHostProgress(report, progress);
   });
 
-  async function otherLiveThreadUsesPath(args: {
+  async function listEnvironmentsAtPath(args: {
     hostId: string;
     path: string;
-    threadId: string | null;
-  }): Promise<boolean> {
-    const rows = await bb.sdk.environments.list({
-      hostId: args.hostId,
-      path: args.path,
-    });
-    for (const row of rows) {
-      const threads = await bb.sdk.threads.list({
-        environmentId: row.id,
-        archived: false,
+  }) {
+    const environments: Awaited<ReturnType<typeof ctx.environments.list>> = [];
+    for (let offset = 0; ; offset += LIST_PAGE_SIZE) {
+      const page = await ctx.environments.list({
+        hostId: args.hostId,
+        path: args.path,
+        limit: LIST_PAGE_SIZE,
+        offset,
       });
-      if (
-        threads.some(
-          (thread) =>
-            thread.id !== args.threadId &&
-            LIVE_THREAD_STATUSES.has(thread.status),
-        )
-      ) {
-        return true;
+      environments.push(...page);
+      if (page.length < LIST_PAGE_SIZE) return environments;
+    }
+  }
+
+  async function liveThreadUsesPath(args: {
+    hostId: string;
+    path: string;
+  }): Promise<boolean> {
+    for (const row of await listEnvironmentsAtPath(args)) {
+      for (let offset = 0; ; offset += LIST_PAGE_SIZE) {
+        const threads = await ctx.threads.list({
+          environmentId: row.id,
+          archived: false,
+          limit: LIST_PAGE_SIZE,
+          offset,
+        });
+        if (threads.some((thread) => LIVE_THREAD_STATUSES.has(thread.status))) {
+          return true;
+        }
+        if (threads.length < LIST_PAGE_SIZE) break;
       }
     }
     return false;
@@ -97,11 +108,9 @@ export default async function checkoutPlugin(bb: BbPluginApi): Promise<void> {
   }): Promise<string | null> {
     let inspection;
     try {
-      inspection = await host.call(
-        "inspectCheckout",
-        { path: args.path },
-        { hostId: args.hostId },
-      );
+      inspection = await checkouts.inspectCheckout(args.hostId, {
+        path: args.path,
+      });
     } catch {
       return null;
     }
@@ -142,10 +151,7 @@ export default async function checkoutPlugin(bb: BbPluginApi): Promise<void> {
     hostId: string;
     path: string;
   }): Promise<string | null> {
-    const rows = await bb.sdk.environments.list({
-      hostId: args.hostId,
-      path: args.path,
-    });
+    const rows = await listEnvironmentsAtPath(args);
     const environment = rows.find(
       (row) =>
         row.status !== "destroyed" &&
@@ -157,38 +163,20 @@ export default async function checkoutPlugin(bb: BbPluginApi): Promise<void> {
 
   async function attachWorkspace(
     context: CheckoutOperation,
-    target: { path: string; branch: CheckoutBranch | null },
+    target: {
+      path: string;
+      branch: CheckoutBranch | null;
+      mergeBaseBranch?: string | null;
+    },
   ): Promise<PluginEnvironmentProviderCreateResult> {
-    const hostId = context.host.id;
-    const { path, branch } = target;
-    const claimDeadline = Date.now() + ATTACH_TIMEOUT_MS;
-    while (!(await context.experimental_claimPath(path))) {
-      context.signal.throwIfAborted();
-      if (branch !== null || Date.now() >= claimDeadline) {
-        return {
-          status: "failed",
-          message: "Workspace is being prepared by another thread",
-        };
-      }
-      await delay(50, undefined, { signal: context.signal });
-    }
-    if (
-      branch !== null &&
-      (await otherLiveThreadUsesPath({
-        hostId,
-        path,
-        threadId: context.thread.id,
-      }))
-    ) {
-      return { status: "failed", message: LIVE_THREAD_MESSAGE };
-    }
+    const { path, branch, mergeBaseBranch } = target;
     const operationId = `${context.pathKey}#${context.attempt}`;
     reports.set(operationId, context.report);
     try {
-      const result = await host.call(
-        "attach",
+      const result = await checkouts.attach(
+        context.host.id,
         { operationId, path, branch },
-        { hostId, signal: context.signal, timeoutMs: ATTACH_TIMEOUT_MS },
+        { signal: context.signal, timeoutMs: ATTACH_TIMEOUT_MS },
       );
       if (result.status === "failed") {
         return { status: "failed", message: result.message };
@@ -196,9 +184,12 @@ export default async function checkoutPlugin(bb: BbPluginApi): Promise<void> {
       return {
         status: "created",
         path: result.path,
+        ...(branch === null
+          ? {}
+          : { mergeBaseBranch: mergeBaseBranch ?? result.mergeBaseBranch }),
         ownsPath:
           result.path === context.projectCheckout.path &&
-          context.projectCheckout.experimental_ownsPath === true,
+          context.projectCheckout.ownsPath,
       };
     } catch (error) {
       if (context.signal.aborted) throw error;
@@ -208,7 +199,8 @@ export default async function checkoutPlugin(bb: BbPluginApi): Promise<void> {
     }
   }
 
-  bb.experimental_environments.register({
+  ctx.environmentProviders.register({
+    apiVersion: 2,
     id: PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
     displayName: "Project checkout",
     description: "Work in a project checkout on this machine.",
@@ -216,8 +208,10 @@ export default async function checkoutPlugin(bb: BbPluginApi): Promise<void> {
     requires: { projectCheckout: true },
     inputs: checkoutInputsSchema,
     policy: { retireGraceMs: null },
-    experimental_existingPath: (inputs) =>
-      inputs.branch === undefined ? (inputs.path ?? null) : null,
+    locate: ({ inputs, projectCheckout }) => ({
+      path: inputs.path ?? projectCheckout.path,
+      reuse: inputs.branch === undefined,
+    }),
     async validate(context) {
       const branch = context.inputs.branch;
       const path = context.inputs.path ?? context.projectCheckout.path;
@@ -234,13 +228,7 @@ export default async function checkoutPlugin(bb: BbPluginApi): Promise<void> {
       if (branch === undefined) {
         return { action: "accept" };
       }
-      if (
-        await otherLiveThreadUsesPath({
-          hostId: context.host.id,
-          path,
-          threadId: null,
-        })
-      ) {
+      if (await liveThreadUsesPath({ hostId: context.host.id, path })) {
         return { action: "refuse", message: LIVE_THREAD_MESSAGE };
       }
       const blocker = await branchSwitchBlocker({
@@ -254,18 +242,23 @@ export default async function checkoutPlugin(bb: BbPluginApi): Promise<void> {
     },
     async create(context) {
       const branchInput = context.inputs.branch;
+      const path = context.inputs.path ?? context.projectCheckout.path;
+      if (branchInput === undefined) {
+        return attachWorkspace(context, { path, branch: null });
+      }
+      if (branchInput.kind === "existing") {
+        return attachWorkspace(context, {
+          path,
+          branch: { kind: "existing", name: branchInput.name },
+        });
+      }
       return attachWorkspace(context, {
-        path: context.inputs.path ?? context.projectCheckout.path,
-        branch:
-          branchInput === undefined
-            ? null
-            : branchInput.kind === "existing"
-              ? { kind: "existing", name: branchInput.name }
-              : {
-                  kind: "new",
-                  name: context.suggestedBranchName,
-                  baseBranch: branchInput.baseBranch,
-                },
+        path,
+        branch: {
+          kind: "new",
+          name: await context.branchName(),
+          baseBranch: branchInput.baseBranch,
+        },
       });
     },
     async restore(context) {
@@ -278,12 +271,13 @@ export default async function checkoutPlugin(bb: BbPluginApi): Promise<void> {
         return {
           status: "failed",
           message:
-            "The removed workspace had no branch checked out, so there is no branch to restore it on.",
+            "The removed checkout had no branch checked out, so there is no branch to restore it on.",
         };
       }
       return attachWorkspace(context, {
         path,
         branch: { kind: "existing", name: branchName },
+        mergeBaseBranch: context.previous.environment.mergeBaseBranch,
       });
     },
     async remove() {

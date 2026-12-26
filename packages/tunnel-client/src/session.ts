@@ -4,6 +4,7 @@ import {
   type RequestOptions,
 } from "node:http";
 import { request as httpsRequest } from "node:https";
+import { COMPRESSIBLE_CONTENT_TYPE_REGEX } from "hono/utils/compress";
 import { WebSocket as NodeWebSocket } from "ws";
 import {
   HEARTBEAT_REQUEST,
@@ -24,6 +25,8 @@ const HEARTBEAT_DEADLINE_MS = 60_000;
 const HEARTBEAT_LATE_TICK_MS = HEARTBEAT_INTERVAL_MS + 5_000;
 const SEND_BUFFER_HIGH_WATER_BYTES = 1024 * 1024;
 const SEND_BUFFER_POLL_MS = 10;
+const REFUSED_ORIGIN_COOLDOWN_MS = 1_000;
+const MAX_REFUSED_ORIGINS = 1024;
 
 const UNREGISTERED_PORT_BODY = "this port is not shared";
 const textEncoder = new TextEncoder();
@@ -74,6 +77,18 @@ function responseHeaderPairs(response: IncomingMessage): HeaderPair[] {
   return headers;
 }
 
+function isCompressibleBody(response: IncomingMessage): boolean {
+  const encoding = response.headers["content-encoding"];
+  if (encoding !== undefined && encoding.trim().toLowerCase() !== "identity") {
+    return false;
+  }
+  const contentType = response.headers["content-type"];
+  return (
+    contentType !== undefined &&
+    COMPRESSIBLE_CONTENT_TYPE_REGEX.test(contentType)
+  );
+}
+
 function isInitialThreadLoad(path: string): boolean {
   if (!INITIAL_THREAD_LOAD_PATH.test(path)) {
     return false;
@@ -109,6 +124,7 @@ interface ResolvedStreamOrigin {
   origin: string;
   publicOrigin: string;
   host?: string;
+  headers?: Readonly<Record<string, string>>;
 }
 
 export interface TunnelSessionSnapshot {
@@ -135,6 +151,10 @@ interface TunnelSessionOptions {
 }
 
 export class TunnelSession {
+  private readonly refusedOrigins = new Map<
+    string,
+    { retryAt: number; reason: string }
+  >();
   private readonly httpStreams = new Map<number, HttpStream>();
   private readonly wsStreams = new Map<number, WsStream>();
   private lastAck = Date.now();
@@ -148,6 +168,26 @@ export class TunnelSession {
   private lastReceivedAt: number | null = null;
   private lastSentAt: number | null = null;
   lastRemoteActivityAt: number | null = null;
+
+  private readonly onMessage = (data: Buffer, isBinary: boolean): void => {
+    this.bytesReceived += data.byteLength;
+    this.lastReceivedAt = Date.now();
+    if (!isBinary) {
+      if (data.toString() === HEARTBEAT_RESPONSE) {
+        this.lastAck = Date.now();
+        this.lastReceivedAckAt = this.lastAck;
+        this.stallGraceSinceAck = false;
+      }
+      return;
+    }
+    try {
+      this.onFrame(decodeFrame(data));
+    } catch (error) {
+      this.options.log.warn(`tunnel bad frame: ${String(error)}`);
+    }
+  };
+
+  private readonly onClose = (): void => this.dispose();
 
   constructor(private readonly options: TunnelSessionOptions) {}
 
@@ -194,34 +234,25 @@ export class TunnelSession {
         tunnel.terminate();
         return;
       }
-      this.sendRaw(HEARTBEAT_REQUEST, Buffer.byteLength(HEARTBEAT_REQUEST));
+      this.sendRaw(
+        HEARTBEAT_REQUEST,
+        Buffer.byteLength(HEARTBEAT_REQUEST),
+        true,
+      );
     }, HEARTBEAT_INTERVAL_MS);
 
-    tunnel.on("message", (data: Buffer, isBinary: boolean) => {
-      this.bytesReceived += data.byteLength;
-      this.lastReceivedAt = Date.now();
-      if (!isBinary) {
-        if (data.toString() === HEARTBEAT_RESPONSE) {
-          this.lastAck = Date.now();
-          this.lastReceivedAckAt = this.lastAck;
-          this.stallGraceSinceAck = false;
-        }
-        return;
-      }
-      try {
-        this.onFrame(decodeFrame(data));
-      } catch (e) {
-        this.options.log.warn(`tunnel bad frame: ${String(e)}`);
-      }
-    });
-    tunnel.on("close", () => this.dispose());
+    tunnel.on("message", this.onMessage);
+    tunnel.on("close", this.onClose);
   }
 
   dispose(): void {
+    this.options.tunnel.off("message", this.onMessage);
+    this.options.tunnel.off("close", this.onClose);
     if (this.heartbeat) clearInterval(this.heartbeat);
     for (const s of this.httpStreams.values()) s.abort.abort();
     for (const s of this.wsStreams.values())
       s.socket.close(1001, "tunnel closed");
+    this.refusedOrigins.clear();
     this.httpStreams.clear();
     this.wsStreams.clear();
     this.setRemoteClients(0);
@@ -246,9 +277,13 @@ export class TunnelSession {
   }
 
   private send(frame: Frame): void {
+    this.sendFrame(frame, true);
+  }
+
+  private sendFrame(frame: Frame, compress: boolean): void {
     if (this.options.tunnel.readyState === NodeWebSocket.OPEN) {
       const encoded = encodeFrame(frame);
-      this.sendRaw(encoded, encoded.byteLength);
+      this.sendRaw(encoded, encoded.byteLength, compress);
     }
   }
 
@@ -263,8 +298,12 @@ export class TunnelSession {
     }
   }
 
-  private sendRaw(data: string | Uint8Array, byteLength: number): void {
-    this.options.tunnel.send(data);
+  private sendRaw(
+    data: string | Uint8Array,
+    byteLength: number,
+    compress: boolean,
+  ): void {
+    this.options.tunnel.send(data, { compress });
     this.bytesSent += byteLength;
     this.lastSentAt = Date.now();
   }
@@ -273,6 +312,7 @@ export class TunnelSession {
     this.noteActivity();
     switch (frame.type) {
       case "open-http": {
+        if (this.rejectRefusedOrigin(frame.streamId, frame.target)) return;
         const stream: HttpStream = {
           meta: frame,
           chunks: [],
@@ -344,6 +384,62 @@ export class TunnelSession {
     this.send({ type: "body-end", streamId });
   }
 
+  private rejectRefusedOrigin(
+    streamId: number,
+    target: string | undefined,
+  ): boolean {
+    if (target === undefined) return false;
+    const result = this.options.resolveOrigin(target);
+    if (result.kind !== "ok") return false;
+    const refused = this.refusedOrigins.get(result.resolved.origin);
+    if (!refused) return false;
+    const now = this.options.monotonicNow?.() ?? performance.now();
+    if (now >= refused.retryAt) {
+      refused.retryAt = now + REFUSED_ORIGIN_COOLDOWN_MS;
+      return false;
+    }
+    this.send({
+      type: "close-stream",
+      streamId,
+      code: 1011,
+      reason: refused.reason,
+    });
+    return true;
+  }
+
+  private recordOriginFailure(
+    target: string | undefined,
+    origin: string,
+    error: unknown,
+  ): boolean {
+    if (
+      target === undefined ||
+      !(error instanceof Error) ||
+      !("code" in error) ||
+      error.code !== "ECONNREFUSED"
+    )
+      return false;
+    if (
+      !this.refusedOrigins.has(origin) &&
+      this.refusedOrigins.size >= MAX_REFUSED_ORIGINS
+    ) {
+      const oldest = this.refusedOrigins.keys().next().value;
+      if (oldest !== undefined) this.refusedOrigins.delete(oldest);
+    }
+    if (!this.refusedOrigins.has(origin)) {
+      this.options.log.warn(
+        `exposed origin ${origin} entered cooldown: ${String(error)}`,
+      );
+    }
+    this.refusedOrigins.set(origin, {
+      retryAt:
+        (this.options.monotonicNow?.() ?? performance.now()) +
+        REFUSED_ORIGIN_COOLDOWN_MS,
+      reason: String(error),
+    });
+    return true;
+  }
+
   private async executeHttp(
     streamId: number,
     stream: HttpStream,
@@ -360,6 +456,7 @@ export class TunnelSession {
       publicOrigin: resolved.publicOrigin,
       loopbackOrigin: new URL(resolved.origin).origin,
       ...(resolved.host !== undefined ? { host: resolved.host } : {}),
+      ...(resolved.headers !== undefined ? { headers: resolved.headers } : {}),
     });
     try {
       const startedAt = performance.now();
@@ -371,6 +468,7 @@ export class TunnelSession {
         body,
         signal: stream.abort.signal,
       });
+      this.refusedOrigins.delete(resolved.origin);
       const originTtfbMs = performance.now() - startedAt;
       const respHeaders = responseHeaderPairs(res);
       const initialThreadLoad = isInitialThreadLoad(meta.path);
@@ -386,12 +484,15 @@ export class TunnelSession {
         status: res.statusCode ?? 502,
         headers: respHeaders,
       });
+      const compressBody = isCompressibleBody(res);
       let responseBytes = 0;
       for await (const chunk of res) {
         const value =
           chunk instanceof Uint8Array ? chunk : Buffer.from(String(chunk));
         responseBytes += value.byteLength;
-        for (const frame of chunkBody(streamId, value)) this.send(frame);
+        for (const frame of chunkBody(streamId, value)) {
+          this.sendFrame(frame, compressBody);
+        }
         await this.waitForSendBuffer(stream.abort.signal);
       }
       this.send({ type: "body-end", streamId });
@@ -412,9 +513,10 @@ export class TunnelSession {
       }
     } catch (e) {
       if (!stream.abort.signal.aborted) {
-        this.options.log.warn(
-          `origin http error on ${meta.method} ${new URL(meta.path, "http://bb.local").pathname}: ${String(e)}`,
-        );
+        if (!this.recordOriginFailure(meta.target, resolved.origin, e))
+          this.options.log.warn(
+            `origin http error on ${meta.method} ${new URL(meta.path, "http://bb.local").pathname}: ${String(e)}`,
+          );
         this.send({
           type: "close-stream",
           streamId,
@@ -428,6 +530,7 @@ export class TunnelSession {
   }
 
   private openOriginWs(frame: OpenWsFrame): void {
+    if (this.rejectRefusedOrigin(frame.streamId, frame.target)) return;
     const originResult = this.options.resolveOrigin(frame.target);
     if (originResult.kind === "unregistered") {
       this.send({
@@ -444,12 +547,14 @@ export class TunnelSession {
       publicOrigin: resolved.publicOrigin,
       loopbackOrigin: new URL(resolved.origin).origin,
       ...(resolved.host !== undefined ? { host: resolved.host } : {}),
+      ...(resolved.headers !== undefined ? { headers: resolved.headers } : {}),
     });
     const countsAsRemoteClient = isBareBbRealtimeWs(frame.path, frame.target);
     let socket: NodeWebSocket;
     try {
       socket = new NodeWebSocket(`${wsOrigin}${frame.path}`, frame.protocols, {
         headers,
+        perMessageDeflate: false,
       });
     } catch (e) {
       this.send({
@@ -470,6 +575,7 @@ export class TunnelSession {
     if (countsAsRemoteClient) this.adjustRemoteClients(1);
 
     socket.on("open", () => {
+      this.refusedOrigins.delete(resolved.origin);
       stream.open = true;
       this.send({
         type: "ws-open-ack",
@@ -501,7 +607,8 @@ export class TunnelSession {
       }
     });
     socket.on("error", (e: Error) => {
-      this.options.log.warn(`origin ws error on ${frame.path}: ${e.message}`);
+      if (!this.recordOriginFailure(frame.target, resolved.origin, e))
+        this.options.log.warn(`origin ws error on ${frame.path}: ${e.message}`);
     });
   }
 }

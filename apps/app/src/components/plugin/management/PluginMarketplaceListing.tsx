@@ -18,8 +18,11 @@ import {
 } from "@bb/shared-ui/resource-list";
 import type { PluginCatalogSearchEntry } from "@/hooks/queries/plugin-catalog-queries";
 import { PluginOverviewMarkdown } from "@/components/plugin/management/PluginOverviewMarkdown";
+import { ImageLightbox } from "@/components/ui/image-lightbox";
 import { getPluginsRoutePath } from "@/lib/route-paths";
 import { PluginCardAuthorName } from "./PluginCard";
+import { PluginNameTag } from "./PluginNameTag";
+import { splitPluginDisplayName } from "@bb/domain/plugin-display-name";
 import { catalogEntryDetailKey } from "./installed-plugin-catalog";
 import {
   CatalogEntryIconChip,
@@ -31,6 +34,7 @@ import {
   entriesByMarketplaceAuthor,
   pluginMarketplaceAuthorKey,
 } from "./plugin-marketplace-author";
+import { isOfficialMarketplace } from "@/lib/official-plugins";
 
 export function PluginMarketplaceByline({
   entry,
@@ -48,7 +52,10 @@ export function PluginMarketplaceByline({
       {entry.category === undefined ||
       pluginCatalogCategoryIconName(entry.categoryId) === undefined ? null : (
         <span className="flex min-w-0 shrink-[100] items-center gap-1">
-          <PluginCategoryIcon categoryId={entry.categoryId} className="size-3" />
+          <PluginCategoryIcon
+            categoryId={entry.categoryId}
+            className="size-3"
+          />
           <Link
             to={{
               pathname: getPluginsRoutePath(),
@@ -63,6 +70,24 @@ export function PluginMarketplaceByline({
           </Link>
         </span>
       )}
+    </span>
+  );
+}
+
+export function PluginMarketplaceBadges({
+  entry,
+}: {
+  entry: Pick<PluginCatalogSearchEntry, "listings">;
+}) {
+  if (entry.listings.length < 2) return null;
+  return (
+    <span className="flex flex-wrap items-center gap-1">
+      {entry.listings.map((listing) => (
+        <PluginNameTag
+          key={listing.marketplace}
+          tag={{ label: listing.marketplaceDisplayName, tone: "neutral" }}
+        />
+      ))}
     </span>
   );
 }
@@ -93,7 +118,7 @@ export function PluginMarketplaceDetailMetadata({
 }) {
   return (
     <>
-      {entry.marketplace === "bb-official" ? null : (
+      {isOfficialMarketplace(entry.marketplace) ? null : (
         <PluginDetailMetadataItem label="Marketplace">
           {entry.marketplaceDisplayName}
         </PluginDetailMetadataItem>
@@ -151,6 +176,7 @@ function PluginScreenshotGallery({
 }) {
   const [api, setApi] = useState<CarouselApi>();
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   useEffect(() => {
     if (api === undefined) return;
     const updateSelection = () => setSelectedIndex(api.selectedScrollSnap());
@@ -163,6 +189,10 @@ function PluginScreenshotGallery({
     };
   }, [api]);
   if (entry.screenshots.length === 0) return null;
+  const screenshotAlt = (index: number) =>
+    `${entry.displayName} screenshot ${index + 1}`;
+  const lightboxSrc =
+    lightboxIndex === null ? undefined : entry.screenshots[lightboxIndex];
   return (
     <>
       <Carousel
@@ -177,17 +207,24 @@ function PluginScreenshotGallery({
         >
           {entry.screenshots.map((screenshot, index) => (
             <CarouselItem key={screenshot} className="basis-auto pl-3">
-              <img
-                src={screenshot}
-                alt={`${entry.displayName} screenshot ${index + 1}`}
-                referrerPolicy="no-referrer"
-                loading="lazy"
-                className="h-auto w-auto rounded-md border border-border object-contain"
-                style={{
-                  maxHeight: `${SCREENSHOT_ROW_HEIGHT}px`,
-                  maxWidth: `${SCREENSHOT_ROW_HEIGHT * 2}px`,
-                }}
-              />
+              <button
+                type="button"
+                aria-label={`Open ${screenshotAlt(index)}`}
+                className="block cursor-zoom-in rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+                onClick={() => setLightboxIndex(index)}
+              >
+                <img
+                  src={screenshot}
+                  alt={screenshotAlt(index)}
+                  referrerPolicy="no-referrer"
+                  loading="lazy"
+                  className="h-auto w-auto rounded-md border border-border object-contain"
+                  style={{
+                    maxHeight: `${SCREENSHOT_ROW_HEIGHT}px`,
+                    maxWidth: `${SCREENSHOT_ROW_HEIGHT * 2}px`,
+                  }}
+                />
+              </button>
             </CarouselItem>
           ))}
         </CarouselContent>
@@ -218,6 +255,20 @@ function PluginScreenshotGallery({
           ))}
         </div>
       ) : null}
+      {lightboxIndex !== null && lightboxSrc !== undefined ? (
+        <ImageLightbox
+          imageSrc={lightboxSrc}
+          imageAlt={screenshotAlt(lightboxIndex)}
+          imageReferrerPolicy="no-referrer"
+          title={`${entry.displayName} screenshots`}
+          hasMultipleImages={entry.screenshots.length > 1}
+          previousDisabled={lightboxIndex === 0}
+          nextDisabled={lightboxIndex === entry.screenshots.length - 1}
+          onPrevious={() => setLightboxIndex(lightboxIndex - 1)}
+          onNext={() => setLightboxIndex(lightboxIndex + 1)}
+          onClose={() => setLightboxIndex(null)}
+        />
+      ) : null}
     </>
   );
 }
@@ -240,7 +291,10 @@ export function PluginMarketplaceOverview({
 }) {
   return (
     <section className="space-y-6" data-resource-detail-section="overview">
-      <PluginScreenshotGallery entry={entry} />
+      <PluginScreenshotGallery
+        key={catalogEntryDetailKey(entry)}
+        entry={entry}
+      />
       <div className="max-w-prose space-y-4">
         <PluginOverviewLead description={entry.description} />
         {entry.overview === undefined ? null : (
@@ -264,7 +318,7 @@ export function PluginMarketplaceListingSections({
     <>
       <PluginMarketplaceOverview entry={entry} />
       <PluginMarketplaceSource entry={entry} />
-      {entry.marketplace === "bb-official" &&
+      {isOfficialMarketplace(entry.marketplace) &&
       entry.publishedAt === undefined ? null : (
         <ResourceDefinitionSection label="Details">
           <PluginDetailMetadata>
@@ -309,17 +363,23 @@ export function PluginMoreFromAuthorSection({
   return (
     <ResourceDefinitionSection label="More from this author">
       <ResourceListPanel className="py-0">
-        {moreEntries.map((candidate) => (
-          <ResourceRow
-            key={`${candidate.marketplace}/${candidate.entryId}`}
-            leading={<CatalogEntryIconChip entry={candidate} />}
-            title={candidate.displayName}
-            description={candidate.description || undefined}
-            trailingVisual={<ResourceRowDetailChevron />}
-            openLabel={`Open ${candidate.displayName} details`}
-            onOpen={() => onOpenPlugin(catalogEntryDetailKey(candidate))}
-          />
-        ))}
+        {moreEntries.map((candidate) => {
+          const title = splitPluginDisplayName(candidate.displayName);
+          return (
+            <ResourceRow
+              key={`${candidate.marketplace}/${candidate.entryId}`}
+              leading={<CatalogEntryIconChip entry={candidate} />}
+              title={title.name}
+              titleMeta={
+                title.tag ? <PluginNameTag tag={title.tag} /> : undefined
+              }
+              description={candidate.description || undefined}
+              trailingVisual={<ResourceRowDetailChevron />}
+              openLabel={`Open ${candidate.displayName} details`}
+              onOpen={() => onOpenPlugin(catalogEntryDetailKey(candidate))}
+            />
+          );
+        })}
       </ResourceListPanel>
     </ResourceDefinitionSection>
   );

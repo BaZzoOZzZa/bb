@@ -1,11 +1,19 @@
 import { randomUUID } from "node:crypto";
+import { buildDesktopContextMenuTemplate } from "./desktop-context-menu.js";
 import { captureDesktopBrowserPage } from "./desktop-browser-capture.js";
+import { setDesktopBrowserServerActive } from "./desktop-browser-throttling.js";
 import {
+  BaseWindow,
   BrowserWindow,
   Menu,
   WebContentsView,
   session,
+  dialog,
+  systemPreferences,
   type BrowserWindowConstructorOptions,
+  type Event as ElectronEvent,
+  type InputEvent,
+  type NavigationEntry,
   type Session,
   type WebContents,
   type WebPreferences,
@@ -26,6 +34,7 @@ import {
   type BbDesktopBrowserOpenTabRequest,
   type BbDesktopBrowserScopedOpenTabRequest,
   type BbDesktopBrowserSetBoundsRequest,
+  type BbDesktopBrowserSetThreadDiscardedRequest,
   type BbDesktopBrowserSetVisibleRequest,
   type BbDesktopBrowserSnapshot,
   type BbDesktopBrowserState,
@@ -57,6 +66,11 @@ import {
   evaluatePopupRate,
   isAllowedBrowserUrl,
 } from "./desktop-browser-policy.js";
+import { sliceUtf16Head } from "@bb/text-utils";
+
+const HIDDEN_PAGE_LIMIT = 4;
+const HIDDEN_PAGE_IDLE_MS = 5 * 60_000;
+const HIDDEN_PAGE_SWEEP_MS = 30_000;
 
 const POPUP_RATE_WINDOW_MS = 10_000;
 const POPUP_RATE_MAX_IN_WINDOW = 3;
@@ -75,7 +89,7 @@ const RENDERER_RECOVERY_DELAY_MS = 250;
 const RENDERER_RECOVERY_MAX_ATTEMPTS = 2;
 
 function truncate(value: string, max: number): string {
-  return value.length > max ? value.slice(0, max) : value;
+  return sliceUtf16Head(value, max);
 }
 
 function clampPopupDimension(
@@ -146,9 +160,18 @@ function guardMainFrameNavigation(
   });
 }
 
-const BB_BROWSER_PARTITION = "persist:bb-browser";
+export const BB_BROWSER_PARTITION = "persist:bb-browser";
 
 const ERR_ABORTED = -3;
+
+const POINTER_PRESS_INPUT_TYPES: ReadonlySet<InputEvent["type"]> = new Set([
+  "mouseDown",
+  "pointerDown",
+  "touchStart",
+  "gestureTapDown",
+]);
+
+type PointerFocusListener = (event: ElectronEvent, input: InputEvent) => void;
 
 export interface DesktopBrowserNativeTab extends BbDesktopBrowserState {
   threadId: string;
@@ -167,13 +190,21 @@ interface NativeTabRef extends NativeTabScope {
   generation: string;
 }
 
+export interface OpenedChildTab extends NativeTabRef {
+  openerTabId: string;
+}
+
 interface BrowserViewEntry {
+  registry: Map<string, BrowserViewEntry>;
   webContents: WebContents;
   view: WebContentsView;
   hostWindow: DesktopBrowserHostWindow;
   threadId: string;
   generation: string;
   lastErrorText: string | null;
+  pendingNavigationUrl: string | null;
+  faviconUrl: string | null;
+  faviconUrls: string[];
   desiredBounds: BbDesktopBrowserViewBounds;
   popupTimestamps: number[];
   popupWindows: Set<BrowserWindow>;
@@ -181,8 +212,26 @@ interface BrowserViewEntry {
   rendererRecoveryState: "healthy" | "pending" | "blocked";
   rendererRecoveryTimer: ReturnType<typeof setTimeout> | null;
   suppressNextFocusNotification: boolean;
+  pointerFocusListener: PointerFocusListener | null;
   visible: boolean;
   activeFindRequestId: number | null;
+  agentOwned: boolean;
+  idleSince: number;
+  pendingOperations: number;
+  restoration: Promise<void> | null;
+}
+
+interface ColdBrowserTab {
+  hostWindow: DesktopBrowserHostWindow;
+  threadId: string;
+  generation: string;
+  desiredBounds: BbDesktopBrowserViewBounds;
+  state: BbDesktopBrowserState;
+  faviconUrl: string | null;
+  faviconUrls: string[];
+  history: NavigationEntry[];
+  historyIndex: number;
+  agentOwned: boolean;
 }
 
 export type DesktopBrowserHostWebContentsPayload =
@@ -248,11 +297,11 @@ interface HostScopedTabArgs {
 }
 
 interface CreateEntryArgs {
+  view?: WebContentsView;
   desiredBounds: BbDesktopBrowserViewBounds;
   hostWindow: DesktopBrowserHostWindow;
   tabId: string;
   threadId: string;
-  backgroundThrottling: boolean;
 }
 
 interface HostWindowViewportBoundsArgs {
@@ -266,6 +315,7 @@ interface SetEntryDesiredBoundsArgs {
 }
 
 export interface DesktopBrowserViewManager {
+  setServerOrigin(serverOrigin: string): void;
   createTab(args: {
     hostWindow: DesktopBrowserHostWindow;
     tabId: string;
@@ -286,11 +336,17 @@ export interface DesktopBrowserViewManager {
     hostWebContentsId: number;
     threadId: string;
   }): Array<{ tabId: string; webContents: WebContents }>;
-  subscribeAutomationTabs(listener: () => void): () => void;
+  subscribeAutomationTabs(
+    listener: (opened?: OpenedChildTab) => void,
+  ): () => void;
   setAutomationControlled(webContents: WebContents, controlled: boolean): void;
+  setTabLeased(ref: NativeTabRef, leased: boolean): void;
   session(): Session;
   attach(args: HostScopedRequestArgs<BbDesktopBrowserAttachRequest>): void;
   detach(args: HostScopedTabArgs): void;
+  setThreadDiscarded(
+    args: HostScopedRequestArgs<BbDesktopBrowserSetThreadDiscardedRequest>,
+  ): void;
   focus(args: HostScopedTabArgs): void;
   navigate(args: HostScopedRequestArgs<BbDesktopBrowserNavigateRequest>): void;
   goBack(args: HostScopedTabArgs): void;
@@ -397,7 +453,7 @@ function buildBrowserState(
   entry: BrowserViewEntry,
 ): BbDesktopBrowserState {
   const webContents = entry.webContents;
-  const url = webContents.getURL();
+  const url = entry.pendingNavigationUrl ?? webContents.getURL();
   const rawTitle = webContents.getTitle();
   const title = rawTitle.length > 0 && rawTitle !== url ? rawTitle : null;
   return {
@@ -407,6 +463,8 @@ function buildBrowserState(
       title === null
         ? null
         : truncate(title, BB_DESKTOP_BROWSER_MAX_TITLE_LENGTH),
+    faviconUrl: entry.faviconUrl,
+    faviconUrls: entry.faviconUrls,
     isLoading: webContents.isLoadingMainFrame(),
     canGoBack: webContents.navigationHistory.canGoBack(),
     canGoForward: webContents.navigationHistory.canGoForward(),
@@ -415,6 +473,29 @@ function buildBrowserState(
         ? null
         : truncate(entry.lastErrorText, BB_DESKTOP_BROWSER_MAX_TITLE_LENGTH),
   };
+}
+
+function faviconOrigin(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "http:" || parsed.protocol === "https:"
+      ? parsed.origin
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function microphoneOrigin(url: string): string | null {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" ||
+      (parsed.protocol === "http:" && isLoopbackHostname(parsed.hostname))
+      ? parsed.origin
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 function isAllowedBrowserPermission(permission: string): boolean {
@@ -426,17 +507,184 @@ export function createDesktopBrowserViewManager(
 ): DesktopBrowserViewManager {
   const partition = args.partition ?? BB_BROWSER_PARTITION;
   const pagePreloadPath = args.pagePreloadPath;
-  const entries = new Map<string, BrowserViewEntry>();
-  const automationTabListeners = new Set<() => void>();
+  let entries = new Map<string, BrowserViewEntry>();
+  const serverEntries = new Map<string, Map<string, BrowserViewEntry>>();
+  const faviconCaches = new WeakMap<
+    Map<string, BrowserViewEntry>,
+    Map<string, string[]>
+  >();
+  let serverOrigin: string | null = null;
+  let parkingWindow: BaseWindow | null = null;
+  const automationTabListeners = new Set<(opened?: OpenedChildTab) => void>();
   const popupWindows = new Set<BrowserWindow>();
   const resizingHostIds = new Set<number>();
   let hardenedSession: Session | null = null;
   const automationControlled = new WeakSet<WebContents>();
+  const leasedPages = new WeakSet<WebContents>();
+  const downloadingPages = new WeakMap<WebContents, number>();
+  const coldTabs = new WeakMap<
+    Map<string, BrowserViewEntry>,
+    Map<string, ColdBrowserTab>
+  >();
+  let sweepTimer: ReturnType<typeof setInterval> | null = null;
+  const discardedThreads = new Set<string>();
   const pendingHostFocusReturns = new WeakSet<DesktopBrowserHostWindow>();
 
-  function notifyAutomationTabs(): void {
+  function coldTabsFor(
+    registry: Map<string, BrowserViewEntry>,
+  ): Map<string, ColdBrowserTab> {
+    let tabs = coldTabs.get(registry);
+    if (tabs === undefined) {
+      tabs = new Map();
+      coldTabs.set(registry, tabs);
+    }
+    return tabs;
+  }
+
+  function isThreadDiscarded(entry: BrowserViewEntry): boolean {
+    return discardedThreads.has(
+      `${entry.hostWindow.webContents.id}:${entry.threadId}`,
+    );
+  }
+
+  function setEntryVisible(entry: BrowserViewEntry, visible: boolean): void {
+    if (entry.visible && !visible) entry.idleSince = Date.now();
+    entry.visible = visible;
+    if (visible) return;
+    scheduleSweep();
+    if (isThreadDiscarded(entry)) queueMicrotask(evictIdleEntries);
+  }
+
+  function scheduleSweep(): void {
+    if (sweepTimer !== null) return;
+    sweepTimer = setInterval(() => {
+      evictIdleEntries();
+      const hasHiddenUserPage = [
+        ...new Set([entries, ...serverEntries.values()]),
+      ].some((registry) =>
+        [...registry.values()].some(
+          (entry) =>
+            !entry.visible && (!entry.agentOwned || isThreadDiscarded(entry)),
+        ),
+      );
+      if (!hasHiddenUserPage && sweepTimer !== null) {
+        clearInterval(sweepTimer);
+        sweepTimer = null;
+      }
+    }, HIDDEN_PAGE_SWEEP_MS);
+    sweepTimer.unref();
+  }
+
+  function isEvictable(entry: BrowserViewEntry): boolean {
+    const webContents = entry.webContents;
+    const discarded = isThreadDiscarded(entry);
+    return (
+      !entry.visible &&
+      (!entry.agentOwned || discarded) &&
+      entry.pendingOperations === 0 &&
+      entry.popupWindows.size === 0 &&
+      !webContents.isDestroyed() &&
+      !automationControlled.has(webContents) &&
+      !leasedPages.has(webContents) &&
+      (!downloadingPages.has(webContents) || discarded) &&
+      !webContents.debugger.isAttached() &&
+      webContents.navigationHistory.getAllEntries().length > 0
+    );
+  }
+
+  function evictEntry(key: string, entry: BrowserViewEntry): void {
+    const tabId = key.slice(key.indexOf(":") + 1);
+    coldTabsFor(entry.registry).set(key, {
+      hostWindow: entry.hostWindow,
+      threadId: entry.threadId,
+      generation: entry.generation,
+      desiredBounds: entry.desiredBounds,
+      state: { ...buildBrowserState(tabId, entry), isLoading: false },
+      faviconUrl: entry.faviconUrl,
+      faviconUrls: entry.faviconUrls,
+      history: entry.webContents.navigationHistory.getAllEntries(),
+      historyIndex: entry.webContents.navigationHistory.getActiveIndex(),
+      agentOwned: entry.agentOwned,
+    });
+    destroyEntry(entry.hostWindow, key, entry);
+  }
+
+  function evictIdleEntries(): void {
+    const now = Date.now();
+    const candidates = [...new Set([entries, ...serverEntries.values()])]
+      .flatMap((registry) => [...registry])
+      .filter(([, entry]) => isEvictable(entry))
+      .sort(([, a], [, b]) => b.idleSince - a.idleSince);
+    let retained = 0;
+    for (const [key, entry] of candidates) {
+      if (
+        !isThreadDiscarded(entry) &&
+        retained < HIDDEN_PAGE_LIMIT &&
+        now - entry.idleSince < HIDDEN_PAGE_IDLE_MS
+      ) {
+        retained += 1;
+        continue;
+      }
+      evictEntry(key, entry);
+    }
+  }
+
+  function warmEntry(key: string): BrowserViewEntry | undefined {
+    const live = entries.get(key);
+    if (live !== undefined) return live;
+    const cold = coldTabsFor(entries).get(key);
+    if (cold === undefined) return undefined;
+    coldTabsFor(entries).delete(key);
+    const entry = createEntry({
+      desiredBounds: cold.desiredBounds,
+      hostWindow: cold.hostWindow,
+      tabId: cold.state.tabId,
+      threadId: cold.threadId,
+    });
+    entry.agentOwned = cold.agentOwned;
+    entry.generation = cold.generation;
+    entry.faviconUrl = cold.faviconUrl;
+    entry.faviconUrls = cold.faviconUrls;
+    applyEntryDesiredBounds(entry, cold.hostWindow);
+    applyEntryVisibility(entry, cold.hostWindow);
+    entry.restoration = entry.webContents.navigationHistory
+      .restore({ entries: cold.history, index: cold.historyIndex })
+      .catch(() => {})
+      .finally(() => {
+        entry.restoration = null;
+      });
+    scheduleSweep();
+    notifyAutomationTabs();
+    return entry;
+  }
+
+  async function withPageOperation<T>(
+    entry: BrowserViewEntry,
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    entry.pendingOperations += 1;
+    try {
+      if (entry.restoration !== null) await entry.restoration;
+      return await operation();
+    } finally {
+      entry.pendingOperations -= 1;
+      entry.idleSince = Date.now();
+    }
+  }
+
+  function notifyAutomationTabs(opened?: OpenedChildTab): void {
     for (const listener of automationTabListeners) {
-      listener();
+      listener(opened);
+    }
+  }
+
+  function removeParkedView(view: WebContentsView): void {
+    if (parkingWindow === null || parkingWindow.isDestroyed()) return;
+    parkingWindow.contentView.removeChildView(view);
+    if (parkingWindow.contentView.children.length === 0) {
+      const emptyWindow = parkingWindow;
+      parkingWindow = null;
+      emptyWindow.destroy();
     }
   }
 
@@ -514,7 +762,7 @@ export function createDesktopBrowserViewManager(
     if (entry.rendererRecoveryAttempts >= RENDERER_RECOVERY_MAX_ATTEMPTS) {
       entry.rendererRecoveryState = "blocked";
       entry.lastErrorText = "The page renderer stopped repeatedly";
-      pushState(hostWindow, tabId);
+      pushState(hostWindow, tabId, entry);
       return;
     }
     entry.rendererRecoveryTimer = setTimeout(() => {
@@ -546,7 +794,11 @@ export function createDesktopBrowserViewManager(
     entry.webContents
       .capturePage()
       .then((image) => {
-        if (!isHostResizing(hostWindow) || image.isEmpty()) {
+        if (
+          entry.registry !== entries ||
+          !isHostResizing(hostWindow) ||
+          image.isEmpty()
+        ) {
           return;
         }
         const dataUrl = `data:image/jpeg;base64,${image
@@ -569,11 +821,74 @@ export function createDesktopBrowserViewManager(
       return hardenedSession;
     }
     const browserSession = session.fromPartition(partition);
-    browserSession.setPermissionRequestHandler((_wc, permission, callback) => {
-      callback(isAllowedBrowserPermission(permission));
+    browserSession.on("will-download", (_event, item, contents) => {
+      downloadingPages.set(contents, (downloadingPages.get(contents) ?? 0) + 1);
+      item.once("done", () => {
+        const remaining = (downloadingPages.get(contents) ?? 1) - 1;
+        if (remaining > 0) downloadingPages.set(contents, remaining);
+        else downloadingPages.delete(contents);
+      });
     });
-    browserSession.setPermissionCheckHandler((_wc, permission) =>
-      isAllowedBrowserPermission(permission),
+    const microphoneGrants = new WeakMap<WebContents, string>();
+    browserSession.setPermissionRequestHandler(
+      (wc, permission, callback, details) => {
+        if (permission !== "media") {
+          callback(isAllowedBrowserPermission(permission));
+          return;
+        }
+        const origin = microphoneOrigin(details.requestingUrl);
+        if (
+          wc.isDestroyed() ||
+          !details.isMainFrame ||
+          origin === null ||
+          microphoneOrigin(wc.getURL()) !== origin ||
+          !("mediaTypes" in details) ||
+          details.mediaTypes?.length !== 1 ||
+          details.mediaTypes[0] !== "audio"
+        ) {
+          callback(false);
+          return;
+        }
+        const requestingUrl = wc.getURL();
+        const requestMicrophone = async (): Promise<boolean> => {
+          if (microphoneGrants.get(wc) !== origin) {
+            const result = await dialog.showMessageBox({
+              type: "question",
+              title: "Microphone access",
+              message: "Allow this site to use your microphone?",
+              detail: `${origin} can use your microphone in this browser tab until you close it.`,
+              buttons: ["Don’t allow", "Allow"],
+              defaultId: 0,
+              cancelId: 0,
+              noLink: true,
+            });
+            if (result.response !== 1) return false;
+          }
+          if (wc.isDestroyed() || wc.getURL() !== requestingUrl) return false;
+          if (
+            process.platform === "darwin" &&
+            !(await systemPreferences.askForMediaAccess("microphone"))
+          )
+            return false;
+          if (wc.isDestroyed() || wc.getURL() !== requestingUrl) return false;
+          microphoneGrants.set(wc, origin);
+          return true;
+        };
+        void requestMicrophone().then(callback, () => callback(false));
+      },
+    );
+    browserSession.setPermissionCheckHandler(
+      (wc, permission, requestingOrigin, details) =>
+        isAllowedBrowserPermission(permission) ||
+        (permission === "media" &&
+          wc !== null &&
+          !wc.isDestroyed() &&
+          details.isMainFrame &&
+          details.mediaType === "audio" &&
+          microphoneOrigin(requestingOrigin) !== null &&
+          microphoneOrigin(wc.getURL()) ===
+            microphoneOrigin(requestingOrigin) &&
+          microphoneGrants.get(wc) === microphoneOrigin(requestingOrigin)),
     );
     hardenedSession = browserSession;
     return browserSession;
@@ -582,9 +897,9 @@ export function createDesktopBrowserViewManager(
   function pushState(
     hostWindow: DesktopBrowserHostWindow,
     tabId: string,
+    entry: BrowserViewEntry,
   ): void {
-    const entry = entries.get(browserViewKey(hostWindow, tabId));
-    if (!entry || entry.webContents.isDestroyed()) {
+    if (entry.registry !== entries || entry.webContents.isDestroyed()) {
       return;
     }
     send(
@@ -668,18 +983,22 @@ export function createDesktopBrowserViewManager(
     const key = browserViewKey(hostWindow, tabId);
 
     webContents.on("destroyed", () => {
-      if (entries.get(key) === entry) {
-        destroyEntry(hostWindow, key);
+      if (entry.registry.get(key) === entry) {
+        destroyEntry(hostWindow, key, entry);
       }
     });
-    webContents.on("did-navigate", notifyAutomationTabs);
-    webContents.on("did-navigate-in-page", notifyAutomationTabs);
-    webContents.on("page-title-updated", notifyAutomationTabs);
+    const notify = () => {
+      if (entry.registry === entries) notifyAutomationTabs();
+    };
+    webContents.on("did-navigate", notify);
+    webContents.on("did-navigate-in-page", notify);
+    webContents.on("page-title-updated", notify);
 
     if (pagePreloadPath !== null) {
       webContents.ipc.on(
         BB_DESKTOP_BROWSER_GUEST_MESSAGE_CHANNEL,
         (_event, payload: unknown) => {
+          if (entry.registry !== entries) return;
           const parsed = guestPageMessageSchema.safeParse(payload);
           if (
             !parsed.success ||
@@ -697,19 +1016,33 @@ export function createDesktopBrowserViewManager(
       );
     }
 
+    webContents.on("did-start-loading", () => awaitPointerFocus(entry));
+
     webContents.on("focus", () => {
       if (entry.suppressNextFocusNotification) {
         entry.suppressNextFocusNotification = false;
         return;
       }
-      if (automationControlled.has(webContents) || !entry.visible) {
-        setTimeout(() => returnFocusToHost(hostWindow), 0);
+      if (!rejectsNativeFocus(entry)) {
+        send(hostWindow, BB_DESKTOP_BROWSER_FOCUSED_CHANNEL, { tabId });
         return;
       }
-      send(hostWindow, BB_DESKTOP_BROWSER_FOCUSED_CHANNEL, { tabId });
+      setTimeout(() => {
+        if (rejectsNativeFocus(entry)) {
+          returnFocusToHost(hostWindow);
+          return;
+        }
+        if (!webContents.isDestroyed() && webContents.isFocused()) {
+          send(hostWindow, BB_DESKTOP_BROWSER_FOCUSED_CHANNEL, { tabId });
+        }
+      }, 0);
     });
 
     webContents.on("before-input-event", (event, input) => {
+      if (entry.registry !== entries) {
+        event.preventDefault();
+        return;
+      }
       if (input.type !== "keyDown" || input.isAutoRepeat || input.isComposing) {
         return;
       }
@@ -746,6 +1079,7 @@ export function createDesktopBrowserViewManager(
     guardMainFrameNavigation(webContents, isAllowedBrowserUrl);
 
     webContents.setWindowOpenHandler((details) => {
+      if (entry.registry !== entries) return { action: "deny" };
       const opensPopup = details.disposition === "new-window";
       const allowedUrl = opensPopup
         ? isAllowedPopupNavigationUrl(details.url)
@@ -774,6 +1108,48 @@ export function createDesktopBrowserViewManager(
             createPopupWindow(options, details.url, entry),
         };
       }
+      if (
+        details.disposition === "foreground-tab" &&
+        (entry.agentOwned || leasedPages.has(webContents))
+      ) {
+        return {
+          action: "allow",
+          overrideBrowserWindowOptions: { webPreferences: tabWebPreferences() },
+          createWindow: (options: PopupCreateWindowOptions) => {
+            const view = createTabView(options.webContents);
+            if (
+              entries.get(key) !== entry ||
+              hostWindow.isDestroyed() ||
+              hostWindow.webContents.isDestroyed()
+            ) {
+              queueMicrotask(() => {
+                if (!view.webContents.isDestroyed()) view.webContents.close();
+              });
+              return view.webContents;
+            }
+            const childId = `browser:${randomUUID()}:none`;
+            const child = createEntry({
+              hostWindow,
+              threadId: entry.threadId,
+              tabId: childId,
+              desiredBounds: entry.desiredBounds,
+              view,
+            });
+            child.agentOwned = entry.agentOwned;
+            applyEntryDesiredBounds(child, hostWindow);
+            applyEntryVisibility(child, hostWindow);
+            if (!options.webContents) loadBrowserUrl(child, details.url);
+            notifyAutomationTabs({
+              hostWebContentsId: hostWindow.webContents.id,
+              threadId: entry.threadId,
+              tabId: childId,
+              generation: child.generation,
+              openerTabId: tabId,
+            });
+            return child.webContents;
+          },
+        };
+      }
       send(hostWindow, BB_DESKTOP_BROWSER_OPEN_TAB_CHANNEL, {
         url: details.url,
       });
@@ -785,34 +1161,32 @@ export function createDesktopBrowserViewManager(
     });
 
     webContents.on("context-menu", (_event, params) => {
-      if (webContents.isDestroyed()) {
+      if (entry.registry !== entries || webContents.isDestroyed()) {
         return;
       }
-      const { editFlags } = params;
-      const menu = Menu.buildFromTemplate([
-        {
-          role: "cut",
-          enabled: editFlags.canCut,
-        },
-        {
-          role: "copy",
-          enabled: editFlags.canCopy && params.selectionText.length > 0,
-        },
-        {
-          role: "paste",
-          enabled: editFlags.canPaste,
-        },
-        { type: "separator" },
-        {
-          role: "selectAll",
-          enabled: editFlags.canSelectAll,
-        },
-      ]);
-      menu.popup();
+      const template = buildDesktopContextMenuTemplate({
+        params,
+        webContents,
+        allowSameOriginLinks: true,
+      });
+      if (template.length === 0) return;
+      for (const item of template) {
+        const click = item.click;
+        if (click) {
+          item.click = (...args) => {
+            if (entry.registry !== entries || webContents.isDestroyed()) return;
+            click(...args);
+          };
+        }
+      }
+      Menu.buildFromTemplate(template).popup();
     });
 
     webContents.on("found-in-page", (_event, result) => {
-      if (result.requestId !== entry.activeFindRequestId) {
+      if (
+        entry.registry !== entries ||
+        result.requestId !== entry.activeFindRequestId
+      ) {
         return;
       }
       send(hostWindow, BB_DESKTOP_BROWSER_FIND_RESULT_CHANNEL, {
@@ -836,7 +1210,7 @@ export function createDesktopBrowserViewManager(
       ) {
         entry.lastErrorText = "The page renderer could not start";
         applyEntryVisibility(entry, hostWindow);
-        pushState(hostWindow, tabId);
+        pushState(hostWindow, tabId, entry);
         return;
       }
       entry.rendererRecoveryState = "pending";
@@ -847,23 +1221,93 @@ export function createDesktopBrowserViewManager(
 
     webContents.on("media-started-playing", () => pauseHiddenMedia(entry));
 
-    const refresh = () => pushState(hostWindow, tabId);
+    const refresh = () => pushState(hostWindow, tabId, entry);
     webContents.on("did-finish-load", () => {
       resetEntryRendererRecovery(entry);
       applyEntryVisibility(entry, hostWindow);
       refresh();
     });
     webContents.on("did-start-loading", refresh);
-    webContents.on("did-stop-loading", refresh);
+    webContents.on("did-stop-loading", () => {
+      if (entry.lastErrorText === null) entry.pendingNavigationUrl = null;
+      refresh();
+    });
+    let pageFaviconOrigin: string | null = null;
+    let faviconCache = faviconCaches.get(entry.registry);
+    if (faviconCache === undefined) {
+      faviconCache = new Map<string, string[]>();
+      faviconCaches.set(entry.registry, faviconCache);
+    }
+    const originFavicons = faviconCache;
     webContents.on("did-navigate", () => {
+      entry.pendingNavigationUrl = null;
+      const origin = faviconOrigin(webContents.getURL());
+      if (origin === null || origin !== pageFaviconOrigin) {
+        entry.faviconUrls =
+          origin === null ? [] : (originFavicons.get(origin) ?? []);
+        entry.faviconUrl = entry.faviconUrls[0] ?? null;
+        if (origin !== null && entry.faviconUrls.length > 0) {
+          originFavicons.delete(origin);
+          originFavicons.set(origin, entry.faviconUrls);
+        }
+      }
+      pageFaviconOrigin = origin;
       entry.lastErrorText = null;
       refresh();
     });
-    webContents.on("did-navigate-in-page", () => {
+    webContents.on("did-navigate-in-page", (_event, _url, isMainFrame) => {
+      if (isMainFrame) entry.pendingNavigationUrl = null;
       refresh();
     });
-    webContents.on("did-start-navigation", () => {
+    webContents.on("did-start-navigation", (event) => {
+      if (!event.isMainFrame) return;
+      entry.pendingNavigationUrl = event.url;
       entry.lastErrorText = null;
+      refresh();
+    });
+    webContents.on("did-redirect-navigation", (event) => {
+      if (!event.isMainFrame) return;
+      entry.pendingNavigationUrl = event.url;
+      refresh();
+    });
+    webContents.on("page-favicon-updated", (_event, favicons) => {
+      if (favicons.length === 0) return;
+      const origin = faviconOrigin(webContents.getURL());
+      const previousUrls =
+        origin !== null && origin === pageFaviconOrigin
+          ? entry.faviconUrls
+          : [];
+      pageFaviconOrigin = origin;
+      entry.faviconUrls = [...new Set(favicons.slice(0, 64))]
+        .filter((url) => {
+          if (url.length > BB_DESKTOP_BROWSER_MAX_URL_LENGTH) return false;
+          try {
+            const protocol = new URL(url).protocol;
+            return (
+              protocol === "https:" ||
+              protocol === "http:" ||
+              protocol === "data:"
+            );
+          } catch {
+            return false;
+          }
+        })
+        .slice(0, 8);
+      if (entry.faviconUrls.length > 0) {
+        entry.faviconUrls = [
+          ...new Set([...entry.faviconUrls, ...previousUrls]),
+        ].slice(0, 8);
+      }
+      entry.faviconUrl = entry.faviconUrls[0] ?? null;
+      if (pageFaviconOrigin !== null) {
+        originFavicons.delete(pageFaviconOrigin);
+        if (entry.faviconUrls.length > 0)
+          originFavicons.set(pageFaviconOrigin, entry.faviconUrls);
+        if (originFavicons.size > 40) {
+          const oldest = originFavicons.keys().next().value;
+          if (oldest !== undefined) originFavicons.delete(oldest);
+        }
+      }
       refresh();
     });
     webContents.on("page-title-updated", refresh);
@@ -873,6 +1317,7 @@ export function createDesktopBrowserViewManager(
         if (!isMainFrame || errorCode === ERR_ABORTED) {
           return;
         }
+        entry.pendingNavigationUrl = validatedURL;
         entry.lastErrorText =
           errorDescription.length > 0
             ? errorDescription
@@ -882,22 +1327,35 @@ export function createDesktopBrowserViewManager(
     );
   }
 
+  function tabWebPreferences(): WebPreferences {
+    return {
+      ...hardenedWebPreferences(),
+      backgroundThrottling: true,
+      ...(pagePreloadPath === null ? {} : { preload: pagePreloadPath }),
+    };
+  }
+
+  function createTabView(webContents?: WebContents): WebContentsView {
+    return new WebContentsView({
+      webPreferences: tabWebPreferences(),
+      ...(webContents ? { webContents } : {}),
+    });
+  }
+
   function createEntry(args: CreateEntryArgs): BrowserViewEntry {
     ensureHardenedSession();
-    const view = new WebContentsView({
-      webPreferences: {
-        ...hardenedWebPreferences(),
-        backgroundThrottling: args.backgroundThrottling,
-        ...(pagePreloadPath === null ? {} : { preload: pagePreloadPath }),
-      },
-    });
+    const view = args.view ?? createTabView();
     const entry: BrowserViewEntry = {
+      registry: entries,
       view,
       webContents: view.webContents,
       hostWindow: args.hostWindow,
       threadId: args.threadId,
       generation: randomUUID(),
       lastErrorText: null,
+      pendingNavigationUrl: null,
+      faviconUrl: null,
+      faviconUrls: [],
       desiredBounds: args.desiredBounds,
       popupTimestamps: [],
       popupWindows: new Set(),
@@ -905,8 +1363,13 @@ export function createDesktopBrowserViewManager(
       rendererRecoveryState: "healthy",
       rendererRecoveryTimer: null,
       suppressNextFocusNotification: false,
+      pointerFocusListener: null,
       visible: false,
       activeFindRequestId: null,
+      agentOwned: false,
+      idleSince: Date.now(),
+      pendingOperations: 0,
+      restoration: null,
     };
     wireWebContents(args.hostWindow, args.tabId, entry);
     args.hostWindow.contentView.addChildView(view);
@@ -914,11 +1377,8 @@ export function createDesktopBrowserViewManager(
     return entry;
   }
 
-  function loadIfNeeded(entry: BrowserViewEntry, url: string): void {
+  function loadBrowserUrl(entry: BrowserViewEntry, url: string): void {
     if (url.length === 0) {
-      return;
-    }
-    if (entry.webContents.getURL() === url) {
       return;
     }
     if (!isAllowedBrowserUrl(url)) {
@@ -929,7 +1389,8 @@ export function createDesktopBrowserViewManager(
   }
 
   function disposeEntry(key: string, entry: BrowserViewEntry): void {
-    entries.delete(key);
+    entry.registry.delete(key);
+    removeParkedView(entry.view);
     clearEntryRendererRecoveryTimer(entry);
     for (const popupWindow of [...entry.popupWindows]) {
       if (!popupWindow.isDestroyed()) popupWindow.destroy();
@@ -938,14 +1399,14 @@ export function createDesktopBrowserViewManager(
     if (!entry.webContents.isDestroyed()) {
       entry.webContents.close();
     }
-    notifyAutomationTabs();
+    if (entry.registry === entries) notifyAutomationTabs();
   }
 
   function destroyEntry(
     hostWindow: DesktopBrowserHostWindow,
     key: string,
+    entry = entries.get(key),
   ): void {
-    const entry = entries.get(key);
     if (!entry) {
       return;
     }
@@ -966,8 +1427,22 @@ export function createDesktopBrowserViewManager(
     fn(entry);
   }
 
+  function requireColdTab(ref: NativeTabRef): ColdBrowserTab | undefined {
+    const cold = coldTabsFor(entries).get(
+      `${ref.hostWebContentsId}:${ref.tabId}`,
+    );
+    if (
+      cold !== undefined &&
+      (cold.threadId !== ref.threadId || cold.generation !== ref.generation)
+    ) {
+      throw new Error("Native browser tab is unavailable or has been replaced");
+    }
+    return cold;
+  }
+
   function requireNativeEntry(ref: NativeTabRef): BrowserViewEntry {
-    const entry = entries.get(`${ref.hostWebContentsId}:${ref.tabId}`);
+    requireColdTab(ref);
+    const entry = warmEntry(`${ref.hostWebContentsId}:${ref.tabId}`);
     if (
       entry === undefined ||
       entry.threadId !== ref.threadId ||
@@ -1012,7 +1487,7 @@ export function createDesktopBrowserViewManager(
     for (const [key, entry] of entries) {
       if (
         key.startsWith(hostPrefix) &&
-        (automationControlled.has(entry.webContents) || !entry.visible) &&
+        rejectsNativeFocus(entry) &&
         !entry.webContents.isDestroyed() &&
         entry.webContents.isFocused()
       ) {
@@ -1020,6 +1495,35 @@ export function createDesktopBrowserViewManager(
       }
     }
     return false;
+  }
+
+  function rejectsNativeFocus(entry: BrowserViewEntry): boolean {
+    return (
+      automationControlled.has(entry.webContents) ||
+      !entry.visible ||
+      entry.pointerFocusListener !== null
+    );
+  }
+
+  function awaitPointerFocus(entry: BrowserViewEntry): void {
+    if (entry.pointerFocusListener !== null || entry.webContents.isFocused()) {
+      return;
+    }
+    const listener: PointerFocusListener = (_event, input) => {
+      if (POINTER_PRESS_INPUT_TYPES.has(input.type)) {
+        stopAwaitingPointerFocus(entry);
+      }
+    };
+    entry.pointerFocusListener = listener;
+    entry.webContents.on("before-mouse-event", listener);
+    entry.webContents.on("input-event", listener);
+  }
+
+  function stopAwaitingPointerFocus(entry: BrowserViewEntry): void {
+    if (entry.pointerFocusListener === null) return;
+    entry.webContents.off("before-mouse-event", entry.pointerFocusListener);
+    entry.webContents.off("input-event", entry.pointerFocusListener);
+    entry.pointerFocusListener = null;
   }
 
   function returnFocusToHost(hostWindow: DesktopBrowserHostWindow): void {
@@ -1041,6 +1545,7 @@ export function createDesktopBrowserViewManager(
   }
 
   function focusEntryWithoutNotifying(entry: BrowserViewEntry): void {
+    stopAwaitingPointerFocus(entry);
     entry.suppressNextFocusNotification = true;
     entry.webContents.focus();
     setTimeout(() => {
@@ -1055,9 +1560,10 @@ export function createDesktopBrowserViewManager(
     }: HostScopedRequestArgs<BbDesktopBrowserSetVisibleRequest>,
     focusOnShow: boolean,
   ): void {
+    if (request.visible) warmEntry(browserViewKey(hostWindow, request.tabId));
     withEntry({ hostWindow, tabId: request.tabId }, (entry) => {
       const wasVisible = entry.visible;
-      entry.visible = request.visible;
+      setEntryVisible(entry, request.visible);
       applyEntryVisibility(entry, hostWindow);
       scheduleEntryRendererRecovery(entry, hostWindow, request.tabId);
       if (
@@ -1073,6 +1579,53 @@ export function createDesktopBrowserViewManager(
   }
 
   return {
+    setServerOrigin(value) {
+      if (serverOrigin === value) return;
+      if (serverOrigin === null) {
+        serverOrigin = value;
+        serverEntries.set(value, entries);
+        return;
+      }
+      resizingHostIds.clear();
+      for (const entry of entries.values()) {
+        setEntryVisible(entry, false);
+        setDesktopBrowserServerActive(entry.webContents, false);
+        applyEntryVisibility(entry, entry.hostWindow);
+        if (!entry.hostWindow.isDestroyed())
+          entry.hostWindow.contentView.removeChildView(entry.view);
+        if (parkingWindow === null || parkingWindow.isDestroyed()) {
+          parkingWindow = new BaseWindow({
+            show: false,
+            focusable: false,
+            skipTaskbar: true,
+          });
+          parkingWindow.excludedFromShownWindowsMenu = true;
+        }
+        parkingWindow.contentView.addChildView(entry.view);
+        for (const popup of entry.popupWindows) {
+          if (popup.isDestroyed()) continue;
+          popup.webContents.setAudioMuted(true);
+          setDesktopBrowserServerActive(popup.webContents, false);
+          popup.hide();
+        }
+      }
+      serverOrigin = value;
+      entries = serverEntries.get(value) ?? new Map();
+      serverEntries.set(value, entries);
+      for (const entry of entries.values()) {
+        removeParkedView(entry.view);
+        if (!entry.hostWindow.isDestroyed())
+          entry.hostWindow.contentView.addChildView(entry.view);
+        setDesktopBrowserServerActive(entry.webContents, true);
+        for (const popup of entry.popupWindows) {
+          if (popup.isDestroyed()) continue;
+          setDesktopBrowserServerActive(popup.webContents, true);
+          popup.webContents.setAudioMuted(false);
+          popup.showInactive();
+        }
+      }
+      notifyAutomationTabs();
+    },
     createTab(request) {
       if (!isAllowedBrowserUrl(request.url))
         throw new Error("Unsupported browser URL");
@@ -1083,18 +1636,18 @@ export function createDesktopBrowserViewManager(
         throw new Error("Desktop window is unavailable");
       }
       const key = browserViewKey(request.hostWindow, request.tabId);
-      if (entries.has(key))
+      if (entries.has(key) || coldTabsFor(entries).has(key))
         throw new Error("Native browser tab already exists");
       const entry = createEntry({
         ...request,
         desiredBounds: { x: 0, y: 0, ...request.viewport },
-        backgroundThrottling: false,
       });
+      entry.agentOwned = true;
       applyEntryDesiredBounds(entry, request.hostWindow);
       applyEntryVisibility(entry, request.hostWindow);
-      loadIfNeeded(entry, request.url);
+      loadBrowserUrl(entry, request.url);
       notifyAutomationTabs();
-      pushState(request.hostWindow, request.tabId);
+      pushState(request.hostWindow, request.tabId, entry);
       return nativeTab(request.tabId, entry);
     },
     listTabs({ hostWebContentsId, threadId }) {
@@ -1109,9 +1662,27 @@ export function createDesktopBrowserViewManager(
           tabs.push(nativeTab(key.slice(prefix.length), entry));
         }
       }
+      for (const [key, cold] of coldTabsFor(entries)) {
+        if (
+          key.startsWith(prefix) &&
+          (threadId === null || cold.threadId === threadId)
+        ) {
+          tabs.push({
+            ...cold.state,
+            threadId: cold.threadId,
+            generation: cold.generation,
+            presentation: "hidden",
+          });
+        }
+      }
       return tabs;
     },
     closeTab(ref) {
+      if (requireColdTab(ref) !== undefined) {
+        coldTabsFor(entries).delete(`${ref.hostWebContentsId}:${ref.tabId}`);
+        notifyAutomationTabs();
+        return;
+      }
       const entry = requireNativeEntry(ref);
       destroyEntry(
         entry.hostWindow,
@@ -1133,7 +1704,9 @@ export function createDesktopBrowserViewManager(
       ) {
         throw new Error("Invalid browser capture dimensions or quality");
       }
-      const image = await captureDesktopBrowserPage(entry.webContents);
+      const image = await withPageOperation(entry, () =>
+        captureDesktopBrowserPage(entry.webContents),
+      );
       requireNativeEntry(request);
       if (image.isEmpty()) throw new Error("Native browser capture is empty");
       const size = image.getSize();
@@ -1181,9 +1754,22 @@ export function createDesktopBrowserViewManager(
       if (controlled) automationControlled.add(webContents);
       else automationControlled.delete(webContents);
     },
+    setTabLeased(ref, leased) {
+      if (!leased && requireColdTab(ref) !== undefined) return;
+      const entry = requireNativeEntry(ref);
+      if (leased) leasedPages.add(entry.webContents);
+      else leasedPages.delete(entry.webContents);
+    },
     attach({ hostWindow, request }) {
       const key = browserViewKey(hostWindow, request.tabId);
-      const existing = entries.get(key) ?? null;
+      const cold = coldTabsFor(entries).get(key);
+      if (cold !== undefined && cold.threadId !== request.threadId) return;
+      if (cold !== undefined && !request.visible) {
+        cold.desiredBounds = request.bounds;
+        send(hostWindow, BB_DESKTOP_BROWSER_STATE_CHANNEL, cold.state);
+        return;
+      }
+      const existing = warmEntry(key) ?? null;
       if (existing === null && request.existingOnly === true) return;
       if (existing !== null && existing.threadId !== request.threadId) {
         return;
@@ -1196,10 +1782,9 @@ export function createDesktopBrowserViewManager(
           hostWindow,
           tabId: request.tabId,
           threadId: request.threadId,
-          backgroundThrottling: true,
         });
       setEntryDesiredBounds({ bounds: request.bounds, entry, hostWindow });
-      entry.visible = request.visible;
+      setEntryVisible(entry, request.visible);
       applyEntryVisibility(entry, hostWindow);
       if (
         request.visible &&
@@ -1210,19 +1795,30 @@ export function createDesktopBrowserViewManager(
         focusEntryWithoutNotifying(entry);
       }
       if (existing === null) {
-        loadIfNeeded(entry, request.url);
+        loadBrowserUrl(entry, request.url);
         notifyAutomationTabs();
       }
-      pushState(hostWindow, request.tabId);
+      pushState(hostWindow, request.tabId, entry);
+    },
+    setThreadDiscarded({ hostWindow, request }) {
+      const key = `${hostWindow.webContents.id}:${request.threadId}`;
+      if (!request.discarded) {
+        discardedThreads.delete(key);
+        return;
+      }
+      discardedThreads.add(key);
+      scheduleSweep();
+      evictIdleEntries();
     },
     detach({ hostWindow, tabId }) {
+      coldTabsFor(entries).delete(browserViewKey(hostWindow, tabId));
       destroyEntry(hostWindow, browserViewKey(hostWindow, tabId));
     },
     focus({ hostWindow, tabId }) {
       withEntry({ hostWindow, tabId }, focusEntryWithoutNotifying);
     },
     async evaluate({ hostWindow, request }) {
-      const entry = entries.get(browserViewKey(hostWindow, request.tabId));
+      const entry = warmEntry(browserViewKey(hostWindow, request.tabId));
       if (!entry || entry.webContents.isDestroyed()) {
         return { ok: false, error: "Browser tab is not available" };
       }
@@ -1231,13 +1827,14 @@ export function createDesktopBrowserViewManager(
       }
       const source = browserPageEvaluationSource(request);
       try {
-        const result: unknown =
+        const result: unknown = await withPageOperation(entry, () =>
           request.world === "main"
-            ? await entry.webContents.executeJavaScript(source)
-            : await entry.webContents.executeJavaScriptInIsolatedWorld(
+            ? entry.webContents.executeJavaScript(source)
+            : entry.webContents.executeJavaScriptInIsolatedWorld(
                 BB_DESKTOP_BROWSER_PAGE_WORLD_ID,
                 [{ code: source }],
-              );
+              ),
+        );
         const parsed = bbDesktopBrowserEvaluateResultSchema.safeParse(result);
         return parsed.success
           ? parsed.data
@@ -1250,10 +1847,11 @@ export function createDesktopBrowserViewManager(
       }
     },
     navigate({ hostWindow, request }) {
+      warmEntry(browserViewKey(hostWindow, request.tabId));
       withEntry({ hostWindow, tabId: request.tabId }, (entry) => {
         resetEntryRendererRecovery(entry);
         applyEntryVisibility(entry, hostWindow);
-        loadIfNeeded(entry, request.url);
+        loadBrowserUrl(entry, request.url);
       });
     },
     goBack({ hostWindow, tabId }) {
@@ -1287,6 +1885,10 @@ export function createDesktopBrowserViewManager(
       });
     },
     setBounds({ hostWindow, request }) {
+      const cold = coldTabsFor(entries).get(
+        browserViewKey(hostWindow, request.tabId),
+      );
+      if (cold !== undefined) cold.desiredBounds = request.bounds;
       withEntry({ hostWindow, tabId: request.tabId }, (entry) => {
         setEntryDesiredBounds({ bounds: request.bounds, entry, hostWindow });
       });
@@ -1353,21 +1955,30 @@ export function createDesktopBrowserViewManager(
         if (!key.startsWith(prefix) || entry.webContents.isDestroyed()) {
           continue;
         }
-        entry.visible = false;
+        setEntryVisible(entry, false);
         applyEntryVisibility(entry, hostWindow);
       }
     },
     releaseWindow(hostWebContentsId) {
       resizingHostIds.delete(hostWebContentsId);
       const prefix = `${hostWebContentsId}:`;
-      for (const [key, entry] of [...entries.entries()]) {
-        if (!key.startsWith(prefix)) {
-          continue;
+      for (const key of [...discardedThreads]) {
+        if (key.startsWith(prefix)) discardedThreads.delete(key);
+      }
+      for (const registry of new Set([entries, ...serverEntries.values()])) {
+        for (const key of [...coldTabsFor(registry).keys()]) {
+          if (key.startsWith(prefix)) coldTabsFor(registry).delete(key);
         }
-        disposeEntry(key, entry);
+        for (const [key, entry] of [...registry]) {
+          if (!key.startsWith(prefix)) continue;
+          disposeEntry(key, entry);
+        }
       }
     },
     destroyAll() {
+      if (sweepTimer !== null) clearInterval(sweepTimer);
+      sweepTimer = null;
+      discardedThreads.clear();
       resizingHostIds.clear();
       for (const popupWindow of [...popupWindows]) {
         if (!popupWindow.isDestroyed()) {
@@ -1375,9 +1986,12 @@ export function createDesktopBrowserViewManager(
         }
       }
       popupWindows.clear();
-      for (const [key, entry] of [...entries.entries()]) {
-        disposeEntry(key, entry);
+      for (const registry of new Set([entries, ...serverEntries.values()])) {
+        for (const [key, entry] of [...registry]) disposeEntry(key, entry);
+        faviconCaches.delete(registry);
+        coldTabs.delete(registry);
       }
+      serverEntries.clear();
     },
   };
 }

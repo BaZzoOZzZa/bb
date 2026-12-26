@@ -5,12 +5,13 @@ import {
   deriveConnectBaseUrl,
   type ConnectCredential,
 } from "@bb/connect-client";
-import type { PluginKvStorage, PluginLogger } from "@get-bb/plugin-sdk";
+import type { Client, Storage } from "@get-bb/plugin";
+import type { Logger } from "@get-bb/plugin/server";
 import type {
   AccountClient,
-  AccountStatus,
   SharedCredential,
-} from "./account-client.js";
+} from "bb-plugin-bb-account/src/client.js";
+import type { AccountStatus } from "bb-plugin-bb-account/src/schemas.js";
 
 export const CREDENTIAL_COPY_KV_KEY = "credential";
 export const COPY_MARKER_KV_KEY = "credentialCopyOf";
@@ -30,7 +31,7 @@ export function credentialMarker(credential: string): string {
 }
 
 export function createCredentialCopyStore(
-  kv: Pick<PluginKvStorage, "get" | "set" | "delete">,
+  kv: Pick<Client<typeof Storage>["kv"], "get" | "set" | "delete">,
 ): CredentialCopyStore {
   return {
     async read() {
@@ -71,7 +72,7 @@ function copyOf(shared: SharedCredential): ConnectCredential {
 interface CredentialCopyOptions {
   account: AccountClient;
   store: CredentialCopyStore;
-  log: PluginLogger;
+  log: Logger;
 }
 
 export class CredentialCopy {

@@ -21,7 +21,7 @@ export function LegacyProjectComposeRedirect({
   useEffect(() => {
     setRootComposeProjectId(projectId);
     setPlacement(DEFAULT_THREAD_CREATION_PLACEMENT);
-    navigate(getRootComposeRoutePath(), {
+    void navigate(getRootComposeRoutePath(), {
       replace: true,
       state: location.state,
     });
@@ -33,5 +33,5 @@ export function LegacyProjectComposeRedirect({
     setPlacement,
   ]);
 
-  return <RouteLoadingSkeleton isBoundedPane={false} />;
+  return <RouteLoadingSkeleton isBoundedPane={false} variant="root-compose" />;
 }

@@ -1,9 +1,9 @@
 import { useState, type ReactNode } from "react";
 import { Icon } from "@bb/shared-ui/icon";
-import { PanelStage } from "../ThreadMetadataContent.fixtures";
-import { ThreadMetadataCard } from "../ThreadMetadataContent";
+import { ThreadInfoCard } from "./ThreadInfo";
 import { StoryCard, StoryRow } from "../../../../.ladle/story-card";
-import { InfoList, InfoListRow, InfoRowTime, InfoSection } from "./info-list";
+import { InfoListRow, InfoRowTime } from "@bb/shared-ui/info-list-row";
+import { InfoList, InfoSection } from "./info-list";
 
 export default {
   title: "right-panel/Info/List primitives",
@@ -24,9 +24,9 @@ const ROWS = Array.from({ length: 9 }, (_, index) => ({
 
 function Stage({ children }: { children: ReactNode }) {
   return (
-    <PanelStage>
-      <ThreadMetadataCard>{children}</ThreadMetadataCard>
-    </PanelStage>
+    <div className="w-full max-w-[480px] min-w-0 rounded-md border border-border bg-background px-4 py-3">
+      <ThreadInfoCard>{children}</ThreadInfoCard>
+    </div>
   );
 }
 
@@ -64,14 +64,13 @@ export function Rows() {
         </Stage>
       </StoryRow>
       <StoryRow
-        label="overflow and timeline rail"
+        label="overflow"
         hint="five rows, then an 'N more' row that expands in place"
       >
         <Stage>
           <InfoSection label="Section" count={ROWS.length}>
             <InfoList
               items={ROWS}
-              rail
               getKey={(row) => row.id}
               renderItem={(row) => (
                 <InfoListRow

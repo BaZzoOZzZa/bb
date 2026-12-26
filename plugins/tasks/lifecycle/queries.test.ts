@@ -1,11 +1,14 @@
 import {
   createFakePluginHost,
   makeThreadResponse,
-} from "@get-bb/plugin-sdk/testing";
+  startPlugin,
+} from "@get-bb/plugin/testing";
 import type Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import { createStore } from "../api";
-import { registerLifecycle } from ".";
+import { refreshedTags } from "../test-services";
+import plugin from "../server";
+import { commentsTag, threadsChangedTags } from "../shared/tags";
 
 interface ExecutedStatement {
   sql: string;
@@ -57,7 +60,7 @@ function fixture(taskCount: number, mappingCount: number) {
   const db = bb.storage.database();
   db.pragma("synchronous = OFF");
   recordStatements(db, queries);
-  const store = createStore(bb);
+  const store = createStore(bb.storage.database());
   const project = store.tasks.createProject({
     name: "Query counts",
     prefix: "QUERY",
@@ -114,10 +117,10 @@ describe("lifecycle SQL scope", () => {
     async (tasks, mappings) => {
       const f = fixture(tasks, mappings);
       try {
-        await registerLifecycle(f.bb, f.store);
+        await startPlugin(plugin, { bb: f.bb });
         f.queries.length = 0;
         await emitAllEvents(f, "thr_unrelated");
-        expect(f.harness.realtimeSignals).toEqual([]);
+        expect(refreshedTags(f.harness)).toEqual([]);
         expect(f.queries).toHaveLength(5);
         expect(
           f.queries.every((q) => q.sql.includes("WHERE thread_id = ?")),
@@ -142,7 +145,7 @@ describe("lifecycle SQL scope", () => {
             liveStatus: "working",
           });
         }
-        await registerLifecycle(f.bb, f.store);
+        await startPlugin(plugin, { bb: f.bb });
         const transition = async (
           status: "active" | "idle" | "error" | "deleted",
           expected: string,
@@ -150,7 +153,7 @@ describe("lifecycle SQL scope", () => {
           comments: number,
         ) => {
           f.queries.length = 0;
-          const signalsBefore = f.harness.realtimeSignals.length;
+          const signalsBefore = refreshedTags(f.harness).length;
           const thread = makeThreadResponse({
             id: "thr_shared",
             status: status === "deleted" ? "idle" : status,
@@ -169,16 +172,18 @@ describe("lifecycle SQL scope", () => {
             });
           else await f.harness.emitThreadEvent("thread.deleted", { thread });
           expect(f.queries).toHaveLength(1 + count * statementsPerMapping);
-          expect(f.harness.realtimeSignals.length - signalsBefore).toBe(
+          expect(refreshedTags(f.harness).length - signalsBefore).toBe(
             statementsPerMapping === 0 ? 0 : count * 2,
           );
           if (statementsPerMapping > 0) {
-            expect(f.harness.realtimeSignals.slice(signalsBefore)).toEqual(
+            expect(refreshedTags(f.harness).slice(signalsBefore)).toEqual(
               expect.arrayContaining(
-                f.tasks.slice(0, count).flatMap((task) => [
-                  { channel: "threads:changed", payload: { taskId: task.id } },
-                  { channel: "comments:changed", payload: { taskId: task.id } },
-                ]),
+                f.tasks
+                  .slice(0, count)
+                  .flatMap((task) => [
+                    threadsChangedTags(task.id),
+                    [commentsTag(task.id)],
+                  ]),
               ),
             );
           }
@@ -231,7 +236,7 @@ describe("lifecycle SQL scope", () => {
     async (status, deletedAt, expected, statements) => {
       const f = fixture(1, 1);
       try {
-        await registerLifecycle(f.bb, f.store);
+        await startPlugin(plugin, { bb: f.bb });
         f.queries.length = 0;
         await f.harness.emitThreadEvent("thread.created", {
           thread: makeThreadResponse({ id: "thr_worker_0", status, deletedAt }),
@@ -249,7 +254,7 @@ describe("lifecycle SQL scope", () => {
   it("tracks workers across task status changes without changing task status", async () => {
     const f = fixture(1, 1);
     try {
-      await registerLifecycle(f.bb, f.store);
+      await startPlugin(plugin, { bb: f.bb });
       for (const status of [
         "todo",
         "in_progress",
@@ -292,11 +297,11 @@ describe("lifecycle SQL scope", () => {
       ).toBe(true);
       f.store.tasks.deleteTask(f.tasks[0]!.id);
       expect(f.store.tasks.getTaskThread(f.mappings[0]!.id)).toBeUndefined();
-      await registerLifecycle(f.bb, f.store);
+      await startPlugin(plugin, { bb: f.bb });
       f.queries.length = 0;
       await emitAllEvents(f, "thr_worker_0");
       expect(f.queries).toHaveLength(5);
-      expect(f.harness.realtimeSignals).toEqual([]);
+      expect(refreshedTags(f.harness)).toEqual([]);
     } finally {
       await f.dispose();
     }

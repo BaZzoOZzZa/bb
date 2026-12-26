@@ -1,4 +1,4 @@
-import type { PluginNavPanelProps } from "@get-bb/plugin-sdk/app";
+import { type NavPanelProps } from "@get-bb/plugin/ui";
 import {
   useActiveTasks,
   useFolders,
@@ -6,7 +6,6 @@ import {
   useProjects,
   useSidebarSummary,
 } from "./data.js";
-import { TasksRefreshProvider } from "./refresh.js";
 import { parseTasksRoute, useTasksNavigation } from "./routes.js";
 import { TasksSidebar } from "./sidebar.js";
 import { NewProjectDialog } from "../views/manage/new-project-dialog.js";
@@ -19,7 +18,7 @@ function isAwaitingFirstResult(query: {
   return query.data === undefined && query.error === null;
 }
 
-function TasksNavigationPanelContent({ subPath }: PluginNavPanelProps) {
+function TasksNavigationPanelContent({ subPath }: NavPanelProps) {
   const route = parseTasksRoute(subPath);
   const navigation = useTasksNavigation();
   const folders = useFolders();
@@ -53,10 +52,6 @@ function TasksNavigationPanelContent({ subPath }: PluginNavPanelProps) {
   );
 }
 
-export function TasksNavigationPanel(props: PluginNavPanelProps) {
-  return (
-    <TasksRefreshProvider>
-      <TasksNavigationPanelContent {...props} />
-    </TasksRefreshProvider>
-  );
+export function TasksNavigationPanel(props: NavPanelProps) {
+  return <TasksNavigationPanelContent {...props} />;
 }

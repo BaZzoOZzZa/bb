@@ -117,3 +117,17 @@ export function splitStreamingMarkdown(
     tail: text.slice(settledLength),
   };
 }
+
+export function resolveStreamingMarkdown(
+  text: string,
+  streaming: boolean,
+): string {
+  if (!streaming) {
+    return text;
+  }
+  const split = splitStreamingMarkdown(text);
+  if (split === null) {
+    return repairStreamingMarkdownTail(text);
+  }
+  return split.settled + repairStreamingMarkdownTail(split.tail);
+}

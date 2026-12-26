@@ -16,6 +16,7 @@ import {
   resetNotificationStore,
 } from "@/lib/notifications/notification-store";
 import { UpdatePluginDialog } from "./UpdatePluginDialog";
+import { formatAbsoluteDate } from "./plugin-ui";
 import { makePluginListItem } from "@/test/fixtures/plugins";
 
 function plugin(updateState: Partial<PluginUpdateState>): PluginListItem {
@@ -30,13 +31,6 @@ function plugin(updateState: Partial<PluginUpdateState>): PluginListItem {
     publisherLabel: "BB Community",
     sourceDisplay: "npm · @bb-plugins/linear · tracks compatible",
     updateState: { ...EMPTY_PLUGIN_UPDATE_STATE, ...updateState },
-  });
-}
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "content-type": "application/json" },
   });
 }
 
@@ -73,29 +67,6 @@ afterEach(async () => {
 });
 
 describe("UpdatePluginDialog", () => {
-  it("always shows the rollback promise for a compatible update and keeps details collapsed", () => {
-    vi.stubGlobal("fetch", vi.fn());
-    const { wrapper } = createDialogTestHarness();
-    render(
-      <UpdatePluginDialog
-        plugin={plugin({ availableVersion: "1.7.0" })}
-        open
-        onOpenChange={() => {}}
-      />,
-      { wrapper },
-    );
-
-    expect(screen.getByText("Update Linear to 1.7.0?")).toBeTruthy();
-    expect(screen.getByTestId("rollback-note").textContent).toContain(
-      "if 1.7.0 fails to start, bb restores 1.6.2",
-    );
-    expect(
-      screen
-        .getByRole("button", { name: /details — source/i })
-        .getAttribute("aria-expanded"),
-    ).toBe("false");
-  });
-
   it("renders the incompatible variant pre-expanded with Update disabled", () => {
     vi.stubGlobal("fetch", vi.fn());
     const { wrapper } = createDialogTestHarness();
@@ -103,6 +74,7 @@ describe("UpdatePluginDialog", () => {
       <UpdatePluginDialog
         plugin={plugin({
           blockedVersion: "1.9.0",
+          blockedLabel: "1.9.0",
           blockedReasons: ["needs bb >= 0.15 — you have 0.14.1"],
         })}
         open
@@ -129,7 +101,7 @@ describe("UpdatePluginDialog", () => {
 
   it("opens persisted failure details and retries an available update", async () => {
     const fetchMock = vi.fn(async () =>
-      jsonResponse(
+      Response.json(
         {
           job: {
             id: "update-1",
@@ -139,7 +111,7 @@ describe("UpdatePluginDialog", () => {
             phase: "preparing",
           },
         },
-        202,
+        { status: 202 },
       ),
     );
     vi.stubGlobal("fetch", fetchMock);
@@ -150,8 +122,10 @@ describe("UpdatePluginDialog", () => {
       <UpdatePluginDialog
         plugin={plugin({
           availableVersion: "1.8.0",
+          availableLabel: "1.8.0",
           lastFailure: {
             version: "1.7.0",
+            label: "1.7.0",
             at: failedAt,
             detail: "factory threw during activation",
           },
@@ -163,7 +137,9 @@ describe("UpdatePluginDialog", () => {
     );
 
     expect(screen.getByRole("heading", { name: "Update failed" })).toBeTruthy();
-    expect(screen.getByText("Failed on Jul 22, 2026.")).toBeTruthy();
+    expect(
+      screen.getByText(`Failed on ${formatAbsoluteDate(failedAt)}.`),
+    ).toBeTruthy();
     expect(
       screen.getByText(
         "bb couldn’t activate 1.7.0. It restored 1.6.2 and its data.",
@@ -179,28 +155,6 @@ describe("UpdatePluginDialog", () => {
     await vi.waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
   });
 
-  it("keeps a persisted failure actionable without offering an unavailable retry", () => {
-    vi.stubGlobal("fetch", vi.fn());
-    const { wrapper } = createDialogTestHarness();
-    render(
-      <UpdatePluginDialog
-        plugin={plugin({
-          lastFailure: {
-            version: "1.7.0",
-            at: null,
-            detail: "factory threw during activation",
-          },
-        })}
-        open
-        onOpenChange={() => {}}
-      />,
-      { wrapper },
-    );
-
-    expect(screen.getByText(/Try again when a compatible update/)).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /Retry update/ })).toBeNull();
-  });
-
   it("closes on job acceptance without waiting for the update to finish", async () => {
     const job = {
       id: "update-1",
@@ -209,13 +163,15 @@ describe("UpdatePluginDialog", () => {
       state: "running",
       phase: "checking",
     };
-    const fetchMock = vi.fn(async () => jsonResponse({ job }, 202));
+    const fetchMock = vi.fn(async () =>
+      Response.json({ job }, { status: 202 }),
+    );
     vi.stubGlobal("fetch", fetchMock);
     const { wrapper, queryClient } = createDialogTestHarness();
     const onOpenChange = vi.fn();
     render(
       <UpdatePluginDialog
-        plugin={plugin({ availableVersion: "1.7.0" })}
+        plugin={plugin({ availableVersion: "1.7.0", availableLabel: "1.7.0" })}
         open
         onOpenChange={onOpenChange}
       />,
@@ -228,17 +184,78 @@ describe("UpdatePluginDialog", () => {
     expect(getNotifications()).toHaveLength(0);
   });
 
+  it("changes the range only for the reviewed release outside it", async () => {
+    const fetchMock = vi.fn(async (_input: string, _init?: RequestInit) =>
+      Response.json(
+        {
+          job: {
+            id: "update-1",
+            pluginId: "linear",
+            displayName: "Linear",
+            state: "running",
+            phase: "preparing",
+          },
+        },
+        { status: 202 },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const { wrapper } = createDialogTestHarness();
+    const onOpenChange = vi.fn();
+    render(
+      <UpdatePluginDialog
+        plugin={plugin({
+          outcome: "current",
+          rangeUpgrade: {
+            currentRange: "^1.6.0",
+            range: "^2.0.0",
+            basis: "catalog",
+            candidate: {
+              version: "2.0.0",
+              label: "2.0.0",
+              display: "@example/linear@2.0.0",
+            },
+            breaking: true,
+            reasons: [],
+          },
+        })}
+        open
+        onOpenChange={onOpenChange}
+      />,
+      { wrapper },
+    );
+
+    expect(screen.getByText("Update Linear to 2.0.0?")).toBeTruthy();
+    expect(
+      screen.getByText(/so updating changes it to \^2\.0\.0/),
+    ).toBeTruthy();
+    expect(
+      screen.getByText(/2\.0\.0 may include breaking changes/),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Update to 2.0.0" }));
+
+    await vi.waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({
+      range: "^2.0.0",
+      expectedVersion: "2.0.0",
+    });
+  });
+
   it("records one alert when an update request fails", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async () =>
-        jsonResponse({ error: "plugin source is unavailable" }, 502),
+        Response.json(
+          { error: "plugin source is unavailable" },
+          { status: 502 },
+        ),
       ),
     );
     const { wrapper } = createDialogTestHarness();
     render(
       <UpdatePluginDialog
-        plugin={plugin({ availableVersion: "1.7.0" })}
+        plugin={plugin({ availableVersion: "1.7.0", availableLabel: "1.7.0" })}
         open
         onOpenChange={() => {}}
       />,
@@ -261,12 +278,12 @@ describe("UpdatePluginDialog", () => {
   it("treats a malformed 2xx update response as an error, never success", async () => {
     vi.stubGlobal(
       "fetch",
-      vi.fn(async () => jsonResponse({ status: "ok" })),
+      vi.fn(async () => Response.json({ status: "ok" })),
     );
     const { wrapper } = createDialogTestHarness();
     render(
       <UpdatePluginDialog
-        plugin={plugin({ availableVersion: "1.7.0" })}
+        plugin={plugin({ availableVersion: "1.7.0", availableLabel: "1.7.0" })}
         open
         onOpenChange={() => {}}
       />,

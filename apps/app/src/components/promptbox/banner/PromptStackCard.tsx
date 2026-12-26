@@ -1,4 +1,9 @@
-import { type CSSProperties, type ReactNode, type Ref } from "react";
+import {
+  type CSSProperties,
+  type KeyboardEventHandler,
+  type ReactNode,
+  type Ref,
+} from "react";
 import { cn } from "@bb/shared-ui/lib/utils";
 
 import {
@@ -21,25 +26,31 @@ export const PROMPT_STACK_TRACK_CLASS = "grid-cols-[minmax(0,1fr)]";
 export interface PromptStackCardProps {
   children: ReactNode;
   ariaLabel?: string;
+  collapsedHeight?: number;
   className?: string;
   rootRef?: Ref<HTMLElement>;
   style?: CSSProperties;
+  onKeyDown?: KeyboardEventHandler<HTMLElement>;
 }
 
 export function PromptStackCard({
   children,
   ariaLabel,
+  collapsedHeight,
   className,
   rootRef,
   style,
+  onKeyDown,
 }: PromptStackCardProps) {
   if (ariaLabel) {
     return (
       <section
         ref={rootRef}
         aria-label={ariaLabel}
+        data-prompt-stack-collapsed-height={collapsedHeight}
         className={cn(BASE_CHROME, className)}
         style={style}
+        onKeyDown={onKeyDown}
       >
         {children}
       </section>
@@ -48,8 +59,10 @@ export function PromptStackCard({
   return (
     <div
       ref={rootRef as Ref<HTMLDivElement>}
+      data-prompt-stack-collapsed-height={collapsedHeight}
       className={cn(BASE_CHROME, className)}
       style={style}
+      onKeyDown={onKeyDown}
     >
       {children}
     </div>

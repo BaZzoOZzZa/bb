@@ -73,13 +73,13 @@ describe("workflow source resolution", () => {
     );
     expect(() =>
       resolveConfinedWorkflowPath("/repo", "/outside/flow.js"),
-    ).toThrow("inside the origin workspace");
+    ).toThrow("inside the origin folder");
     expect(() => resolveConfinedWorkflowPath("/repo", "../secret.js")).toThrow(
       "stay inside",
     );
     expect(() =>
       resolveConfinedWorkflowPath("/repo", "C:\\outside\\flow.js"),
-    ).toThrow("absolute path form");
+    ).toThrow("inside the origin folder");
     expect(resolveConfinedWorkflowPath("C:\\repo", "flows\\a.js")).toBe(
       "C:\\repo\\flows\\a.js",
     );
@@ -91,7 +91,27 @@ describe("workflow source resolution", () => {
     ).toBe("\\\\server\\share\\repo\\flows\\a.js");
     expect(() =>
       resolveConfinedWorkflowPath("C:\\repo", "\\\\server\\share\\a.js"),
-    ).toThrow("inside the origin workspace");
+    ).toThrow("inside the origin folder");
+  });
+
+  it.each([
+    [
+      "//server/share/repo",
+      "flows\\a.js",
+      "\\\\server\\share\\repo\\flows\\a.js",
+    ],
+    ["C:", "flows/a.js", "C:\\flows\\a.js"],
+    ["c:/repo", "flows/a.js", "C:\\repo\\flows\\a.js"],
+  ])("resolves host paths from %s", (root, requested, expected) => {
+    expect(resolveConfinedWorkflowPath(root, requested)).toBe(expected);
+  });
+
+  it.each([
+    ["C:\\", "\\foo"],
+    ["/repo", "C:flow.js"],
+    ["//server/share/repo", "..\\secret.js"],
+  ])("rejects invalid or escaping paths from %s: %s", (root, requested) => {
+    expect(() => resolveConfinedWorkflowPath(root, requested)).toThrow();
   });
 
   it("resolves names on the origin host under .bb/workflows", async () => {
@@ -160,7 +180,7 @@ describe("workflow source resolution", () => {
         { projectId: "project-1", threadId: "thread-1" },
         dependencies(),
       ),
-    ).rejects.toThrow("inside the origin workspace");
+    ).rejects.toThrow("inside the origin folder");
     await expect(
       resolveWorkflowSource(
         {
@@ -170,7 +190,7 @@ describe("workflow source resolution", () => {
         { projectId: "project-1", threadId: "thread-1" },
         dependencies(),
       ),
-    ).rejects.toThrow("inside the origin workspace");
+    ).rejects.toThrow("inside the origin folder");
   });
 
   it("rejects missing roots, cross-project environments, non-UTF8, and oversized files", async () => {
@@ -188,7 +208,7 @@ describe("workflow source resolution", () => {
           }),
         }),
       ),
-    ).rejects.toThrow("no workspace path");
+    ).rejects.toThrow("no folder path");
     await expect(
       resolveWorkflowSource(
         { scriptPath: "flow.js" },

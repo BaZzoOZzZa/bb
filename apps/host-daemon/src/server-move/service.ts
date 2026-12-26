@@ -1,7 +1,11 @@
+import {
+  hostToolchain,
+  sanitizeInheritedChildProcessEnv,
+} from "@bb/process-utils";
 import { timingSafeEqual } from "node:crypto";
 import { mkdir, rename, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { readBbAppRuntimeFile } from "@bb/config/app-runtime-file";
 import { resolveCodexHome } from "@bb/config/codex-home";
@@ -13,7 +17,6 @@ import type {
   HostPlatform,
   ServerMoveProgressMessage,
 } from "@bb/host-daemon-contract";
-import { sanitizeInheritedChildProcessEnv } from "@bb/process-utils";
 import {
   archiveExistingServerData,
   discardImportBackups,
@@ -110,6 +113,7 @@ import {
   type PendingServerLauncher,
 } from "./pending-server.js";
 import {
+  addMissingSystemdServiceDirectives,
   buildServerStartArguments,
   findServiceDefinition,
   forcesNoServiceManager,
@@ -119,11 +123,13 @@ import {
   replaceServerUrlArgument,
   SERVER_MOVE_SERVICE_MANAGER_ENV,
   writeServiceDefinition,
+  writeServiceDefinitionContent,
   type ServiceDefinition,
 } from "./service-definition.js";
 import {
   defaultDetachedProcessSpawner,
   defaultServerMoveCommandRunner,
+  reloadSystemdService,
   restartService,
   type DetachedProcessSpawner,
   type ServerMoveCommandRunner,
@@ -615,6 +621,39 @@ export class ServerMoveService {
     return this.startActivation(state, false);
   }
 
+  updateServiceDefinition(): Promise<void> {
+    const task = this.serverMovedLane.then(() =>
+      this.addMissingServiceDirectives(),
+    );
+    this.serverMovedLane = task.catch(() => undefined);
+    return task;
+  }
+
+  private async addMissingServiceDirectives(): Promise<void> {
+    const definition = await this.findServiceDefinition();
+    if (definition === null || definition.manager === "launchd") {
+      return;
+    }
+    const content = addMissingSystemdServiceDirectives(definition.content);
+    if (content === definition.content) {
+      return;
+    }
+    await writeServiceDefinitionContent(definition, content);
+    try {
+      await reloadSystemdService(definition, this.options.runCommand);
+    } catch (error) {
+      this.options.logger.warn(
+        { err: error, manager: definition.manager, path: definition.path },
+        "Added the current OOM settings to the bb service definition, but systemctl daemon-reload failed; systemd applies them at its next reload",
+      );
+      return;
+    }
+    this.options.logger.info(
+      { manager: definition.manager, path: definition.path },
+      "Added the current OOM settings to the bb service definition",
+    );
+  }
+
   private startActivation(
     state: ActivatingState,
     waitForSessionClose: boolean,
@@ -1092,14 +1131,10 @@ export class ServerMoveService {
     const sanitized = sanitizeInheritedChildProcessEnv({
       env: this.options.env,
     });
-    const executableDirectory = dirname(process.execPath);
     const npmPrefix = this.options.env.BB_APP_NPM_PREFIX;
     return {
       ...sanitized,
-      PATH:
-        sanitized.PATH === undefined
-          ? executableDirectory
-          : `${executableDirectory}${delimiter}${sanitized.PATH}`,
+      PATH: hostToolchain.environment(sanitized).PATH,
       BB_DATA_DIR: this.options.dataDir,
       ...(npmPrefix === undefined ? {} : { BB_APP_NPM_PREFIX: npmPrefix }),
       ...(forcesNoServiceManager(this.options.env)

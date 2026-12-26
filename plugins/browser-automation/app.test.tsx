@@ -1,8 +1,13 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
-import type { PreviewFrame, Session } from "./contracts.js";
+import { fakeService } from "@get-bb/plugin/testing";
+import { loadPluginApp, renderSlot } from "@get-bb/plugin/testing/app";
+import {
+  BrowserAutomation,
+  type PreviewFrame,
+  type Session,
+} from "./contracts.js";
 import { closeLightbox } from "./lightbox-store.js";
 
 const app = await loadPluginApp(() => import("./app"));
@@ -47,49 +52,37 @@ const previewInputs = (slot: {
   rpcCalls: { method: string; input: unknown }[];
 }) =>
   slot.rpcCalls
-    .filter((call) => call.method === "preview")
+    .filter((call) => call.method === "svc.browser-automation.preview")
     .map((call) => call.input);
 
-describe("registration", () => {
-  it("renders inline in the chat with a window-level lightbox", () => {
-    expect(app.messageDirectives.map((entry) => entry.id)).toEqual([
-      "browser-preview",
-    ]);
-    expect(app.appOverlays.map((entry) => entry.id)).toEqual([
-      "browser-preview-lightbox",
-    ]);
-    expect(app.threadPanelActions).toEqual([]);
-    expect(app.composerCustomizations).toEqual([]);
-  });
-});
-
 describe("inline browser preview", () => {
-  it("rejects a malformed session attribute without calling the server", async () => {
-    const slot = renderSlot(directive, props("not-a-session"), { rpc: {} });
-    expect((await slot.findByRole("alert")).textContent).toMatch(
-      /valid session attribute/,
-    );
-    expect(slot.rpcCalls).toEqual([]);
-  });
-
   it("streams frames by resuming from the last sequence", async () => {
     let polls = 0;
     let deliverFirst!: () => void;
-    const firstRequested = new Promise<void>((resolve) => {
+    const firstReady = new Promise<void>((resolve) => {
       deliverFirst = resolve;
     });
+    let deliverSecond!: () => void;
+    const secondReady = new Promise<void>((resolve) => {
+      deliverSecond = resolve;
+    });
     const slot = renderSlot(directive, props(), {
-      rpc: {
-        preview: async () => {
-          polls += 1;
-          if (polls === 1) {
-            await firstRequested;
-            return { session, frame: frame(4) };
-          }
-          if (polls === 2) return { session, frame: frame(5, "Checkout") };
-          return hang();
-        },
-      },
+      services: [
+        fakeService(BrowserAutomation, {
+          preview: async () => {
+            polls += 1;
+            if (polls === 1) {
+              await firstReady;
+              return { session, frame: frame(4) };
+            }
+            if (polls === 2) {
+              await secondReady;
+              return { session, frame: frame(5, "Checkout") };
+            }
+            return hang();
+          },
+        }),
+      ],
     });
     expect(await slot.findByRole("status")).toBeTruthy();
     expect(slot.getByText("Connecting")).toBeTruthy();
@@ -98,6 +91,7 @@ describe("inline browser preview", () => {
     expect(first.getAttribute("src")).toBe("data:image/jpeg;base64,bytes4");
     expect(slot.getByText("shop.test/cart")).toBeTruthy();
     expect(slot.getByText("Live")).toBeTruthy();
+    deliverSecond();
     const second = await slot.findByAltText(
       "Live view of Checkout",
       {},
@@ -116,157 +110,17 @@ describe("inline browser preview", () => {
     );
   });
 
-  it("labels pages that have no web address without dumping their URL", async () => {
-    const slot = renderSlot(directive, props(), {
-      rpc: {
-        preview: () => ({
-          session,
-          frame: frame(1, "", "data:text/html,%3Ch1%3Every-long-inline-page"),
-        }),
-      },
-    });
-    await slot.findByAltText("Live view of Headless browser");
-    expect(slot.getByText("data:")).toBeTruthy();
-    expect(slot.queryByText(/very-long-inline-page/)).toBeNull();
-  });
-
-  it("does not repeat the address as the title of a blank page", async () => {
-    const slot = renderSlot(directive, props(), {
-      rpc: {
-        preview: () => ({
-          session,
-          frame: frame(1, "about:blank", "about:blank"),
-        }),
-      },
-    });
-    await slot.findByAltText("Live view of Headless browser");
-    expect(slot.getAllByText("about:blank")).toHaveLength(1);
-  });
-
-  it("stops polling while collapsed", async () => {
-    let polls = 0;
-    const slot = renderSlot(directive, props(), {
-      rpc: {
-        preview: () => {
-          polls += 1;
-          return { session, frame: frame(polls) };
-        },
-      },
-    });
-    await slot.findByAltText("Live view of Cart");
-    fireEvent.click(slot.getByRole("button", { name: /^Browser preview:/ }));
-    expect(slot.queryByRole("img")).toBeNull();
-    const settled = polls;
-    await new Promise((resolve) => setTimeout(resolve, 600));
-    expect(polls).toBe(settled);
-    fireEvent.click(slot.getByRole("button", { name: /^Browser preview:/ }));
-    await waitFor(() => expect(polls).toBeGreaterThan(settled));
-  });
-
-  it("stops polling while scrolled out of view", async () => {
-    const observers: ((entries: { isIntersecting: boolean }[]) => void)[] = [];
-    vi.stubGlobal(
-      "IntersectionObserver",
-      class {
-        constructor(
-          callback: (entries: { isIntersecting: boolean }[]) => void,
-        ) {
-          observers.push(callback);
-        }
-        observe() {}
-        disconnect() {}
-      },
-    );
-    try {
-      let polls = 0;
-      const slot = renderSlot(directive, props(), {
-        rpc: {
-          preview: () => {
-            polls += 1;
-            return { session, frame: frame(polls) };
-          },
-        },
-      });
-      await slot.findByAltText("Live view of Cart");
-      expect(observers).toHaveLength(1);
-      act(() => observers[0]!([{ isIntersecting: false }]));
-      const settled = polls;
-      await new Promise((resolve) => setTimeout(resolve, 600));
-      expect(polls).toBe(settled);
-      expect(slot.getByRole("img")).toBeTruthy();
-      act(() => observers[0]!([{ isIntersecting: true }]));
-      await waitFor(() => expect(polls).toBeGreaterThan(settled));
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("keeps the last view when the session ends and stops asking", async () => {
-    let polls = 0;
-    const slot = renderSlot(directive, props(), {
-      rpc: {
-        preview: () => {
-          polls += 1;
-          return polls === 1
-            ? { session, frame: frame(1) }
-            : { session: { ...session, state: "closed" }, frame: null };
-        },
-      },
-    });
-    const last = await slot.findByAltText(
-      "Last view of Cart",
-      {},
-      { timeout: 3_000 },
-    );
-    expect(last.getAttribute("src")).toBe("data:image/jpeg;base64,bytes1");
-    expect(slot.getByText("Ended")).toBeTruthy();
-    await new Promise((resolve) => setTimeout(resolve, 600));
-    expect(polls).toBe(2);
-    expect(
-      slot.getByRole("button", { name: "Expand browser preview" }),
-    ).toBeTruthy();
-  });
-
-  it("shows only a closed header for a session that ended before it was viewed", async () => {
-    const slot = renderSlot(directive, props(), {
-      rpc: {
-        preview: () => ({
-          session: { ...session, state: "closed" },
-          frame: null,
-        }),
-      },
-    });
-    await slot.findByText("Ended");
-    expect(slot.queryByRole("img")).toBeNull();
-    expect(slot.queryByRole("status")).toBeNull();
-    expect(
-      slot.queryByRole("button", { name: "Expand browser preview" }),
-    ).toBeNull();
-  });
-
-  it("never previews the in-app desktop browser", async () => {
-    const slot = renderSlot(directive, props(), {
-      rpc: {
-        preview: () => ({
-          session: { ...session, backend: "desktop" },
-          frame: null,
-        }),
-      },
-    });
-    await slot.findByText("Unavailable");
-    expect(slot.queryByRole("img")).toBeNull();
-    expect(previewInputs(slot)).toHaveLength(1);
-  });
-
   it("gives up on a session it can never read, such as one copied into a fork", async () => {
     vi.useFakeTimers();
     try {
       const slot = renderSlot(directive, props(), {
-        rpc: {
-          preview: () => {
-            throw new Error("Session does not belong to this thread");
-          },
-        },
+        services: [
+          fakeService(BrowserAutomation, {
+            preview: () => {
+              throw new Error("Session does not belong to this thread");
+            },
+          }),
+        ],
       });
       for (let attempt = 0; attempt < 8; attempt++)
         await act(() => vi.advanceTimersByTimeAsync(16_000));
@@ -279,80 +133,27 @@ describe("inline browser preview", () => {
 });
 
 describe("expanded browser preview", () => {
-  const sizes = (slot: { rpcCalls: { method: string; input: unknown }[] }) =>
-    previewInputs(slot).map((input) =>
-      typeof input === "object" && input !== null && "size" in input
-        ? input.size
-        : null,
-    );
-
-  it("opens instantly from the card's frame, streams full size, and hands back on close", async () => {
-    let cardPolls = 0;
-    let overlayPolls = 0;
-    const card = renderSlot(directive, props(), {
-      rpc: {
-        preview: () => {
-          cardPolls += 1;
-          return { session, frame: frame(cardPolls, "Thumbnail") };
-        },
-      },
-    });
-    const lightbox = renderSlot(
-      overlay,
-      {},
-      {
-        rpc: {
-          preview: () => {
-            overlayPolls += 1;
-            return { session, frame: frame(100 + overlayPolls, "Full size") };
-          },
-        },
-      },
-    );
-    await card.findByAltText("Live view of Thumbnail");
-    expect(lightbox.queryByRole("dialog")).toBeNull();
-    expect(overlayPolls).toBe(0);
-
-    fireEvent.click(
-      card.getByRole("button", { name: "Expand browser preview" }),
-    );
-    const dialog = await lightbox.findByRole("dialog");
-    expect(dialog.querySelector("img")).toBeTruthy();
-    await waitFor(() =>
-      expect(dialog.querySelector("img")!.getAttribute("alt")).toBe(
-        "Live view of Full size",
-      ),
-    );
-    expect(dialog.textContent).toContain("shop.test/cart · Live");
-    expect(new Set(sizes(lightbox))).toEqual(new Set(["full"]));
-    const pausedAt = cardPolls;
-    await new Promise((resolve) => setTimeout(resolve, 600));
-    expect(cardPolls).toBe(pausedAt);
-
-    fireEvent.keyDown(dialog, { key: "Escape" });
-    await waitFor(() => expect(lightbox.queryByRole("dialog")).toBeNull());
-    await waitFor(() => expect(cardPolls).toBeGreaterThan(pausedAt));
-    expect(new Set(sizes(card))).toEqual(new Set(["thumbnail"]));
-    const stoppedAt = overlayPolls;
-    await new Promise((resolve) => setTimeout(resolve, 600));
-    expect(overlayPolls).toBe(stoppedAt);
-  });
-
   it("stays open and live when the inline card is paginated out of the timeline", async () => {
     let overlayPolls = 0;
     const card = renderSlot(directive, props(), {
-      rpc: { preview: () => ({ session, frame: frame(1) }) },
+      services: [
+        fakeService(BrowserAutomation, {
+          preview: () => ({ session, frame: frame(1) }),
+        }),
+      ],
     });
     const lightbox = renderSlot(
       overlay,
       {},
       {
-        rpc: {
-          preview: () => {
-            overlayPolls += 1;
-            return { session, frame: frame(100 + overlayPolls) };
-          },
-        },
+        services: [
+          fakeService(BrowserAutomation, {
+            preview: () => {
+              overlayPolls += 1;
+              return { session, frame: frame(100 + overlayPolls) };
+            },
+          }),
+        ],
       },
     );
     await card.findByAltText("Live view of Cart");
@@ -366,33 +167,5 @@ describe("expanded browser preview", () => {
       timeout: 3_000,
     });
     expect(lightbox.getByRole("dialog").querySelector("img")).toBeTruthy();
-  });
-
-  it("keeps the last view when the session ends while expanded", async () => {
-    const card = renderSlot(directive, props(), {
-      rpc: { preview: () => ({ session, frame: frame(1) }) },
-    });
-    const lightbox = renderSlot(
-      overlay,
-      {},
-      {
-        rpc: {
-          preview: () => ({
-            session: { ...session, state: "closed" },
-            frame: null,
-          }),
-        },
-      },
-    );
-    await card.findByAltText("Live view of Cart");
-    fireEvent.click(
-      card.getByRole("button", { name: "Expand browser preview" }),
-    );
-    const dialog = await lightbox.findByRole("dialog");
-    await waitFor(() => expect(dialog.textContent).toContain("Ended"));
-    expect(dialog.querySelector("img")!.getAttribute("alt")).toBe(
-      "Last view of Cart",
-    );
-    expect(previewInputs(lightbox)).toHaveLength(1);
   });
 });

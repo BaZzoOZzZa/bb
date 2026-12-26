@@ -1,6 +1,7 @@
 import type { Host } from "@bb/domain";
-import { Icon } from "@bb/shared-ui/icon";
+import { Icon, type BuiltinIconName } from "@bb/shared-ui/icon";
 import { cn } from "@bb/shared-ui/lib/utils";
+import { persistentHostIconName } from "@/lib/host-display";
 import {
   MachineProviderIcon,
   type MachineProviderPresentation,
@@ -8,8 +9,26 @@ import {
 
 export type MachineLabelHost = Pick<
   Host,
-  "machineProviderId" | "name" | "type"
+  "kind" | "machineProviderId" | "name" | "os" | "type"
 >;
+
+export function resolveMachineIconProvider(
+  host: MachineLabelHost,
+  machineProvider: MachineProviderPresentation | null | undefined,
+): MachineProviderPresentation | null {
+  if (host.type !== "ephemeral" || host.machineProviderId === null) {
+    return null;
+  }
+  if (machineProvider?.id === host.machineProviderId) {
+    return machineProvider;
+  }
+  return {
+    id: host.machineProviderId,
+    displayName: host.machineProviderId,
+    icon: "ComputerCloud" satisfies BuiltinIconName,
+    logoUrl: null,
+  };
+}
 
 export function MachineIcon({
   host,
@@ -20,21 +39,11 @@ export function MachineIcon({
   machineProvider?: MachineProviderPresentation | null;
   className?: string;
 }) {
-  const provider =
-    host.type === "ephemeral" && host.machineProviderId !== null
-      ? machineProvider?.id === host.machineProviderId
-        ? machineProvider
-        : {
-            id: host.machineProviderId,
-            displayName: host.machineProviderId,
-            icon: "Server",
-            logoUrl: null,
-          }
-      : null;
+  const provider = resolveMachineIconProvider(host, machineProvider);
   if (provider === null) {
     return (
       <Icon
-        name="Laptop"
+        name={persistentHostIconName(host)}
         className={cn("size-3.5 shrink-0", className)}
         aria-hidden
       />

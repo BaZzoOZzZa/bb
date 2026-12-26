@@ -3,12 +3,13 @@ import type {
   HostDaemonOnlineRpcRequestMessage,
 } from "@bb/host-daemon-contract";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setExperiments } from "@bb/db";
 import { defaultExperiments } from "@bb/domain";
 import {
+  registrySkillInstallJobResponseSchema,
   skillContentResponseSchema,
   skillFilesResponseSchema,
   skillListResponseSchema,
@@ -17,7 +18,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { writeRegistrySkillProvenance } from "../../src/services/skills/registry-skill-provenance.js";
 import { providerHasNativeRootSurface } from "../../src/services/providers/native-roots.js";
 import { registerHostRpcResponder } from "../helpers/host-rpc.js";
-import { declaredNativeRootSet } from "../helpers/provider-registry.js";
+import { declaredNativeRootScan } from "../helpers/provider-registry.js";
+import { healthAnswer } from "../helpers/provider-model-catalogs.js";
 import { readJson } from "../helpers/json.js";
 import {
   seedEnvironment,
@@ -66,10 +68,12 @@ function registerSkillRpc(
     hostId: string;
     sessionId: string;
     skillsByProvider?: Record<string, DiscoveredSkill[]>;
+    installedProviders?: readonly string[];
     deletedPath?: string;
     listedFiles?: string[];
     fileContents?: Record<string, string>;
     fileContentsByRoot?: Record<string, string>;
+    readFileErrorCode?: string;
     writeConflicts?: boolean;
   },
 ): SkillRpcStub {
@@ -78,19 +82,37 @@ function registerSkillRpc(
     hostId: args.hostId,
     sessionId: args.sessionId,
     handle: (request) => {
+      if (request.command.type === "provider.health") {
+        return healthAnswer(
+          args.installedProviders?.includes(request.command.providerId)
+            ? "ready"
+            : "not_installed",
+        );
+      }
       if (request.command.type === "host.list_skills") {
+        const byProvider = args.skillsByProvider ?? {};
+        const isWorkspaceSkill = (skill: DiscoveredSkill) =>
+          skill.rootKind === "bb-project";
+        const workspaceSkills = new Map(
+          Object.entries(byProvider)
+            .filter(([providerId]) => providerId !== "bb-shared")
+            .flatMap(([, skills]) => skills)
+            .filter(isWorkspaceSkill)
+            .map((skill) => [skill.id, skill]),
+        );
         return {
           ok: true,
           result: {
-            skills: args.skillsByProvider?.[request.command.providerId] ?? [],
+            workspaceSkills: [...workspaceSkills.values()],
+            sharedSkills: byProvider["bb-shared"] ?? [],
+            providers: request.command.providers.map((provider) => ({
+              providerId: provider.providerId,
+              skills: (byProvider[provider.providerId] ?? []).filter(
+                (skill) => !isWorkspaceSkill(skill),
+              ),
+            })),
           },
         };
-      }
-      if (
-        request.command.type === "plugin.host.call" &&
-        request.command.method === "resolveNativeRoots"
-      ) {
-        return { ok: true, result: { output: { skills: [], commands: [] } } };
       }
       if (request.command.type === "host.delete_skill") {
         return {
@@ -111,21 +133,30 @@ function registerSkillRpc(
           },
         };
       }
-      if (request.command.type === "host.read_file_relative") {
+      if (
+        request.command.type === "host.read_file" &&
+        args.readFileErrorCode !== undefined
+      ) {
+        return {
+          ok: false,
+          errorCode: args.readFileErrorCode,
+          errorMessage: "File size 26214401 bytes exceeds the 25 MB limit",
+        };
+      }
+      if (request.command.type === "host.read_file") {
+        const content =
+          (request.command.rootPath === undefined
+            ? undefined
+            : args.fileContentsByRoot?.[request.command.rootPath]) ??
+          args.fileContents?.[request.command.path] ??
+          "# Skill content";
         return {
           ok: true,
           result: {
             path: request.command.path,
-            content:
-              args.fileContentsByRoot?.[request.command.rootPath] ??
-              args.fileContents?.[request.command.path] ??
-              "# Skill content",
+            content,
             contentEncoding: "utf8" as const,
-            sizeBytes: (
-              args.fileContentsByRoot?.[request.command.rootPath] ??
-              args.fileContents?.[request.command.path] ??
-              "# Skill content"
-            ).length,
+            sizeBytes: content.length,
             sha256: "0".repeat(64),
           },
         };
@@ -178,6 +209,8 @@ function discovered(
     description: `${name} skill`,
     rootKind,
     filePath,
+    realPath: filePath,
+    contentSha256: createHash("sha256").update(filePath).digest("hex"),
     linked: false,
   };
 }
@@ -235,6 +268,108 @@ async function writePluginSkillFixture(rootPath: string): Promise<{
 }
 
 describe("public project skills route", () => {
+  it("collapses identical registrations across scopes while keeping hidden IDs usable for reads and mutations and different contents distinct", async () => {
+    await withTestHarness(
+      { sharedSkillRoots: { user: [".agents/skills"], project: [] } },
+      async (harness) => {
+        const { host, session } = seedHostSession(harness.deps, {
+          id: "host-index-aliases",
+        });
+        seedPrimaryHost(harness.deps, host.id);
+        const { project } = seedProjectWithSource(harness.deps, {
+          hostId: host.id,
+          path: "/tmp/index-aliases",
+        });
+        const shared = discovered(
+          "review",
+          "shared-user",
+          "/home/.agents/skills/review/SKILL.md",
+        );
+        const native = {
+          ...discovered(
+            "review",
+            "provider-user",
+            "/home/.claude/skills/review/SKILL.md",
+          ),
+          contentSha256: shared.contentSha256,
+        };
+        const different = discovered(
+          "review",
+          "provider-user",
+          "/home/.claude/skills/other/SKILL.md",
+        );
+        const alias = {
+          ...discovered(
+            "critique",
+            "provider-user",
+            "/home/.claude/skills/critique/SKILL.md",
+          ),
+          contentSha256: shared.contentSha256,
+        };
+        const stub = registerSkillRpc(harness, {
+          hostId: host.id,
+          sessionId: session.id,
+          skillsByProvider: {
+            "bb-shared": [shared],
+            "claude-code": [native, different, alias],
+          },
+        });
+        const response = await harness.app.request(
+          `/api/v1/projects/${project.id}/skills?environmentId=`,
+        );
+        expect(response.status).toBe(200);
+        const listed = skillListResponseSchema.parse(await readJson(response));
+        expect(
+          listed.skills
+            .filter((skill) => skill.name === "review")
+            .map((skill) => skill.id),
+        ).toEqual([shared.id, different.id]);
+        expect(listed.skills.map((skill) => skill.id)).toContain(alias.id);
+        const read = await harness.app.request(
+          `/api/v1/projects/${project.id}/skills/content?environmentId=&skillId=${native.id}&path=SKILL.md`,
+        );
+        expect(read.status).toBe(200);
+        const edit = await harness.app.request(
+          `/api/v1/projects/${project.id}/skills/content`,
+          {
+            method: "PATCH",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              skillId: native.id,
+              environmentId: null,
+              content: "# Updated native review",
+              revision: "0".repeat(64),
+            }),
+          },
+        );
+        expect(edit.status).toBe(200);
+        expect(stub.requests.map((request) => request.command)).toContainEqual(
+          expect.objectContaining({
+            type: "host.write_file",
+            path: native.filePath,
+            content: "# Updated native review",
+          }),
+        );
+        const remove = await harness.app.request(
+          `/api/v1/projects/${project.id}/skills`,
+          {
+            method: "DELETE",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ skillId: native.id, environmentId: null }),
+          },
+        );
+        expect(remove.status).toBe(200);
+        expect(stub.requests.map((request) => request.command)).toContainEqual(
+          expect.objectContaining({
+            type: "host.delete_skill",
+            rootPath: "/home/.claude/skills",
+            name: "review",
+          }),
+        );
+      },
+    );
+  });
+
   it("lists configured shared roots as read-only provider-neutral skills", async () => {
     await withTestHarness(
       {
@@ -288,7 +423,7 @@ describe("public project skills route", () => {
           ),
           name: "portable-review",
           description: "portable-review skill",
-          provider: null,
+          providers: [],
           scope: "shared-project",
           pluginId: null,
           filePath:
@@ -961,9 +1096,51 @@ describe("public project skills route", () => {
       expect(await readJson(response)).toEqual({ ok: true, filePath });
       expect(installServerRegistrySkillMock).toHaveBeenCalledWith({
         dataDir: harness.deps.config.dataDir,
-        packageRef: "vercel-labs/skills",
+        download: expect.any(Function),
         registrySkillId: "github.com/vercel-labs/skills/find-skills",
         skillId: "find-skills",
+      });
+    });
+  });
+
+  it("runs a registry install as a job that outlives its request", async () => {
+    await withTestHarness(async (harness) => {
+      const filePath = "/data/skills/find-skills/SKILL.md";
+      installServerRegistrySkillMock.mockResolvedValueOnce({ filePath });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              registryHtml({
+                source: "github.com/vercel-labs/skills",
+                skillId: "find-skills",
+              }),
+              { status: 200 },
+            ),
+        ),
+      );
+      const registrySkillId = "github.com/vercel-labs/skills/find-skills";
+
+      const started = await harness.app.request(
+        "/api/v1/skills-registry/install-jobs",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ registrySkillId }),
+        },
+      );
+      expect(started.status).toBe(202);
+      const { job } = registrySkillInstallJobResponseSchema.parse(
+        await readJson(started),
+      );
+      await vi.waitFor(async () => {
+        const current = await harness.app.request(
+          `/api/v1/skills-registry/install-jobs/${job.id}`,
+        );
+        expect(await readJson(current)).toEqual({
+          job: { id: job.id, registrySkillId, state: "completed", filePath },
+        });
       });
     });
   });
@@ -1009,39 +1186,6 @@ describe("public project skills route", () => {
     });
   });
 
-  it("rejects a dash exposed by stripping the github.com prefix", async () => {
-    await withTestHarness(async (harness) => {
-      installServerRegistrySkillMock.mockClear();
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(
-          async () =>
-            new Response(
-              registryHtml({
-                source: "github.com/-x",
-                skillId: "find-skills",
-              }),
-              { status: 200 },
-            ),
-        ),
-      );
-
-      const response = await harness.app.request(
-        "/api/v1/skills-registry/install",
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            registrySkillId: "github.com/-x/find-skills",
-          }),
-        },
-      );
-
-      expect(response.status).toBe(400);
-      expect(installServerRegistrySkillMock).not.toHaveBeenCalled();
-    });
-  });
-
   it("rejects a parent-directory segment on the detail route", async () => {
     await withTestHarness(async (harness) => {
       const fetchMock = vi.fn();
@@ -1053,6 +1197,76 @@ describe("public project skills route", () => {
 
       expect(response.status).toBe(400);
       expect(fetchMock).not.toHaveBeenCalled();
+    });
+  });
+
+  it("opens a listed skill with one host read, and re-lists only for a skill the last listing did not have", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-skill-open",
+      });
+      seedPrimaryHost(harness.deps, host.id);
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: "/tmp/skill-open",
+      });
+      const listed = discovered(
+        "listed",
+        "provider-user",
+        "/home/.claude/skills/listed/SKILL.md",
+      );
+      const added = discovered(
+        "added",
+        "provider-user",
+        "/home/.claude/skills/added/SKILL.md",
+      );
+      const skillsByProvider = { "claude-code": [listed] };
+      const stub = registerSkillRpc(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        skillsByProvider,
+      });
+      const hostCommands = () =>
+        stub.requests
+          .map((request) => request.command.type)
+          .filter((type) => type !== "provider.health");
+
+      const list = await harness.app.request(
+        `/api/v1/projects/${project.id}/skills?environmentId=`,
+      );
+      expect(list.status).toBe(200);
+      expect(hostCommands()).toEqual(["host.list_skills"]);
+
+      const [content, files] = await Promise.all([
+        harness.app.request(
+          `/api/v1/projects/${project.id}/skills/content?environmentId=&skillId=${listed.id}&path=SKILL.md`,
+        ),
+        harness.app.request(
+          `/api/v1/projects/${project.id}/skills/files?environmentId=&skillId=${listed.id}`,
+        ),
+      ]);
+      expect(content.status).toBe(200);
+      expect(files.status).toBe(200);
+      expect(hostCommands().slice(1).sort()).toEqual([
+        "host.list_files",
+        "host.read_file",
+      ]);
+
+      skillsByProvider["claude-code"] = [listed, added];
+      const fresh = await harness.app.request(
+        `/api/v1/projects/${project.id}/skills/content?environmentId=&skillId=${added.id}&path=SKILL.md`,
+      );
+      expect(fresh.status).toBe(200);
+      expect(hostCommands().slice(3)).toEqual([
+        "host.list_skills",
+        "host.read_file",
+      ]);
+
+      const missing = await harness.app.request(
+        `/api/v1/projects/${project.id}/skills/content?environmentId=&skillId=skill_${"f".repeat(64)}&path=SKILL.md`,
+      );
+      expect(missing.status).toBe(404);
+      expect(hostCommands().slice(5)).toEqual(["host.list_skills"]);
     });
   });
 
@@ -1100,12 +1314,12 @@ describe("public project skills route", () => {
               "/home/.codex/skills/cx/SKILL.md",
             ),
           ],
-          "acp-cursor": [
+          "acp-grok": [
             {
               ...discovered(
                 "impeccable",
                 "provider-project",
-                "/cwd/.cursor/skills/impeccable/SKILL.md",
+                "/cwd/.grok/skills/impeccable/SKILL.md",
               ),
               linked: true,
             },
@@ -1124,7 +1338,7 @@ describe("public project skills route", () => {
           id: skillId("/data/skills/bb-helper/SKILL.md"),
           name: "bb-helper",
           description: "bb-helper skill",
-          provider: null,
+          providers: [],
           scope: "bb-user",
           pluginId: null,
           filePath: "/data/skills/bb-helper/SKILL.md",
@@ -1132,13 +1346,13 @@ describe("public project skills route", () => {
           registrySkillId: null,
         },
         {
-          id: skillId("/cwd/.cursor/skills/impeccable/SKILL.md"),
+          id: skillId("/cwd/.grok/skills/impeccable/SKILL.md"),
           name: "impeccable",
           description: "impeccable skill",
-          provider: "acp-cursor",
+          providers: ["acp-grok"],
           scope: "provider-project",
           pluginId: null,
-          filePath: "/cwd/.cursor/skills/impeccable/SKILL.md",
+          filePath: "/cwd/.grok/skills/impeccable/SKILL.md",
           manageable: false,
           registrySkillId: null,
         },
@@ -1146,7 +1360,7 @@ describe("public project skills route", () => {
           id: skillId("/cwd/.claude/skills/cp/SKILL.md"),
           name: "cp",
           description: "cp skill",
-          provider: "claude-code",
+          providers: ["claude-code"],
           scope: "provider-project",
           pluginId: null,
           filePath: "/cwd/.claude/skills/cp/SKILL.md",
@@ -1157,7 +1371,7 @@ describe("public project skills route", () => {
           id: skillId("/home/.claude/skills/cu/SKILL.md"),
           name: "cu",
           description: "cu skill",
-          provider: "claude-code",
+          providers: ["claude-code"],
           scope: "provider-user",
           pluginId: null,
           filePath: "/home/.claude/skills/cu/SKILL.md",
@@ -1168,7 +1382,7 @@ describe("public project skills route", () => {
           id: skillId("/home/.codex/skills/cx/SKILL.md"),
           name: "cx",
           description: "cx skill",
-          provider: "codex",
+          providers: ["codex"],
           scope: "provider-user",
           pluginId: null,
           filePath: "/home/.codex/skills/cx/SKILL.md",
@@ -1182,25 +1396,163 @@ describe("public project skills route", () => {
       const surfaced = harness.deps.providerRegistry
         .list()
         .filter(providerHasNativeRootSurface)
-        .map((registration) => registration.info.id)
+        .map((registration) => registration.info.id);
+      expect(listed).toHaveLength(1);
+      const [command] = listed;
+      const scanned = (command?.providers ?? [])
+        .map((provider) => provider.providerId)
         .sort();
+      expect(scanned).toEqual(["acp-grok", "claude-code", "codex", "pi"]);
       expect(surfaced).toEqual(
-        expect.arrayContaining(["acp-cursor", "claude-code", "codex", "pi"]),
+        expect.arrayContaining([...scanned, "acp-omp", "acp-opencode"]),
       );
-      expect(listed.map((command) => command.providerId).sort()).toEqual(
-        surfaced,
-      );
-      for (const command of listed) {
-        expect(command).toEqual({
-          type: "host.list_skills",
-          providerId: command.providerId,
-          cwd: "/tmp/skills-env",
-          nativeRoots: declaredNativeRootSet(
-            harness.deps.providerRegistry,
-            command.providerId,
-          ),
-        });
+      expect(command).toEqual({
+        type: "host.list_skills",
+        cwd: "/tmp/skills-env",
+        providers: expect.any(Array),
+        sharedRoots: { user: [], project: [] },
+        resolution: { contributedEnv: [], timeoutMs: expect.any(Number) },
+      });
+      for (const provider of command?.providers ?? []) {
+        expect(provider).toEqual(
+          declaredNativeRootScan(harness.deps, provider.providerId),
+        );
       }
+    });
+  });
+
+  it("lists a skill file that several installed providers read once, with every reader, instead of under the first provider", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-shared-provider-skills",
+      });
+      seedPrimaryHost(harness.deps, host.id);
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: "/tmp/shared-provider-skills",
+      });
+      const readByProvider = (
+        provider: string,
+        skill: DiscoveredSkill,
+      ): DiscoveredSkill => ({
+        ...skill,
+        id: skillId(`${provider}:${skill.filePath}`),
+      });
+      const agentsSkill = discovered(
+        "bb-cli",
+        "provider-user",
+        "/home/.agents/skills/bb-cli/SKILL.md",
+      );
+      const claudePluginSkill = discovered(
+        "pstack:poteto",
+        "plugin",
+        "/home/.claude/plugins/cache/m/pstack/1.0.0/skills/poteto/SKILL.md",
+      );
+      const grokOnly = discovered(
+        "grok-only",
+        "provider-user",
+        "/home/.grok/skills/grok-only/SKILL.md",
+      );
+      const claudeCopy = discovered(
+        "review",
+        "provider-user",
+        "/home/.claude/skills/review/SKILL.md",
+      );
+      const codexCopy = {
+        ...discovered(
+          "review",
+          "provider-user",
+          "/home/.codex/skills/review/SKILL.md",
+        ),
+        contentSha256: claudeCopy.contentSha256,
+      };
+      const stub = registerSkillRpc(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        installedProviders: ["acp-opencode"],
+        skillsByProvider: {
+          "acp-grok": [readByProvider("acp-grok", agentsSkill), grokOnly],
+          "acp-opencode": [readByProvider("acp-opencode", claudePluginSkill)],
+          "acp-omp": [
+            readByProvider("acp-omp", agentsSkill),
+            readByProvider("acp-omp", claudePluginSkill),
+          ],
+          "claude-code": [
+            readByProvider("claude-code", claudePluginSkill),
+            claudeCopy,
+          ],
+          codex: [readByProvider("codex", agentsSkill), codexCopy],
+          pi: [readByProvider("codex", agentsSkill)],
+        },
+      });
+
+      const response = await harness.app.request(
+        `/api/v1/projects/${project.id}/skills?environmentId=`,
+      );
+
+      expect(response.status).toBe(200);
+      const raw = await readJson(response);
+      expect(raw).toMatchObject({
+        skills: [
+          { name: "grok-only", provider: "acp-grok" },
+          { name: "bb-cli", provider: null },
+          { name: "review", provider: "claude-code" },
+          { name: "pstack:poteto", provider: null },
+        ],
+      });
+      const body = skillListResponseSchema.parse(raw);
+      expect(
+        body.skills.map((skill) => ({
+          name: skill.name,
+          scope: skill.scope,
+          providers: skill.providers,
+          pluginId: skill.pluginId,
+          manageable: skill.manageable,
+        })),
+      ).toEqual([
+        {
+          name: "grok-only",
+          scope: "provider-user",
+          providers: ["acp-grok"],
+          pluginId: null,
+          manageable: true,
+        },
+        {
+          name: "bb-cli",
+          scope: "provider-user",
+          providers: ["acp-grok", "codex", "pi"],
+          pluginId: null,
+          manageable: true,
+        },
+        {
+          name: "review",
+          scope: "provider-user",
+          providers: ["claude-code"],
+          pluginId: null,
+          manageable: true,
+        },
+        {
+          name: "pstack:poteto",
+          scope: "plugin",
+          providers: ["acp-opencode", "claude-code"],
+          pluginId: "pstack",
+          manageable: false,
+        },
+      ]);
+
+      const pluginEntry = body.skills.find(
+        (skill) => skill.name === "pstack:poteto",
+      );
+      const read = await harness.app.request(
+        `/api/v1/projects/${project.id}/skills/content?environmentId=&skillId=${pluginEntry?.id}&path=SKILL.md`,
+      );
+      expect(read.status).toBe(200);
+      expect(stub.requests.map((request) => request.command)).toContainEqual(
+        expect.objectContaining({
+          type: "host.read_file",
+          path: claudePluginSkill.filePath,
+        }),
+      );
     });
   });
 
@@ -1326,7 +1678,7 @@ describe("public project skills route", () => {
         expect(matches[0]).toMatchObject({
           name: "plugin-notes",
           description: "Read notes contributed by the fixture plugin.",
-          provider: null,
+          providers: [],
           scope: "plugin",
           pluginId: installed.id,
           filePath: skillFilePath,
@@ -1335,6 +1687,7 @@ describe("public project skills route", () => {
 
         const skill = matches[0];
         if (skill === undefined) throw new Error("Expected plugin skill");
+        const requestsBeforeRead = stub.requests.length;
         const query = new URLSearchParams({
           skillId: skill.id,
           environmentId: "",
@@ -1347,11 +1700,7 @@ describe("public project skills route", () => {
         expect(
           skillContentResponseSchema.parse(await readJson(contentResponse)),
         ).toMatchObject({ content: "# Plugin reference\n" });
-        expect(
-          stub.requests.some(
-            (request) => request.command.type === "host.read_file_relative",
-          ),
-        ).toBe(false);
+        expect(stub.requests.slice(requestsBeforeRead)).toEqual([]);
       });
     } finally {
       await rm(workDir, { recursive: true, force: true });
@@ -1472,6 +1821,51 @@ describe("public project skills route", () => {
     });
   });
 
+  it("returns 413 when the daemon rejects an oversized skill file", async () => {
+    await withTestHarness(async (harness) => {
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-skill-too-large",
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: "/tmp/skill-too-large-project",
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: "/tmp/skill-too-large-env",
+      });
+      registerSkillRpc(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        skillsByProvider: {
+          codex: [
+            discovered(
+              "documents",
+              "provider-user",
+              "/home/.codex/skills/documents/SKILL.md",
+            ),
+          ],
+        },
+        readFileErrorCode: "file_too_large",
+      });
+      const query = new URLSearchParams({
+        skillId: skillId("/home/.codex/skills/documents/SKILL.md"),
+        environmentId: environment.id,
+        path: "SKILL.md",
+      });
+
+      const response = await harness.app.request(
+        `/api/v1/projects/${project.id}/skills/content?${query}`,
+      );
+
+      expect(response.status).toBe(413);
+      expect(await readJson(response)).toMatchObject({
+        code: "file_too_large",
+      });
+    });
+  });
+
   it("lists bundled skill files and reads the selected file relative to the skill root", async () => {
     await withTestHarness(async (harness) => {
       const { host, session } = seedHostSession(harness.deps, {
@@ -1499,7 +1893,10 @@ describe("public project skills route", () => {
           ],
         },
         listedFiles: ["references/layout.md", "SKILL.md"],
-        fileContents: { "references/layout.md": "# Layout reference" },
+        fileContents: {
+          "/home/.codex/skills/documents/references/layout.md":
+            "# Layout reference",
+        },
       });
       const query = new URLSearchParams({
         skillId: skillId("/home/.codex/skills/documents/SKILL.md"),
@@ -1529,11 +1926,35 @@ describe("public project skills route", () => {
         revision: "0".repeat(64),
       });
       expect(stub.requests.map((request) => request.command)).toContainEqual({
-        type: "host.read_file_relative",
+        type: "host.read_file",
+        path: "/home/.codex/skills/documents/references/layout.md",
         rootPath: "/home/.codex/skills/documents",
-        path: "references/layout.md",
-        dotfiles: "deny",
+        followRootSymlink: true,
       });
+
+      for (const [hiddenPath, status] of [
+        [".env", 404],
+        ["references/../../secrets.md", 400],
+        ["/etc/passwd", 400],
+      ] as const) {
+        query.set("path", hiddenPath);
+        const rejected = await harness.app.request(
+          `/api/v1/projects/${project.id}/skills/content?${query}`,
+        );
+        expect(rejected.status).toBe(status);
+      }
+      expect(
+        stub.requests.filter(
+          (request) => request.command.type === "host.read_file",
+        ),
+      ).toHaveLength(1);
+      expect(stub.requests.map((request) => request.command)).toContainEqual(
+        expect.objectContaining({
+          type: "host.list_files",
+          followRootSymlink: true,
+          path: "/home/.codex/skills/documents",
+        }),
+      );
     });
   });
 
@@ -1697,6 +2118,76 @@ describe("public project skills route", () => {
         createParents: false,
         expectedSha256: "0".repeat(64),
       });
+    });
+  });
+
+  it("saves a server-owned bb user skill on the server's disk with a revision check", async () => {
+    await withTestHarness(async (harness) => {
+      const skillFilePath = join(
+        harness.deps.config.dataDir,
+        "skills",
+        "notes",
+        "SKILL.md",
+      );
+      await mkdir(join(skillFilePath, ".."), { recursive: true });
+      await writeFile(
+        skillFilePath,
+        "---\nname: notes\ndescription: Notes.\n---\n",
+      );
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-server-owned-skill-edit",
+      });
+      seedPrimaryHost(harness.deps, host.id);
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: "/tmp/server-owned-skill-edit-project",
+      });
+      const stub = registerSkillRpc(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+      });
+      const listed = skillListResponseSchema.parse(
+        await readJson(
+          await harness.app.request(
+            `/api/v1/projects/${project.id}/skills?environmentId=`,
+          ),
+        ),
+      );
+      const skill = listed.skills.find((entry) => entry.name === "notes");
+      if (skill === undefined) throw new Error("Expected server-owned skill");
+      const read = skillContentResponseSchema.parse(
+        await readJson(
+          await harness.app.request(
+            `/api/v1/projects/${project.id}/skills/content?${new URLSearchParams(
+              { skillId: skill.id, environmentId: "", path: "SKILL.md" },
+            )}`,
+          ),
+        ),
+      );
+      const savedContent = "---\nname: notes\ndescription: Saved.\n---\n";
+      const save = (revision: string) =>
+        harness.app.request(`/api/v1/projects/${project.id}/skills/content`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            skillId: skill.id,
+            environmentId: null,
+            content: savedContent,
+            revision,
+          }),
+        });
+
+      expect((await save(read.revision)).status).toBe(200);
+      await expect(readFile(skillFilePath, "utf8")).resolves.toBe(savedContent);
+      expect((await save(read.revision)).status).toBe(409);
+      await expect(readFile(skillFilePath, "utf8")).resolves.toBe(savedContent);
+      expect(
+        stub.requests.some((request) =>
+          ["host.write_file", "host.write_skill"].includes(
+            request.command.type,
+          ),
+        ),
+      ).toBe(false);
     });
   });
 

@@ -7,49 +7,18 @@ import {
   screen,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { installTestPluginRuntime } from "@get-bb/plugin-sdk/testing/app";
+import { installTestPluginRuntime } from "@get-bb/plugin/testing/app";
 import { CompactViewportOverrideProvider } from "@/components/ui/hooks/use-compact-viewport";
 import {
   SidebarMore,
   SidebarOverflowItem,
 } from "./SidebarVisibilityControls.js";
-import { SidebarVisibilityCustomize } from "./SidebarVisibilityCustomize.js";
 
 installTestPluginRuntime();
 
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
-});
-
-describe("shared sidebar visibility controls", () => {
-  it("loads group customization and toggles visibility without navigating away", async () => {
-    const onVisibleChange = vi.fn();
-    const onDone = vi.fn();
-    render(
-      <CompactViewportOverrideProvider isCompactViewport={false}>
-        <SidebarVisibilityCustomize
-          items={[{ id: "section:review", title: "Review" }]}
-          visibleIds={[]}
-          title="Customize list"
-          listLabel="Sections"
-          testIdPrefix="sidebar-thread-list"
-          variant="card"
-          onVisibleChange={onVisibleChange}
-          onReorder={() => {}}
-          onDone={onDone}
-        />
-      </CompactViewportOverrideProvider>,
-    );
-
-    fireEvent.click(await screen.findByRole("button", { name: "Review" }));
-    expect(onVisibleChange).toHaveBeenCalledWith("section:review", true);
-    expect(onDone).not.toHaveBeenCalled();
-    fireEvent.keyDown(screen.getByRole("button", { name: "Review" }), {
-      key: "Escape",
-    });
-    expect(onDone).toHaveBeenCalledOnce();
-  });
 });
 
 describe("thread overflow submenus", () => {
@@ -129,11 +98,18 @@ describe("thread overflow submenus", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "More sections" }));
-    act(() => vi.advanceTimersByTime(120));
+    act(() => {
+      vi.advanceTimersByTime(120);
+    });
     fireEvent.click(screen.getByRole("button", { name: "Review" }));
-    act(() => vi.advanceTimersByTime(120));
+    act(() => {
+      vi.advanceTimersByTime(120);
+    });
     expect(screen.getAllByRole("dialog")).toHaveLength(1);
     expect(screen.queryByRole("button", { name: "Planning" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Planning thread" }),
+    ).toBeNull();
     expect(
       screen.queryByRole("menuitem", { name: "Customize list" }),
     ).toBeNull();
@@ -148,6 +124,7 @@ describe("thread overflow submenus", () => {
     expect(
       screen.getByRole("button", { name: "Planning thread" }),
     ).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "Review thread" })).toBeNull();
     fireEvent.click(screen.getByRole("menuitem", { name: "Back" }));
     fireEvent.click(screen.getByRole("button", { name: "Review" }));
     fireEvent.click(screen.getByRole("button", { name: "Review thread" }));
@@ -162,7 +139,9 @@ describe("thread overflow submenus", () => {
     ).toBeNull();
 
     fireEvent.click(trigger);
-    act(() => vi.advanceTimersByTime(120));
+    act(() => {
+      vi.advanceTimersByTime(120);
+    });
     expect(screen.getByRole("button", { name: "Planning" })).not.toBeNull();
     expect(screen.queryByRole("button", { name: "Review thread" })).toBeNull();
   });

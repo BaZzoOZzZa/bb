@@ -3,6 +3,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { PERSONAL_PROJECT_ID, type Host, type ProviderInfo } from "@bb/domain";
 import type {
   SidebarBootstrapResponse,
+  SystemAiServicesResponse,
   SystemVersionResponse,
 } from "@bb/server-contract";
 import type { ProviderCliStatusResponse } from "@bb/host-daemon-contract";
@@ -12,8 +13,10 @@ import {
   machineEnvironmentQueryKey,
   pluginListQueryKey,
   pluginMarketplacesQueryKey,
+  pluginShellSummaryQueryKey,
   serverMoveStatusQueryKey,
   sidebarNavigationQueryKey,
+  systemAiServicesQueryKey,
   systemConfigQueryKey,
   systemProvidersQueryKey,
   systemVersionQueryKey,
@@ -33,6 +36,7 @@ import { makeProviderInfo } from "@bb/test-helpers/domain-fixtures";
 import {
   BbAppUpdateRows,
   BbUpdatesCard,
+  PluginUpdatesSection,
   ProviderCliUpdatesSection,
 } from "../src/components/settings/UpdatesSettingsSection";
 import {
@@ -48,7 +52,7 @@ import {
 } from "./story-fixtures";
 import codexLogoUrl from "../../../plugins/provider-codex/icons/codex.svg";
 import claudeCodeLogoUrl from "../../../plugins/provider-claude-code/icons/claude-code.svg";
-import cursorLogoUrl from "../../../plugins/provider-acp/icons/cursor.svg";
+import grokBuildLogoUrl from "../../../plugins/provider-acp/icons/grok-build.svg";
 
 const STORY_GIT_HEALTH = {
   status: "logged in" as const,
@@ -65,6 +69,32 @@ const STORY_GLOBAL_VARIABLES = [
   },
   { name: "SENTRY_DSN", value: null, secret: true as const, note: null },
 ];
+
+const STORY_AI_SERVICES: SystemAiServicesResponse = {
+  selections: {
+    "thread-title": { mode: "automatic" },
+    "commit-message": { mode: "automatic" },
+    voice: { mode: "automatic" },
+  },
+  services: [
+    {
+      id: "bb",
+      displayName: "bb cloud",
+      pluginId: "bb-ai",
+      tasks: ["thread-title", "commit-message", "voice"],
+      automaticRank: 0,
+      status: { ready: true },
+    },
+    {
+      id: "codex",
+      displayName: "Codex",
+      pluginId: "provider-codex",
+      tasks: ["thread-title", "commit-message"],
+      automaticRank: 1,
+      status: { ready: false, message: "Run `codex login` to sign in" },
+    },
+  ],
+};
 
 const SETTINGS_STORY_NOW = Date.parse("2026-08-19T08:00:00.000Z");
 
@@ -99,7 +129,7 @@ const localProviderStatus = {
     currentVersion: "2.1.0",
     latestVersion: "2.1.0",
   }),
-  "acp-cursor": makeProviderCliStatus("acp-cursor", {
+  "acp-grok": makeProviderCliStatus("acp-grok", {
     currentVersion: "0.49.0",
     latestVersion: "0.49.0",
   }),
@@ -120,7 +150,7 @@ const remoteProviderStatus = {
     currentVersion: "2.1.0",
     latestVersion: "2.1.0",
   }),
-  "acp-cursor": makeProviderCliStatus("acp-cursor", {
+  "acp-grok": makeProviderCliStatus("acp-grok", {
     installed: false,
     executablePath: null,
     currentVersion: null,
@@ -225,9 +255,9 @@ const systemProviders = [
     logoUrl: claudeCodeLogoUrl,
   }),
   makeProviderInfo({
-    id: "acp-cursor",
-    displayName: "Cursor",
-    logoUrl: cursorLogoUrl,
+    id: "acp-grok",
+    displayName: "Grok Build",
+    logoUrl: grokBuildLogoUrl,
   }),
 ] satisfies ProviderInfo[];
 
@@ -272,6 +302,12 @@ export function SettingsUpdatesStory() {
         onRetryAllDaemonUpdates={noop}
         onRecheckClis={noop}
       />
+      <PluginUpdatesSection
+        plugins={{ trackedCount: 0, items: [] }}
+        updatingPluginIds={noJobs}
+        checking={false}
+        onStartUpdates={noop}
+      />
     </div>
   );
 }
@@ -295,6 +331,7 @@ function createSettingsStoryQueryClient(hosts: Host[] = SETTINGS_STORY_HOSTS) {
   queryClient.setQueryData(systemVersionQueryKey(), systemVersion);
   queryClient.setQueryData(sidebarNavigationQueryKey(), sidebarNavigation);
   queryClient.setQueryData(pluginMarketplacesQueryKey(), []);
+  queryClient.setQueryData(systemAiServicesQueryKey(), STORY_AI_SERVICES);
   queryClient.setQueryData(machineEnvironmentQueryKey(null), {
     builtInGit: STORY_GIT_HEALTH,
     variables: STORY_GLOBAL_VARIABLES,
@@ -321,6 +358,7 @@ function createSettingsStoryQueryClient(hosts: Host[] = SETTINGS_STORY_HOSTS) {
     remoteProviderStatus,
   );
   queryClient.setQueryData(pluginListQueryKey(true), []);
+  queryClient.setQueryData(pluginShellSummaryQueryKey(), []);
   queryClient.setQueryData(serverMoveStatusQueryKey(), {
     move: null,
     lastMove: null,

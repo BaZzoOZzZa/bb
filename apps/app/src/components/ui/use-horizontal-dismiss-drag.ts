@@ -1,16 +1,19 @@
 import * as React from "react";
 
-import { useLatestRef } from "@/hooks/useLatestRef";
+import { useLatestRef } from "@bb/shared-ui/hooks/use-latest-ref";
 import {
+  browserNavigationEdgeGuardPx,
+  ensureActiveTouchTracker,
   findTouchById,
   hasTextSelectionWithin,
   isHorizontallyScrollableElement,
+  listenToGesture,
+  resolveSingleStartTouch,
 } from "./gesture-dom";
 
 const DRAG_INTENT_PX = 12;
 const DRAG_SETTLE_MS = 220;
 const DRAG_CLICK_SUPPRESSION_MS = 400;
-const BROWSER_NAVIGATION_EDGE_PX = 24;
 const IGNORED_TARGET_SELECTOR =
   'input, textarea, select, [contenteditable="true"], [role="slider"], [data-vaul-no-drag], [data-no-sidebar-swipe], [data-no-secondary-panel-swipe]';
 
@@ -28,6 +31,7 @@ type DragSession = {
   velocityX: number;
   dragging: boolean;
   target: Element | null;
+  startPath: EventTarget[];
   boundary: Element;
 };
 
@@ -46,6 +50,7 @@ type Options = {
   onDismiss: () => void;
   onProgress: (progress: DragProgress) => void;
   resetKey: string;
+  shouldBeginDrag: () => boolean;
   suppressClick: boolean;
 };
 
@@ -77,11 +82,14 @@ function trackedPoint(event: Event, session: DragSession): Point | null {
 }
 
 function startsInHorizontalScroller(session: DragSession): boolean {
-  let element = session.target;
-  while (element !== null) {
-    if (isHorizontallyScrollableElement(element)) return true;
-    if (element === session.boundary) return false;
-    element = element.parentElement;
+  for (const element of session.startPath) {
+    if (
+      element instanceof Element &&
+      isHorizontallyScrollableElement(element)
+    ) {
+      return true;
+    }
+    if (element === session.boundary) break;
   }
   return false;
 }
@@ -111,6 +119,13 @@ export function useHorizontalDismissDrag(options: Options) {
     removeListenersRef.current = null;
     sessionRef.current = null;
   }, []);
+
+  const abandonSession = React.useCallback(() => {
+    const session = sessionRef.current;
+    if (session === null) return;
+    clearSession();
+    if (session.dragging) optionsRef.current.onClear();
+  }, [clearSession, optionsRef]);
 
   const clearSettle = React.useCallback(() => {
     if (settleTimeoutRef.current === null) return;
@@ -144,7 +159,10 @@ export function useHorizontalDismissDrag(options: Options) {
       if (session === null) return;
       const point = trackedPoint(event, session);
       if (point === null) return;
-      if (!session.dragging && hasTextSelectionWithin(session.boundary)) {
+      if (
+        !session.dragging &&
+        (event.defaultPrevented || hasTextSelectionWithin(session.boundary))
+      ) {
         clearSession();
         return;
       }
@@ -162,8 +180,10 @@ export function useHorizontalDismissDrag(options: Options) {
           return;
         }
         if (
-          session.target !== null &&
-          (!session.target.isConnected || startsInHorizontalScroller(session))
+          !optionsRef.current.shouldBeginDrag() ||
+          (session.target !== null &&
+            (!session.target.isConnected ||
+              startsInHorizontalScroller(session)))
         ) {
           clearSession();
           return;
@@ -221,21 +241,36 @@ export function useHorizontalDismissDrag(options: Options) {
 
   const listen = React.useCallback(
     (session: DragSession) => {
-      const prefix = session.input;
-      const moveType = `${prefix}move`;
-      const endType = prefix === "pointer" ? "pointerup" : "touchend";
-      const cancelType = `${prefix}cancel`;
-      const remove = () => {
-        window.removeEventListener(moveType, move);
-        window.removeEventListener(endType, finish);
-        window.removeEventListener(cancelType, cancel);
+      const origin = session.target;
+      const ownerDocument = session.boundary.ownerDocument;
+      const ownerWindow = ownerDocument.defaultView ?? window;
+      const abandonWhenHidden = () => {
+        if (ownerDocument.visibilityState === "hidden") abandonSession();
       };
-      window.addEventListener(moveType, move, { passive: false });
-      window.addEventListener(endType, finish);
-      window.addEventListener(cancelType, cancel);
-      removeListenersRef.current = remove;
+      ownerWindow.addEventListener("blur", abandonSession);
+      ownerDocument.addEventListener("visibilitychange", abandonWhenHidden);
+      const removers =
+        session.input === "pointer"
+          ? [
+              listenToGesture(origin, "pointermove", move, { passive: false }),
+              listenToGesture(origin, "pointerup", finish),
+              listenToGesture(origin, "pointercancel", cancel),
+            ]
+          : [
+              listenToGesture(origin, "touchmove", move, { passive: false }),
+              listenToGesture(origin, "touchend", finish),
+              listenToGesture(origin, "touchcancel", cancel),
+            ];
+      removeListenersRef.current = () => {
+        ownerWindow.removeEventListener("blur", abandonSession);
+        ownerDocument.removeEventListener(
+          "visibilitychange",
+          abandonWhenHidden,
+        );
+        for (const remove of removers) remove();
+      };
     },
-    [cancel, finish, move],
+    [abandonSession, cancel, finish, move],
   );
 
   const start = React.useCallback(
@@ -244,17 +279,17 @@ export function useHorizontalDismissDrag(options: Options) {
       id: number,
       x: number,
       y: number,
-      target: EventTarget | null,
+      event: Event,
       boundary: Element,
     ) => {
       if (hasTextSelectionWithin(boundary)) return;
       const view = boundary.ownerDocument.defaultView;
+      const edgeGuardPx = browserNavigationEdgeGuardPx();
       if (
         (optionsRef.current.direction === "left" &&
           view !== null &&
-          x > view.innerWidth - BROWSER_NAVIGATION_EDGE_PX) ||
-        (optionsRef.current.direction === "right" &&
-          x < BROWSER_NAVIGATION_EDGE_PX)
+          x > view.innerWidth - edgeGuardPx) ||
+        (optionsRef.current.direction === "right" && x < edgeGuardPx)
       ) {
         return;
       }
@@ -269,7 +304,8 @@ export function useHorizontalDismissDrag(options: Options) {
         lastTime: Date.now(),
         velocityX: 0,
         dragging: false,
-        target: target instanceof Element ? target : null,
+        target: event.target instanceof Element ? event.target : null,
+        startPath: event.composedPath(),
         boundary,
       };
       sessionRef.current = session;
@@ -278,16 +314,20 @@ export function useHorizontalDismissDrag(options: Options) {
     [listen, optionsRef],
   );
 
-  const beginPointerDrag = React.useCallback<
-    React.PointerEventHandler<HTMLDivElement>
-  >(
-    (event) => {
+  const beginNativePointerDrag = React.useCallback(
+    (event: PointerEvent, boundary: Element) => {
+      if (
+        event.pointerType !== "touch" ||
+        !event.isPrimary ||
+        event.button !== 0 ||
+        sessionRef.current?.input === "touch"
+      ) {
+        return;
+      }
+      abandonSession();
       if (
         !optionsRef.current.enabled ||
         event.defaultPrevented ||
-        event.pointerType !== "touch" ||
-        event.button !== 0 ||
-        sessionRef.current !== null ||
         (event.target instanceof Element &&
           event.target.closest(IGNORED_TARGET_SELECTOR) !== null)
       ) {
@@ -298,42 +338,50 @@ export function useHorizontalDismissDrag(options: Options) {
         event.pointerId,
         event.clientX,
         event.clientY,
-        event.target,
-        event.currentTarget,
+        event,
+        boundary,
       );
     },
-    [optionsRef, start],
+    [abandonSession, optionsRef, start],
   );
 
-  const beginTouchDrag = React.useCallback<
-    React.TouchEventHandler<HTMLDivElement>
-  >(
-    (event) => {
+  const beginNativeTouchDrag = React.useCallback(
+    (event: TouchEvent, boundary: Element) => {
+      const touch = resolveSingleStartTouch(event);
+      if (touch === null) return;
+      abandonSession();
       if (
         !optionsRef.current.enabled ||
         event.defaultPrevented ||
-        event.touches.length !== 1 ||
         (event.target instanceof Element &&
           event.target.closest(IGNORED_TARGET_SELECTOR) !== null)
       ) {
         return;
       }
-      if (sessionRef.current !== null) {
-        if (sessionRef.current.input !== "pointer") return;
-        clearSession();
-      }
-      const touch = event.touches.item(0);
-      if (touch === null) return;
       start(
         "touch",
         touch.identifier,
         touch.clientX,
         touch.clientY,
-        event.target,
-        event.currentTarget,
+        event,
+        boundary,
       );
     },
-    [clearSession, optionsRef, start],
+    [abandonSession, optionsRef, start],
+  );
+
+  const beginPointerDrag = React.useCallback<
+    React.PointerEventHandler<HTMLDivElement>
+  >(
+    (event) => beginNativePointerDrag(event.nativeEvent, event.currentTarget),
+    [beginNativePointerDrag],
+  );
+
+  const beginTouchDrag = React.useCallback<
+    React.TouchEventHandler<HTMLDivElement>
+  >(
+    (event) => beginNativeTouchDrag(event.nativeEvent, event.currentTarget),
+    [beginNativeTouchDrag],
   );
 
   React.useLayoutEffect(() => {
@@ -351,6 +399,10 @@ export function useHorizontalDismissDrag(options: Options) {
     optionsRef,
   ]);
 
+  React.useEffect(() => {
+    ensureActiveTouchTracker(document);
+  }, []);
+
   React.useEffect(
     () => () => {
       clearSession();
@@ -360,5 +412,10 @@ export function useHorizontalDismissDrag(options: Options) {
     [clearSession, clearSettle, optionsRef],
   );
 
-  return { beginPointerDrag, beginTouchDrag };
+  return {
+    beginNativePointerDrag,
+    beginNativeTouchDrag,
+    beginPointerDrag,
+    beginTouchDrag,
+  };
 }

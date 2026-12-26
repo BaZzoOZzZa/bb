@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from "vitest";
-import * as domain from "@bb/domain";
 import {
   setupCommandOutputTestEnvironment,
   collectLogPayloads,
@@ -16,28 +15,29 @@ describe("bb thread list command output", () => {
   const register: CommandRegistrar = (program) =>
     registerThreadCommands(program, () => "http://server");
 
-  it("bb thread list supports parent-thread filtering", async () => {
-    const list = vi.fn(async () => []);
-    stubServerApi({ "v1.threads.$get": list });
+  it("reads a scoped sidebar page and returns the continuation cursor", async () => {
+    const response = { threads: [], nextCursor: "following" };
+    const page = vi.fn(async () => response);
+    stubServerApi({ "v1.threads.sidebar-page.$get": page });
 
     await runCommand(
       [
         "thread",
-        "list",
-        "--project",
-        "proj-1",
-        "--parent-thread",
-        "thread-manager-1",
+        "sidebar-page",
+        "--section",
+        "sec_later",
+        "--cursor",
+        "current",
+        "--limit",
+        "2",
+        "--json",
       ],
       register,
     );
-
-    expect(list).toHaveBeenCalledWith({
-      query: {
-        projectId: "proj-1",
-        parentThreadId: "thread-manager-1",
-      },
+    expect(page).toHaveBeenCalledWith({
+      query: { sectionId: "sec_later", cursor: "current", limit: "2" },
     });
+    expect(console.log).toHaveBeenCalledWith(JSON.stringify(response, null, 2));
   });
 
   it("bb thread list accepts a removed machine ID without looking it up among active machines", async () => {
@@ -53,19 +53,78 @@ describe("bb thread list command output", () => {
       register,
     );
 
-    expect(list).toHaveBeenCalledWith({ query: { hostId: "host_removed123" } });
+    expect(list).toHaveBeenCalledWith({
+      query: { archived: "false", hostId: "host_removed123", limit: "200" },
+    });
     expect(hosts).not.toHaveBeenCalled();
   });
 
-  it("bb thread list opts into hidden threads explicitly", async () => {
+  it.each([
+    { args: [], query: { archived: "false", limit: "200" } },
+    { args: ["--archived"], query: { archived: "true", limit: "200" } },
+    { args: ["--include-archived"], query: { limit: "200" } },
+    {
+      args: ["--thread", "thr_a", "--archived"],
+      query: { archived: "true", threadIds: "thr_a", limit: "200" },
+    },
+  ])(
+    "bb thread list $args filters archived threads like bb thread count",
+    async ({ args, query }) => {
+      const list = vi.fn(async () => []);
+      stubServerApi({ "v1.threads.$get": list });
+
+      await runCommand(["thread", "list", ...args, "--json"], register);
+
+      expect(list).toHaveBeenCalledWith({ query });
+    },
+  );
+
+  it("bb thread list pages with --limit and --offset and names the next offset when the page is full", async () => {
+    const list = vi.fn(async () =>
+      ["thread-a", "thread-b"].map((id) =>
+        fixtures.makeThread({
+          id,
+          projectId: "proj-1",
+          providerId: "codex",
+          status: "idle",
+          createdAt: 1,
+          updatedAt: 1,
+        }),
+      ),
+    );
+    stubServerApi({
+      "v1.threads.$get": list,
+      "v1.projects.$get": async () => [{ id: "proj-1", name: "Alpha" }],
+    });
+
+    await runCommand(
+      ["thread", "list", "--limit", "2", "--offset", "4"],
+      register,
+    );
+
+    expect(list).toHaveBeenCalledWith({
+      query: { archived: "false", limit: "2", offset: "4" },
+    });
+    expect(console.error).toHaveBeenCalledWith(
+      "(Showing 2 threads from offset 4; more may follow. Use --offset 6 for the next page.)",
+    );
+  });
+
+  it("bb thread list rejects --archived with --include-archived", async () => {
     const list = vi.fn(async () => []);
     stubServerApi({ "v1.threads.$get": list });
 
-    await runCommand(["thread", "list", "--include-hidden"], register);
+    await expect(
+      runCommand(
+        ["thread", "list", "--archived", "--include-archived"],
+        register,
+      ),
+    ).rejects.toThrow("process.exit:1");
 
-    expect(list).toHaveBeenCalledWith({
-      query: { includeHidden: "true" },
-    });
+    expect(console.error).toHaveBeenCalledWith(
+      "Error: Cannot combine --archived with --include-archived.",
+    );
+    expect(list).not.toHaveBeenCalled();
   });
 
   it("bb thread list rejects invalid parent-thread values", async () => {
@@ -90,80 +149,6 @@ describe("bb thread list command output", () => {
       'Error: Invalid ID from --parent-thread: "thread/invalid". IDs must contain only letters, digits, hyphens, and underscores.',
     );
     expect(list).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    {
-      flag: "archived",
-      stamp: { archivedAt: 1 },
-      table:
-        "ID                 Title  Project  Status         \n-----------------  -----  -------  ---------------\nthread-archived-1  -      Alpha    idle (archived)",
-    },
-    {
-      flag: "pinned",
-      stamp: { pinnedAt: 1 },
-      table:
-        "ID               Title  Project  Status       \n---------------  -----  -------  -------------\nthread-pinned-1  -      Alpha    idle (pinned)",
-    },
-  ])(
-    "bb thread list renders $flag status in the shared borderless table",
-    async ({ flag, stamp, table }) => {
-      const list = vi.fn(async () => [
-        fixtures.makeThread({
-          id: `thread-${flag}-1`,
-          projectId: "proj-1",
-          providerId: "codex",
-          status: "idle",
-          createdAt: 1,
-          updatedAt: 1,
-          ...stamp,
-        }),
-      ]);
-      stubServerApi({
-        "v1.threads.$get": list,
-        "v1.projects.$get": async () => [{ id: "proj-1", name: "Alpha" }],
-      });
-
-      await runCommand(["thread", "list"], register);
-
-      expect(list).toHaveBeenCalledWith({
-        query: {},
-      });
-      expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
-        "",
-        table,
-        "",
-      ]);
-    },
-  );
-
-  it("bb thread list hides the personal project label", async () => {
-    const list = vi.fn(async () => [
-      fixtures.makeThread({
-        id: "thread-personal-1",
-        projectId: domain.PERSONAL_PROJECT_ID,
-        providerId: "codex",
-        status: "idle",
-        createdAt: 1,
-        updatedAt: 1,
-      }),
-    ]);
-    stubServerApi({
-      "v1.threads.$get": list,
-      "v1.projects.$get": async () => [],
-    });
-
-    vi.stubEnv("BB_PROJECT_ID", undefined);
-    await runCommand(["thread", "list"], register);
-
-    expect(list).toHaveBeenCalledWith({
-      query: {},
-    });
-    expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
-      "",
-      "ID                 Title  Project  Status      \n-----------------  -----  -------  ------------\nthread-personal-1  -      -        idle        ",
-      "",
-    ]);
   });
 
   it("bb thread list prints the thread title, fallback, and project name (#1648)", async () => {
@@ -242,7 +227,7 @@ describe("bb thread list command output", () => {
     await runCommand(["thread", "list"], register);
 
     expect(list).toHaveBeenCalledWith({
-      query: {},
+      query: { archived: "false", limit: "200" },
     });
   });
 });

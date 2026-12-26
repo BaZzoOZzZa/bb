@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { reasoningLevelLabel } from "./reasoning-labels";
+import { reasoningLadderLabels } from "./reasoning-labels";
 import { getProviderIconTintStyle } from "./provider-icon";
 
 describe("declared provider labels", () => {
@@ -16,13 +16,6 @@ describe("declared provider labels", () => {
     },
   };
 
-  it("labels a reasoning level from the declaration, else the fallback table", () => {
-    expect(reasoningLevelLabel("low", declared)).toBe("Quick");
-    expect(reasoningLevelLabel("high", declared)).toBe("Deep");
-    expect(reasoningLevelLabel("xhigh", declared)).toBe("Extra High");
-    expect(reasoningLevelLabel("xhigh", undefined)).toBe("Extra High");
-  });
-
   it("paints the declared icon tint per theme and refuses non-colour values", () => {
     expect(getProviderIconTintStyle(declared)).toEqual({
       color: "light-dark(#111827, #F5F5F5)",
@@ -36,5 +29,54 @@ describe("declared provider labels", () => {
         },
       }),
     ).toBeUndefined();
+  });
+});
+
+describe("reasoningLadderLabels", () => {
+  const ladder = (labels: Record<string, string>) =>
+    Object.entries(labels).map(([reasoningEffort, label]) => ({
+      reasoningEffort,
+      label,
+    }));
+
+  it("drops a prefix every level shares, using bb's own name where the rest is a standard level", () => {
+    expect(
+      reasoningLadderLabels(
+        ladder({
+          off: "Thinking: off",
+          minimal: "Thinking: minimal",
+          low: "Thinking: low",
+          xhigh: "Thinking: xhigh",
+          max: "Thinking: max",
+        }),
+        undefined,
+      ),
+    ).toEqual(["Off", "Minimal", "Low", "Extra High", "Max"]);
+  });
+
+  it("keeps the provider's names when the levels do not all share the prefix", () => {
+    const mixed = ladder({ off: "Thinking: off", smart: "Smart" });
+    expect(reasoningLadderLabels(mixed, undefined)).toEqual([
+      "Thinking: off",
+      "Smart",
+    ]);
+    expect(
+      reasoningLadderLabels(ladder({ think: "Mode: think" }), undefined),
+    ).toEqual(["Mode: think"]);
+  });
+
+  it("keeps the provider's names when dropping the prefix would leave two levels with the same name or one with none", () => {
+    expect(
+      reasoningLadderLabels(
+        ladder({ a: "Depth: deep", b: "Depth: Deep" }),
+        undefined,
+      ),
+    ).toEqual(["Depth: deep", "Depth: Deep"]);
+    expect(
+      reasoningLadderLabels(
+        ladder({ a: "Depth: ", b: "Depth: deep" }),
+        undefined,
+      ),
+    ).toEqual(["Depth: ", "Depth: deep"]);
   });
 });

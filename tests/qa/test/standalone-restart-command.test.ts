@@ -1,4 +1,5 @@
 import {
+  type ChildProcess,
   execFile as execFileCallback,
   spawn as spawnProcess,
 } from "node:child_process";
@@ -6,6 +7,11 @@ import fs from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { killProcessGroup } from "@bb/process-utils";
+import {
+  createProcessLifeline,
+  killProcessesReferencingPath,
+} from "@bb/test-helpers";
 import { describe, expect, it } from "vitest";
 import {
   buildDaemonRestartCommand,
@@ -21,7 +27,7 @@ const RESTART_PROVIDER_ENV_BLOCK =
 const DAEMON_ENV_BLOCK_PREFIX = "; BB_DATA_DIR=";
 
 interface ShellCommandResult {
-  processGroupId: number;
+  shell: ChildProcess;
   stderr: string;
   stdout: string;
 }
@@ -39,6 +45,7 @@ function buildTestRestartCommand(): string {
     logPath: "/tmp/bb logs/host-daemon.log",
     parentPid: 789,
     pidPath: "/tmp/bb-restart.pid",
+    serverDataDir: "/tmp/bb server data",
     serverUrl: "http://127.0.0.1:3334",
   });
 }
@@ -55,53 +62,8 @@ function extractProviderEnvBlock(command: string): string {
   return command.slice(blockStart, blockEnd);
 }
 
-async function delay(ms: number): Promise<void> {
-  await new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
-}
-
-function isProcessRunning(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function stopProcess(pid: number): Promise<void> {
-  if (!isProcessRunning(pid)) {
-    return;
-  }
-  process.kill(pid, "SIGTERM");
-  for (let attempt = 0; attempt < 20; attempt += 1) {
-    if (!isProcessRunning(pid)) {
-      return;
-    }
-    await delay(50);
-  }
-  if (isProcessRunning(pid)) {
-    process.kill(pid, "SIGKILL");
-  }
-}
-
-async function waitForPidFile(
-  pidPath: string,
-  previousPid?: number,
-): Promise<number> {
-  const startedAt = Date.now();
-  while (Date.now() - startedAt < 2_000) {
-    try {
-      const rawPid = await fs.readFile(pidPath, "utf8");
-      const pid = Number.parseInt(rawPid.trim(), 10);
-      if (Number.isInteger(pid) && pid > 0 && pid !== previousPid) {
-        return pid;
-      }
-    } catch {}
-    await delay(50);
-  }
-  throw new Error("Timed out waiting for restarted daemon pid file");
+async function readPidFile(pidPath: string): Promise<number> {
+  return Number.parseInt((await fs.readFile(pidPath, "utf8")).trim(), 10);
 }
 
 async function runShellCommand(
@@ -138,23 +100,13 @@ async function runShellCommand(
         );
         return;
       }
-      if (!child.pid) {
-        reject(new Error("Shell command exited without a pid"));
-        return;
-      }
       resolve({
-        processGroupId: child.pid,
+        shell: child,
         stderr,
         stdout,
       });
     });
   });
-}
-
-function signalProcessGroup(processGroupId: number): void {
-  try {
-    process.kill(-processGroupId, "SIGTERM");
-  } catch {}
 }
 
 async function runRestartProviderEnvBlock(
@@ -350,26 +302,6 @@ describe("standalone restart command", () => {
     ).resolves.toBe("set:qa-openai-key");
   });
 
-  it("uses a no-op env loader when no env file exists", () => {
-    const command = buildDaemonRestartCommand({
-      cwd: "/repo",
-      daemonPid: null,
-      daemonPort: 456,
-      dataDir: "/tmp/bb-root",
-      entrypoint: "/repo/apps/host-daemon/dist/index.js",
-      envFilePath: null,
-      hostId: "host_123",
-      instanceId: "instance_123",
-      logPath: "/tmp/host-daemon.log",
-      parentPid: 789,
-      pidPath: "/tmp/host-daemon-restart.pid",
-      serverUrl: "http://127.0.0.1:3334",
-    });
-
-    expect(command).toContain("set -a; :; set +a;");
-    expect(command).toContain("daemon_pid=''");
-  });
-
   it("starts a detached daemon repeatedly and replaces the current pid", async ({
     skip,
   }) => {
@@ -383,9 +315,19 @@ describe("standalone restart command", () => {
     const pidPath = path.join(tempDir, "daemon.pid");
     const logPath = path.join(tempDir, "host-daemon.log");
     const entrypoint = path.join(tempDir, "daemon-child.mjs");
-    let daemonPid: number | null = null;
+    const lifeline = await createProcessLifeline();
+    const serverDataDir = path.join(tempDir, "server-data");
+    await fs.mkdir(serverDataDir);
+    await fs.writeFile(
+      path.join(serverDataDir, "local-access-token"),
+      "qa-secret\n",
+      "utf8",
+    );
     const server = createServer((request, response) => {
-      if (request.url === "/api/v1/hosts") {
+      if (
+        request.url === "/api/v1/hosts" &&
+        request.headers.authorization === "Bearer bbl_qa-secret"
+      ) {
         response.setHeader("content-type", "application/json");
         response.end('[{"id":"host_123","status":"connected"}]');
         return;
@@ -397,7 +339,12 @@ describe("standalone restart command", () => {
     try {
       await fs.writeFile(
         entrypoint,
-        "setInterval(() => undefined, 1_000);\n",
+        [
+          lifeline.holdSource("daemon"),
+          `process.on("SIGUSR2", () => ${lifeline.holdSource("signal-fence")});`,
+          "setInterval(() => undefined, 1_000);",
+          "",
+        ].join("\n"),
         "utf8",
       );
 
@@ -425,32 +372,35 @@ describe("standalone restart command", () => {
         logPath,
         parentPid: process.pid,
         pidPath,
+        serverDataDir,
         serverUrl: `http://127.0.0.1:${address.port}`,
       });
 
       const shellResult = await runShellCommand(command, {
         PATH: process.env.PATH ?? "",
       });
-      daemonPid = await waitForPidFile(pidPath);
-      expect(isProcessRunning(daemonPid)).toBe(true);
+      const [first] = await lifeline.waitForHolders(1);
+      expect(await readPidFile(pidPath)).toBe(first?.pid);
 
-      signalProcessGroup(shellResult.processGroupId);
-      await delay(500);
+      killProcessGroup({ child: shellResult.shell, signal: "SIGTERM" });
+      expect(first?.kill("SIGUSR2")).toBe(true);
+      const [, fence] = await lifeline.waitForHolders(2);
+      expect(fence?.label).toBe("signal-fence");
+      expect(first?.alive()).toBe(true);
 
-      expect(isProcessRunning(daemonPid)).toBe(true);
-
-      const firstDaemonPid = daemonPid;
       await runShellCommand(command, {
         PATH: process.env.PATH ?? "",
       });
-      daemonPid = await waitForPidFile(pidPath, firstDaemonPid);
+      await first?.exited;
+      const restarted = (await lifeline.waitForHolders(3)).find(
+        (holder) => holder.label === "daemon" && holder !== first,
+      );
 
-      expect(isProcessRunning(firstDaemonPid)).toBe(false);
-      expect(isProcessRunning(daemonPid)).toBe(true);
+      expect(restarted?.alive()).toBe(true);
+      expect(await readPidFile(pidPath)).toBe(restarted?.pid);
     } finally {
-      if (daemonPid) {
-        await stopProcess(daemonPid);
-      }
+      await lifeline.close();
+      await killProcessesReferencingPath(tempDir);
       await new Promise<void>((resolve, reject) => {
         server.close((error) => {
           if (error) {

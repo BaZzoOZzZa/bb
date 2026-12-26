@@ -9,17 +9,17 @@ import { expect, it, onTestFinished } from "vitest";
 
 const execute = promisify(execFile);
 
-it.each([
+it.concurrent.for([
+  "timeout",
   "unavailable",
   "disconnect",
   "rate limit",
   "forbidden",
   "delete",
-  "timeout",
   "exhausted",
 ])(
   "bounds recovery for %s without retrying permanent failures or mutations",
-  async (scenario) => {
+  async (scenario, { expect, onTestFinished }) => {
     let requests = 0;
     const server = createServer((_request, response) => {
       requests++;
@@ -55,12 +55,13 @@ it.each([
       "../../../scripts/lib/actions-cache.mjs",
       import.meta.url,
     ).href;
+    const options = scenario === "timeout" ? { requestTimeoutMs: 500 } : {};
     const child = execute(
       process.execPath,
       [
         "--input-type=module",
         "--eval",
-        `import { actionsApi } from ${JSON.stringify(apiUrl)}; console.log(JSON.stringify(await actionsApi()("actions/runs", ${JSON.stringify(scenario === "delete" ? "DELETE" : "GET")})));`,
+        `import { actionsApi } from ${JSON.stringify(apiUrl)}; console.log(JSON.stringify(await actionsApi(${JSON.stringify(options)})("actions/runs", ${JSON.stringify(scenario === "delete" ? "DELETE" : "GET")})));`,
       ],
       {
         env: {
@@ -108,6 +109,7 @@ it("publishes incomplete diagnostics and fails the report when one job inventory
     } else {
       response.end(
         JSON.stringify({
+          total_count: 1,
           jobs: [
             {
               id: 10,

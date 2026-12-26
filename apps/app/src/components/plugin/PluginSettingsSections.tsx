@@ -1,11 +1,18 @@
 import {
-  usePluginSlots,
+  usePluginSlotKind,
   type PluginSettingsSectionSlot,
 } from "@/lib/plugin-slots";
+import { useOrderedReveal } from "@/lib/lazy-parts";
 import { PluginSlotMount } from "./PluginSlotMount";
 
+const ORDERED_SETTINGS_SECTIONS = {
+  key: (section: PluginSettingsSectionSlot) =>
+    `${section.pluginId}/${section.id}/${section.generation}`,
+  parts: (section: PluginSettingsSectionSlot) => [section.component],
+};
+
 export function PluginSettingsSections({ pluginId }: { pluginId: string }) {
-  const { settingsSections } = usePluginSlots();
+  const settingsSections = usePluginSlotKind("settingsSections");
   const sections = settingsSections.filter(
     (section) =>
       section.pluginId === pluginId && section.experimental_page === undefined,
@@ -19,7 +26,7 @@ export function PluginMobileSettingsSections({
 }: {
   pluginId: string | null;
 }) {
-  const { settingsSections } = usePluginSlots();
+  const settingsSections = usePluginSlotKind("settingsSections");
   const sections = settingsSections.filter(
     (section) =>
       section.experimental_page === "mobile" && section.pluginId === pluginId,
@@ -33,9 +40,10 @@ function PluginSettingsSectionList({
 }: {
   sections: readonly PluginSettingsSectionSlot[];
 }) {
+  const revealed = useOrderedReveal(sections, ORDERED_SETTINGS_SECTIONS);
   return (
     <div className="space-y-6" data-testid="plugin-settings-sections">
-      {sections.map((section) => {
+      {revealed.map((section) => {
         const key = `${section.pluginId}/${section.id}/${section.generation}`;
         return (
           <div key={key} className="space-y-3">
