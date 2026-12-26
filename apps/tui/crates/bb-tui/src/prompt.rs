@@ -303,11 +303,14 @@ pub fn resolve_permission_mode_selection(
     }
 }
 
-fn reasoning_rank(level: ReasoningLevel) -> isize {
+fn reasoning_rank(level: ReasoningLevel) -> Option<isize> {
+    if level == ReasoningLevel::Persistent {
+        return None;
+    }
     ReasoningLevel::KNOWN
         .iter()
         .position(|known| *known == level)
-        .map_or(-1, |index| index as isize)
+        .map(|index| index as isize)
 }
 
 pub fn reconcile_reasoning_level(
@@ -326,19 +329,15 @@ pub fn reconcile_reasoning_level(
     if supported.contains(&effective) {
         return Some(effective);
     }
-    let rank = reasoning_rank(effective);
-    let mut best = first;
-    let mut best_distance = (reasoning_rank(best) - rank).abs();
-    for candidate in &supported[1..] {
-        let distance = (reasoning_rank(*candidate) - rank).abs();
-        if distance < best_distance
-            || (distance == best_distance && reasoning_rank(*candidate) > reasoning_rank(best))
-        {
-            best = *candidate;
-            best_distance = distance;
-        }
-    }
-    Some(best)
+    let rank = reasoning_rank(effective)
+        .or_else(|| reasoning_rank(ReasoningLevel::Medium))
+        .unwrap_or(0);
+    supported
+        .iter()
+        .filter_map(|candidate| Some((*candidate, reasoning_rank(*candidate)?)))
+        .min_by_key(|(_, candidate)| ((candidate - rank).abs(), -candidate))
+        .map(|(candidate, _)| candidate)
+        .or(Some(first))
 }
 
 pub fn reasoning_fallback_label(level: ReasoningLevel) -> &'static str {
@@ -351,6 +350,7 @@ pub fn reasoning_fallback_label(level: ReasoningLevel) -> &'static str {
         ReasoningLevel::Ultracode => "Ultracode",
         ReasoningLevel::Max => "Max",
         ReasoningLevel::Ultra => "Ultra",
+        ReasoningLevel::Persistent => "Persistent",
         ReasoningLevel::Unknown => "Unknown",
     }
 }
@@ -1181,6 +1181,10 @@ mod tests {
         assert_eq!(
             reconcile_reasoning_level(R::Max, &[R::Low, R::Medium]),
             Some(R::Medium)
+        );
+        assert_eq!(
+            reconcile_reasoning_level(R::Max, &[R::Low, R::Persistent]),
+            Some(R::Low)
         );
         assert_eq!(reconcile_reasoning_level(R::Max, &[]), None);
         assert_eq!(

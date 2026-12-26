@@ -10,11 +10,11 @@ use bb_tui::panel::{PanelLoaded, PanelRequest, PanelTab};
 use bb_tui::runtime::run_panel_request;
 use bb_wire::environment::{
     ContentEncoding, DiffFileEntry, DiffFileLoadMode, DiffFileOrigin, DiffFileSide, DiffPatchEntry,
-    Environment, EnvironmentActionRequest, EnvironmentActionResponse, EnvironmentDiffFileQuery,
-    EnvironmentDiffFileResponse, EnvironmentDiffFilesResponse, EnvironmentDiffPatchResponse,
-    EnvironmentDiffQuery, EnvironmentHostLifecycle, EnvironmentPullRequestResponse,
-    EnvironmentStatusResponse, GitCheckoutRef, GitDiffFileChangeKind, PullRequestMergeMethod,
-    PullRequestMergeOptions, PullRequestState, ThreadPullRequest, WorkspaceBranch,
+    DiffPatchFile, Environment, EnvironmentActionRequest, EnvironmentActionResponse,
+    EnvironmentDiffFileQuery, EnvironmentDiffFileResponse, EnvironmentDiffFilesResponse,
+    EnvironmentDiffPatchResponse, EnvironmentHostLifecycle, EnvironmentPullRequestResponse,
+    EnvironmentStatusResponse, GitCheckoutRef, GitDiffFileChangeKind, GitDiffRepo, GitRepoSource,
+    PullRequestMergeMethod, PullRequestState, ThreadPullRequest, WorkspaceBranch,
     WorkspaceCommitSummary, WorkspaceDiffTarget, WorkspaceFileStatus, WorkspaceFileStatusKind,
     WorkspaceMergeBase, WorkspaceState, WorkspaceStatus, WorkspaceWorkingTree,
 };
@@ -103,6 +103,7 @@ fn workspace(uncommitted: bool) -> WorkspaceStatus {
     }
     WorkspaceStatus {
         working_tree: WorkspaceWorkingTree {
+            file_count: 1,
             insertions: 4,
             deletions: 1,
             line_stats_complete: true,
@@ -119,6 +120,7 @@ fn workspace(uncommitted: bool) -> WorkspaceStatus {
             default_branch: "main".into(),
         },
         merge_base: Some(WorkspaceMergeBase {
+            file_count: 1,
             insertions: 12,
             deletions: 3,
             line_stats_complete: true,
@@ -186,6 +188,18 @@ fn file_entry(path: &str, additions: u64, mode: DiffFileLoadMode) -> DiffFileEnt
         binary: false,
         origin: DiffFileOrigin::Tracked,
         load_mode: mode,
+        revision: revision(path),
+    }
+}
+
+fn revision(path: &str) -> String {
+    format!("{path}@1")
+}
+
+fn patch_file(path: &str) -> DiffPatchFile {
+    DiffPatchFile {
+        path: path.into(),
+        revision: revision(path),
     }
 }
 
@@ -211,6 +225,7 @@ fn diff_loaded(
             environment_id: ENV.into(),
             target,
             result: Ok(EnvironmentDiffFilesResponse::Available {
+                repos: Vec::new(),
                 files,
                 truncated: false,
                 shortstat: String::new(),
@@ -321,9 +336,11 @@ fn large_diff_loads_the_file_list_first_and_patches_only_near_the_viewport() {
 
     let effects = keys(&mut state, "z R");
     let requests = panel_requests(&effects);
-    let [PanelRequest::DiffPatches { paths, target, .. }] = &requests[..] else {
+    let [PanelRequest::DiffPatches { files, target, .. }] = &requests[..] else {
         panic!("{requests:?}");
     };
+    let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
+    assert_eq!(files[0], patch_file("src/f000.rs"));
     assert_eq!(target, &all_main());
     assert!(paths.len() <= 50 && paths.len() > 10, "{}", paths.len());
     assert_eq!(paths[0], "src/f000.rs");
@@ -334,7 +351,7 @@ fn large_diff_loads_the_file_list_first_and_patches_only_near_the_viewport() {
         Action::PanelLoaded(PanelLoaded::DiffPatches {
             environment_id: ENV.into(),
             target: all_main(),
-            paths: paths.clone(),
+            files: files.clone(),
             result: Ok(EnvironmentDiffPatchResponse::Available {
                 patches: paths.iter().map(|path| patch(path)).collect(),
             }),
@@ -356,9 +373,10 @@ fn large_diff_loads_the_file_list_first_and_patches_only_near_the_viewport() {
 
     let effects = press(&mut state, KeyCode::Char('G'));
     let requests = panel_requests(&effects);
-    let [PanelRequest::DiffPatches { paths, .. }] = &requests[..] else {
+    let [PanelRequest::DiffPatches { files, .. }] = &requests[..] else {
         panic!("{requests:?}");
     };
+    let paths: Vec<String> = files.iter().map(|file| file.path.clone()).collect();
     assert!(paths.contains(&"src/f299.rs".to_owned()));
     assert!(!paths.contains(&"src/f100.rs".to_owned()));
 }
@@ -390,7 +408,7 @@ fn on_demand_files_load_on_enter_and_too_large_files_never_load() {
         [PanelRequest::DiffPatches {
             environment_id: ENV.into(),
             target: all_main(),
-            paths: vec!["big.rs".into()],
+            files: vec![patch_file("big.rs")],
         }]
     );
     keys(&mut state, "] f");
@@ -489,7 +507,7 @@ fn changed_file_in_info_reveals_it_in_the_uncommitted_diff() {
         panel_requests(&effects).contains(&PanelRequest::DiffPatches {
             environment_id: ENV.into(),
             target: WorkspaceDiffTarget::Uncommitted,
-            paths: vec!["src/lib.rs".into()],
+            files: vec![patch_file("src/lib.rs")],
         }),
         "{effects:?}"
     );
@@ -557,6 +575,78 @@ fn preview_and_editor_follow_the_selected_diff_line() {
 }
 
 #[test]
+fn a_patch_for_an_older_revision_of_a_file_is_not_shown() {
+    let mut state = open_with_environment(Some("main"));
+    open_diff(&mut state);
+    let mut changed = file_entry("a.rs", 2, DiffFileLoadMode::Auto);
+    changed.revision = "a.rs@2".into();
+    let effects = diff_loaded(&mut state, all_main(), vec![changed], Vec::new());
+    assert!(matches!(
+        &panel_requests(&effects)[..],
+        [PanelRequest::DiffPatches { files, .. }] if files[0].revision == "a.rs@2"
+    ));
+    update(
+        &mut state,
+        Action::PanelLoaded(PanelLoaded::DiffPatches {
+            environment_id: ENV.into(),
+            target: all_main(),
+            files: vec![patch_file("a.rs")],
+            result: Ok(EnvironmentDiffPatchResponse::Available {
+                patches: vec![patch("a.rs")],
+            }),
+        }),
+    );
+    let document = state.panel.document().unwrap();
+    assert_eq!(document.files[0].patch, PatchState::Loading);
+}
+
+#[test]
+fn files_of_attached_repositories_open_from_their_own_root() {
+    let mut state = open_with_environment(Some("main"));
+    open_diff(&mut state);
+    let repo = |label: &str, root: &str, source: GitRepoSource, error: Option<&str>| GitDiffRepo {
+        label: label.into(),
+        root_path: root.into(),
+        source,
+        error: error.map(str::to_owned),
+    };
+    update(
+        &mut state,
+        Action::PanelLoaded(PanelLoaded::DiffFiles {
+            environment_id: ENV.into(),
+            target: all_main(),
+            result: Ok(EnvironmentDiffFilesResponse::Available {
+                repos: vec![
+                    repo("", ROOT, GitRepoSource::Main, None),
+                    repo("docs", "/srv/docs", GitRepoSource::Folder, None),
+                    repo(
+                        "lost",
+                        "/srv/lost",
+                        GitRepoSource::Folder,
+                        Some("not found"),
+                    ),
+                ],
+                files: vec![file_entry("docs/guide.md", 2, DiffFileLoadMode::Auto)],
+                truncated: false,
+                shortstat: String::new(),
+                merge_base_ref: None,
+                initial_patches: vec![patch("docs/guide.md")],
+            }),
+        }),
+    );
+    keys(&mut state, "] c 3 j");
+    assert_eq!(
+        press(&mut state, KeyCode::Char('e')),
+        [Effect::EditFile {
+            path: "/srv/docs/guide.md".into(),
+            line: Some(11),
+        }]
+    );
+    let screen = render_lines(&state, 200, 30).join("\n");
+    assert!(screen.contains("/srv/lost: not found"), "{screen}");
+}
+
+#[test]
 fn commit_and_merge_require_confirmation_and_refresh_status() {
     let mut state = open_with_environment(Some("main"));
     open_diff(&mut state);
@@ -621,9 +711,7 @@ fn commit_and_merge_require_confirmation_and_refresh_status() {
             thread_id: OPEN.into(),
             environment_id: ENV.into(),
             request: EnvironmentActionRequest::PullRequestMerge {
-                options: PullRequestMergeOptions {
-                    method: PullRequestMergeMethod::Merge
-                }
+                method: PullRequestMergeMethod::Merge
             },
         })]
     );
@@ -683,6 +771,7 @@ fn environment_changes_refetch_and_stale_responses_are_ignored() {
             environment_id: "env_other".into(),
             target: all_main(),
             result: Ok(EnvironmentDiffFilesResponse::Available {
+                repos: Vec::new(),
                 files: Vec::new(),
                 truncated: false,
                 shortstat: String::new(),
@@ -747,6 +836,7 @@ async fn panel_requests_reach_the_api_with_their_targets() {
     let api = MockApi::with_diff_files(
         backend,
         EnvironmentDiffFilesResponse::Available {
+            repos: Vec::new(),
             files: vec![file_entry("a.rs", 1, DiffFileLoadMode::Auto)],
             truncated: false,
             shortstat: "1 file changed".into(),
@@ -772,10 +862,10 @@ async fn panel_requests_reach_the_api_with_their_targets() {
         }
     ));
     assert_eq!(
-        api.diff_queries.lock().unwrap()[..],
+        api.diff_targets.lock().unwrap()[..],
         [(
             ENV.to_owned(),
-            EnvironmentDiffQuery::BranchCommitted {
+            WorkspaceDiffTarget::BranchCommitted {
                 merge_base_branch: "main".into()
             }
         )]
@@ -785,7 +875,7 @@ async fn panel_requests_reach_the_api_with_their_targets() {
         PanelRequest::DiffPatches {
             environment_id: ENV.into(),
             target: WorkspaceDiffTarget::Commit { sha: "abcd".into() },
-            paths: vec!["a.rs".into()],
+            files: vec![patch_file("a.rs")],
         },
     )
     .await;

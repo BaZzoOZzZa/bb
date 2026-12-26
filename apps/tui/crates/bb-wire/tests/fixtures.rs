@@ -736,10 +736,13 @@ fn git_status_diff_and_pull_request_endpoints() {
 
     match parse_roundtrip::<EnvironmentDiffFilesResponse>(response("diff_files")) {
         EnvironmentDiffFilesResponse::Available {
+            repos,
             files,
             initial_patches,
             ..
         } => {
+            assert_eq!(repos[1].source, GitRepoSource::Folder);
+            assert_eq!(files[0].revision, "r1");
             assert_eq!(files[1].change_kind, GitDiffFileChangeKind::Renamed);
             assert_eq!(files[1].load_mode, DiffFileLoadMode::TooLarge);
             assert_eq!(initial_patches.len(), 1);
@@ -772,15 +775,6 @@ fn git_status_diff_and_pull_request_endpoints() {
         parse_roundtrip::<EnvironmentActionResponse>(response("action_commit")),
         EnvironmentActionResponse::Commit { .. }
     ));
-    assert_eq!(
-        serde_json::to_value(EnvironmentActionRequest::PullRequestMerge {
-            options: PullRequestMergeOptions {
-                method: PullRequestMergeMethod::Squash
-            }
-        })
-        .unwrap(),
-        json!({"action": "pull_request_merge", "options": {"method": "squash"}})
-    );
 
     let branches: ProjectBranchesResponse = parse_roundtrip(response("branches"));
     assert!(matches!(
@@ -795,18 +789,35 @@ fn git_status_diff_and_pull_request_endpoints() {
 }
 
 #[test]
-fn diff_queries_encode_as_flat_query_strings() {
-    let query = serde_urlencoded::to_string(EnvironmentDiffQuery::BranchCommitted {
-        merge_base_branch: "main".into(),
-    })
+fn repository_labels_match_whole_path_segments_and_prefer_the_longest() {
+    let repo = |label: &str| GitDiffRepo {
+        label: label.into(),
+        ..GitDiffRepo::default()
+    };
+    let repos = [repo(""), repo("docs"), repo("docs/api")];
+    let locate = |path| {
+        GitDiffRepo::locate(&repos, path).map(|(repo, relative)| (repo.label.as_str(), relative))
+    };
+    assert_eq!(locate("docs/api/a.md"), Some(("docs/api", "a.md")));
+    assert_eq!(locate("docs/a.md"), Some(("docs", "a.md")));
+    assert_eq!(locate("docs-old/a.md"), Some(("", "docs-old/a.md")));
+    assert_eq!(
+        GitDiffRepo::locate(&repos[1..], "src/a.rs").map(|(_, relative)| relative),
+        None
+    );
+}
+
+#[test]
+fn one_failed_patch_reports_the_failure_of_its_batch() {
+    let results: Vec<GitPatchResult> = serde_json::from_value(json!([
+        {"outcome": "available", "patch": {"path": "a.rs", "patch": "@@", "truncated": false}},
+        {"outcome": "unavailable", "failure": {"code": "workspace_missing", "workspacePath": "/gone", "message": "Missing"}}
+    ]))
     .unwrap();
-    assert_eq!(query, "target=branch_committed&mergeBaseBranch=main");
-    let query = serde_urlencoded::to_string(EnvironmentDiffFileQuery::Uncommitted {
-        path: "src/a b.rs".into(),
-        side: DiffFileSide::New,
-    })
-    .unwrap();
-    assert_eq!(query, "target=uncommitted&path=src%2Fa+b.rs&side=new");
+    assert!(matches!(
+        results.into_iter().collect::<EnvironmentDiffPatchResponse>(),
+        EnvironmentDiffPatchResponse::Unavailable { failure } if failure.message == "Missing"
+    ));
 }
 
 #[test]

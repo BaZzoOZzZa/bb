@@ -3,11 +3,12 @@ use std::cell::Cell;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bb_wire::environment::{
-    DiffFileSide, DiffPatchEntry, Environment, EnvironmentActionRequest, EnvironmentActionResponse,
-    EnvironmentDiffFileQuery, EnvironmentDiffFileResponse, EnvironmentDiffFilesResponse,
-    EnvironmentDiffPatchResponse, EnvironmentPullRequestResponse, EnvironmentStatusResponse,
-    GitDiffFileChangeKind, PullRequestMergeMethod, PullRequestMergeOptions, PullRequestState,
-    ThreadPullRequest, WorkspaceDiffTarget, WorkspaceFileStatusKind, WorkspaceStatus,
+    DiffFileSide, DiffPatchEntry, DiffPatchFile, Environment, EnvironmentActionRequest,
+    EnvironmentActionResponse, EnvironmentDiffFileQuery, EnvironmentDiffFileResponse,
+    EnvironmentDiffFilesResponse, EnvironmentDiffPatchResponse, EnvironmentPullRequestResponse,
+    EnvironmentStatusResponse, GitDiffFileChangeKind, GitDiffRepo, PullRequestMergeMethod,
+    PullRequestState, ThreadPullRequest, WorkspaceDiffTarget, WorkspaceFileStatusKind,
+    WorkspaceStatus,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::{Color, Style};
@@ -152,9 +153,7 @@ impl GitConfirm {
             GitAction::MarkReady => EnvironmentActionRequest::PullRequestReady,
             GitAction::ConvertToDraft => EnvironmentActionRequest::PullRequestDraft,
             GitAction::Merge => EnvironmentActionRequest::PullRequestMerge {
-                options: PullRequestMergeOptions {
-                    method: MERGE_METHODS[self.method.min(MERGE_METHODS.len() - 1)],
-                },
+                method: MERGE_METHODS[self.method.min(MERGE_METHODS.len() - 1)],
             },
         }
     }
@@ -176,7 +175,7 @@ pub enum PanelRequest {
     DiffPatches {
         environment_id: String,
         target: WorkspaceDiffTarget,
-        paths: Vec<String>,
+        files: Vec<DiffPatchFile>,
     },
     File {
         environment_id: String,
@@ -216,7 +215,7 @@ pub enum PanelLoaded {
     DiffPatches {
         environment_id: String,
         target: WorkspaceDiffTarget,
-        paths: Vec<String>,
+        files: Vec<DiffPatchFile>,
         result: Result<EnvironmentDiffPatchResponse, String>,
     },
     File {
@@ -709,7 +708,7 @@ impl AppState {
         vec![Effect::Panel(PanelRequest::DiffPatches {
             environment_id,
             target: document.target.clone(),
-            paths,
+            files: document.patch_files(&paths),
         })]
     }
 
@@ -805,7 +804,7 @@ impl AppState {
             PanelLoaded::DiffPatches {
                 environment_id,
                 target,
-                paths,
+                files,
                 result,
             } => {
                 if self.panel.environment_id.as_deref() != Some(environment_id.as_str()) {
@@ -817,8 +816,14 @@ impl AppState {
                 if document.target != target {
                     return Vec::new();
                 }
+                let paths: Vec<String> = files
+                    .into_iter()
+                    .filter(|file| document.is_current(file))
+                    .map(|file| file.path)
+                    .collect();
                 match result {
-                    Ok(EnvironmentDiffPatchResponse::Available { patches }) => {
+                    Ok(EnvironmentDiffPatchResponse::Available { mut patches }) => {
+                        patches.retain(|patch| paths.contains(&patch.path));
                         let returned: Vec<&String> =
                             patches.iter().map(|patch| &patch.path).collect();
                         let missing: Vec<String> = paths
@@ -889,12 +894,14 @@ impl AppState {
     ) -> Vec<Effect> {
         let listing = match result {
             Ok(EnvironmentDiffFilesResponse::Available {
+                repos,
                 files,
                 truncated,
                 shortstat,
                 merge_base_ref,
                 initial_patches,
             }) => DiffListing {
+                repos,
                 files,
                 truncated,
                 shortstat,
@@ -969,7 +976,7 @@ impl AppState {
         vec![Effect::Panel(PanelRequest::DiffPatches {
             environment_id,
             target: document.target.clone(),
-            paths,
+            files: document.patch_files(&paths),
         })]
     }
 
@@ -1095,7 +1102,14 @@ impl AppState {
     }
 
     fn absolute_path(&self, path: &str) -> Option<String> {
-        let root = self.panel_environment()?.path.as_deref()?;
+        let located = self
+            .panel
+            .document()
+            .and_then(|document| GitDiffRepo::locate(&document.repos, path));
+        let (root, path) = match located {
+            Some((repo, relative)) => (repo.root_path.as_str(), relative),
+            None => (self.panel_environment()?.path.as_deref()?, path),
+        };
         Some(format!(
             "{}/{}",
             root.trim_end_matches('/'),
@@ -1391,7 +1405,10 @@ impl AppState {
             if !merge_base.files.is_empty() {
                 entries.push(InfoEntry::blank());
                 let mut heading = vec![Span::styled(
-                    format!("Files changed ({})", merge_base.files.len()),
+                    format!(
+                        "Files changed ({})",
+                        merge_base.file_count.max(merge_base.files.len())
+                    ),
                     HEADING,
                 )];
                 heading.extend(tally(
@@ -1420,7 +1437,10 @@ impl AppState {
         if !tree.files.is_empty() {
             entries.push(InfoEntry::blank());
             let mut heading = vec![Span::styled(
-                format!("Uncommitted files ({})", tree.files.len()),
+                format!(
+                    "Uncommitted files ({})",
+                    tree.file_count.max(tree.files.len())
+                ),
                 HEADING,
             )];
             heading.extend(tally(
@@ -1521,7 +1541,7 @@ impl AppState {
         match action {
             GitAction::Commit => {
                 let tree = self.panel.workspace().map(|status| &status.working_tree);
-                let count = tree.map_or(0, |tree| tree.files.len());
+                let count = tree.map_or(0, |tree| tree.file_count.max(tree.files.len()));
                 lines.push(format!(
                     "Commit {count} changed file{} on {branch}.",
                     if count == 1 { "" } else { "s" }

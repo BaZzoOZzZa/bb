@@ -157,10 +157,7 @@ pub fn timeline_response_json(
         "modelFallback": null,
         "maxSeq": max_seq,
         "timelinePage": {
-            "kind": "latest",
-            "segmentLimit": 20,
             "returnedSegmentCount": if rows.is_empty() { 0 } else { 1 },
-            "hasOlderRows": older_cursor.is_some(),
             "olderCursor": older_cursor
         }
     })

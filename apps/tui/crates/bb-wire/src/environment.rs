@@ -322,6 +322,7 @@ pub struct WorkspaceWorkingTree {
     pub insertions: i64,
     pub deletions: i64,
     pub line_stats_complete: bool,
+    pub file_count: usize,
     pub files: Vec<WorkspaceFileStatus>,
     pub has_uncommitted_changes: bool,
     pub state: WorkspaceState,
@@ -343,6 +344,7 @@ pub struct WorkspaceMergeBase {
     pub insertions: i64,
     pub deletions: i64,
     pub line_stats_complete: bool,
+    pub file_count: usize,
     pub files: Vec<WorkspaceFileStatus>,
     pub merge_base_branch: String,
     pub base_ref: Option<String>,
@@ -504,6 +506,40 @@ pub struct DiffFileEntry {
     pub binary: bool,
     pub origin: DiffFileOrigin,
     pub load_mode: DiffFileLoadMode,
+    pub revision: String,
+}
+
+wire_enum! {
+    pub enum GitRepoSource {
+        Main => "main",
+        Folder => "folder",
+        Discovered => "discovered",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GitDiffRepo {
+    pub label: String,
+    pub root_path: String,
+    pub source: GitRepoSource,
+    pub error: Option<String>,
+}
+
+impl GitDiffRepo {
+    pub fn locate<'a>(repos: &'a [Self], path: &'a str) -> Option<(&'a Self, &'a str)> {
+        repos
+            .iter()
+            .filter_map(|repo| {
+                let relative = if repo.label.is_empty() {
+                    path
+                } else {
+                    path.strip_prefix(repo.label.as_str())?.strip_prefix('/')?
+                };
+                Some((repo, relative))
+            })
+            .max_by_key(|(repo, _)| repo.label.len())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -522,6 +558,8 @@ pub struct DiffPatchEntry {
 )]
 pub enum EnvironmentDiffFilesResponse {
     Available {
+        #[serde(default)]
+        repos: Vec<GitDiffRepo>,
         #[serde(default)]
         files: Vec<DiffFileEntry>,
         #[serde(default)]
@@ -554,10 +592,9 @@ default_unknown!(EnvironmentDiffFilesResponse);
     rename_all = "snake_case",
     rename_all_fields = "camelCase"
 )]
-pub enum EnvironmentDiffPatchResponse {
+pub enum GitPatchResult {
     Available {
-        #[serde(default)]
-        patches: Vec<DiffPatchEntry>,
+        patch: DiffPatchEntry,
     },
     NotApplicable {
         #[serde(default)]
@@ -572,7 +609,32 @@ pub enum EnvironmentDiffPatchResponse {
     Unknown(JsonValue),
 }
 
-default_unknown!(EnvironmentDiffPatchResponse);
+default_unknown!(GitPatchResult);
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum EnvironmentDiffPatchResponse {
+    Available { patches: Vec<DiffPatchEntry> },
+    NotApplicable { reason: String, message: String },
+    Unavailable { failure: WorkspaceResolutionFailure },
+    Unknown(JsonValue),
+}
+
+impl FromIterator<GitPatchResult> for EnvironmentDiffPatchResponse {
+    fn from_iter<I: IntoIterator<Item = GitPatchResult>>(results: I) -> Self {
+        let mut patches = Vec::new();
+        for result in results {
+            match result {
+                GitPatchResult::Available { patch } => patches.push(patch),
+                GitPatchResult::NotApplicable { reason, message } => {
+                    return Self::NotApplicable { reason, message };
+                }
+                GitPatchResult::Unavailable { failure } => return Self::Unavailable { failure },
+                GitPatchResult::Unknown(value) => return Self::Unknown(value),
+            }
+        }
+        Self::Available { patches }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -581,19 +643,6 @@ default_unknown!(EnvironmentDiffPatchResponse);
     rename_all_fields = "camelCase"
 )]
 pub enum WorkspaceDiffTarget {
-    Uncommitted,
-    BranchCommitted { merge_base_branch: String },
-    All { merge_base_branch: String },
-    Commit { sha: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "target",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
-pub enum EnvironmentDiffQuery {
     Uncommitted,
     BranchCommitted { merge_base_branch: String },
     All { merge_base_branch: String },
@@ -635,11 +684,28 @@ pub enum EnvironmentDiffFileQuery {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffPatchFile {
+    pub path: String,
+    pub revision: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvironmentDiffPatchRequest {
     pub target: WorkspaceDiffTarget,
-    pub paths: Vec<String>,
+    pub files: Vec<DiffPatchFile>,
+}
+
+impl EnvironmentDiffPatchRequest {
+    pub fn keys(&self, environment_id: &str) -> Vec<String> {
+        self.files
+            .iter()
+            .map(|file| {
+                serde_json::json!([environment_id, self.target, false, file.path, file.revision])
+                    .to_string()
+            })
+            .collect()
+    }
 }
 
 wire_enum! {
@@ -659,6 +725,24 @@ pub struct EnvironmentDiffFileResponse {
     pub mime_type: Option<String>,
     pub size_bytes: u64,
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum GitFileSideResult {
+    Available {
+        file: EnvironmentDiffFileResponse,
+    },
+    Unavailable {
+        #[serde(default)]
+        code: String,
+        #[serde(default)]
+        message: String,
+    },
+    #[serde(untagged)]
+    Unknown(JsonValue),
+}
+
+default_unknown!(GitFileSideResult);
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -822,23 +906,18 @@ wire_enum! {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PullRequestMergeOptions {
-    pub method: PullRequestMergeMethod,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    tag = "action",
-    rename_all = "snake_case",
-    rename_all_fields = "camelCase"
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvironmentActionRequest {
     Commit,
     PullRequestReady,
-    PullRequestMerge { options: PullRequestMergeOptions },
+    PullRequestMerge { method: PullRequestMergeMethod },
     PullRequestDraft,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PullRequestActionReply {
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

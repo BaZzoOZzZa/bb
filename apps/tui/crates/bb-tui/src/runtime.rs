@@ -19,7 +19,6 @@ use crate::api::{Api, AttachmentUpload, TerminalHandle};
 use crate::app::{Action, AppState, Effect, ToastLevel, update};
 use crate::attach::{ATTACHMENT_MAX_BYTES, UploadRequest, file_name, mime_type_for};
 use crate::automations::{AutomationLoaded, AutomationRequest};
-use crate::git_diff::diff_query;
 use crate::new_thread::{NewThreadLoaded, NewThreadRequest};
 use crate::palette::{
     FILE_SEARCH_LIMIT, PaletteLoaded, PaletteRequest, THREAD_SEARCH_LIMIT_PER_GROUP,
@@ -799,7 +798,7 @@ pub async fn run_panel_request<A: Api>(api: &A, request: PanelRequest) -> PanelL
             target,
         } => {
             let result = api
-                .environment_diff_files(environment_id.clone(), diff_query(&target))
+                .environment_diff_files(environment_id.clone(), target.clone())
                 .await;
             PanelLoaded::DiffFiles {
                 environment_id,
@@ -810,21 +809,21 @@ pub async fn run_panel_request<A: Api>(api: &A, request: PanelRequest) -> PanelL
         PanelRequest::DiffPatches {
             environment_id,
             target,
-            paths,
+            files,
         } => {
             let result = api
                 .environment_diff_patch(
                     environment_id.clone(),
                     EnvironmentDiffPatchRequest {
                         target: target.clone(),
-                        paths: paths.clone(),
+                        files: files.clone(),
                     },
                 )
                 .await;
             PanelLoaded::DiffPatches {
                 environment_id,
                 target,
-                paths,
+                files,
                 result,
             }
         }

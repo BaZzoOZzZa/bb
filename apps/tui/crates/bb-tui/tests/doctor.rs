@@ -6,6 +6,17 @@ use clap::Parser;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+const READ_ONLY_RPC: [&str; 8] = [
+    "/plugins/bb--git/rpc/workspaceStatus",
+    "/plugins/bb--git/rpc/files",
+    "/plugins/bb--git/rpc/patches",
+    "/plugins/bb--git/rpc/fileSide",
+    "/plugins/bb--git/rpc/branches",
+    "/plugins/bb--github-pr-status/rpc/pullRequests",
+    "/plugins/thread-list/rpc/listPreferences",
+    "/plugins/automations/rpc/automations_overview",
+];
+
 struct MockServer {
     url: String,
     requests: Arc<Mutex<Vec<String>>>,
@@ -38,10 +49,39 @@ async fn respond(mut stream: TcpStream, requests: Arc<Mutex<Vec<String>>>, ws: b
             Ok(count) => buffer.extend_from_slice(&chunk[..count]),
         }
     }
+    let head_end = buffer
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("head")
+        + 4;
+    let body_length = String::from_utf8_lossy(&buffer[..head_end])
+        .lines()
+        .filter_map(|header| header.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    while buffer.len() < head_end + body_length {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(count) => buffer.extend_from_slice(&chunk[..count]),
+        }
+    }
+    let path = line.split(' ').nth(1).unwrap_or_default();
+    let path = path.split('?').next().unwrap_or_default();
     let body = if line.contains("/health") {
         r#"{"ok":true}"#
     } else if line.contains("/system/version") {
         r#"{"currentVersion":"0.99.0","source":"npm","updateAvailable":true,"latestVersion":"1.0.0","isDevelopment":false,"upgradeCommand":"npm i -g @get-bb/bb"}"#
+    } else if path.ends_with("/api/v1/threads") {
+        r#"[{"id":"thr_1"}]"#
+    } else if path.ends_with("/api/v1/hosts") {
+        r#"[{"id":"host_1","status":"connected"}]"#
+    } else if path.ends_with("/api/v1/environments") {
+        r#"[{"id":"env_1","hostId":"host_1","path":"/work","isGitRepo":true,"status":"ready"}]"#
+    } else if path.ends_with("/rpc/files") {
+        r#"{"ok":true,"result":{"outcome":"available","files":[{"path":"a.rs","changeKind":"modified","loadMode":"auto","revision":"r1"}]}}"#
+    } else if path.contains("/rpc/") {
+        r#"{"ok":true,"result":{}}"#
     } else {
         "{}"
     };
@@ -78,12 +118,21 @@ fn args(url: &str, dir: &std::path::Path) -> Args {
 }
 
 #[tokio::test]
-async fn doctor_reports_discovery_version_and_websocket_with_get_only() {
+async fn doctor_only_reads_and_reports_a_server_with_other_response_shapes() {
     let server = start(true).await;
     let dir = tempfile::tempdir().expect("dir");
     let report = diagnose(&args(&server.url, dir.path())).await;
     let text = report.render();
-    assert!(!report.failed(), "{text}");
+    assert!(report.failed(), "{text}");
+    for expected in [
+        "warn threads",
+        "[].projectId is missing",
+        "warn git diff patches",
+        "the requested patch is missing or unknown",
+        "FAIL providers",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?}\n{text}");
+    }
     assert!(text.contains("(from --server-url)"), "{text}");
     assert!(text.contains("0.99.0"), "{text}");
     assert!(
@@ -97,11 +146,24 @@ async fn doctor_reports_discovery_version_and_websocket_with_get_only() {
     assert_eq!(websocket.status, Status::Ok, "{text}");
     assert!(websocket.detail.contains("/ws"), "{text}");
     let requests = server.requests.lock().unwrap().clone();
-    assert!(!requests.is_empty());
-    assert!(
-        requests.iter().all(|line| line.starts_with("GET ")),
-        "{requests:?}"
-    );
+    let posts: Vec<&String> = requests
+        .iter()
+        .filter(|line| !line.starts_with("GET "))
+        .collect();
+    for method in READ_ONLY_RPC {
+        assert!(
+            posts.iter().any(|line| line.contains(method)),
+            "{method} was not checked: {posts:?}"
+        );
+    }
+    for line in posts {
+        assert!(
+            READ_ONLY_RPC
+                .iter()
+                .any(|method| *line == format!("POST /api/v1{method} HTTP/1.1")),
+            "{line}"
+        );
+    }
 }
 
 #[tokio::test]

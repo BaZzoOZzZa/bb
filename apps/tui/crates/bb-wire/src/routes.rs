@@ -554,34 +554,6 @@ pub mod environments {
         http_post(environment(id, "/cleanup"))
     }
 
-    pub fn status(id: &str) -> Route {
-        http_get(environment(id, "/status"))
-    }
-
-    pub fn pull_request(id: &str) -> Route {
-        http_get(environment(id, "/pull-request"))
-    }
-
-    pub fn diff(id: &str) -> Route {
-        http_get(environment(id, "/diff"))
-    }
-
-    pub fn diff_files(id: &str) -> Route {
-        http_get(environment(id, "/diff/files"))
-    }
-
-    pub fn diff_patch(id: &str) -> Route {
-        http_post(environment(id, "/diff/patch"))
-    }
-
-    pub fn diff_file(id: &str) -> Route {
-        http_get(environment(id, "/diff/file"))
-    }
-
-    pub fn diff_branches(id: &str) -> Route {
-        http_get(environment(id, "/diff/branches"))
-    }
-
     pub fn paths(id: &str) -> Route {
         http_get(environment(id, "/paths"))
     }

@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::{JsonObject, JsonValue};
 
+pub const GIT_PLUGIN_ID: &str = "bb--git";
+pub const PULL_REQUEST_PLUGIN_ID: &str = "bb--github-pr-status";
+
 pub const PUSH_NOTIFICATIONS_PLUGIN_ID: &str = "push-notifications";
 pub const PUSH_NOTIFICATION_CHANNEL: &str = "notification";
 

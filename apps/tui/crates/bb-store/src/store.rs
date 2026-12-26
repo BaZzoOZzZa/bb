@@ -71,7 +71,7 @@ enum Fetched {
     Sidebar(FetchResult<bb_wire::project::SidebarBootstrapResponse>),
     Hosts(FetchResult<Vec<bb_wire::environment::Host>>),
     Attention(FetchResult<bb_wire::system::SystemAttentionResponse>),
-    Thread(String, FetchResult<bb_wire::thread::ThreadResponse>),
+    Thread(String, Box<FetchResult<bb_wire::thread::ThreadResponse>>),
     Interactions(
         String,
         FetchResult<Vec<bb_wire::interaction::PendingInteraction>>,
@@ -752,7 +752,7 @@ impl<B: Backend> Actor<B> {
                     .begin_fetch();
                 tokio::spawn(async move {
                     let result = backend.thread(id.clone()).await;
-                    send(Fetched::Thread(id, result));
+                    send(Fetched::Thread(id, Box::new(result)));
                 });
             }
             ResourceKey::Interactions(id) => {

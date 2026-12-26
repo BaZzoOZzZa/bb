@@ -303,7 +303,7 @@
       "workingTree": {
         "insertions": 3,
         "deletions": 1,
-        "lineStatsComplete": true,
+        "lineStatsComplete": true, "fileCount": 2,
         "files": [
           { "path": "README.md", "status": "M", "insertions": 3, "deletions": 1 },
           { "path": "new.txt", "status": "??", "insertions": null, "deletions": null }
@@ -316,7 +316,7 @@
       "mergeBase": {
         "insertions": 10,
         "deletions": 2,
-        "lineStatsComplete": true,
+        "lineStatsComplete": true, "fileCount": 1,
         "files": [],
         "mergeBaseBranch": "main",
         "baseRef": "def456",
@@ -337,6 +337,10 @@
   "environment_status_future": { "outcome": "quantum", "probability": 0.5 },
   "diff_files": {
     "outcome": "available",
+    "repos": [
+      { "label": "", "rootPath": "/work/demo", "source": "main", "error": null },
+      { "label": "docs", "rootPath": "/work/docs", "source": "folder", "error": "not found" }
+    ],
     "files": [
       {
         "path": "README.md",
@@ -346,7 +350,8 @@
         "deletions": 1,
         "binary": false,
         "origin": "tracked",
-        "loadMode": "auto"
+        "loadMode": "auto",
+        "revision": "r1"
       },
       {
         "path": "big.bin",
@@ -356,7 +361,8 @@
         "deletions": 0,
         "binary": true,
         "origin": "tracked",
-        "loadMode": "too_large"
+        "loadMode": "too_large",
+        "revision": "r2"
       }
     ],
     "truncated": false,

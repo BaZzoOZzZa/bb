@@ -766,6 +766,7 @@ impl CreationPicks {
                     .supported_reasoning_efforts
                     .iter()
                     .map(|effort| effort.reasoning_effort)
+                    .filter(|level| level.is_known())
                     .collect()
             })
             .unwrap_or_default();

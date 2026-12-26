@@ -194,6 +194,7 @@ pub fn resolve_model_catalog_selection(
     for effort in active_model
         .iter()
         .flat_map(|model| model.supported_reasoning_efforts.iter())
+        .filter(|effort| effort.reasoning_effort.is_known())
     {
         if reasoning_options
             .iter()

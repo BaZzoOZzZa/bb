@@ -11,7 +11,7 @@ pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:38886";
 pub const SERVER_URL_ENV: &str = "BB_SERVER_URL";
 pub const DATA_DIR_ENV: &str = "BB_DATA_DIR";
 pub const APP_RUNTIME_FILE_NAME: &str = "bb-app-runtime.json";
-pub const MIN_SUPPORTED_SERVER_VERSION: (u64, u64, u64) = (0, 45, 0);
+pub const MIN_SUPPORTED_SERVER_VERSION: (u64, u64, u64) = (0, 52, 0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerUrlSource {
@@ -347,14 +347,14 @@ mod tests {
         assert_eq!(parse_version("1.2"), Some((1, 2, 0)));
         assert_eq!(parse_version("dev"), None);
         let mut version = SystemVersionResponse {
-            current_version: "0.44.9".into(),
+            current_version: "0.51.9".into(),
             ..SystemVersionResponse::default()
         };
         assert!(matches!(
             version_warnings(&version).as_slice(),
             [CompatWarning::ServerTooOld { .. }]
         ));
-        version.current_version = "0.46.0".into();
+        version.current_version = "0.52.1".into();
         assert!(version_warnings(&version).is_empty());
         version.current_version = "nightly".into();
         version.is_development = true;

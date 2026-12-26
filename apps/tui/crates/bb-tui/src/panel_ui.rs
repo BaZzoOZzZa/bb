@@ -227,6 +227,14 @@ fn scope_line(state: &AppState, document: Option<&DiffDocument>) -> Line<'static
                 Style::new().fg(Color::Yellow),
             ));
         }
+        for repo in &document.repos {
+            if let Some(error) = &repo.error {
+                spans.push(Span::styled(
+                    format!(" · {}: {error}", repo.root_path),
+                    Style::new().fg(Color::Yellow),
+                ));
+            }
+        }
     }
     Line::from(spans)
 }

@@ -1198,6 +1198,7 @@ fn reasoning_choices(model: Option<&AvailableModel>) -> Vec<String> {
         Some(model) if !model.supported_reasoning_efforts.is_empty() => model
             .supported_reasoning_efforts
             .iter()
+            .filter(|effort| effort.reasoning_effort.is_known())
             .map(|effort| effort.reasoning_effort.as_str().to_owned())
             .collect(),
         _ => ReasoningLevel::KNOWN

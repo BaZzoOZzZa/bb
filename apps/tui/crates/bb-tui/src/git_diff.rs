@@ -3,8 +3,8 @@ use std::collections::HashMap;
 
 use bb_view::patch::{PatchLineKind, parse_unified_patch};
 use bb_wire::environment::{
-    DiffFileEntry, DiffFileLoadMode, DiffPatchEntry, EnvironmentDiffFileQuery,
-    EnvironmentDiffQuery, GitDiffFileChangeKind, WorkspaceCommitSummary, WorkspaceDiffTarget,
+    DiffFileEntry, DiffFileLoadMode, DiffPatchEntry, DiffPatchFile, EnvironmentDiffFileQuery,
+    GitDiffFileChangeKind, GitDiffRepo, WorkspaceCommitSummary, WorkspaceDiffTarget,
     WorkspaceStatus,
 };
 use ratatui::style::{Color, Style};
@@ -62,21 +62,6 @@ impl DiffScope {
                 None => WorkspaceDiffTarget::Uncommitted,
             }),
         }
-    }
-}
-
-pub fn diff_query(target: &WorkspaceDiffTarget) -> EnvironmentDiffQuery {
-    match target {
-        WorkspaceDiffTarget::Uncommitted => EnvironmentDiffQuery::Uncommitted,
-        WorkspaceDiffTarget::BranchCommitted { merge_base_branch } => {
-            EnvironmentDiffQuery::BranchCommitted {
-                merge_base_branch: merge_base_branch.clone(),
-            }
-        }
-        WorkspaceDiffTarget::All { merge_base_branch } => EnvironmentDiffQuery::All {
-            merge_base_branch: merge_base_branch.clone(),
-        },
-        WorkspaceDiffTarget::Commit { sha } => EnvironmentDiffQuery::Commit { sha: sha.clone() },
     }
 }
 
@@ -341,6 +326,7 @@ pub struct DiffDocument {
     pub merge_base_ref: Option<String>,
     pub shortstat: String,
     pub truncated: bool,
+    pub repos: Vec<GitDiffRepo>,
     pub files: Vec<DiffFile>,
     starts: Vec<usize>,
     total: usize,
@@ -351,6 +337,7 @@ pub struct DiffDocument {
 }
 
 pub struct DiffListing {
+    pub repos: Vec<GitDiffRepo>,
     pub files: Vec<DiffFileEntry>,
     pub truncated: bool,
     pub shortstat: String,
@@ -377,6 +364,7 @@ impl DiffDocument {
             merge_base_ref: listing.merge_base_ref,
             shortstat: listing.shortstat,
             truncated: listing.truncated,
+            repos: listing.repos,
             files,
             starts: Vec::new(),
             total: 0,
@@ -477,6 +465,22 @@ impl DiffDocument {
 
     pub fn file_index(&self, path: &str) -> Option<usize> {
         self.files.iter().position(|file| file.entry.path == path)
+    }
+
+    pub fn patch_files(&self, paths: &[String]) -> Vec<DiffPatchFile> {
+        self.files
+            .iter()
+            .filter(|file| paths.contains(&file.entry.path))
+            .map(|file| DiffPatchFile {
+                path: file.entry.path.clone(),
+                revision: file.entry.revision.clone(),
+            })
+            .collect()
+    }
+
+    pub fn is_current(&self, file: &DiffPatchFile) -> bool {
+        self.file_index(&file.path)
+            .is_some_and(|index| self.files[index].entry.revision == file.revision)
     }
 
     pub fn cursor_file(&self) -> Option<usize> {
@@ -704,6 +708,7 @@ mod tests {
             binary: false,
             origin: DiffFileOrigin::Tracked,
             load_mode: mode,
+            revision: format!("{path}@1"),
         }
     }
 
@@ -722,6 +727,7 @@ mod tests {
 
     fn listing(files: Vec<DiffFileEntry>, initial: Vec<DiffPatchEntry>) -> DiffListing {
         DiffListing {
+            repos: Vec::new(),
             files,
             truncated: false,
             shortstat: "2 files changed".into(),

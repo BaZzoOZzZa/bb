@@ -171,7 +171,7 @@ fn thread_entry(id: &str, status: &str) -> Value {
         "createdAt": 1,
         "updatedAt": 1,
         "runtime": {"displayStatus": status},
-        "activity": {"activeWorkflowCount": 0, "activeBackgroundAgentCount": 0, "activeBackgroundCommandCount": 0, "activePlanModeCount": 0, "activeGoalCount": 0},
+        "activity": {"activeWorkflowCount": 0, "activeBackgroundAgentCount": 0, "activeBackgroundCommandCount": 0, "activePlanModeCount": 0},
         "queuedWork": "none",
         "hasPendingInteraction": false
     })
@@ -386,7 +386,7 @@ async fn status_changes_patch_the_sidebar_without_refetching_it() {
             "metadata": {"statusChange": {
                 "status": "active",
                 "runtime": {"displayStatus": "active"},
-                "activity": {"activeWorkflowCount": 1, "activeBackgroundAgentCount": 0, "activeBackgroundCommandCount": 0, "activePlanModeCount": 0, "activeGoalCount": 0},
+                "activity": {"activeWorkflowCount": 1, "activeBackgroundAgentCount": 0, "activeBackgroundCommandCount": 0, "activePlanModeCount": 0},
                 "latestAttentionAt": 50,
                 "updatedAt": 60
             }}

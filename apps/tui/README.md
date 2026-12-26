@@ -80,7 +80,7 @@ bb-tui --read-only
 
 `q` quits, `?` lists the keys. On start the TUI checks `GET /health` and
 `GET /api/v1/system/version`; an unreachable server, an old server (older
-than 0.45) or a server that is moving machines shows as a toast, and the
+than 0.52) or a server that is moving machines shows as a toast, and the
 banner at the top reports a lost realtime connection while it reconnects.
 
 ## Connecting to a server
@@ -255,8 +255,8 @@ automations plugin's `automations_overview` RPC, the Thread list plugin's
 ## bb-tui doctor
 
 `bb-tui doctor` checks the connection without opening the UI and exits with
-status 1 if a check fails. It only sends `GET` requests and opens (then
-closes) the realtime WebSocket without subscribing to anything:
+status 1 if a check fails. It only reads, and opens (then closes) the realtime
+WebSocket without subscribing to anything:
 
 ```
 Discovery
@@ -268,10 +268,13 @@ Discovery
 
 Server
   ok   GET /health          ok in 2 ms
-  ok   GET /system/version  0.45.0
+  ok   GET /system/version  0.52.0
 
 Realtime
   ok   websocket            ws://127.0.0.1:38886/ws upgraded in 1 ms
+
+Contract
+  ok   responses            27 of 27 match this bb-tui
 
 Settings
        config file          /home/me/.config/bb-tui/config.toml (not created, defaults)
@@ -279,6 +282,15 @@ Settings
        colors               dark (auto)
        mouse                captured
 ```
+
+**Contract** compares live responses with the types this bb-tui was built for,
+because most differences do not raise an error: a renamed field silently reads
+as empty. It reads the settings, models, projects, sidebar, plugins, five recent
+threads and the git status, diff and pull request of the most recently used git
+environment on a connected machine. A missing field, an unknown value or an
+unknown timeline row is a warning that names the field; an endpoint or plugin
+method that is gone or unreadable is a failure. Checks with nothing to read are
+listed as skipped. Request bodies are not covered. Run it after every bb upgrade.
 
 With `--profile` it reports the profile and checks the bb connect server it
 points to; `--server-url`, `--config` and the other flags apply as usual.
@@ -780,23 +792,26 @@ HEAD, merge base and how far ahead/behind it the branch is, the pull request
 (number, state, checks/review next step, auto-merge), archived, provider,
 model and reasoning level, context-window usage, created and updated times,
 then the commits ahead of the merge base, the files they changed and the
-uncommitted files with line counts. Data comes from `GET
-/environments/:id/status` (with the environment's merge base branch, or the
-default branch when it has none) and `GET /environments/:id/pull-request`.
+uncommitted files with line counts. Data comes from the Git plugin's
+`workspaceStatus` method (with the environment's merge base branch, or the
+default branch when it has none) and the GitHub PR Status plugin's
+`pullRequests`. With one of these plugins disabled its rows show the error.
 `j`/`k` move, `RET` opens a commit's diff, reveals a file in the diff, copies
 the directory or branch, or opens the pull request; `gf` previews a file, `e`
 opens it in `$EDITOR`, `yy` yanks the SHA, path or URL, `gx` opens a link.
 
-**Diff** lists `GET /environments/:id/diff/files` for a scope: all changes
+**Diff** lists the Git plugin's `files` for a scope: all changes
 against the merge base, committed changes, uncommitted changes, or a single
 commit (`s`/`S` cycle through the ones that exist, like the web selector).
 With more than ten files every file starts collapsed (deleted files always
 do). Patches load lazily: the server's inline patches are used first, then
-`POST /environments/:id/diff/patch` fetches expanded `auto` files near the
+the plugin's `patches` method fetches expanded `auto` files near the
 viewport in batches of at most 50 paths; `on_demand` files (over 500 changed
 lines or binary) load on `RET`, `too_large` files (over 20 000 lines) are
 never fetched and can only be previewed. Only the visible rows are rendered,
-so a diff with hundreds of files opens as fast as the file list arrives. Lines
+so a diff with hundreds of files opens as fast as the file list arrives. In an
+environment with several repositories the paths start with the repository's
+label, and a repository that cannot be read is named in the header. Lines
 show old/new line numbers, `+`/`-` with a tinted background and syntect
 highlighting.
 
@@ -810,7 +825,7 @@ highlighting.
 | `]f`/`[f` | Next / previous file |
 | `zR`/`zM` | Unfold / fold all files |
 | `s`/`S` | Next / previous scope |
-| `gf` | Preview the file at the selected line (`GET /environments/:id/diff/file`, new side; old side for deleted files) |
+| `gf` | Preview the file at the selected line (the Git plugin's `fileSide`, new side; old side for deleted files) |
 | `e` | Open the file at the selected line in `$VISUAL`/`$EDITOR` |
 | `yy`, `gy` | Yank the line, the file path |
 
@@ -824,14 +839,15 @@ the TUI leaves the alternate screen, runs `$VISUAL`, `$EDITOR` or `vi` with
 `+line` (or `--goto path:line` for VS Code-style editors) and redraws when the
 editor exits. This only works when the workspace path exists on this machine.
 
-Git actions use `POST /environments/:id/actions` and always ask for
+The commit uses `POST /environments/:id/actions`, the pull request actions the
+GitHub PR Status plugin; all of them ask for
 confirmation (`y`/`RET` confirm, `ESC` cancel): `SPC g c c` (`:commit`)
 commits all uncommitted changes (the server stages them and writes the commit
 message), `SPC g p m` (`:merge`) merges the open pull request (`←`/`→` or
 `1`-`3` pick squash, merge or rebase), `SPC g p r` (`:ready`) marks a draft
 pull request ready and `SPC g p d` (`:draft`) converts an open one to draft.
 They are also in the command palette. `--read-only` refuses them; everything else in the
-panel only reads (the patch batch request is a `POST` but changes nothing).
+panel only reads (plugin methods are `POST` requests even when they read).
 
 Not built yet: choosing another merge base branch, the file filter, context
 expansion around hunks, image previews, forks and thread-storage sections,
@@ -1129,9 +1145,9 @@ cargo test -p bb-tui --test live -- --ignored --nocapture
 ```
 
 `renders_live_panel_read_only` opens up to `BB_TUI_LIVE_THREADS` (default 5)
-threads with an environment, loads their Info, Diff (file list and inline
-patches only) and the preview of the first changed file through the GET
-endpoints, and never runs git actions, patch batches or an editor.
+threads with an environment, loads their Info, Diff (file list and patches)
+and the preview of the first changed file, and never runs git actions or an
+editor.
 `renders_live_mentions_read_only` opens a thread with an environment, types
 an `@` mention after Cyrillic and emoji text, inserts the first result as a
 chip, opens the `/` command list and prints the draft JSON; it never sends,

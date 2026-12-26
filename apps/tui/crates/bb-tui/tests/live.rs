@@ -1015,7 +1015,7 @@ async fn renders_live_panel_read_only() {
     update(&mut state, Action::Snapshot(store.snapshot()));
 
     async fn drive(state: &mut AppState, client: &BbClient, effects: Vec<Effect>) -> usize {
-        let mut skipped = 0;
+        let mut patch_batches = 0;
         let mut pending = effects;
         while !pending.is_empty() {
             for effect in std::mem::take(&mut pending) {
@@ -1025,15 +1025,14 @@ async fn renders_live_panel_read_only() {
                 );
                 if let Effect::Panel(request) = effect {
                     if matches!(request, PanelRequest::DiffPatches { .. }) {
-                        skipped += 1;
-                        continue;
+                        patch_batches += 1;
                     }
                     let loaded = run_panel_request(client, request).await;
                     pending.extend(update(state, Action::PanelLoaded(loaded)));
                 }
             }
         }
-        skipped
+        patch_batches
     }
     fn print(state: &AppState, label: &str) {
         if std::env::var_os("BB_TUI_LIVE_PRINT").is_none() {
@@ -1104,7 +1103,9 @@ async fn renders_live_panel_read_only() {
         print(&state, &format!("{thread_id} info"));
 
         let effects = keys_now(&mut state, "SPC g g");
-        let skipped = drive(&mut state, &client, effects).await;
+        let mut patch_batches = drive(&mut state, &client, effects).await;
+        let effects = keys_now(&mut state, "z R");
+        patch_batches += drive(&mut state, &client, effects).await;
         let started = Instant::now();
         if let Some(document) = state.panel.document() {
             let loaded = document
@@ -1113,7 +1114,7 @@ async fn renders_live_panel_read_only() {
                 .filter(|file| matches!(file.patch, bb_tui::git_diff::PatchState::Loaded(_)))
                 .count();
             println!(
-                "  diff {}: {} files, {} rows, {loaded} patches inline, {skipped} patch batches not fetched",
+                "  diff {}: {} files, {} rows, {loaded} patches loaded, {patch_batches} patch batches",
                 state.panel.scope.label(),
                 document.files.len(),
                 document.row_count(),

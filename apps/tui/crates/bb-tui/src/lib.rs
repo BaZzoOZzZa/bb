@@ -11,6 +11,7 @@ pub mod compose;
 pub mod composer;
 pub mod composer_ui;
 pub mod config;
+pub mod contract;
 pub mod creation;
 pub mod detail;
 pub mod doctor;

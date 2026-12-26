@@ -12,6 +12,7 @@ wire_enum! {
         Ultracode => "ultracode",
         Max => "max",
         Ultra => "ultra",
+        Persistent => "persistent",
     }
 }
 

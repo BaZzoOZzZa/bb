@@ -6,8 +6,8 @@ use bb_wire::common::JsonValue;
 use bb_wire::environment::{
     EnvironmentActionRequest, EnvironmentActionResponse, EnvironmentDiffFileQuery,
     EnvironmentDiffFileResponse, EnvironmentDiffFilesResponse, EnvironmentDiffPatchRequest,
-    EnvironmentDiffPatchResponse, EnvironmentDiffQuery, EnvironmentPullRequestResponse,
-    EnvironmentStatusQuery, EnvironmentStatusResponse,
+    EnvironmentDiffPatchResponse, EnvironmentPullRequestResponse, EnvironmentStatusQuery,
+    EnvironmentStatusResponse, WorkspaceDiffTarget,
 };
 use bb_wire::interaction::{
     InteractionResolution, PendingInteraction, RespondPluginInteractionRequest,
@@ -430,7 +430,7 @@ pub trait Api: Send + Sync + 'static {
     fn environment_diff_files(
         &self,
         _environment_id: String,
-        _query: EnvironmentDiffQuery,
+        _target: WorkspaceDiffTarget,
     ) -> ApiFuture<EnvironmentDiffFilesResponse> {
         unsupported("git diff")
     }
@@ -1087,12 +1087,12 @@ impl Api for BbClient {
     fn environment_diff_files(
         &self,
         environment_id: String,
-        query: EnvironmentDiffQuery,
+        target: WorkspaceDiffTarget,
     ) -> ApiFuture<EnvironmentDiffFilesResponse> {
         let client = self.clone();
         Box::pin(async move {
             client
-                .environment_diff_files(&environment_id, &query)
+                .environment_diff_files(&environment_id, &target)
                 .await
                 .map_err(|error| error.to_string())
         })

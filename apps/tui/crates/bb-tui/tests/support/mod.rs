@@ -18,7 +18,7 @@ use bb_tui::platform::Platform;
 use bb_tui::ui;
 use bb_wire::environment::{
     CreateThreadEnvironmentArgs, DiffPatchEntry, EnvironmentDiffFilesResponse,
-    EnvironmentDiffPatchRequest, EnvironmentDiffPatchResponse, EnvironmentDiffQuery, Host,
+    EnvironmentDiffPatchRequest, EnvironmentDiffPatchResponse, Host, WorkspaceDiffTarget,
 };
 use bb_wire::interaction::PendingInteraction;
 use bb_wire::plugin::{
@@ -597,7 +597,7 @@ pub struct MockApi {
     pub uploads: Mutex<Vec<AttachmentUpload>>,
     pub diff_files: Option<EnvironmentDiffFilesResponse>,
     pub diff_patch_requests: Mutex<Vec<(String, EnvironmentDiffPatchRequest)>>,
-    pub diff_queries: Mutex<Vec<(String, EnvironmentDiffQuery)>>,
+    pub diff_targets: Mutex<Vec<(String, WorkspaceDiffTarget)>>,
     pub terminal_sessions: Mutex<Vec<bb_wire::terminal::TerminalSession>>,
     pub terminal_queries: Mutex<Vec<bb_wire::terminal::TerminalListQuery>>,
     pub terminal_created: Mutex<Vec<bb_wire::terminal::CreateTerminalRequest>>,
@@ -649,7 +649,7 @@ impl MockApi {
             uploads: Mutex::new(Vec::new()),
             diff_files: None,
             diff_patch_requests: Mutex::new(Vec::new()),
-            diff_queries: Mutex::new(Vec::new()),
+            diff_targets: Mutex::new(Vec::new()),
             terminal_sessions: Mutex::new(Vec::new()),
             terminal_queries: Mutex::new(Vec::new()),
             terminal_created: Mutex::new(Vec::new()),
@@ -1132,12 +1132,12 @@ impl Api for MockApi {
     fn environment_diff_files(
         &self,
         environment_id: String,
-        query: EnvironmentDiffQuery,
+        target: WorkspaceDiffTarget,
     ) -> ApiFuture<EnvironmentDiffFilesResponse> {
-        self.diff_queries
+        self.diff_targets
             .lock()
             .unwrap()
-            .push((environment_id, query));
+            .push((environment_id, target));
         let files = self.diff_files.clone();
         Box::pin(async move { files.ok_or_else(|| "no diff".to_string()) })
     }
@@ -1148,14 +1148,17 @@ impl Api for MockApi {
         request: EnvironmentDiffPatchRequest,
     ) -> ApiFuture<EnvironmentDiffPatchResponse> {
         let patches = request
-            .paths
+            .files
             .iter()
-            .map(|path| DiffPatchEntry {
-                path: path.clone(),
-                patch: format!(
-                    "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,2 @@\n keep\n+added in {path}\n"
-                ),
-                truncated: false,
+            .map(|file| {
+                let path = &file.path;
+                DiffPatchEntry {
+                    path: path.clone(),
+                    patch: format!(
+                        "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,2 @@\n keep\n+added in {path}\n"
+                    ),
+                    truncated: false,
+                }
             })
             .collect();
         self.diff_patch_requests
@@ -1467,7 +1470,6 @@ pub fn timeline_response(rows: Vec<TimelineRow>, has_older: bool) -> ThreadTimel
         ..ThreadTimelineResponse::default()
     };
     if has_older {
-        response.timeline_page.has_older_rows = true;
         response.timeline_page.older_cursor = Some(bb_wire::timeline::TimelinePaginationCursor {
             anchor_seq: 1,
             anchor_id: "anchor".into(),

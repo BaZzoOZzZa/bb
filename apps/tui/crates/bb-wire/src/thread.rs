@@ -75,7 +75,6 @@ pub struct ThreadActivityState {
     pub active_background_agent_count: u32,
     pub active_background_command_count: u32,
     pub active_plan_mode_count: u32,
-    pub active_goal_count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

@@ -1,20 +1,24 @@
+use std::collections::BTreeMap;
+
 use bb_wire::environment::{
     BranchListQuery, Environment, EnvironmentActionRequest, EnvironmentActionResponse,
     EnvironmentArchiveThreadsResponse, EnvironmentDiffFileQuery, EnvironmentDiffFileResponse,
     EnvironmentDiffFilesResponse, EnvironmentDiffPatchRequest, EnvironmentDiffPatchResponse,
-    EnvironmentDiffQuery, EnvironmentDiffResponse, EnvironmentPullRequestResponse,
-    EnvironmentStatusQuery, EnvironmentStatusResponse, GitBranchOptions, Host,
-    HostProviderCliStatusResponse, ListEnvironmentsQuery, UpdateEnvironmentRequest,
-    UpdateHostPermissionCeilingRequest, UpdateHostRequest,
+    EnvironmentDiffResponse, EnvironmentPullRequestResponse, EnvironmentStatusQuery,
+    EnvironmentStatusResponse, GitBranchOptions, GitFileSideResult, GitPatchResult, Host,
+    HostProviderCliStatusResponse, ListEnvironmentsQuery, PullRequestActionReply,
+    UpdateEnvironmentRequest, UpdateHostPermissionCeilingRequest, UpdateHostRequest,
+    WorkspaceDiffTarget,
 };
 use bb_wire::interaction::{
     PendingInteraction, ResolvePendingInteractionRequest, RespondPluginInteractionRequest,
     ThreadPendingInteractionsResponse,
 };
 use bb_wire::plugin::{
-    PluginCliRequest, PluginCliResult, PluginContributionsResponse, PluginListResponse,
-    PluginMentionSearchQuery, PluginMentionSearchResponse, PluginRpcResponse,
-    PluginSettingsResponse, PluginSettingsUpdateRequest,
+    GIT_PLUGIN_ID, PULL_REQUEST_PLUGIN_ID, PluginCliRequest, PluginCliResult,
+    PluginContributionsResponse, PluginListResponse, PluginMentionSearchQuery,
+    PluginMentionSearchResponse, PluginRpcResponse, PluginSettingsResponse,
+    PluginSettingsUpdateRequest,
 };
 use bb_wire::project::{
     CommandListResponse, CreateProjectRequest, CreateThreadSectionRequest,
@@ -63,6 +67,8 @@ use bb_wire::timeline::{
 };
 use bb_wire::{JsonObject, JsonValue, OkResponse};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::json;
 
 use crate::error::ClientError;
 use crate::http::{BbClient, MultipartFile, RawRequest, RequestBody};
@@ -788,30 +794,54 @@ impl BbClient {
         id: &str,
         query: &EnvironmentStatusQuery,
     ) -> Result<EnvironmentStatusResponse, ClientError> {
-        self.get_with(environments::status(id), query).await
+        let mut input = json!({ "environmentId": id });
+        if let Some(branch) = &query.merge_base_branch {
+            input["mergeBaseBranch"] = json!(branch);
+        }
+        self.plugin_call(GIT_PLUGIN_ID, "workspaceStatus", &input)
+            .await
     }
 
     pub async fn environment_pull_request(
         &self,
         id: &str,
     ) -> Result<EnvironmentPullRequestResponse, ClientError> {
-        self.get(environments::pull_request(id)).await
+        let mut rows: BTreeMap<String, EnvironmentPullRequestResponse> = self
+            .plugin_call(
+                PULL_REQUEST_PLUGIN_ID,
+                "pullRequests",
+                &json!({ "keys": [id] }),
+            )
+            .await?;
+        rows.remove(id).ok_or_else(|| {
+            ClientError::Plugin(format!("no pull request status for environment {id}"))
+        })
     }
 
     pub async fn environment_diff(
         &self,
         id: &str,
-        query: &EnvironmentDiffQuery,
+        target: &WorkspaceDiffTarget,
     ) -> Result<EnvironmentDiffResponse, ClientError> {
-        self.get_with(environments::diff(id), query).await
+        self.plugin_call(
+            GIT_PLUGIN_ID,
+            "diff",
+            &json!({ "environmentId": id, "target": target }),
+        )
+        .await
     }
 
     pub async fn environment_diff_files(
         &self,
         id: &str,
-        query: &EnvironmentDiffQuery,
+        target: &WorkspaceDiffTarget,
     ) -> Result<EnvironmentDiffFilesResponse, ClientError> {
-        self.get_with(environments::diff_files(id), query).await
+        self.plugin_call(
+            GIT_PLUGIN_ID,
+            "files",
+            &json!({ "environmentId": id, "target": target, "ignoreWhitespace": false }),
+        )
+        .await
     }
 
     pub async fn environment_diff_patch(
@@ -819,7 +849,14 @@ impl BbClient {
         id: &str,
         request: &EnvironmentDiffPatchRequest,
     ) -> Result<EnvironmentDiffPatchResponse, ClientError> {
-        self.call_with(environments::diff_patch(id), request).await
+        let rows: BTreeMap<String, GitPatchResult> = self
+            .plugin_call(
+                GIT_PLUGIN_ID,
+                "patches",
+                &json!({ "keys": request.keys(id) }),
+            )
+            .await?;
+        Ok(rows.into_values().collect())
     }
 
     pub async fn environment_diff_file(
@@ -827,7 +864,20 @@ impl BbClient {
         id: &str,
         query: &EnvironmentDiffFileQuery,
     ) -> Result<EnvironmentDiffFileResponse, ClientError> {
-        self.get_with(environments::diff_file(id), query).await
+        let result = self
+            .plugin_call(
+                GIT_PLUGIN_ID,
+                "fileSide",
+                &json!({ "environmentId": id, "query": query }),
+            )
+            .await?;
+        match result {
+            GitFileSideResult::Available { file } => Ok(file),
+            GitFileSideResult::Unavailable { message, .. } => Err(ClientError::Plugin(message)),
+            GitFileSideResult::Unknown(_) => {
+                Err(ClientError::Plugin("unknown file response".into()))
+            }
+        }
     }
 
     pub async fn environment_diff_branches(
@@ -835,7 +885,9 @@ impl BbClient {
         id: &str,
         query: &BranchListQuery,
     ) -> Result<GitBranchOptions, ClientError> {
-        self.get_with(environments::diff_branches(id), query).await
+        let mut input = json!(query);
+        input["environmentId"] = json!(id);
+        self.plugin_call(GIT_PLUGIN_ID, "branches", &input).await
     }
 
     pub async fn environment_paths(
@@ -859,7 +911,38 @@ impl BbClient {
         id: &str,
         request: &EnvironmentActionRequest,
     ) -> Result<EnvironmentActionResponse, ClientError> {
-        self.call_with(environments::actions(id), request).await
+        let input = json!({ "environmentId": id });
+        Ok(match request {
+            EnvironmentActionRequest::Commit => {
+                self.call_with(environments::actions(id), &json!({ "action": "commit" }))
+                    .await?
+            }
+            EnvironmentActionRequest::PullRequestReady => {
+                let PullRequestActionReply { message } = self
+                    .plugin_call(PULL_REQUEST_PLUGIN_ID, "markReady", &input)
+                    .await?;
+                EnvironmentActionResponse::PullRequestReady { message }
+            }
+            EnvironmentActionRequest::PullRequestDraft => {
+                let PullRequestActionReply { message } = self
+                    .plugin_call(PULL_REQUEST_PLUGIN_ID, "markDraft", &input)
+                    .await?;
+                EnvironmentActionResponse::PullRequestDraft { message }
+            }
+            EnvironmentActionRequest::PullRequestMerge { method } => {
+                let PullRequestActionReply { message } = self
+                    .plugin_call(
+                        PULL_REQUEST_PLUGIN_ID,
+                        "merge",
+                        &json!({ "environmentId": id, "method": method }),
+                    )
+                    .await?;
+                EnvironmentActionResponse::PullRequestMerge {
+                    method: *method,
+                    message,
+                }
+            }
+        })
     }
 
     pub async fn archive_environment_threads(
@@ -1032,6 +1115,19 @@ impl BbClient {
         response
             .into_result()
             .map_err(|error| ClientError::Plugin(error.message()))
+    }
+
+    async fn plugin_call<T: DeserializeOwned>(
+        &self,
+        plugin_id: &str,
+        method: &str,
+        input: &JsonValue,
+    ) -> Result<T, ClientError> {
+        let value = self.plugin_rpc(plugin_id, method, input).await?;
+        serde_json::from_value(value).map_err(|source| ClientError::Decode {
+            route: format!("{plugin_id} {method}"),
+            source,
+        })
     }
 
     pub async fn plugin_rpc_without_input(

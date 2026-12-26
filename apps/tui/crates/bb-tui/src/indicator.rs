@@ -11,7 +11,6 @@ pub enum Indicator {
     UnreadError,
     WaitingForInput,
     PlanMode,
-    Goal,
     Runtime,
     Workflow,
     BackgroundAgent,
@@ -60,9 +59,6 @@ impl Indicator {
         if activity.active_plan_mode_count > 0 {
             return Self::PlanMode;
         }
-        if activity.active_goal_count > 0 {
-            return Self::Goal;
-        }
         if is_runtime_busy(entry.runtime.display_status) {
             return Self::Runtime;
         }
@@ -93,7 +89,6 @@ impl Indicator {
             Self::UnreadError => "Unread thread failed",
             Self::WaitingForInput => "Thread needs user input",
             Self::PlanMode => "Plan mode active",
-            Self::Goal => "Goal active",
             Self::Runtime => "Thread working",
             Self::Workflow => "Workflow running",
             Self::BackgroundAgent => "Background agent running",
@@ -116,7 +111,6 @@ impl Indicator {
         matches!(
             self,
             Self::PlanMode
-                | Self::Goal
                 | Self::Runtime
                 | Self::Workflow
                 | Self::BackgroundAgent
@@ -130,7 +124,6 @@ impl Indicator {
             Self::UnreadError | Self::QueuedFailed => '✗',
             Self::WaitingForInput => '?',
             Self::PlanMode => '≣',
-            Self::Goal => '◎',
             Self::Runtime => SPINNER[(frame as usize) % SPINNER.len()],
             Self::Workflow => '≋',
             Self::BackgroundAgent => '⊕',
@@ -148,7 +141,6 @@ impl Indicator {
             Self::UnreadSuccess => Style::new().fg(Color::Green),
             Self::Archived | Self::QueuedWaiting | Self::None => Style::new().fg(Color::DarkGray),
             Self::PlanMode
-            | Self::Goal
             | Self::Runtime
             | Self::Workflow
             | Self::BackgroundAgent
@@ -201,11 +193,8 @@ mod tests {
         e.runtime.display_status = ThreadDisplayStatus::Active;
         e.activity = ThreadActivityState {
             active_workflow_count: 1,
-            active_goal_count: 1,
             ..ThreadActivityState::default()
         };
-        assert_eq!(Indicator::for_entry(&e), Indicator::Goal);
-        e.activity.active_goal_count = 0;
         assert_eq!(Indicator::for_entry(&e), Indicator::Runtime);
         e.runtime.display_status = ThreadDisplayStatus::WaitingForHost;
         assert_eq!(Indicator::for_entry(&e), Indicator::Workflow);

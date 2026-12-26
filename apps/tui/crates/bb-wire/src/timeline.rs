@@ -955,13 +955,6 @@ pub struct TimelinePaginationCursor {
     pub anchor_id: String,
 }
 
-wire_enum! {
-    pub enum TimelinePageKind {
-        Latest => "latest",
-        Older => "older",
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TimelineContentPage {
@@ -974,10 +967,7 @@ pub struct TimelineContentPage {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TimelinePageMetadata {
-    pub kind: TimelinePageKind,
-    pub segment_limit: u32,
     pub returned_segment_count: u32,
-    pub has_older_rows: bool,
     pub older_cursor: Option<TimelinePaginationCursor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub history_snapshot: Option<String>,

@@ -4,6 +4,12 @@ use std::time::Duration;
 
 use bb_client::discovery::CompatWarning;
 use bb_client::{Auth, BbClient, ClientConfig, ClientError, ServerEndpoint, probe_server};
+use bb_wire::environment::{
+    BranchListQuery, DiffFileSide, DiffPatchFile, EnvironmentActionRequest,
+    EnvironmentActionResponse, EnvironmentDiffFileQuery, EnvironmentDiffPatchRequest,
+    EnvironmentDiffPatchResponse, EnvironmentPullRequestResponse, EnvironmentStatusQuery,
+    PullRequestMergeMethod, WorkspaceDiffTarget,
+};
 use bb_wire::plugin::PluginCliRequest;
 use bb_wire::thread::{DeleteThreadRequest, ThreadListQuery};
 use serde_json::json;
@@ -263,4 +269,139 @@ async fn probe_reports_health_and_soft_version_warnings() {
 
     let down = MockHttp::start(|_| MockResponse::json(200, json!({"ok": false}))).await;
     assert!(probe_server(&client(&down.url())).await.is_err());
+}
+
+#[tokio::test]
+async fn git_reads_and_pull_request_actions_go_to_their_plugins() {
+    const PATCH_KEY: &str =
+        r#"["env_1",{"type":"all","mergeBaseBranch":"main"},false,"a \"b\".rs","r1"]"#;
+    let server = MockHttp::start(|request| {
+        let git = "/api/v1/plugins/bb--git/rpc/";
+        let pull_request = "/api/v1/plugins/bb--github-pr-status/rpc/";
+        let path = request.path.as_str();
+        let result = if let Some(method) = path.strip_prefix(git) {
+            match method {
+                "workspaceStatus" => json!({"outcome": "not_applicable", "reason": "r", "message": "m"}),
+                "files" => json!({"outcome": "available", "files": []}),
+                "patches" => json!({PATCH_KEY: {
+                    "outcome": "available",
+                    "patch": {"path": "a \"b\".rs", "patch": "@@", "truncated": false}
+                }}),
+                "fileSide" => json!({"outcome": "unavailable", "code": "missing", "message": "File not found"}),
+                "branches" => json!({"branches": ["main"]}),
+                _ => return MockResponse::json(404, json!({})),
+            }
+        } else if let Some(method) = path.strip_prefix(pull_request) {
+            match method {
+                "pullRequests" => json!({"env_1": {"outcome": "absent"}}),
+                _ => json!({"message": method}),
+            }
+        } else {
+            return MockResponse::json(
+                200,
+                json!({"ok": true, "action": "commit", "message": "Committed", "commitSha": "abc", "commitSubject": "s"}),
+            );
+        };
+        MockResponse::json(200, json!({"ok": true, "result": result}))
+    })
+    .await;
+    let client = client(&server.url());
+    let last_body = || server.requests().last().unwrap().body_json();
+    let target = WorkspaceDiffTarget::All {
+        merge_base_branch: "main".into(),
+    };
+
+    client
+        .environment_status("env_1", &EnvironmentStatusQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(last_body(), json!({"environmentId": "env_1"}));
+
+    client
+        .environment_diff_files("env_1", &target)
+        .await
+        .unwrap();
+    assert_eq!(
+        last_body(),
+        json!({
+            "environmentId": "env_1",
+            "target": {"type": "all", "mergeBaseBranch": "main"},
+            "ignoreWhitespace": false
+        })
+    );
+
+    let patches = client
+        .environment_diff_patch(
+            "env_1",
+            &EnvironmentDiffPatchRequest {
+                target,
+                files: vec![DiffPatchFile {
+                    path: "a \"b\".rs".into(),
+                    revision: "r1".into(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(last_body(), json!({"keys": [PATCH_KEY]}));
+    assert!(matches!(
+        patches,
+        EnvironmentDiffPatchResponse::Available { patches } if patches.len() == 1
+    ));
+
+    let error = client
+        .environment_diff_file(
+            "env_1",
+            &EnvironmentDiffFileQuery::Uncommitted {
+                path: "a.rs".into(),
+                side: DiffFileSide::New,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("File not found"));
+    assert_eq!(
+        last_body(),
+        json!({
+            "environmentId": "env_1",
+            "query": {"target": "uncommitted", "path": "a.rs", "side": "new"}
+        })
+    );
+
+    client
+        .environment_diff_branches("env_1", &BranchListQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(last_body(), json!({"environmentId": "env_1"}));
+
+    assert_eq!(
+        client.environment_pull_request("env_1").await.unwrap(),
+        EnvironmentPullRequestResponse::Absent
+    );
+    assert_eq!(last_body(), json!({"keys": ["env_1"]}));
+    assert!(client.environment_pull_request("env_2").await.is_err());
+
+    let merged = client
+        .environment_action(
+            "env_1",
+            &EnvironmentActionRequest::PullRequestMerge {
+                method: PullRequestMergeMethod::Squash,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        last_body(),
+        json!({"environmentId": "env_1", "method": "squash"})
+    );
+    assert!(matches!(
+        merged,
+        EnvironmentActionResponse::PullRequestMerge { method: PullRequestMergeMethod::Squash, message }
+            if message == "merge"
+    ));
+    client
+        .environment_action("env_1", &EnvironmentActionRequest::Commit)
+        .await
+        .unwrap();
+    assert_eq!(last_body(), json!({"action": "commit"}));
 }

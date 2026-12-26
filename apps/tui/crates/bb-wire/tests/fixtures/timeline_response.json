@@ -508,10 +508,7 @@
   "modelFallback": null,
   "contextWindowUsage": { "usedTokens": 50000, "modelContextWindow": 200000, "estimated": true },
   "timelinePage": {
-    "kind": "latest",
-    "segmentLimit": 20,
     "returnedSegmentCount": 3,
-    "hasOlderRows": true,
     "olderCursor": { "anchorSeq": 1, "anchorId": "row_user_1" },
     "historySnapshot": "hs_1"
   },
