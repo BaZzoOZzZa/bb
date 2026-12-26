@@ -74,7 +74,8 @@ output.txt
 
 # turborepo
 .turbo
-.claude/
+.claude/*
+!.claude/skills/
 
 # Temp roots from the CLI packaged-plugin build test (mkdtemp under apps/cli)
 apps/cli/.packaged-plugin-build-*
